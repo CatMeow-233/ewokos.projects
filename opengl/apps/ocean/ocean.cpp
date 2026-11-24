@@ -91,6 +91,52 @@ static int frame_count = 0;
 static uint32_t last_tic = 0;
 static int g_fpslog = 0;   /* argv "fpslog": also print the 1s FPS roll to stdout
                               (for headless A/B tuning over ssh; silent by default) */
+static int g_check = 0;    /* argv "check": freeze iGlobalTime and print a hash of
+                              the scene (before the HUD) every CHECK_EVERY frames */
+#define CHECK_TIME  10.0f
+#define CHECK_EVERY 30
+#define CHECK_COLS  16
+#define CHECK_ROWS  9
+
+/* Whole-frame FNV-1a over RGB, plus one row of a CHECK_COLS x CHECK_ROWS sample
+ * grid per report (GL coordinates, sample (i,j) at ((2i+1)w/2C, (2j+1)h/2R)):
+ * the hash compares two builds on the same board, the samples compare the
+ * board against the host reference renderer. */
+static void check_frame(void)
+{
+    static int frames = 0, reports = 0;
+    static unsigned char* row = NULL;
+    static unsigned char samples[CHECK_ROWS][CHECK_COLS][3];
+    if (frames++ % CHECK_EVERY != 0)
+        return;
+    if (row == NULL)
+        row = (unsigned char*)malloc((size_t)win_width * 4);
+    if (row == NULL)
+        return;
+    uint32_t hash = 2166136261u;
+    for (int y = 0; y < win_height; y++) {
+        glReadPixels(0, y, win_width, 1, GL_RGBA, GL_UNSIGNED_BYTE, row);
+        for (int x = 0; x < win_width; x++) {
+            hash = (hash ^ row[x * 4 + 0]) * 16777619u;
+            hash = (hash ^ row[x * 4 + 1]) * 16777619u;
+            hash = (hash ^ row[x * 4 + 2]) * 16777619u;
+        }
+        for (int j = 0; j < CHECK_ROWS; j++) {
+            if (y != (2 * j + 1) * win_height / (2 * CHECK_ROWS))
+                continue;
+            for (int i = 0; i < CHECK_COLS; i++)
+                memcpy(samples[j][i],
+                       row + (size_t)((2 * i + 1) * win_width / (2 * CHECK_COLS)) * 4, 3);
+        }
+    }
+    int j = reports++ % CHECK_ROWS;
+    char line[CHECK_COLS * 7 + 1];
+    for (int i = 0; i < CHECK_COLS; i++)
+        snprintf(line + i * 7, 8, " %02x%02x%02x", samples[j][i][0],
+                 samples[j][i][1], samples[j][i][2]);
+    printf("ocean: check %dx%d hash=%08x row%d:%s\n", win_width, win_height,
+           (unsigned)hash, j, line);
+}
 
 static void update_fps(void)
 {
@@ -254,11 +300,11 @@ static void render_frame(void)
     if (win_height <= 0) win_height = 1;
 
     uint32_t now = kernel_tic_ms(0);
-    iGlobalTime = (now - start_time) / 1000.0f;
+    iGlobalTime = g_check ? CHECK_TIME : (now - start_time) / 1000.0f;
 
+    /* No glClear: the quad below writes every pixel, and clearing a GPU render
+     * target is a full-frame CPU fill of uncached memory. */
     glViewport(0, 0, win_width, win_height);
-    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
 
     /* Re-bind the scene program every frame: the engine's GPU bridge and the
      * HUD overlay each touch GL_CURRENT_PROGRAM, so an explicit bind keeps the
@@ -273,6 +319,8 @@ static void render_frame(void)
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, 0);
     glDrawArrays(GL_TRIANGLES, 0, 6);
     glDisableVertexAttribArray(0);
+    if (g_check)
+        check_frame();
 
     /* Overlay the FPS / Renderer readout as a Dear ImGui window.  Query the
      * route while the ocean program is still bound (the engine reports the
@@ -319,13 +367,18 @@ int main(int argc, char** argv)
 {
     /* argv: optional "WxH" sets the compute workgroup shape (GPU build, A/B
      * tuning), optional "scaleN" sets the faithful-compute render-scale
-     * denominator, optional "fpslog" echoes the 1s FPS roll to stdout.  The
+     * denominator, optional "fpslog" echoes the 1s FPS roll to stdout,
+     * optional "check" freezes time and prints frame hashes.  The
      * ocean ships a single effect (the 2/3/5 tuning); there is no tier
      * selection. */
     for (int ai = 1; ai < argc && argv[ai]; ai++) {
         unsigned lx = 0, ly = 0;
         if (strcmp(argv[ai], "fpslog") == 0) {
             g_fpslog = 1;
+            continue;
+        }
+        if (strcmp(argv[ai], "check") == 0) {
+            g_check = 1;
             continue;
         }
 #ifdef PGL_G3D

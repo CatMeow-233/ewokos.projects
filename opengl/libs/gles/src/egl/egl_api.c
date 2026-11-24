@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <time.h>
 
@@ -178,6 +179,121 @@ static void egl_profile_report(unsigned long long now, int bw, int bh,
 static EGLBoolean set_err(EGLint e) { g_error = e; return EGL_FALSE; }
 
 /* ------------------------------------------------------------------ *
+ * Present copy out of an uncached GPU target
+ * ------------------------------------------------------------------ *
+ * A GPU back buffer is physically contiguous shm, which the kernel maps
+ * uncached.  When the window canvas is ordinary cached shm no 2D engine can
+ * take the present copy, and one core reads uncached memory at about 1 GB/s
+ * (31 ms for a 3840x2160 frame).  Uncached reads scale with the cores issuing
+ * them, so the frame is copied by a pool of threads.
+ *
+ * The kernel places a thread on a core once and never migrates it, so two
+ * pool threads can share a core.  They therefore pull short strips off a
+ * common counter instead of owning a fixed band each: the copy then takes
+ * as long as the distinct cores allow, however the threads landed. */
+#define EGL_COPY_MAX_WORKERS 7
+#define EGL_COPY_STRIP_ROWS  32
+#define EGL_COPY_MIN_PIXELS  (1024 * 1024)
+
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t  wake, done;
+    const uint32_t *src;
+    uint32_t *dst;
+    int      w, h;
+    int      next;      /* first row of the next strip */
+    unsigned gen;
+    int      busy;      /* workers that have not finished this frame */
+    int      workers;
+    int      state;     /* 0 = not started, 1 = running, -1 = unavailable */
+} g_copy;
+
+static void egl_copy_strips(void)
+{
+    for (;;) {
+        int y = __sync_fetch_and_add(&g_copy.next, EGL_COPY_STRIP_ROWS);
+        int n = g_copy.h - y;
+        graph_t s, d;
+        if (n <= 0)
+            return;
+        if (n > EGL_COPY_STRIP_ROWS)
+            n = EGL_COPY_STRIP_ROWS;
+        graph_init(&s, g_copy.src + (size_t)y * g_copy.w, g_copy.w, n);
+        graph_init(&d, g_copy.dst + (size_t)y * g_copy.w, g_copy.w, n);
+        graph_blt(&s, 0, 0, g_copy.w, n, &d, 0, 0, g_copy.w, n);
+    }
+}
+
+static void *egl_copy_worker(void *arg)
+{
+    unsigned seen = 0;
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_copy.lock);
+        while (g_copy.gen == seen)
+            pthread_cond_wait(&g_copy.wake, &g_copy.lock);
+        seen = g_copy.gen;
+        pthread_mutex_unlock(&g_copy.lock);
+        egl_copy_strips();
+        pthread_mutex_lock(&g_copy.lock);
+        if (--g_copy.busy == 0)
+            pthread_cond_signal(&g_copy.done);
+        pthread_mutex_unlock(&g_copy.lock);
+    }
+    return NULL;
+}
+
+static int egl_copy_start(void)
+{
+    long n;
+    if (g_copy.state != 0)
+        return g_copy.state > 0;
+    g_copy.state = -1;
+    n = sysconf(_SC_NPROCESSORS_ONLN) - 1;
+    if (n > EGL_COPY_MAX_WORKERS)
+        n = EGL_COPY_MAX_WORKERS;
+    if (n < 1)
+        return 0;
+    if (pthread_mutex_init(&g_copy.lock, NULL) != 0 ||
+            pthread_cond_init(&g_copy.wake, NULL) != 0 ||
+            pthread_cond_init(&g_copy.done, NULL) != 0)
+        return 0;
+    for (g_copy.workers = 0; g_copy.workers < n; g_copy.workers++) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, egl_copy_worker, NULL) != 0)
+            break;
+        pthread_detach(t);
+    }
+    if (g_copy.workers == 0)
+        return 0;
+    g_copy.state = 1;
+    return 1;
+}
+
+/* copy a w x h frame between two buffers of that exact size */
+static void egl_copy_frame(const uint32_t *src, uint32_t *dst, int w, int h)
+{
+    pthread_mutex_lock(&g_copy.lock);
+    g_copy.src = src;
+    g_copy.dst = dst;
+    g_copy.w = w;
+    g_copy.h = h;
+    g_copy.next = 0;
+    g_copy.busy = g_copy.workers;
+    g_copy.gen++;
+    pthread_cond_broadcast(&g_copy.wake);
+    pthread_mutex_unlock(&g_copy.lock);
+
+    egl_copy_strips();
+
+    /* every worker has to see this frame out before the next one is posted */
+    pthread_mutex_lock(&g_copy.lock);
+    while (g_copy.busy != 0)
+        pthread_cond_wait(&g_copy.done, &g_copy.lock);
+    pthread_mutex_unlock(&g_copy.lock);
+}
+
+/* ------------------------------------------------------------------ *
  * Present callback: blit the engine back buffer into the window graph
  * ------------------------------------------------------------------ */
 static void egl_on_repaint(xwin_t *xwin, graph_t *g)
@@ -233,7 +349,9 @@ static void egl_on_repaint(xwin_t *xwin, graph_t *g)
         dx = (g->w - dw) / 2;
         dy = (g->h - dh) / 2;
     }
-    graph_clear(g, 0xFF000000u);
+    /* only a letterboxed frame leaves window pixels the blit does not write */
+    if (dx != 0 || dy != 0 || dw != g->w || dh != g->h)
+        graph_clear(g, 0xFF000000u);
     if (egl_profile_enabled())
         blit_start = egl_profile_us();
     /* fps_async normally copies ws_g to ws_g2 after this callback.  The GPU
@@ -255,7 +373,12 @@ static void egl_on_repaint(xwin_t *xwin, graph_t *g)
         /* The workspace now contains this frame, so a later async retry may
            safely publish ws_g if the compositor was busy. */
         xwin->direct_frame_valid = false;
-        graph_blt(&src, 0, 0, bw, bh, g, dx, dy, dw, dh);
+        if (src.shm_contig && !g->shm_contig && bw == g->w && bh == g->h &&
+                dw == bw && dh == bh &&
+                (long long)bw * bh >= EGL_COPY_MIN_PIXELS && egl_copy_start())
+            egl_copy_frame((const uint32_t *)bb, g->buffer, bw, bh);
+        else
+            graph_blt(&src, 0, 0, bw, bh, g, dx, dy, dw, dh);
     }
     if (blit_start)
         g_egl_blit_us += egl_profile_us() - blit_start;
