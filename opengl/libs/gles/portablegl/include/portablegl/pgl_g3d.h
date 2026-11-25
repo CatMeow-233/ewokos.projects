@@ -199,6 +199,12 @@ int  pgl_g3d_batch_line(int fs_id, uint32_t solid_rgba,
    redraws on the CPU from the next primitive onward. */
 void pgl_g3d_flush(void);
 
+/* PGL_PROFILE=1 diagnostics: cumulative client time of the compiled draws
+   submitted so far.  which: 0 = usec staging vertex streams into the shm
+   canvases, 1 = usec in the g2dd round trip, 2 = number of draws.  All 0
+   with profiling off. */
+unsigned long long pgl_g3d_profile_total(int which);
+
 /* Phase D texture upload: allocate (or replace) a w x h linear RGBA8 texture
    image in slot [0, PGL_G3D_MAX_TEX) and copy the caller's tightly-packed
    rgba8 pixels (w*h*4 bytes) into it.  The image is contig-shm so the GPU can

@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <time.h>
@@ -111,6 +112,99 @@ static unsigned long long g_egl_repaint_us;
 static unsigned long long g_egl_blit_us;
 static unsigned g_egl_direct;
 static unsigned g_egl_fallback;
+static unsigned g_egl_par_blits;
+
+static int egl_profile_enabled(void);
+
+/* The present copy reads the GPU back buffer, a contiguous shm segment the
+ * kernel maps Normal Non-Cacheable in every process.  NC reads run at about
+ * 1 GB/s per core and scale linearly across cores (measured on Orin:
+ * 1.07 / 2.15 / 3.16 / 4.19 GB/s with 1..4 threads), so a full-frame 1:1
+ * present is split into row bands across a small persistent worker pool.
+ * PGL_PRESENT_THREADS sets the total copy threads (default 4, 1 = serial). */
+#define PRESENT_MAX_THREADS 8
+#define PRESENT_PAR_MIN_WORDS (256u * 1024u / 4u)
+static struct present_worker {
+    sem_t go, done;
+    graph_t* src;
+    graph_t* dst;
+    int32_t y0, rows, dx, dy;
+} g_pw[PRESENT_MAX_THREADS - 1];
+static int g_pw_threads = -1;
+static pthread_mutex_t g_pw_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void* present_worker_main(void* p)
+{
+    struct present_worker* w = (struct present_worker*)p;
+    for (;;) {
+        sem_wait(&w->go);
+        graph_blt(w->src, 0, w->y0, w->src->w, w->rows,
+                  w->dst, w->dx, w->dy + w->y0, w->src->w, w->rows);
+        sem_post(&w->done);
+    }
+    return NULL;
+}
+
+static void present_pool_init(void)
+{
+    const char* v;
+    int n, i;
+    if (g_pw_threads >= 0)
+        return;
+    g_pw_threads = 1;
+    v = getenv("PGL_PRESENT_THREADS");
+    n = v ? atoi(v) : 4;
+    if (n < 1) n = 1;
+    if (n > PRESENT_MAX_THREADS) n = PRESENT_MAX_THREADS;
+    for (i = 1; i < n; i++) {
+        pthread_t tid;
+        if (sem_init(&g_pw[i - 1].go, 0, 0) != 0 ||
+                sem_init(&g_pw[i - 1].done, 0, 0) != 0 ||
+                pthread_create(&tid, NULL, present_worker_main,
+                               &g_pw[i - 1]) != 0)
+            break;
+        g_pw_threads = i + 1;
+    }
+}
+
+/* 1:1 full-width copy of an NC-backed frame: row bands over the pool.
+ * Anything else (scaled/letterboxed present, CPU back buffer, small blit)
+ * stays on the plain single-thread graph_blt. */
+static void present_blt(graph_t* src, graph_t* dst, int32_t dx, int32_t dy,
+                        int32_t dw, int32_t dh)
+{
+    int n, i, band, y;
+    if (!src->shm_contig || dw != src->w || dh != src->h ||
+            (uint32_t)(src->w * src->h) < PRESENT_PAR_MIN_WORDS) {
+        graph_blt(src, 0, 0, src->w, src->h, dst, dx, dy, dw, dh);
+        return;
+    }
+    pthread_mutex_lock(&g_pw_lock);
+    present_pool_init();
+    n = g_pw_threads;
+    if (n < 2) {
+        pthread_mutex_unlock(&g_pw_lock);
+        graph_blt(src, 0, 0, src->w, src->h, dst, dx, dy, dw, dh);
+        return;
+    }
+    band = ((src->h / n) + 3) & ~3;
+    for (i = 1, y = band; i < n && y < src->h; i++, y += band) {
+        struct present_worker* w = &g_pw[i - 1];
+        w->src = src;
+        w->dst = dst;
+        w->y0 = y;
+        w->rows = (y + band <= src->h) ? band : src->h - y;
+        w->dx = dx;
+        w->dy = dy;
+        sem_post(&w->go);
+    }
+    graph_blt(src, 0, 0, src->w, band, dst, dx, dy, src->w, band);
+    while (--i > 0)
+        sem_wait(&g_pw[i - 1].done);
+    pthread_mutex_unlock(&g_pw_lock);
+    if (egl_profile_enabled())
+        ++g_egl_par_blits;
+}
 static unsigned long long egl_profile_us(void)
 {
     struct timespec ts;
@@ -165,15 +259,15 @@ static void egl_profile_report(unsigned long long now, int bw, int bh,
     ++g_egl_frames;
     if (now - g_egl_epoch < 5000000ull)
         return;
-    printf("EGL_PROFILE frames=%u swap=%.1fms flush=%.1fms repaint=%.1fms blit=%.1fms direct=%u fallback=%u\n",
+    printf("EGL_PROFILE frames=%u swap=%.1fms flush=%.1fms repaint=%.1fms blit=%.1fms direct=%u fallback=%u par=%u\n",
            g_egl_frames, g_egl_swap_us / 1000.0, g_egl_flush_us / 1000.0,
            g_egl_repaint_us / 1000.0, g_egl_blit_us / 1000.0,
-           g_egl_direct, g_egl_fallback);
+           g_egl_direct, g_egl_fallback, g_egl_par_blits);
     fflush(stdout);
     g_egl_epoch = now;
     g_egl_frames = 0;
     g_egl_swap_us = g_egl_flush_us = g_egl_repaint_us = g_egl_blit_us = 0;
-    g_egl_direct = g_egl_fallback = 0;
+    g_egl_direct = g_egl_fallback = g_egl_par_blits = 0;
 }
 
 static EGLBoolean set_err(EGLint e) { g_error = e; return EGL_FALSE; }
@@ -378,7 +472,7 @@ static void egl_on_repaint(xwin_t *xwin, graph_t *g)
                 (long long)bw * bh >= EGL_COPY_MIN_PIXELS && egl_copy_start())
             egl_copy_frame((const uint32_t *)bb, g->buffer, bw, bh);
         else
-            graph_blt(&src, 0, 0, bw, bh, g, dx, dy, dw, dh);
+            present_blt(&src, g, dx, dy, dw, dh);
     }
     if (blit_start)
         g_egl_blit_us += egl_profile_us() - blit_start;
@@ -768,6 +862,7 @@ EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface)
     if (s == NULL) return set_err(EGL_BAD_SURFACE);
     if (s->type == EGL_PBUFFER_BIT || s->xwin == NULL)
         return EGL_TRUE;   /* nothing to present */
+    gles_engine_profile_swap(0);
     if (egl_profile_enabled()) {
         swap_start = egl_profile_us();
         gles_engine_backbuffer_size(&bw, &bh);
@@ -797,6 +892,7 @@ EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface)
         egl_profile_report(now, bw, bh, s->w, s->h,
                            gles_engine_backbuffer_shm());
     }
+    gles_engine_profile_swap(1);
     return EGL_TRUE;
 }
 

@@ -15,6 +15,7 @@
 #include <math.h>
 
 #include <unistd.h>
+#include <sched.h>
 #include <ewoksys/proc.h>
 #include <ewoksys/keydef.h>
 #include <ewoksys/kernel_tic.h>
@@ -578,7 +579,9 @@ static void loop(void* p)
 {
     (void)p;
     render_frame();
-    usleep(1000);
+    /* Let whatever shares this core run, without parking: usleep(1000) is
+     * tick-quantized to ~2 ms, which was up to half of every frame. */
+    sched_yield();
 }
 
 static int init_egl(xwin_t* xwin)

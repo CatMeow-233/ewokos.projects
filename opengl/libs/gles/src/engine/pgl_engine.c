@@ -81,6 +81,50 @@ static void profile_inc(unsigned *counter)
          * keeps the profile path from becoming the new CPU bottleneck. */
         ++*counter;
 }
+/* Client CPU by GL entry point.  The time a compiled draw spends inside
+ * pgl_g3d (staging the vertex streams + the g2dd round trip) is reported on
+ * its own, so it is taken out of whichever entry point triggered the submit. */
+static unsigned g_prof_draw_calls;
+static unsigned long long g_prof_draw_us, g_prof_bufdata_us, g_prof_clear_us;
+static unsigned long long g_prof_g3d_last[3];
+typedef struct { unsigned long long t0, g3d; } prof_span;
+static prof_span prof_span_begin(void)
+{
+    prof_span s = { 0, 0 };
+    if (profile_enabled()) {
+        s.t0 = profile_us();
+        s.g3d = pgl_g3d_profile_total(0) + pgl_g3d_profile_total(1);
+    }
+    return s;
+}
+static void prof_span_end(prof_span s, unsigned long long *acc)
+{
+    if (s.t0)
+        *acc += profile_us() - s.t0 -
+                (pgl_g3d_profile_total(0) + pgl_g3d_profile_total(1) - s.g3d);
+}
+#define PROF_SPAN(acc, call) \
+    do { prof_span ps_ = prof_span_begin(); call; prof_span_end(ps_, &(acc)); } while (0)
+#define PROF_COUNT(c) profile_inc(&(c))
+/* Time outside GL, bracketed by eglSwapBuffers and the frame's first clear. */
+static unsigned long long g_prof_swap_end_us, g_prof_frame_begin_us;
+static unsigned long long g_prof_frame_gl_us;
+static unsigned long long g_prof_idle_us, g_prof_app_us;
+static unsigned long long prof_gl_total(void)
+{
+    return g_prof_draw_us + g_prof_bufdata_us + g_prof_clear_us +
+           pgl_g3d_profile_total(0) + pgl_g3d_profile_total(1);
+}
+static void prof_frame_begin(void)
+{
+    unsigned long long now;
+    if (!profile_enabled() || !g_prof_swap_end_us || g_prof_frame_begin_us)
+        return;
+    now = profile_us();
+    g_prof_idle_us += now - g_prof_swap_end_us;
+    g_prof_frame_begin_us = now;
+    g_prof_frame_gl_us = prof_gl_total();
+}
 static void profile_frame(void)
 {
     unsigned long long now;
@@ -117,6 +161,20 @@ static void profile_frame(void)
            (now-g_prof_epoch)/1000.0);
     printf("PGL_PROFILE rw_texture uploads=%u bytes=%llu\n",
            g_prof_rw_tex_uploads, g_prof_rw_tex_bytes);
+    {
+        unsigned long long g3d[3];
+        int i;
+        for (i = 0; i < 3; i++) {
+            unsigned long long t = pgl_g3d_profile_total(i);
+            g3d[i] = t - g_prof_g3d_last[i];
+            g_prof_g3d_last[i] = t;
+        }
+        printf("PGL_PROFILE cpu draw_calls=%u tess=%.1fms bufdata=%.1fms clear=%.1fms gpu_draws=%llu stage=%.1fms ipc=%.1fms idle=%.1fms app=%.1fms\n",
+               g_prof_draw_calls, g_prof_draw_us / 1000.0,
+               g_prof_bufdata_us / 1000.0, g_prof_clear_us / 1000.0,
+               g3d[2], g3d[0] / 1000.0, g3d[1] / 1000.0,
+               g_prof_idle_us / 1000.0, g_prof_app_us / 1000.0);
+    }
     rw_gpu_profile_window();
     fflush(stdout);
     g_prof_epoch = now;
@@ -127,7 +185,13 @@ static void profile_frame(void)
     g_prof_rw_collect_us = g_prof_rw_route_us = 0;
     g_prof_rw_tex_uploads = 0;
     g_prof_rw_tex_bytes = 0;
+    g_prof_draw_calls = 0;
+    g_prof_draw_us = g_prof_bufdata_us = g_prof_clear_us = 0;
+    g_prof_idle_us = g_prof_app_us = 0;
 }
+#else
+#define PROF_SPAN(acc, call) do { call; } while (0)
+#define PROF_COUNT(c) do { } while (0)
 #endif
 
 /* Texture-unit -> bound texture name tracking.  portablegl's texture2D() takes
@@ -510,7 +574,7 @@ void gles_engine_clear_stencil(GEint s)
 #endif
 }
 
-void gles_engine_clear(GEenum mask)
+static void engine_clear(GEenum mask)
 {
     GLbitfield m = 0;
     /* Land any coalesced draws from the previous frame before pgl_Clear resets
@@ -522,6 +586,34 @@ void gles_engine_clear(GEenum mask)
     if (mask & GLES2_GL_STENCIL_BUFFER_BIT) m |= GL_STENCIL_BUFFER_BIT;
 #endif
     pgl_Clear(m);
+}
+
+void gles_engine_clear(GEenum mask)
+{
+#ifdef PGL_G3D
+    prof_frame_begin();
+#endif
+    PROF_SPAN(g_prof_clear_us, engine_clear(mask));
+}
+
+void gles_engine_profile_swap(int end)
+{
+#ifdef PGL_G3D
+    unsigned long long now;
+    if (!profile_enabled())
+        return;
+    now = profile_us();
+    if (end) {
+        g_prof_swap_end_us = now;
+    } else if (g_prof_frame_begin_us) {
+        /* the window counters reset inside the swap, never inside a frame */
+        g_prof_app_us += now - g_prof_frame_begin_us -
+                         (prof_gl_total() - g_prof_frame_gl_us);
+        g_prof_frame_begin_us = 0;
+    }
+#else
+    (void)end;
+#endif
 }
 
 void gles_engine_depth_func(GEenum func) { pgl_DepthFunc(EMAP(cmp_func_map, func)); }
@@ -819,14 +911,16 @@ void gles_engine_bind_buffer(GEenum target, GEuint buffer)
 
 void gles_engine_buffer_data(GEenum target, GEiptr size, const void *data, GEenum usage)
 {
-    pgl_BufferData(EMAP(buffer_target_map, target), (GLsizeiptr)size, data,
-                   EMAP(buffer_usage_map, usage));
+    PROF_SPAN(g_prof_bufdata_us,
+              pgl_BufferData(EMAP(buffer_target_map, target), (GLsizeiptr)size,
+                             data, EMAP(buffer_usage_map, usage)));
 }
 
 void gles_engine_buffer_sub_data(GEenum target, GEiptr offset, GEiptr size, const void *data)
 {
-    pgl_BufferSubData(EMAP(buffer_target_map, target), (GLintptr)offset,
-                      (GLsizeiptr)size, data);
+    PROF_SPAN(g_prof_bufdata_us,
+              pgl_BufferSubData(EMAP(buffer_target_map, target),
+                                (GLintptr)offset, (GLsizeiptr)size, data));
 }
 
 void gles_engine_get_buffer_parameteriv(GEenum target, GEenum pname, GEint *params)
@@ -1161,7 +1255,7 @@ void gles_engine_get_vertex_attrib_pointerv(GEuint index, GEenum pname, void **p
     *pointer = (void *)(uintptr_t)a->offset;
 }
 
-void gles_engine_draw_arrays(GEenum mode, GEint first, GEint count)
+static void engine_draw_arrays(GEenum mode, GEint first, GEint count)
 {
 #ifdef PGL_G3D
     if (rw_gpu_draw(EMAP(prim_map, mode), first, count, 0, NULL))
@@ -1186,7 +1280,13 @@ void gles_engine_draw_arrays(GEenum mode, GEint first, GEint count)
     pgl_DrawArrays(EMAP(prim_map, mode), first, count);
 }
 
-void gles_engine_draw_elements(GEenum mode, GEint count, GEenum type, const void *indices)
+void gles_engine_draw_arrays(GEenum mode, GEint first, GEint count)
+{
+    PROF_COUNT(g_prof_draw_calls);
+    PROF_SPAN(g_prof_draw_us, engine_draw_arrays(mode, first, count));
+}
+
+static void engine_draw_elements(GEenum mode, GEint count, GEenum type, const void *indices)
 {
 #ifdef PGL_G3D
     if (rw_gpu_draw(EMAP(prim_map, mode), 0, count, EMAP(type_map, type), indices))
@@ -1203,6 +1303,12 @@ void gles_engine_draw_elements(GEenum mode, GEint count, GEenum type, const void
     gles_engine_gpu_flush();
 #endif
     pgl_DrawElements(EMAP(prim_map, mode), count, EMAP(type_map, type), indices);
+}
+
+void gles_engine_draw_elements(GEenum mode, GEint count, GEenum type, const void *indices)
+{
+    PROF_COUNT(g_prof_draw_calls);
+    PROF_SPAN(g_prof_draw_us, engine_draw_elements(mode, count, type, indices));
 }
 
 /* ------------------------------------------------------------------ *

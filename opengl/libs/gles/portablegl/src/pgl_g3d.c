@@ -25,6 +25,7 @@
 #include <g2dclient/g2dclient.h>
 #include <string.h>
 #include <stdlib.h>
+#include <time.h>
 #include "pgl_g3d_shader.h"   /* private bridge: pgl_g3d_shader_upload/_daemon_handle */
 #include <pglcompiler.h>      /* pglc_tex_layout_2d / pglc_tex_store_2d (GPU-layout uploads) */
 
@@ -1270,25 +1271,48 @@ int pgl_g3d_set_instances(const float* data, uint32_t nfloats)
 
 /* Map a PGL_G3D_CULL_* config onto the gouraud raster kernel's uCullSign
  * (0 = keep both windings, 1 = keep area<0, 2 = keep area>0, 3 = cull all).
- * The kernel's window-space shoelace `area` equals -1 * portablegl's
- * is_front_facing `a` (same y-down screen coords, opposite edge-function sign),
- * and portablegl keeps a triangle when (front_face==CW ? -a : a) > 0 for a BACK
- * cull.  Derivation per code:
- *   BACK_CCW  keep front (CCW, a>0)  -> keep area<0 -> 1
- *   BACK_CW   keep front (CW,  a<0)  -> keep area>0 -> 2
- *   FRONT_CCW keep back  (a<=0)      -> keep area>0 -> 2
- *   FRONT_CW  keep back  (a>0)       -> keep area<0 -> 1
+ * The kernel's `area` EQUALS portablegl's is_front_facing `a`: the kernel
+ * works in y-down screen space while portablegl's window space is y-up
+ * (make_viewport_m4 opengl=1), and that y flip cancels the opposite
+ * edge-function sign.  portablegl keeps a triangle when
+ * (front_face==CW ? -a : a) > 0 for a BACK cull.  Derivation per code:
+ *   BACK_CCW  keep front (CCW, a>0)  -> keep area>0 -> 2
+ *   BACK_CW   keep front (CW,  a<0)  -> keep area<0 -> 1
+ *   FRONT_CCW keep back  (a<=0)      -> keep area<0 -> 1
+ *   FRONT_CW  keep back  (a>0)       -> keep area>0 -> 2
  *   BOTH      cull everything        -> 3 */
 static uint32_t pgl_g3d_cull_sign(uint32_t cull)
 {
 	switch (cull) {
-	case PGL_G3D_CULL_BACK_CCW:  return 1u;
-	case PGL_G3D_CULL_BACK_CW:   return 2u;
-	case PGL_G3D_CULL_FRONT_CCW: return 2u;
-	case PGL_G3D_CULL_FRONT_CW:  return 1u;
+	case PGL_G3D_CULL_BACK_CCW:  return 2u;
+	case PGL_G3D_CULL_BACK_CW:   return 1u;
+	case PGL_G3D_CULL_FRONT_CCW: return 1u;
+	case PGL_G3D_CULL_FRONT_CW:  return 2u;
 	case PGL_G3D_CULL_BOTH:      return 3u;
 	default:                     return 0u;   /* NONE */
 	}
+}
+
+static int _prof_on = -1;
+static unsigned long long _prof_total[3];
+
+static unsigned long long prof_now(void)
+{
+	struct timespec ts;
+	if (_prof_on < 0) {
+		const char* v = getenv("PGL_PROFILE");
+		_prof_on = v && atoi(v) != 0;
+	}
+	if (!_prof_on)
+		return 0;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (unsigned long long)ts.tv_sec * 1000000ull +
+	       (unsigned long long)ts.tv_nsec / 1000ull;
+}
+
+unsigned long long pgl_g3d_profile_total(int which)
+{
+	return (which >= 0 && which < 3) ? _prof_total[which] : 0;
 }
 
 static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
@@ -1312,6 +1336,7 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 	/* Pixel-owned launch window computed in the geom branch (the request
 	   init memsets the struct, so it is carried over after the init). */
 	int32_t win_x = 0, win_y = 0, win_w = 0, win_h = 0;
+	unsigned long long prof_t0 = prof_now(), prof_t1;
 
 	if (!_enabled)
 		return 0;
@@ -1642,9 +1667,14 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 		   back ends whose kernels lack the uniform it writes nothing and the
 		   ext fields stay zero (full-frame fallback). */
 		if (!geom_texcol && !geom_inst) {
-			uint32_t nc = 0;
+			uint32_t nc = 0, nwin = 0;
 			int koff = pgl_g3d_shader_uniform_dword(prog, "uMVP", &nc);
 			int stride = geom_tex ? 6 : 3;
+			/* The scan below reads every staged vertex back out of NOCACHE
+			   shm; only pay for it when the kernel has a window to patch. */
+			if (pgl_g3d_shader_uniform_dword(prog, "uDispatchOffset",
+			                                 &nwin) < 0)
+				koff = -1;
 			if (koff >= 0 && nc >= 16u &&
 			    (uint32_t)koff + 16u <= (uint32_t)_unif_count) {
 				const float* m = (const float*)&_unif[koff];
@@ -1816,7 +1846,13 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 		}
 	}
 
+	prof_t1 = prof_now();
 	res = g2d_pgl_draw(&req);
+	if (prof_t0) {
+		_prof_total[0] += prof_t1 - prof_t0;
+		_prof_total[1] += prof_now() - prof_t1;
+		_prof_total[2]++;
+	}
 	if (res != G2D_OK) {
 		/* NOT_SUPPORTED is a PRE-submission decline by the back end specific
 		   to this program (unbound sampler unit, unsupported uniform kind...):

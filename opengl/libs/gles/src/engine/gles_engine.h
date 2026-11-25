@@ -267,6 +267,11 @@ GEbool gles_engine_program_executable(GEuint program);
 GEuint gles_engine_gpu_link(GEuint pgl_id, const char *vs_src, const char *fs_src);
 void   gles_engine_gpu_delete(GEuint pgl_id);
 void   gles_engine_gpu_flush(void);
+/* PGL_PROFILE=1 frame bracketing: eglSwapBuffers reports its entry (end=0) and
+ * exit (end=1), which lets the engine split the time spent outside GL into
+ * idle (swap exit -> the next frame's first glClear: the app's event loop)
+ * and app (first glClear -> swap entry, minus the GL calls in between). */
+void   gles_engine_profile_swap(int end);
 int    gles_engine_gpu_active(void);
 void   gles_engine_force_cpu(void);
 void   gles_engine_force_cpu_raster(void);

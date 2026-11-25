@@ -85,7 +85,14 @@ ifeq ($(PGL_G3D),yes)
 ifeq ($(PGL_G3D_COMPILER_DIR),)
 $(error gles: PGL_G3D=yes but PGL_G3D_COMPILER_DIR is empty - machines/<hw>/system/make.inc must export the machine GPU compiler backend dir)
 endif
+# A machine whose back end carries no compiler (precompiled kernels only)
+# exports PGL_G3D_FRONTEND=no: the shared mesa GLSL->NIR frontend is then
+# neither built nor merged.
+ifeq ($(PGL_G3D_FRONTEND),no)
+MERGE_LIBS += $(BE_PRIV)
+else
 MERGE_LIBS += $(FE_PRIV) $(BE_PRIV)
+endif
 endif
 
 all: $(GLESV2) $(EGLIB)
@@ -137,7 +144,9 @@ FORCE:
 # compiler sub-makes are no-ops else).
 ifeq ($(PGL_G3D),yes)
 $(PGL_PRIV): $(BE_PRIV)
+ifneq ($(PGL_G3D_FRONTEND),no)
 $(BE_PRIV): $(FE_PRIV)
+endif
 endif
 $(PGL_PRIV): FORCE
 	@mkdir -p $(PRIV)
