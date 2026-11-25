@@ -1,0 +1,239 @@
+/*
+ * sim_kernels.c - sim module descriptor for the built-in operator set.
+ *
+ * Each entry binds a kernel name to its C twin (compiled from the same .cu
+ * source nvcc uses) plus an invoker that unpacks the cbank0 parameter window
+ * packed by kuLaunchKernel.  Offsets follow KUDA's natural-alignment rule in
+ * declaration order and MUST match param_size[] below; the core rebuilds the
+ * same layout into cubin_image at kuModuleLoadData time.
+ */
+#include <kuda_sim.h>
+#include <stdint.h>
+#include <string.h>
+#include "kernels.h"
+#include "perf_kernels.h"
+
+static uint64_t rd64(const uint8_t *p)
+{
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+}
+
+static uint32_t rd32(const uint8_t *p)
+{
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+static float rdflt(const uint8_t *p)
+{
+    float v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+#define PTR(b, off, T) ((T)(uintptr_t)rd64((b) + (off)))
+#define INT(b, off)    ((int)rd32((b) + (off)))
+
+/* vec_add(a@0, b@8, c@16, n@24) */
+static void inv_vec_add(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    vec_add(PTR(b, 0, const float *), PTR(b, 8, const float *),
+            PTR(b, 16, float *), INT(b, 24));
+}
+
+/* gemm(A@0, B@8, bias@16, C@24, M@32, N@36, K@40) */
+static void inv_gemm(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    gemm(PTR(b, 0, const float *), PTR(b, 8, const float *),
+         PTR(b, 16, const float *), PTR(b, 24, float *),
+         INT(b, 32), INT(b, 36), INT(b, 40));
+}
+
+/* layernorm(x@0, gamma@8, beta@16, y@24, rows@32, cols@36, eps@40) */
+static void inv_layernorm(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    layernorm(PTR(b, 0, const float *), PTR(b, 8, const float *),
+              PTR(b, 16, const float *), PTR(b, 24, float *),
+              INT(b, 32), INT(b, 36), rdflt(b + 40));
+}
+
+/* softmax(x@0, y@8, rows@16, cols@20) */
+static void inv_softmax(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    softmax(PTR(b, 0, const float *), PTR(b, 8, float *),
+            INT(b, 16), INT(b, 20));
+}
+
+/* gelu(x@0, n@8) */
+static void inv_gelu(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    gelu(PTR(b, 0, float *), INT(b, 8));
+}
+
+/* rmsnorm(x@0, gamma@8, y@16, rows@24, cols@28, eps@32) */
+static void inv_rmsnorm(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    rmsnorm(PTR(b, 0, const float *), PTR(b, 8, const float *),
+            PTR(b, 16, float *), INT(b, 24), INT(b, 28), rdflt(b + 32));
+}
+
+/* rope(x@0, rows@8, cols@12, heads@16, pos0@20, base@24) */
+static void inv_rope(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    rope(PTR(b, 0, float *), INT(b, 8), INT(b, 12), INT(b, 16), INT(b, 20),
+         rdflt(b + 24));
+}
+
+/* vec_mul(a@0, b@8, c@16, n@24) */
+static void inv_vec_mul(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    vec_mul(PTR(b, 0, const float *), PTR(b, 8, const float *),
+            PTR(b, 16, float *), INT(b, 24));
+}
+
+/* silu(x@0, n@8) */
+static void inv_silu(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    silu(PTR(b, 0, float *), INT(b, 8));
+}
+
+/* gemv(W@0, x@8, bias@16, y@24, N@32, K@36) */
+static void inv_gemv(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    gemv(PTR(b, 0, const float *), PTR(b, 8, const float *),
+         PTR(b, 16, const float *), PTR(b, 24, float *), INT(b, 32), INT(b, 36));
+}
+
+/* attention_decode(q@0, K@8, V@16, out@24, heads@32, hd@36, plen@40,
+ *                  maxpos@44, scale@48) */
+static void inv_attention_decode(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    attention_decode(PTR(b, 0, const float *), PTR(b, 8, const float *),
+                     PTR(b, 16, const float *), PTR(b, 24, float *),
+                     INT(b, 32), INT(b, 36), INT(b, 40), INT(b, 44),
+                     rdflt(b + 48));
+}
+
+/* tiled_gemm / wmma_gemm share the gemm ABI (pointers 8B, ints 4B); the
+ * wmma A/B pointers carry fp16 bits, unpacked as uint16_t by the twin.  Both
+ * twins compute the full matrix per call, hence WHOLE_LAUNCH below. */
+static void inv_tiled_gemm(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    tiled_gemm(PTR(b, 0, const float *), PTR(b, 8, const float *),
+               PTR(b, 16, const float *), PTR(b, 24, float *),
+               INT(b, 32), INT(b, 36), INT(b, 40));
+}
+
+static void inv_wmma_gemm(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    wmma_gemm(PTR(b, 0, const uint16_t *), PTR(b, 8, const uint16_t *),
+              PTR(b, 16, const float *), PTR(b, 24, float *),
+              INT(b, 32), INT(b, 36), INT(b, 40));
+}
+
+/* vadd(a@0, b@8, c@16) - vectorAdd smoke kernel, no bounds check; the app
+ * launches exactly N threads, so vec_add with an unbounded n is equivalent. */
+static void inv_vadd(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    vec_add(PTR(b, 0, const float *), PTR(b, 8, const float *),
+            PTR(b, 16, float *), 0x7fffffff);
+}
+
+/* q4k_gemv / q6k_gemv(W@0, x@8, y@16, N@24, K@28) */
+static void inv_q4k_gemv(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    q4k_gemv(PTR(b, 0, const uint8_t *), PTR(b, 8, const float *),
+             PTR(b, 16, float *), INT(b, 24), INT(b, 28));
+}
+
+static void inv_q6k_gemv(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    q6k_gemv(PTR(b, 0, const uint8_t *), PTR(b, 8, const float *),
+             PTR(b, 16, float *), INT(b, 24), INT(b, 28));
+}
+
+/* q4k_row / q6k_row(W@0, y@8, row@16, K@20) */
+static void inv_q4k_row(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    q4k_row(PTR(b, 0, const uint8_t *), PTR(b, 8, float *),
+            INT(b, 16), INT(b, 20));
+}
+
+static void inv_q6k_row(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    q6k_row(PTR(b, 0, const uint8_t *), PTR(b, 8, float *),
+            INT(b, 16), INT(b, 20));
+}
+
+/* rope_neox(x@0, rows@8, cols@12, heads@16, pos0@20, base@24) */
+static void inv_rope_neox(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    rope_neox(PTR(b, 0, float *), INT(b, 8), INT(b, 12), INT(b, 16),
+              INT(b, 20), rdflt(b + 24));
+}
+
+/* attention_decode_gqa(q@0, K@8, V@16, out@24, heads@32, kv_heads@36,
+ *                      hd@40, plen@44, maxpos@48, scale@52) */
+static void inv_attention_decode_gqa(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    attention_decode_gqa(PTR(b, 0, const float *), PTR(b, 8, const float *),
+                         PTR(b, 16, const float *), PTR(b, 24, float *),
+                         INT(b, 32), INT(b, 36), INT(b, 40), INT(b, 44),
+                         INT(b, 48), rdflt(b + 52));
+}
+
+static const struct kuda_sim_kernel sim_kernels[] = {
+    { "vec_add",   4, { 8, 8, 8, 4 },          inv_vec_add, 0 },
+    { "gemm",      7, { 8, 8, 8, 8, 4, 4, 4 }, inv_gemm, 0 },
+    { "layernorm", 7, { 8, 8, 8, 8, 4, 4, 4 }, inv_layernorm, 0 },
+    { "softmax",   4, { 8, 8, 4, 4 },          inv_softmax, 0 },
+    { "gelu",      2, { 8, 4 },                inv_gelu, 0 },
+    { "rmsnorm",   6, { 8, 8, 8, 4, 4, 4 },    inv_rmsnorm, 0 },
+    { "rope",      6, { 8, 4, 4, 4, 4, 4 },    inv_rope, 0 },
+    { "vec_mul",   4, { 8, 8, 8, 4 },          inv_vec_mul, 0 },
+    { "silu",      2, { 8, 4 },                inv_silu, 0 },
+    { "gemv",      6, { 8, 8, 8, 8, 4, 4 },    inv_gemv, 0 },
+    { "attention_decode", 9, { 8, 8, 8, 8, 4, 4, 4, 4, 4 },
+      inv_attention_decode, 0 },
+    { "q4k_gemv", 5, { 8, 8, 8, 4, 4 }, inv_q4k_gemv, 0 },
+    { "q6k_gemv", 5, { 8, 8, 8, 4, 4 }, inv_q6k_gemv, 0 },
+    { "q4k_row",  4, { 8, 8, 4, 4 },    inv_q4k_row, 0 },
+    { "q6k_row",  4, { 8, 8, 4, 4 },    inv_q6k_row, 0 },
+    { "rope_neox", 6, { 8, 4, 4, 4, 4, 4 }, inv_rope_neox, 0 },
+    { "attention_decode_gqa", 10, { 8, 8, 8, 8, 4, 4, 4, 4, 4, 4 },
+      inv_attention_decode_gqa, 0 },
+    { "tiled_gemm", 7, { 8, 8, 8, 8, 4, 4, 4 }, inv_tiled_gemm,
+      KUDA_SIM_KERNEL_WHOLE_LAUNCH },
+    { "wmma_gemm",  7, { 8, 8, 8, 8, 4, 4, 4 }, inv_wmma_gemm,
+      KUDA_SIM_KERNEL_WHOLE_LAUNCH },
+    { "vadd",      3, { 8, 8, 8 },             inv_vadd, 0 },
+};
+
+const struct kuda_sim_module kuda_sim_module_ops = {
+    KUDA_SIM_MODULE_MAGIC,
+    sizeof(sim_kernels) / sizeof(sim_kernels[0]),
+    sim_kernels,
+};
