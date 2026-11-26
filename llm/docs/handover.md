@@ -1,0 +1,130 @@
+# projects/llm — 通用 GGUF 推理 + OpenAI 标准接口 移交文档
+
+> 状态：host 全链已测；orin.nano 交叉编译已通过；**板测未做（待用户批准）**；**改动均未 commit**。最后更新 2026-11-25。
+> 前身：`projects/qwen`（Qwen3-4B 专用）+ `projects/llama`（Llama-3.2-1B 专用），两者已被本项目取代，**专用移交文档已移除**，板端基础设施事实并入本文 §4。
+> 接手先读本文 + `projects/kuda`。
+
+## 1. 这是什么
+
+- **libllm**（`libs/engine`）：通用 GGUF dense 推理引擎。按 `general.architecture` 自动选择架构变体（rope 布局、QK-norm、qkv bias、fused 权重、norm+1、softcap、post-norms、chat 模板、EOS 集合），一套解码图跑多家族模型。KUDA → GA10B GPU。
+- **llm**（`bin/llm`）：CLI。**默认直接进交互式 chat**（多轮历史、流式打印、exit/quit 退出、空行跳过）；**`-s` 启动 OpenAI HTTP 服务**（与 llm_server 同一份代码链入，`--port N` 默认 8080）；另保留 `--gen/--raw/--selftest/--turn/--prof` 等与 llama_llm/qwen_llm 同款用法，含 7 家族合成自检。
+- **llm_server**（`bin/llm_server`）：独立 HTTP 服务二进制（同一 `llm_server.c`，`-DLLM_SERVER_STANDALONE` 包一层 main），对外提供 **OpenAI 标准接口**（`/v1/models`、`/v1/chat/completions`、`/v1/completions`），流式（SSE）与非流式都支持。同一份 C 源码经 `-DLLM_HOST -DKUDA_SIM` 可在 macOS/Linux host 编译，用于协议级验证。
+
+自研驱动 API 命名为 **KUDA**，与 NVIDIA CUDA 商标独立，不 CUDA 源码兼容。cubin 内 `$__cuda_sm3x_*` 为 nvcc 内部 libdevice 符号（NVIDIA 产物，保留）。
+
+## 2. 支持架构（arch_def 表，libs/engine/src/llm.c）
+
+| arch | rope | 特有处理 | chat 模板 |
+|---|---|---|---|
+| llama | 交错对 + rope_freqs（llama3 缩放） | tied output 可选 | vocab 含 `<\|start_header_id\|>` → LLAMA3，否则 CHATML(llama2) |
+| mistral | 交错对（无缩放） | sliding_window 截断 ctx | MISTRAL（`[INST]`） |
+| qwen2 | NeoX | qkv bias、untied output.weight | CHATML |
+| qwen3 | NeoX | per-head QK-norm | CHATML |
+| gemma | NeoX | norm γ+1（上传时折叠）、embd×sqrt(E)、final softcap 30 | GEMMA |
+| gemma2 | NeoX | gemma 全部 + post_attention/post_ffn norms + attn softcap 50 | GEMMA |
+| phi3 | NeoX | fused attn_qkv、fused ffn_up([gate;up]) | PHI3 |
+
+- 量化：Q4_K_M（Q4_K+Q6_K）/Q6_K/F32/F16/BF16（沿 libllmgguf 反量化 GEMV，逐 block 在线反量化）。
+- 维度约束：E、FF、QD 须 %256（GEMV kernel 约束）。
+- **gemma 系 head_dim=256 > GQA_MAX_HD=128**：attention 落到 legacy 1-thread-per-head 路径，**正确但慢**（推断，未上板计时）。
+- ctx 默认 cap **2048**（KV fp32 显存约束，`--ctx` 可覆盖）；mistral 再按 sliding_window 收紧。
+- tokenizer：libllmtok 统一 gpt2 BPE + SPM unigram；specials 原子匹配；llama3 系 digits3 切分；EOS 由 arch_def eos_marks 经 vocab 精确解析（如 `<|eot_id|>`/`<end_of_turn>`/`<|endoftext|>`）。
+- 采样：temp≤0 贪心；否则 /T + top_k/top_p + xorshift64*（seed 0 → 固定金种子）。stop 字符串采用 hold-back 缓冲（保留 max_stop-1 字节），命中截断并 finish_reason=stop。
+- 基准模型规格（已测）：**Llama-3.2-1B-Instruct Q4_K_M**（0.74GiB）16L/E2048/FF8192/32q:8kv/hd64/vocab128256，tied embd，rope_scaling llama3（factor32/high4/low1/orig8192），bos 128000、eos 128009 `<|eot_id|>`；**Qwen3-4B-Instruct-2507 Q4_K_M**（2.5GB）36L/E2560/FF9728/32q:8kv/hd128/vocab151936。
+
+## 3. 代码地图
+
+| 位置 | 内容 |
+|---|---|
+| `libs/gguf` | GGUF v3 解析 + 反量化（自 llama 项目通用化，去掉模型专属校验器） |
+| `libs/tok` | 统一 tokenizer（gpt2 BPE + SPM），chat 模板渲染在 engine 内 |
+| `libs/engine` | **通用引擎 llm.c**：arch_def / cfg_read / weights_bind+upload / step / forward_batch / double 参考实现 / 采样 / generate / llm_chat |
+| `include/llm.h` | 对外 API：llm_load/llm_free/llm_chat/llm_complete/llm_step/llm_batch/llm_ref_forward |
+| `bin/llm` | CLI：默认交互式 chat / `-s` HTTP 服务 / --gen / --raw + 7 家族×{F32,量化} 合成自检（合成 GGUF 生成器内置） |
+| `bin/llm_server` | OpenAI HTTP 服务（详见 §5） |
+| `scripts/run_sim_selftest.sh` | host KUDA_SIM 编译 + 294 项自检（真 nvcc cubin + fatbin 双 loader） |
+| `scripts/build_host_server.sh` | host 编译 llm_server（shim + 真 tinyjson/mstr 源码） |
+| `scripts/test_openai.sh` | 协议回归 13 项（urllib） |
+| `tests/host/shim` + `vfs_shim.c` | host 兼容层（ewokos_config.h / vfs_readfile） |
+| `projects/kuda/libs/kuda/ops` | 新增 **attention_decode_gqa_sc**（attn softcap 变体，gemma2 用）；cubin/fatbin 已经 nvcc 重建 |
+
+产物名与 qwen/llama 项目不冲突：`libllmgguf.a / libllmtok.a / libllm.a`，头文件 `gguf.h / tok.h / llm.h`。
+
+## 4. 关键设计
+
+1. **flag 驱动而非 if-arch 散落**：arch_def 一行描述一个家族；weights_bind 按 flag 拼张量后缀；fused 权重（phi3 attn_qkv / ffn_up）用**共享 tensor_info + row0 偏移的 shadow 指针**，零拷贝复用同一块显存。
+2. **gemma norm γ+1 上传时折叠**：host 端 F32 加 1 后再 HtoD，kernel 无需感知；double 参考实现同样 +1，保证对拍口径一致。
+3. **softcap 分两级**：attn softcap 走新 kernel `attention_decode_gqa_sc`（仅在需要时加载）；final logits softcap 在 DtoH 后 host 端 tanh（每 token 一次，开销可忽略）。
+4. **每进程一个模型**（沿 qwen/llama 约定）；llm_free 完整释放显存/stream/module/ctx，可同进程换载。GPU 属主一次一个；板上如有 gpud 常驻服务，libkuda GA10B 后端经 libga10br 与其对接（沿用现状，未改动）。
+5. **对拍体系**：引擎内置 double 精度参考 forward（含全部架构变体），合成自检覆盖 logits（tol 2e-3）、batch==incr（1e-5）、argmax 一致。
+
+### 板端基础设施事实（已测，原 qwen/llama 移交结论并入）
+
+6. **GPU 高地址 DMA 池（block 1）**：BSP `find_memory_pool` 强制 DMA32（<4GB，xHCI/DCE 32 位 DMA 可达范围）；Orin DRAM 从 0x80000000 起，低区装不下大模型。GA10B 经 GMMU 64 位翻译无 DMA32 约束 → `gpu_dma_size` 池从 >4GB carve，注册为 dma block 1（shared，VA=DMA_END）；xHCI/DCE 仍用 block 0（64M）。conf 在 `machines/nvidia/orin.nano/system/etc/basic/kernel/kernel.conf`（2026-11-25 用户改为 **4000M**，原 3584M）。坑：`memory_exclusions` 在 GPU 池 `phy_base=0`（未预留）时会吞掉低池搜索 → 必须 guard `phy_base!=0`。
+7. **nfsfsd readahead**：libc `fread` 直通 `read()` 无缓冲（`setvbuf` 空 stub）；GGUF 元数据海量小读若每读 1 RPC 极慢。per-node 1MB 窗口（小读缓存 / ≥256KB 直通 / 写失效）→ ~6.5MB/s。
+8. **GMMU 表池 4096**：4KB 小页每 2MB VA = 1 PTE 表，大模型需 >1024 表 → `kuMemAlloc` OOM。扩到 4096（表占池 16MB）。
+9. **量化权重常驻 + fp32 KV**：fp32 权重装不下；保持 Q4_K/Q6_K 块态，GEMV 在线反量化（一线程一行）。KV fp32，全量 ctx 不可行 → cap 2048。
+10. **GGUF q/k 交错 rope 布局（根因，已测）**：GGUF `attn_q`/`attn_k` 按 ggml 交错布局存储（每头 `deq[2j]=HF[j]`、`deq[2j+1]=HF[half+j]`，HF 原版权重对拍 cos=0.997）；`attn_v`/`attn_output`/`ffn_*` 标准布局。llama/mistral 必须用交错对 rope（`rope_scaled`），llama3 频率再除 `rope_freqs.weight[j]`。用错 NeoX split-half 是退化生成的根因。
+11. **板端 decode 基线（已测，Llama-3.2-1B Q4_K_M）**：进程内无桌面 40.33 tok/s；gpud 无桌面 34.74；gpud+GPU 桌面 35.98（RPC 开销 ~15%，对比须同桌面条件）。Qwen3-4B Q4_K_M 板上 ~2.6 tok/s。
+
+## 5. llm_server 设计
+
+- 路由：`GET /v1/models`；`POST /v1/chat/completions`、`POST /v1/completions`；OPTIONS CORS 预检；其余 404。错误体 `{"error":{message,type,code}}`。
+- 参数：messages（≤64 条，content 支持 string 或 parts 数组）、prompt、temperature/top_p/top_k/seed、max_tokens（兼容 max_completion_tokens，默认 512）、stop（string 或 array ≤8）、stream。
+- 非流式：HTTP/1.0 + Content-Length + 连接即关；流式：HTTP/1.1 `text/event-stream`，chat 首 chunk 仅 role，随后 delta.content，末尾 finish_reason chunk + `data: [DONE]`。usage 三字段齐全。
+- 并发：每连接 pthread；推理全局互斥（**请求串行执行**，单 GPU 属主）。客户端断连 → send 失败 → 生成回调 abort。
+- **tinyjson 规避（未改系统库）**：系统 tinyjson 序列化器字符串转义未实现、解析器对畸形输入会死循环且不识别负数。llm_server 本地实现：① 自写 sb_t + 全转义 JSON 字符串输出；② 请求体 `\uXXXX`（含代理对）预处理为 UTF-8；③ 严格递归下降解析器（深度≤64）构建 tinyjson var 树，下游仍用 tinyjson getter。
+- host 兼容：`LLM_HOST` 分支处理 `sin_addr.s_addr`、SO_REUSEADDR、SIGPIPE 忽略。**EwokOS 无 SO_REUSEADDR 定义**，板端重启服务是否受 TIME_WAIT 影响属推断项，板测确认。
+
+## 6. 测试结果（全部已测，host）
+
+| 项 | 结果 |
+|---|---|
+| 合成自检（7 家族 × F32/量化 × 21 检查，cubin+fatbin） | **294 / 0** |
+| 真模型对拍：Llama-3.2-1B chat "2+2=" | "4."，20 prompt/2 gen，与 llama_llm 一致 |
+| 真模型对拍：Qwen3-4B chat | "2 + 2 = 4."，18/8，与 qwen_llm 一致 |
+| llama 采样（temp0.8/top-k40/seed42）/ stop "5" / 多轮 --turn | 连贯 / finish=stop / "Your name is Alice." 均正确 |
+| 默认交互式 CLI（真模型，管道输入） | "4." → "Bob."（历史保持）、空行跳过、exit 退出 |
+| `llm -s` 合并二进制服务 | /v1/models + chat 非流式 "4" + SSE 流式 role/content/finish/[DONE] 均正确 |
+| kuda 全回归（ops/api/orin/bench/mini_llm/qwen/llama） | 全绿（28/338/163/18/23+21/57/42×2/42×2） |
+| tokenizer 回归 | 59/57/22 |
+| OpenAI 协议 battery（test_openai.sh，13 项） | **13/13**（含中文 \u 提示、stop、多轮、畸形 JSON 400、早断连存活） |
+| OpenAI Python SDK 2.41.1 | models.list / chat 非流式+流式 / completions / 中文 全通 |
+
+SDK 测试注意：本机 `NO_PROXY` 含 `[::1]` 会使 httpx 报 InvalidURL，需 `http_client=httpx.Client(trust_env=False)`（环境问题，非服务端）。
+
+## 7. 构建与用法
+
+```sh
+# 板端交叉编译（产物入 system/build_aarch64/orin.nano/rootfs/bin/{llm,llm_server}）
+make -C projects/llm HW=orin.nano ARCH=aarch64
+
+# host 自检 / 协议测试
+projects/llm/scripts/run_sim_selftest.sh
+projects/llm/scripts/build_host_server.sh
+projects/llm/scripts/test_openai.sh
+
+# CLI（host sim 或板端同参）
+llm model.gguf --cubin ops.cubin                 # 默认：交互式 chat（多轮）
+llm model.gguf --cubin ops.cubin -s --port 8080  # OpenAI HTTP 服务
+llm model.gguf --cubin ops.cubin --gen --prompt "..." [--ctx N --temp T --top-p P --top-k K --seed S --stop STR --prof]
+
+# 独立服务二进制（与 llm -s 等价）
+llm_server model.gguf [ops.cubin] [--port 8080] [--ctx N]
+curl http://HOST:8080/v1/chat/completions -d '{"messages":[{"role":"user","content":"2+2=?"}],"stream":true}'
+```
+
+## 8. 板测计划（待批准，未执行）
+
+1. NFS（/Users/tony/work/nfs-orin，新挂载点）staging：`llm`、`llm_server`、cubin、Llama-3.2-1B Q4_K_M GGUF。
+2. 冒烟：板上 `llm --gen` 对拍 host 输出（预期与 llama_llm 板上 40 tok/s 同量级，推断）。
+3. 服务：板上 `llm model.gguf -s --port 8080`（或独立 llm_server），host 经板 IP curl 非流式/流式/断连/重启（验证 EwokOS socket/pthread/TIME_WAIT 行为）。
+4. Qwen3-4B 换载复测（可选）。
+
+风险点（推断）：EwokOS accept/pthread 语义按 httpd 模式实现但未实测；SO_REUSEADDR 缺失影响服务重启；gemma 系慢路径耗时未计。
+
+## 9. 未决事项
+
+- 全部改动未 commit（等用户指示）。
+- 板测等批准。
+- gemma/gemma2/phi3/mistral/qwen2 仅合成自检，未用真模型验证（本机无对应 GGUF）。

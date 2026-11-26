@@ -2,11 +2,14 @@
  * backend_ga10b.c - orin (GA10B, sm_87) hardware backend on libga10b.
  *
  * Compiled only for HW=orin.nano (KUDA_ORIN_HW); other builds keep the
- * backend_orin.c skeleton.  libga10b runs in-process (the same library g2dd
- * uses): kuCtxCreate performs the full secure bring-up once per process,
- * device memory is unified DRAM (uncached CPU alias + GPU VA), and launches
- * are synchronous QMD submits bracketed by L2 syncs.  Streams are no-ops and
- * events time with CLOCK_MONOTONIC around the synchronous work.
+ * backend_orin.c skeleton.  The ga10b_dev.h surface is either the in-process
+ * driver (libga10b) or the gpud client (libga10br).  Device memory is unified
+ * DRAM (uncached CPU alias + GPU VA).  Launches are queued and reach the GPU
+ * in submission order by the next synchronization point: stream/context/
+ * event sync, or any CPU access to device memory (those hand the L2 back
+ * first, which drains the queue).  A launch that fails after queueing is
+ * reported there and by every later launch.  Events time with
+ * CLOCK_MONOTONIC after draining, i.e. around completed work.
  */
 #ifdef KUDA_ORIN_HW
 
@@ -145,10 +148,16 @@ static CUresult ga10b_ctx_destroy(CUcontext ctx)
     return KUDA_SUCCESS;
 }
 
+/* Run every queued launch to completion. */
+static CUresult ga10b_drain(void)
+{
+    return ga10b_dev_flush() == 0 ? KUDA_SUCCESS : KUDA_ERROR_LAUNCH_FAILED;
+}
+
 static CUresult ga10b_ctx_sync(CUcontext ctx)
 {
     (void)ctx;
-    return KUDA_SUCCESS; /* every launch retires before it returns */
+    return ga10b_drain();
 }
 
 static CUresult ga10b_module_load(CUmodule mod)
@@ -274,10 +283,11 @@ static CUresult ga10b_memcpy_h2d(CUcontext ctx, CUdeviceptr dst, const void *src
 /* CPU read of device memory: GPU L2 flush puts the data in DRAM; drop any
  * stale CPU lines from the cacheable mirror alias, then read at cache speed
  * (falls back to the MLP-unrolled NC read when the alias is unavailable). */
-static void ga10b_dev_read(CUcontext ctx, void *dst, CUdeviceptr src, size_t n)
+static int ga10b_dev_read(CUcontext ctx, void *dst, CUdeviceptr src, size_t n)
 {
     struct ga10b_ctx *gc = (struct ga10b_ctx *)ctx->be_priv;
-    ga10b_dev_sync_to_cpu();
+    if (ga10b_dev_sync_to_cpu() != 0)
+        return -1; /* a queued launch failed: the data is not there */
     __asm__ volatile("dsb sy" ::: "memory");
     for (struct ga10b_alloc *a = gc->allocs; a; a = a->next) {
         CUdeviceptr base = (CUdeviceptr)a->gpu_va;
@@ -286,20 +296,21 @@ static void ga10b_dev_read(CUcontext ctx, void *dst, CUdeviceptr src, size_t n)
             void *cp = (uint8_t *)a->cached_va + (size_t)(src - base);
             sys_dma_sync(cp, (uint32_t)n, 1);
             memcpy(dst, cp, n);
-            return;
+            return 0;
         }
     }
     void *p = ga10b_range(ctx, src, n);
     if (p != NULL)
         nc_read_copy(dst, p, n);
+    return 0;
 }
 
 static CUresult ga10b_memcpy_d2h(CUcontext ctx, void *dst, CUdeviceptr src, size_t n)
 {
     if (!ga10b_range(ctx, src, n))
         return KUDA_ERROR_INVALID_VALUE;
-    ga10b_dev_read(ctx, dst, src, n);
-    return KUDA_SUCCESS;
+    return ga10b_dev_read(ctx, dst, src, n) == 0 ? KUDA_SUCCESS
+                                                 : KUDA_ERROR_LAUNCH_FAILED;
 }
 
 static CUresult ga10b_memcpy_d2d(CUcontext ctx, CUdeviceptr dst, CUdeviceptr src, size_t n)
@@ -375,7 +386,7 @@ static CUresult ga10b_launch(CUcontext ctx, CUfunction f, const struct kuda_laun
         ga10b_dev_sync_to_gpu();
         gc->cpu_dirty = 0;
     }
-    int r = ga10b_dev_launch_dyn(m, kid, cfg->grid, cfg->block, args, dyn);
+    int r = ga10b_dev_launch_async(m, kid, cfg->grid, cfg->block, args, dyn);
     return r == 0 ? KUDA_SUCCESS : KUDA_ERROR_LAUNCH_FAILED;
 }
 
@@ -395,14 +406,14 @@ static CUresult ga10b_stream_sync(CUcontext ctx, CUstream s)
 {
     (void)ctx;
     (void)s;
-    return KUDA_SUCCESS;
+    return ga10b_drain();
 }
 
 static CUresult ga10b_stream_query(CUcontext ctx, CUstream s)
 {
     (void)ctx;
     (void)s;
-    return KUDA_SUCCESS;
+    return ga10b_drain();
 }
 
 static CUresult ga10b_stream_wait_event(CUcontext ctx, CUstream s, CUevent ev, unsigned flags)
@@ -411,7 +422,7 @@ static CUresult ga10b_stream_wait_event(CUcontext ctx, CUstream s, CUevent ev, u
     (void)s;
     (void)ev;
     (void)flags;
-    return KUDA_SUCCESS;
+    return KUDA_SUCCESS; /* one queue, in order: the event precedes what follows */
 }
 
 static CUresult ga10b_event_create(CUevent ev)
@@ -430,15 +441,17 @@ static CUresult ga10b_event_destroy(CUevent ev)
 static CUresult ga10b_event_record(CUevent ev, CUstream s)
 {
     (void)s;
+    /* the event marks the point where the work queued so far has finished */
+    CUresult r = ga10b_drain();
     struct timespec *ts = (struct timespec *)ev->be_priv;
     clock_gettime(CLOCK_MONOTONIC, ts);
-    return KUDA_SUCCESS;
+    return r;
 }
 
 static CUresult ga10b_event_sync(CUevent ev)
 {
     (void)ev;
-    return KUDA_SUCCESS; /* launches are synchronous */
+    return KUDA_SUCCESS; /* recording drained the queue */
 }
 
 static CUresult ga10b_event_query(CUevent ev)

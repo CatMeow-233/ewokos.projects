@@ -10,6 +10,10 @@
 #include <stdint.h>
 #ifdef KUDA_SIM
 #include "kuda_sim_shim.h"
+#else
+#include <cuda_fp16.h>
+/* block-scale decode on the GPU hot path: one F2F, no divergence */
+#define qk_h2f_hw(h) __half2float(__ushort_as_half((unsigned short)(h)))
 #endif
 
 __device__ static inline float qk_h2f(uint16_t h)
@@ -56,6 +60,27 @@ __device__ static inline void qk_scale_min(const uint8_t *sc, int j,
     } else {
         su = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4);
         mu = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
+    }
+    *s = (float)su;
+    *m = (float)mu;
+}
+
+/* Same as qk_scale_min, from the 12 scale bytes already loaded as 3 words */
+__device__ static inline void qk_scale_min_w(uint32_t w0, uint32_t w1,
+                                             uint32_t w2, int j,
+                                             float *s, float *m)
+{
+    uint32_t su, mu;
+    if (j < 4) {
+        su = (w0 >> (8 * j)) & 63;
+        mu = (w1 >> (8 * j)) & 63;
+    } else {
+        int sh = 8 * (j - 4);
+        uint32_t bj4 = (w2 >> sh) & 0xff;   /* sc[j + 4] */
+        uint32_t bjm = (w0 >> sh) & 0xff;   /* sc[j - 4] */
+        uint32_t bj = (w1 >> sh) & 0xff;    /* sc[j]     */
+        su = (bj4 & 0xF) | ((bjm >> 6) << 4);
+        mu = (bj4 >> 4) | ((bj >> 6) << 4);
     }
     *s = (float)su;
     *m = (float)mu;

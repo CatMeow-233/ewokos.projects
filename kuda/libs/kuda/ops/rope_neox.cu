@@ -1,9 +1,4 @@
 /*
- * rope_neox.cu - rotary position embedding, NeoX / split-half style used by
- * HF Qwen3 (rotate_half): pair j rotates (x[j], x[j + cols/2]) instead of the
- * interleaved (x[2j], x[2j+1]) of rope.cu.  In-place on x[rows, cols]; row r
- * belongs to absolute position pos0 + r / heads.  One thread per (row, pair).
- * Single source: nvcc -arch=sm_87 -cubin (GPU) or cc -x c -DKUDA_SIM (sim).
  */
 #ifdef KUDA_SIM
 #include "kuda_sim_shim.h"

@@ -10,7 +10,7 @@
  */
 #include <mma.h>
 #include <stdint.h>
-using namespace nvkuda;
+using namespace nvcuda;
 #ifdef __cplusplus
 extern "C" {
 #endif

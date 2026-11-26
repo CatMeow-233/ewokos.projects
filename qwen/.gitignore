@@ -1,3 +1,0 @@
-tests/host/test_gguf
-tests/host/test_bpe
-tests/host/*.dSYM/

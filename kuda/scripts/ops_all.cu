@@ -19,7 +19,12 @@
 #include "../libs/kuda/ops/q4k_row.cu"
 #include "../libs/kuda/ops/q6k_row.cu"
 #include "../libs/kuda/ops/rope_neox.cu"
+#include "../libs/kuda/ops/rope_neox_scaled.cu"
+#include "../libs/kuda/ops/rope_scaled.cu"
 #include "../libs/kuda/ops/attention_decode_gqa.cu"
+#include "../libs/kuda/ops/add_rmsnorm.cu"
+#include "../libs/kuda/ops/silu_mul.cu"
+#include "../libs/kuda/ops/rope_qk.cu"
 /* GPU-only performance kernels (shared memory / WMMA): nvcc compiles these,
  * the sim builds sequential C twins from ops/sim_perf.c instead. */
 #include "../libs/kuda/ops/gpu/tiled_gemm.cu"

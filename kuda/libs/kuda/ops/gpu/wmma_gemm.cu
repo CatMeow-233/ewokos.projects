@@ -18,7 +18,7 @@
 #include <stdint.h>
 #include "cp_async.h"
 
-using namespace nvkuda;
+using namespace nvcuda;
 
 #ifdef __cplusplus
 extern "C" {
