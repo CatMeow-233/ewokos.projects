@@ -55,17 +55,31 @@ void q4k_gemv3(const uint8_t *W0, float *y0, int N0,
 void q4k_gemv3r(const uint8_t *W0, float *y0, int N0,
                 const uint8_t *W1, float *y1, int N1,
                 const uint8_t *W2, float *y2, int N2, const float *x, int K);
+void q4k_gemv3r_rope(const uint8_t *W0, float *y0, int N0,
+                     const uint8_t *W1, float *y1, int N1,
+                     const uint8_t *W2, float *y2, int N2, const float *x, int K,
+                     const float *cs, int hd);
 void q6k_gemv3(const uint8_t *W0, float *y0, int N0,
                const uint8_t *W1, float *y1, int N1,
                const uint8_t *W2, float *y2, int N2, const float *x, int K);
 void q6k_gemv3r(const uint8_t *W0, float *y0, int N0,
                 const uint8_t *W1, float *y1, int N1,
                 const uint8_t *W2, float *y2, int N2, const float *x, int K);
+void q4q6k_gemv3r(const uint8_t *W0, float *y0, int N0,
+                  const uint8_t *W1, float *y1, int N1,
+                  const uint8_t *W2, float *y2, int N2, const float *x, int K);
+void q4q6k_gemv3r_rope(const uint8_t *W0, float *y0, int N0,
+                       const uint8_t *W1, float *y1, int N1,
+                       const uint8_t *W2, float *y2, int N2, const float *x, int K,
+                       const float *cs, int hd);
+float q4kr_row_dot_sim(const uint8_t *W, const float *x, int row, int nb);
+float q6kr_row_dot_sim(const uint8_t *W, const float *x, int row, int nb);
 void add_rmsnorm(const float *a, const float *b, float *s, const float *gamma,
                  float *y, int cols, float eps);
 void silu_mul(const float *g, const float *u, float *h, int n);
 void rope_qk(float *xq, int rows_q, int heads_q, float *xk, int rows_k,
              int heads_k, int cols, int pos0, float base, const float *ff,
              int neox);
+void argmax_f32(const float *x, int n, int *out);
 
 #endif /* KUDA_OPS_KERNELS_H */

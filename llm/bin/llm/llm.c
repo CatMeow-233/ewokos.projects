@@ -118,8 +118,9 @@ static int syn_tensors(const fam_def *fd, tsyn *out, int quantized)
             ADD(NM("attn_qkv.weight"), qt, 2, T_E, T_QD + 2 * T_KD); k++;
         } else {
             ADD(NM("attn_q.weight"), qt, 2, T_E, T_QD); k++;
-            ADD(NM("attn_k.weight"), qt2, 2, T_E, T_KD); k++;
-            ADD(NM("attn_v.weight"), qt, 2, T_E, T_KD); k++;
+            ADD(NM("attn_k.weight"), (fd->freqs || fd->window) ? qt : qt2,
+                2, T_E, T_KD); k++;
+            ADD(NM("attn_v.weight"), fd->freqs ? qt2 : qt, 2, T_E, T_KD); k++;
         }
         ADD(NM("attn_output.weight"), qt, 2, T_QD, T_E); k++;
         if (fd->bias) {

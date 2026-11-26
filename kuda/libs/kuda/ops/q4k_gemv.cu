@@ -14,7 +14,7 @@
  * The 16 x 8 products come back as integers and are scaled per sub-block in
  * integer arithmetic; only the row total is converted to float.  The digit
  * table depends on x only: every block of threads builds it once per
- * T4_SEG super-blocks into shared memory (a larger table costs L1 cache).
+ * segment of super-blocks into shared memory (a larger table costs L1 cache).
  *
  * Any 1D launch works (grid-stride over 16-row groups, one warp each);
  * about 16 blocks of 256 threads saturate the memory bus.  The sim twin is
@@ -87,6 +87,22 @@ __device__ static inline float q4kr_row_dot(const uint8_t *W, const float *x,
     return acc;
 }
 
+#ifndef KUDA_SIM
+__device__ static inline void q4k_rope_rows(float *y, int N,
+                                            const float *cs, int hd)
+{
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    for (int i = (tid >> 5) * 2; i < N; i += nw * 2) {
+        int j = (i % hd) >> 1;
+        float a = y[i], b = y[i + 1];
+        float c = cs[2 * j], s = cs[2 * j + 1];
+        y[i] = a * c - b * s;
+        y[i + 1] = a * s + b * c;
+    }
+}
+#endif
+
 #ifdef KUDA_SIM
 __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
@@ -151,8 +167,39 @@ __global__ void q4k_gemv3r(const uint8_t *W0, float *y0, int N0,
     for (int i = warp; i < N2; i += nw)
         y2[i] = q4kr_row_dot(W2, x, i, nb);
 }
+
+__global__ void q4k_gemv3r_rope(const uint8_t *W0, float *y0, int N0,
+                                const uint8_t *W1, float *y1, int N1,
+                                const uint8_t *W2, float *y2, int N2,
+                                const float *x, int K,
+                                const float *cs, int hd)
+{
+    int nb = K / 256;
+    for (int i = 0; i < N0; i++)
+        y0[i] = q4kr_row_dot(W0, x, i, nb);
+    for (int i = 0; i < N1; i++)
+        y1[i] = q4kr_row_dot(W1, x, i, nb);
+    for (int i = 0; i < N2; i++)
+        y2[i] = q4kr_row_dot(W2, x, i, nb);
+    for (int m = 0; m < 2; m++) {
+        float *y = m ? y1 : y0;
+        int N = m ? N1 : N0;
+        for (int i = 0; i < N; i += 2) {
+            int j = i % hd;
+            float a = y[i], b = y[i + 1];
+            float c = cs[j], s = cs[j + 1];
+            y[i] = a * c - b * s;
+            y[i + 1] = a * s + b * c;
+        }
+    }
+}
+
+float q4kr_row_dot_sim(const uint8_t *W, const float *x, int row, int nb)
+{
+    return q4kr_row_dot(W, x, row, nb);
+}
 #else
-#define T4_SEG 16                    /* super-blocks per digit-table segment */
+}
 #define T4_LIM 1996488704.0f         /* 0x77000000: |fixed point| bound */
 
 #define T4_IMMA(c, a, b, z) asm volatile( \
@@ -200,16 +247,18 @@ __device__ static inline float t4_min(uint4 h, int t, int c)
 /* Up to three matrices against the same x in one launch (q/k/v, gate/up):
  * the digit tables are built once and the 16-row groups of the matrices are
  * simply concatenated.  Unused matrices have N = 0. */
+template<int SEG>
 __device__ __forceinline__ void t4_run(const uint8_t *W0, float *y0, int N0,
                                        const uint8_t *W1, float *y1, int N1,
                                        const uint8_t *W2, float *y2, int N2,
-                                       const float *x, int K, int packed)
+                                       const float *x, int K, int packed,
+                                       const float *cs, int hd)
 {
-    __shared__ uint2 BT[T4_SEG * 4 * 32];
-    __shared__ float X[T4_SEG * 8];
-    __shared__ float M[T4_SEG * 8];
-    __shared__ float QS[T4_SEG];
-    __shared__ float XS[T4_SEG];
+    __shared__ uint2 BT[SEG * 4 * 32];
+    __shared__ float X[SEG * 8];
+    __shared__ float M[SEG * 8];
+    __shared__ float QS[SEG];
+    __shared__ float XS[SEG];
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     int nw = (gridDim.x * blockDim.x) >> 5;
@@ -227,6 +276,10 @@ __device__ __forceinline__ void t4_run(const uint8_t *W0, float *y0, int N0,
         for (int i = warp; i < N2; i += nw)
             y2[i] = packed ? q4kr_row_dot(W2, x, i, nb) :
                              q4k_row_dot(W2 + (size_t)i * nb * 144, x, nb);
+        if (cs) {
+            q4k_rope_rows(y0, N0, cs, hd);
+            q4k_rope_rows(y1, N1, cs, hd);
+        }
         return;
     }
     int G0 = (N0 + 15) / 16, G1 = (N1 + 15) / 16, G2 = (N2 + 15) / 16;
@@ -235,8 +288,8 @@ __device__ __forceinline__ void t4_run(const uint8_t *W0, float *y0, int N0,
         return;
     float pw = t == 0 ? 1.0f : t == 1 ? 256.0f : t == 2 ? 65536.0f : 16777216.0f;
     int zero = 0;
-    for (int sb0 = 0; sb0 < nb; sb0 += T4_SEG) {
-        int ns = nb - sb0 < T4_SEG ? nb - sb0 : T4_SEG;
+    for (int sb0 = 0; sb0 < nb; sb0 += SEG) {
+        int ns = nb - sb0 < SEG ? nb - sb0 : SEG;
         const float *xs0 = x + sb0 * 256;
         for (int j = threadIdx.x; j < ns * 8; j += blockDim.x) {
             const float4 *p = (const float4 *)(xs0 + j * 32);
@@ -296,6 +349,7 @@ __device__ __forceinline__ void t4_run(const uint8_t *W0, float *y0, int N0,
             }
             int i0 = lg * 16 + g, i1 = i0 + 8;
             int r0 = i0 < N ? i0 : N - 1, r1 = i1 < N ? i1 : N - 1;
+            const float *rcs = rg < G0 + G1 ? cs : NULL;
             float ra0 = 0.0f, ra1 = 0.0f;
             for (int b = 0; b < ns; b++) {
                 const uint8_t *B0, *B1;
@@ -331,20 +385,45 @@ __device__ __forceinline__ void t4_run(const uint8_t *W0, float *y0, int N0,
             ra1 += __shfl_xor_sync(0xffffffffu, ra1, 1);
             ra1 += __shfl_xor_sync(0xffffffffu, ra1, 2);
             if (t == 0) {
-                if (i0 < N)
-                    y[i0] = sb0 ? y[i0] + ra0 : ra0;
-                if (i1 < N)
-                    y[i1] = sb0 ? y[i1] + ra1 : ra1;
+                if (rcs && sb0 + ns == nb) {
+                    float rb0 = __shfl_xor_sync(0x11111111u, ra0, 4);
+                    float rb1 = __shfl_xor_sync(0x11111111u, ra1, 4);
+                    if ((g & 1) == 0) {
+                        if (i0 < N) {
+                            float a = sb0 ? y[i0] + ra0 : ra0;
+                            float b = sb0 ? y[i0 + 1] + rb0 : rb0;
+                            int j = i0 % hd;
+                            float c = rcs[j], s = rcs[j + 1];
+                            y[i0] = a * c - b * s;
+                            y[i0 + 1] = a * s + b * c;
+                        }
+                        if (i1 < N) {
+                            float a = sb0 ? y[i1] + ra1 : ra1;
+                            float b = sb0 ? y[i1 + 1] + rb1 : rb1;
+                            int j = i1 % hd;
+                            float c = rcs[j], s = rcs[j + 1];
+                            y[i1] = a * c - b * s;
+                            y[i1 + 1] = a * s + b * c;
+                        }
+                    }
+                } else {
+                    if (i0 < N)
+                        y[i0] = sb0 ? y[i0] + ra0 : ra0;
+                    if (i1 < N)
+                        y[i1] = sb0 ? y[i1] + ra1 : ra1;
+                }
             }
         }
         __syncthreads();
     }
 }
 
+extern "C" {
+
 __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
-    t4_run(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 0);
+    t4_run<32>(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 0, NULL, 0);
 }
 
 __global__ void q4k_gemv3(const uint8_t *W0, float *y0, int N0,
@@ -352,7 +431,7 @@ __global__ void q4k_gemv3(const uint8_t *W0, float *y0, int N0,
                           const uint8_t *W2, float *y2, int N2,
                           const float *x, int K)
 {
-    t4_run(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 0);
+    t4_run<32>(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 0, NULL, 0);
 }
 
 /* Upload-time layout: [16-row group][super-block][16 headers][4 pairs of
@@ -361,7 +440,7 @@ __global__ void q4k_gemv3(const uint8_t *W0, float *y0, int N0,
 __global__ void q4k_gemvr(const uint8_t *W, const float *x, float *y,
                           int N, int K)
 {
-    t4_run(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 1);
+    t4_run<32>(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 1, NULL, 0);
 }
 
 __global__ void q4k_gemv3r(const uint8_t *W0, float *y0, int N0,
@@ -369,7 +448,16 @@ __global__ void q4k_gemv3r(const uint8_t *W0, float *y0, int N0,
                            const uint8_t *W2, float *y2, int N2,
                            const float *x, int K)
 {
-    t4_run(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 1);
+    t4_run<32>(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 1, NULL, 0);
+}
+
+__global__ void q4k_gemv3r_rope(const uint8_t *W0, float *y0, int N0,
+                                const uint8_t *W1, float *y1, int N1,
+                                const uint8_t *W2, float *y2, int N2,
+                                const float *x, int K,
+                                const float *cs, int hd)
+{
+    t4_run<16>(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 1, cs, hd);
 }
 #endif
 

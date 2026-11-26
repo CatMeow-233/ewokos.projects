@@ -13,7 +13,7 @@
  * of a slot taking B columns 0..3 and 4..7.  Products are scaled by the int8
  * group scales in integer arithmetic.  The -32 code bias is the dot of the
  * 16 scale bytes with the 16-float sums of x: one more (s8 x s8) op per
- * super-block.  Tables are built per T6_SEG super-blocks in shared memory.
+ * super-block.  Tables are built per SEG super-blocks in shared memory.
  *
  * Any 1D launch works (grid-stride over 16-row groups, one warp each);
  * about 16 blocks of 256 threads saturate the memory bus.  The sim twin is
@@ -143,8 +143,13 @@ __global__ void q6k_gemv3r(const uint8_t *W0, float *y0, int N0,
     for (int i = warp; i < N2; i += nw)
         y2[i] = q6kr_row_dot(W2, x, i, nb);
 }
+
+float q6kr_row_dot_sim(const uint8_t *W, const float *x, int row, int nb)
+{
+    return q6kr_row_dot(W, x, row, nb);
+}
 #else
-#define T6_SEG 8                     /* super-blocks per digit-table segment */
+}
 #define T6_LIM 2130706432.0f         /* 0x7f000000: |fixed point| bound */
 
 #define T6_IMMA(c, a, b, z) asm volatile( \
@@ -239,19 +244,21 @@ __device__ static inline int t6_sc(uint32_t word, int s, int is)
 /* Up to three matrices against the same x in one launch (q/k/v, gate/up):
  * the digit tables are built once and the 16-row groups of the matrices are
  * simply concatenated.  Unused matrices have N = 0. */
-__device__ __forceinline__ void t6_run(const uint8_t *W0, float *y0, int N0,
-                                       const uint8_t *W1, float *y1, int N1,
-                                       const uint8_t *W2, float *y2, int N2,
-                                       const float *x, int K, int packed)
+template<int SEG>
+__device__ __forceinline__ void t6_run_at(const uint8_t *W0, float *y0, int N0,
+                                          const uint8_t *W1, float *y1, int N1,
+                                          const uint8_t *W2, float *y2, int N2,
+                                          const float *x, int K, int packed,
+                                          int wbase)
 {
-    __shared__ uint2 BT[T6_SEG * 8 * 16 + 1];
-    __shared__ uint32_t XB[T6_SEG * 32];
-    __shared__ float X[T6_SEG * 16];
-    __shared__ float M[T6_SEG * 16];
-    __shared__ float QF[T6_SEG], XS[T6_SEG], QX[T6_SEG], XX[T6_SEG];
+    __shared__ uint2 BT[SEG * 8 * 16 + 1];
+    __shared__ uint32_t XB[SEG * 32];
+    __shared__ float X[SEG * 16];
+    __shared__ float M[SEG * 16];
+    __shared__ float QF[SEG], XS[SEG], QX[SEG], XX[SEG];
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-    int nw = (gridDim.x * blockDim.x) >> 5;
+    int warp = (tid >> 5) - wbase, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    int nw = ((gridDim.x * blockDim.x) >> 5) - wbase;
     int nb = K / 256;
     if (((uintptr_t)x & 15) != 0 ||
         (((uintptr_t)W0 | (uintptr_t)W1 | (uintptr_t)W2) & 1) != 0 ||
@@ -271,7 +278,7 @@ __device__ __forceinline__ void t6_run(const uint8_t *W0, float *y0, int N0,
     }
     int G0 = (N0 + 15) / 16, G1 = (N1 + 15) / 16, G2 = (N2 + 15) / 16;
     int groups = G0 + G1 + G2;
-    if ((int)(blockIdx.x * (blockDim.x >> 5)) >= groups)
+    if ((int)(blockIdx.x * (blockDim.x >> 5)) - wbase >= groups)
         return;
     int is = t >> 1;
     float pw = (t & 1) ? 65536.0f : 1.0f;
@@ -280,12 +287,12 @@ __device__ __forceinline__ void t6_run(const uint8_t *W0, float *y0, int N0,
     /* digit-table slot of the lane: digit g of group 0 for t<2, digit g-4 of
      * group 1 for t>=2, the zero entry otherwise */
     int live = (g < 4) == (t < 2);
-    const uint2 *bp = live ? BT + (is * 8 + (g & 3) * 2 + (t & 1)) : BT + T6_SEG * 8 * 16;
+    const uint2 *bp = live ? BT + (is * 8 + (g & 3) * 2 + (t & 1)) : BT + SEG * 8 * 16;
     int bst = live ? 16 : 0;
     if (threadIdx.x == 0)
-        BT[T6_SEG * 8 * 16] = make_uint2(0, 0);
-    for (int sb0 = 0; sb0 < nb; sb0 += T6_SEG) {
-        int ns = nb - sb0 < T6_SEG ? nb - sb0 : T6_SEG;
+        BT[SEG * 8 * 16] = make_uint2(0, 0);
+    for (int sb0 = 0; sb0 < nb; sb0 += SEG) {
+        int ns = nb - sb0 < SEG ? nb - sb0 : SEG;
         const float *xs0 = x + sb0 * 256;
         for (int j = threadIdx.x; j < ns * 16; j += blockDim.x) {
             const float4 *p = (const float4 *)(xs0 + j * 16);
@@ -405,16 +412,27 @@ __device__ __forceinline__ void t6_run(const uint8_t *W0, float *y0, int N0,
     }
 }
 
+template<int SEG>
+__device__ __forceinline__ void t6_run(const uint8_t *W0, float *y0, int N0,
+                                       const uint8_t *W1, float *y1, int N1,
+                                       const uint8_t *W2, float *y2, int N2,
+                                       const float *x, int K, int packed)
+{
+    t6_run_at<SEG>(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, packed, 0);
+}
+
+extern "C" {
+
 __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
-    t6_run(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 0);
+    t6_run<32>(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 0);
 }
 
 __global__ void q6k_gemvr(const uint8_t *W, const float *x, float *y,
                           int N, int K)
 {
-    t6_run(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 1);
+    t6_run<32>(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 1);
 }
 
 __global__ void q6k_gemv3(const uint8_t *W0, float *y0, int N0,
@@ -422,7 +440,7 @@ __global__ void q6k_gemv3(const uint8_t *W0, float *y0, int N0,
                           const uint8_t *W2, float *y2, int N2,
                           const float *x, int K)
 {
-    t6_run(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 0);
+    t6_run<32>(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 0);
 }
 
 __global__ void q6k_gemv3r(const uint8_t *W0, float *y0, int N0,
@@ -430,7 +448,7 @@ __global__ void q6k_gemv3r(const uint8_t *W0, float *y0, int N0,
                            const uint8_t *W2, float *y2, int N2,
                            const float *x, int K)
 {
-    t6_run(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 1);
+    t6_run<32>(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 1);
 }
 #endif
 
