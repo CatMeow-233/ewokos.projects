@@ -96,4 +96,16 @@ __device__ static inline int qk_q6q(const uint8_t *ql, const uint8_t *qh,
     return v - 32;
 }
 
+__device__ static inline int qk_q6qr(const uint8_t *G, int gr, int nh,
+                                     int l, int slot)
+{
+    int half = gr >> 3, lane = (gr & 7) * 4 + (l >> 3);
+    int off = lane * 8 + (l & 7);
+    const uint8_t *q = G + 288 + (nh * 2 + (slot & 1)) * 512 + half * 256 + off;
+    const uint8_t *h = G + 2336 + nh * 512 + half * 256 + off;
+    int v = (slot >> 1) ? (*q >> 4) : (*q & 0xF);
+    v |= ((*h >> (2 * slot)) & 3) << 4;
+    return v - 32;
+}
+
 #endif /* KUDA_OPS_QUANT_H */

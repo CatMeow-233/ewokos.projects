@@ -27,9 +27,13 @@ void attention_decode(const float *q, const float *K, const float *V,
                       float scale);
 
 void q4k_gemv(const uint8_t *W, const float *x, float *y, int N, int K);
+void q4k_gemvr(const uint8_t *W, const float *x, float *y, int N, int K);
 void q6k_gemv(const uint8_t *W, const float *x, float *y, int N, int K);
+void q6k_gemvr(const uint8_t *W, const float *x, float *y, int N, int K);
 void q4k_row(const uint8_t *W, float *y, int row, int K);
+void q4k_rowr(const uint8_t *W, float *y, int row, int K);
 void q6k_row(const uint8_t *W, float *y, int row, int K);
+void q6k_rowr(const uint8_t *W, float *y, int row, int K);
 void rope_neox(float *x, int rows, int cols, int heads, int pos0, float base);
 void rope_neox_scaled(float *x, int rows, int cols, int heads, int pos0,
                       float base, const float *ff);
@@ -48,9 +52,15 @@ void attention_decode_gqa2(const float *q, const float *K, const float *V,
 void q4k_gemv3(const uint8_t *W0, float *y0, int N0,
                const uint8_t *W1, float *y1, int N1,
                const uint8_t *W2, float *y2, int N2, const float *x, int K);
+void q4k_gemv3r(const uint8_t *W0, float *y0, int N0,
+                const uint8_t *W1, float *y1, int N1,
+                const uint8_t *W2, float *y2, int N2, const float *x, int K);
 void q6k_gemv3(const uint8_t *W0, float *y0, int N0,
                const uint8_t *W1, float *y1, int N1,
                const uint8_t *W2, float *y2, int N2, const float *x, int K);
+void q6k_gemv3r(const uint8_t *W0, float *y0, int N0,
+                const uint8_t *W1, float *y1, int N1,
+                const uint8_t *W2, float *y2, int N2, const float *x, int K);
 void add_rmsnorm(const float *a, const float *b, float *s, const float *gamma,
                  float *y, int cols, float eps);
 void silu_mul(const float *g, const float *u, float *h, int n);

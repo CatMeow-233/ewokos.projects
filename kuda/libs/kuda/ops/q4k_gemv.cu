@@ -59,6 +59,34 @@ __device__ static inline float q4k_row_dot(const uint8_t *row, const float *x,
     return acc;
 }
 
+__device__ static inline float q4kr_row_dot(const uint8_t *W, const float *x,
+                                            int row, int nb)
+{
+    int rg = row >> 4, gr = row & 15, half = gr >> 3;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *G = W + ((size_t)rg * nb + b) * 2304;
+        const uint8_t *blk = G + gr * 16;
+        float d = qk_h2f(qk_rd16(blk));
+        float dmin = qk_h2f(qk_rd16(blk + 2));
+        const uint8_t *sc = blk + 4;
+        const float *xb = x + b * 256;
+        for (int j = 0; j < 8; j++) {
+            float s, m;
+            qk_scale_min(sc, j, &s, &m);
+            float ds = d * s, mm = dmin * m;
+            for (int l = 0; l < 32; l++) {
+                int lane = (gr & 7) * 4 + l / 8;
+                const uint8_t *q = G + 256 + (j / 2) * 512 + half * 256 +
+                                   lane * 8 + (l & 7);
+                int v = (j & 1) ? (*q >> 4) : (*q & 0xF);
+                acc += (ds * (float)v - mm) * xb[j * 32 + l];
+            }
+        }
+    }
+    return acc;
+}
+
 #ifdef KUDA_SIM
 __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
@@ -91,6 +119,38 @@ __global__ void q4k_gemv3(const uint8_t *W0, float *y0, int N0,
     for (int i = warp; i < N2; i += nw)
         y2[i] = q4k_row_dot(W2 + (size_t)i * nb * 144, x, nb);
 }
+
+__global__ void q4k_gemvr(const uint8_t *W, const float *x, float *y,
+                          int N, int K)
+{
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int warp = tid >> 5, lane = tid & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int nb = K / 256;
+    if (lane != 0)
+        return;
+    for (int i = warp; i < N; i += nw)
+        y[i] = q4kr_row_dot(W, x, i, nb);
+}
+
+__global__ void q4k_gemv3r(const uint8_t *W0, float *y0, int N0,
+                           const uint8_t *W1, float *y1, int N1,
+                           const uint8_t *W2, float *y2, int N2,
+                           const float *x, int K)
+{
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int warp = tid >> 5, lane = tid & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int nb = K / 256;
+    if (lane != 0)
+        return;
+    for (int i = warp; i < N0; i += nw)
+        y0[i] = q4kr_row_dot(W0, x, i, nb);
+    for (int i = warp; i < N1; i += nw)
+        y1[i] = q4kr_row_dot(W1, x, i, nb);
+    for (int i = warp; i < N2; i += nw)
+        y2[i] = q4kr_row_dot(W2, x, i, nb);
+}
 #else
 #define T4_SEG 16                    /* super-blocks per digit-table segment */
 #define T4_LIM 1996488704.0f         /* 0x77000000: |fixed point| bound */
@@ -119,8 +179,10 @@ __device__ static inline float t4_min(uint4 h, int t, int c)
 }
 
 #define T4_PAIR(p) do { \
-    uint2 w0 = *(const uint2 *)(B0 + 16 + 32 * (p) + 8 * t); \
-    uint2 w1 = *(const uint2 *)(B1 + 16 + 32 * (p) + 8 * t); \
+    uint2 w0 = packed ? *(const uint2 *)(B0 + 512 * (p)) : \
+                        *(const uint2 *)(B0 + 16 + 32 * (p) + 8 * t); \
+    uint2 w1 = packed ? *(const uint2 *)(B1 + 512 * (p)) : \
+                        *(const uint2 *)(B1 + 16 + 32 * (p) + 8 * t); \
     uint2 bb = BT[(b * 4 + (p)) * 32 + lane]; \
     uint32_t al[4] = { w0.x & 0x0f0f0f0fu, w1.x & 0x0f0f0f0fu, \
                        w0.y & 0x0f0f0f0fu, w1.y & 0x0f0f0f0fu }; \
@@ -141,7 +203,7 @@ __device__ static inline float t4_min(uint4 h, int t, int c)
 __device__ __forceinline__ void t4_run(const uint8_t *W0, float *y0, int N0,
                                        const uint8_t *W1, float *y1, int N1,
                                        const uint8_t *W2, float *y2, int N2,
-                                       const float *x, int K)
+                                       const float *x, int K, int packed)
 {
     __shared__ uint2 BT[T4_SEG * 4 * 32];
     __shared__ float X[T4_SEG * 8];
@@ -157,11 +219,14 @@ __device__ __forceinline__ void t4_run(const uint8_t *W0, float *y0, int N0,
         if (lane != 0)
             return;
         for (int i = warp; i < N0; i += nw)
-            y0[i] = q4k_row_dot(W0 + (size_t)i * nb * 144, x, nb);
+            y0[i] = packed ? q4kr_row_dot(W0, x, i, nb) :
+                             q4k_row_dot(W0 + (size_t)i * nb * 144, x, nb);
         for (int i = warp; i < N1; i += nw)
-            y1[i] = q4k_row_dot(W1 + (size_t)i * nb * 144, x, nb);
+            y1[i] = packed ? q4kr_row_dot(W1, x, i, nb) :
+                             q4k_row_dot(W1 + (size_t)i * nb * 144, x, nb);
         for (int i = warp; i < N2; i += nw)
-            y2[i] = q4k_row_dot(W2 + (size_t)i * nb * 144, x, nb);
+            y2[i] = packed ? q4kr_row_dot(W2, x, i, nb) :
+                             q4k_row_dot(W2 + (size_t)i * nb * 144, x, nb);
         return;
     }
     int G0 = (N0 + 15) / 16, G1 = (N1 + 15) / 16, G2 = (N2 + 15) / 16;
@@ -233,9 +298,20 @@ __device__ __forceinline__ void t4_run(const uint8_t *W0, float *y0, int N0,
             int r0 = i0 < N ? i0 : N - 1, r1 = i1 < N ? i1 : N - 1;
             float ra0 = 0.0f, ra1 = 0.0f;
             for (int b = 0; b < ns; b++) {
-                const uint8_t *B0 = W + ((size_t)r0 * nb + sb0 + b) * 144;
-                const uint8_t *B1 = W + ((size_t)r1 * nb + sb0 + b) * 144;
-                uint4 h0 = *(const uint4 *)B0, h1 = *(const uint4 *)B1;
+                const uint8_t *B0, *B1;
+                uint4 h0, h1;
+                if (packed) {
+                    const uint8_t *G = W + ((size_t)lg * nb + sb0 + b) * 2304;
+                    h0 = *((const uint4 *)G + g);
+                    h1 = *((const uint4 *)G + g + 8);
+                    B0 = G + 256 + lane * 8;
+                    B1 = B0 + 256;
+                } else {
+                    B0 = W + ((size_t)r0 * nb + sb0 + b) * 144;
+                    B1 = W + ((size_t)r1 * nb + sb0 + b) * 144;
+                    h0 = *(const uint4 *)B0;
+                    h1 = *(const uint4 *)B1;
+                }
                 int acc0 = 0, acc1 = 0;
                 T4_PAIR(0);
                 T4_PAIR(1);
@@ -268,7 +344,7 @@ __device__ __forceinline__ void t4_run(const uint8_t *W0, float *y0, int N0,
 __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
-    t4_run(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K);
+    t4_run(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 0);
 }
 
 __global__ void q4k_gemv3(const uint8_t *W0, float *y0, int N0,
@@ -276,7 +352,24 @@ __global__ void q4k_gemv3(const uint8_t *W0, float *y0, int N0,
                           const uint8_t *W2, float *y2, int N2,
                           const float *x, int K)
 {
-    t4_run(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K);
+    t4_run(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 0);
+}
+
+/* Upload-time layout: [16-row group][super-block][16 headers][4 pairs of
+ * 256-byte lane arrays].  Both quant loads then cover 256 consecutive bytes
+ * per warp instead of 16 independent 32-byte row segments. */
+__global__ void q4k_gemvr(const uint8_t *W, const float *x, float *y,
+                          int N, int K)
+{
+    t4_run(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 1);
+}
+
+__global__ void q4k_gemv3r(const uint8_t *W0, float *y0, int N0,
+                           const uint8_t *W1, float *y1, int N1,
+                           const uint8_t *W2, float *y2, int N2,
+                           const float *x, int K)
+{
+    t4_run(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 1);
 }
 #endif
 

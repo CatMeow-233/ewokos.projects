@@ -118,6 +118,7 @@ static weight *w_attn_norm, *w_q, *w_k, *w_v, *w_o, *w_qkv,
               *w_qb, *w_kb, *w_vb, *w_q_norm, *w_k_norm,
               *w_ffn_norm, *w_gate, *w_up, *w_down, *w_gate_up,
               *w_attn_post_norm, *w_ffn_post_norm;
+static int q4_packed, q6_packed;
 
 /* ---------------- config ---------------- */
 
@@ -298,6 +299,99 @@ static int is_norm_weight(const char *name)
     return strstr(name, "_norm.weight") != NULL;
 }
 
+static void q4k_repack(uint8_t *dst, const uint8_t *src, int N, int K)
+{
+    int nb = K / 256;
+    for (int rg = 0; rg < (N + 15) / 16; rg++) {
+        for (int b = 0; b < nb; b++) {
+            uint8_t *G = dst + ((size_t)rg * nb + b) * 2304;
+            for (int g = 0; g < 16; g++) {
+                int r = rg * 16 + g;
+                if (r >= N)
+                    r = N - 1;
+                const uint8_t *s = src + ((size_t)r * nb + b) * 144;
+                *(uint64_t *)(G + g * 16) = *(const uint64_t *)s;
+                *(uint64_t *)(G + g * 16 + 8) = *(const uint64_t *)(s + 8);
+            }
+            for (int p = 0; p < 4; p++)
+                for (int half = 0; half < 2; half++)
+                    for (int g = 0; g < 8; g++)
+                        for (int t = 0; t < 4; t++) {
+                            int r = rg * 16 + half * 8 + g;
+                            if (r >= N)
+                                r = N - 1;
+                            int lane = g * 4 + t;
+                            *(uint64_t *)(G + 256 + p * 512 + half * 256 + lane * 8) =
+                                *(const uint64_t *)(src + ((size_t)r * nb + b) * 144 +
+                                                    16 + p * 32 + t * 8);
+                        }
+        }
+    }
+}
+
+static uint64_t q6k_read64(const uint8_t *s)
+{
+    return (uint64_t)*(const uint16_t *)s |
+           ((uint64_t)*(const uint16_t *)(s + 2) << 16) |
+           ((uint64_t)*(const uint16_t *)(s + 4) << 32) |
+           ((uint64_t)*(const uint16_t *)(s + 6) << 48);
+}
+
+static void q6k_repack(uint8_t *dst, const uint8_t *src, int N, int K)
+{
+    int nb = K / 256;
+    for (int rg = 0; rg < (N + 15) / 16; rg++) {
+        for (int b = 0; b < nb; b++) {
+            uint8_t *G = dst + ((size_t)rg * nb + b) * 3360;
+            for (int g = 0; g < 16; g++) {
+                int r = rg * 16 + g;
+                if (r >= N)
+                    r = N - 1;
+                const uint8_t *s = src + ((size_t)r * nb + b) * 210;
+                *(uint64_t *)(G + g * 16) = q6k_read64(s + 192);
+                *(uint64_t *)(G + g * 16 + 8) = q6k_read64(s + 200);
+                *(uint16_t *)(G + 256 + g * 2) = *(const uint16_t *)(s + 208);
+            }
+            for (int nh = 0; nh < 2; nh++)
+                for (int part = 0; part < 2; part++)
+                    for (int half = 0; half < 2; half++)
+                        for (int g = 0; g < 8; g++)
+                            for (int t = 0; t < 4; t++) {
+                                int r = rg * 16 + half * 8 + g;
+                                if (r >= N)
+                                    r = N - 1;
+                                int lane = g * 4 + t;
+                                const uint8_t *s = src + ((size_t)r * nb + b) * 210 +
+                                                   nh * 64 + part * 32 + t * 8;
+                                *(uint64_t *)(G + 288 + (nh * 2 + part) * 512 +
+                                              half * 256 + lane * 8) = q6k_read64(s);
+                            }
+            for (int nh = 0; nh < 2; nh++)
+                for (int half = 0; half < 2; half++)
+                    for (int g = 0; g < 8; g++)
+                        for (int t = 0; t < 4; t++) {
+                            int r = rg * 16 + half * 8 + g;
+                            if (r >= N)
+                                r = N - 1;
+                            int lane = g * 4 + t;
+                            const uint8_t *s = src + ((size_t)r * nb + b) * 210 +
+                                               128 + nh * 32 + t * 8;
+                            *(uint64_t *)(G + 2336 + nh * 512 + half * 256 +
+                                          lane * 8) = q6k_read64(s);
+                        }
+        }
+    }
+}
+
+static size_t weight_row_offset(const weight *w, int rows, int K)
+{
+    if (q4_packed && w->ti->type == GGML_TYPE_Q4_K)
+        return (size_t)(rows / 16) * (K / 256) * 2304;
+    if (q6_packed && w->ti->type == GGML_TYPE_Q6_K)
+        return (size_t)(rows / 16) * (K / 256) * 3360;
+    return (size_t)rows * row_bytes(w, K);
+}
+
 static int weights_upload(void)
 {
     uint64_t total = 0;
@@ -342,6 +436,26 @@ static int weights_upload(void)
             for (uint64_t k = 0; k < nb / 4; k++)
                 fp[k] += 1.0f;
         }
+        int is_q4 = q4_packed && ti->type == GGML_TYPE_Q4_K;
+        int is_q6 = q6_packed && ti->type == GGML_TYPE_Q6_K;
+        if (is_q4 || is_q6) {
+            int N = (int)ti->dims[1], K = (int)ti->dims[0];
+            size_t pnb = (size_t)((N + 15) / 16) * (K / 256) *
+                         (is_q4 ? 2304 : 3360);
+            uint8_t *packed = malloc(pnb);
+            if (!packed) {
+                printf("llm: oom repacking %s\n", ti->name);
+                free(buf);
+                return 0;
+            }
+            if (is_q4)
+                q4k_repack(packed, buf, N, K);
+            else
+                q6k_repack(packed, buf, N, K);
+            free(buf);
+            buf = packed;
+            nb = pnb;
+        }
         CUdeviceptr p;
         CHECK(kuMemAlloc(&p, (size_t)nb));
         CHECK(kuMemcpyHtoD(p, buf, (size_t)nb));
@@ -367,15 +481,14 @@ static int weights_upload(void)
         KD = cfg->n_head_kv * cfg->head_dim;
     for (int l = 0; l < cfg->n_layers; l++) {
         if (ad->fused_qkv) {
-            size_t rb = row_bytes(&w_qkv[l], E_);
             w_q[l].ptr = w_qkv[l].ptr;
-            w_k[l].ptr = w_qkv[l].ptr + (CUdeviceptr)QD * rb;
-            w_v[l].ptr = w_qkv[l].ptr + (CUdeviceptr)(QD + KD) * rb;
+            w_k[l].ptr = w_qkv[l].ptr + weight_row_offset(&w_qkv[l], QD, E_);
+            w_v[l].ptr = w_qkv[l].ptr + weight_row_offset(&w_qkv[l], QD + KD, E_);
         }
         if (ad->fused_gate_up) {
-            size_t rb = row_bytes(&w_gate_up[l], E_);
             w_gate[l].ptr = w_gate_up[l].ptr;
-            w_up[l].ptr = w_gate_up[l].ptr + (CUdeviceptr)cfg->n_ff * rb;
+            w_up[l].ptr = w_gate_up[l].ptr +
+                          weight_row_offset(&w_gate_up[l], cfg->n_ff, E_);
         }
     }
     printf("llm: %d tensors, %.2f GiB on device\n",
@@ -392,7 +505,8 @@ static CUfunction f_rms, f_gemv, f_silu, f_add, f_mul, f_rope, f_gqa, f_gqa_sc,
                   f_q4k_gemv, f_q6k_gemv, f_q4k_row, f_q6k_row;
 /* fused decode-step kernels; NULL with an older cubin (plain ops are used) */
 static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
-                  f_gqa2;
+                  f_gqa2, f_q4k_gemvr, f_q4k_gemv3r, f_q4k_rowr,
+                  f_q6k_gemvr, f_q6k_gemv3r, f_q6k_rowr;
 static CUdeviceptr dK, dV;   /* [L, ctx_max, n_head_kv, hd] each */
 static CUdeviceptr dx, dxn, dq, dqkv, dao, dao2, dx2, dxn2,
                    dgate, dup, dgu, dhid, dff, dxa, dxb, dlogits;
@@ -566,7 +680,9 @@ static void w_gemv(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
         if (warps > 128)
             warps = 128;
         void *p[5] = { &wp, &x, &y, &N, &K };
-        launch1d(w->ti->type == GGML_TYPE_Q4_K ? f_q4k_gemv : f_q6k_gemv,
+        launch1d(w->ti->type == GGML_TYPE_Q4_K ?
+                 (q4_packed ? f_q4k_gemvr : f_q4k_gemv) :
+                 (q6_packed ? f_q6k_gemvr : f_q6k_gemv),
                  warps * 32, 256, p);
     }
 }
@@ -579,8 +695,10 @@ static void w_gemv_n(const weight *const *w, const CUdeviceptr *y, const int *N,
     int i = 0;
     while (i < n) {
         int t = w[i]->ti->type, j = i + 1;
-        CUfunction f3 = t == GGML_TYPE_Q4_K ? f_q4k_gemv3 :
-                        t == GGML_TYPE_Q6_K ? f_q6k_gemv3 : NULL;
+        CUfunction f3 = t == GGML_TYPE_Q4_K ?
+                        (q4_packed ? f_q4k_gemv3r : f_q4k_gemv3) :
+                        t == GGML_TYPE_Q6_K ?
+                        (q6_packed ? f_q6k_gemv3r : f_q6k_gemv3) : NULL;
         while (f3 && j < n && j - i < 3 && (int)w[j]->ti->type == t)
             j++;
         if (j - i < 2) {
@@ -599,7 +717,9 @@ static void w_gemv_n(const weight *const *w, const CUdeviceptr *y, const int *N,
             if (prof_on)
                 prof_bytes[prof_cat] += (double)gguf_tensor_nbytes(w[m]->ti);
         }
-        if (warps > 128)
+        /* Q/K/V and Q/K need 192/160 groups: one warp each avoids a second
+         * half-empty wave.  Larger launches keep the 16-block table amortization. */
+        if (warps > 192)
             warps = 128;
         void *p[11] = { &W[0], &Y[0], &NN[0], &W[1], &Y[1], &NN[1],
                         &W[2], &Y[2], &NN[2], &x, &K };
@@ -664,7 +784,9 @@ static void emb_row(int tok, CUdeviceptr y)
     } else {
         void *p[4] = { &w_emb.ptr, &y, &tok, &K };
         prof_cat = P_EMB;
-        launch1d(w_emb.ti->type == GGML_TYPE_Q4_K ? f_q4k_row : f_q6k_row,
+        launch1d(w_emb.ti->type == GGML_TYPE_Q4_K ?
+                 (q4_packed ? f_q4k_rowr : f_q4k_row) :
+                 (q6_packed ? f_q6k_rowr : f_q6k_row),
                  K / 256, 64, p);
     }
 }
@@ -1170,10 +1292,15 @@ static int kuda_setup(const char *cubin_path)
         { &f_add_rms, "add_rmsnorm" }, { &f_silu_mul, "silu_mul" },
         { &f_rope_qk, "rope_qk" }, { &f_q4k_gemv3, "q4k_gemv3" },
         { &f_q6k_gemv3, "q6k_gemv3" }, { &f_gqa2, "attention_decode_gqa2" },
+        { &f_q4k_gemvr, "q4k_gemvr" }, { &f_q4k_gemv3r, "q4k_gemv3r" },
+        { &f_q4k_rowr, "q4k_rowr" }, { &f_q6k_gemvr, "q6k_gemvr" },
+        { &f_q6k_gemv3r, "q6k_gemv3r" }, { &f_q6k_rowr, "q6k_rowr" },
     };
     for (unsigned i = 0; i < sizeof(opt) / sizeof(opt[0]); i++)
         if (kuModuleGetFunction(opt[i].f, mod, opt[i].name) != KUDA_SUCCESS)
             *opt[i].f = NULL;
+    q4_packed = f_q4k_gemvr && f_q4k_gemv3r && f_q4k_rowr;
+    q6_packed = f_q6k_gemvr && f_q6k_gemv3r && f_q6k_rowr;
     CHECK(kuModuleGetFunction(&f_q4k_gemv, mod, "q4k_gemv"));
     CHECK(kuModuleGetFunction(&f_q6k_gemv, mod, "q6k_gemv"));
     CHECK(kuModuleGetFunction(&f_q4k_row, mod, "q4k_row"));

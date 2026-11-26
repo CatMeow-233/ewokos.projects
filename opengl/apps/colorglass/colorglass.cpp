@@ -58,9 +58,11 @@
  * Must be set before the first glLinkProgram, which triggers the on-device
  * compile.  Belongs to the mesa compiler merged into libGLESv2. */
 extern "C" void pglc_compile_set_cs_local_size(unsigned x, unsigned y);
+#ifdef PGL_G3D_V3D
 /* mesa V3D_DEBUG bits (V3D_DEBUG_QPU = 1<<4 dumps the QPU assembly of every
  * compiled shader to stderr): argv "qpudump", for tuning only. */
 extern "C" uint32_t v3d_mesa_debug;
+#endif
 #endif
 
 /* argv "freezeN": pin iGlobalTime to N seconds so A/B stat windows compare
@@ -400,7 +402,7 @@ int main(int argc, char** argv)
             g_freeze = (float)n;
             continue;
         }
-#ifdef PGL_G3D
+#ifdef PGL_G3D_V3D
         if (strcmp(argv[ai], "qpudump") == 0) {
             v3d_mesa_debug |= (1u << 4);   /* V3D_DEBUG_QPU */
             continue;

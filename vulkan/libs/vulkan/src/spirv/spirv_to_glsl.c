@@ -1658,6 +1658,9 @@ static char *gen_xform_kernel(spirv_module *m, const spirv_entry *e,
     }
 
     gf(&c, "#version 310 es\n");
+    /* SSBO blocks 0=vout 1=vattr; software-sampled textures ride 2+unit on
+     * backends without a TMU port (a plain comment elsewhere). */
+    gf(&c, "// pglc_tex_base:2\n");
     gf(&c, "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\n\n");
     gf(&c, "layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;\n\n");
 
@@ -1916,6 +1919,9 @@ static char *gen_raster_kernel(spirv_module *m, const spirv_entry *e,
     }
 
     gf(&c, "#version 310 es\n");
+    /* SSBO blocks 0=fb 1=vout 2=depth; software-sampled textures ride 3+unit
+     * on backends without a TMU port (a plain comment elsewhere). */
+    gf(&c, "// pglc_tex_base:3\n");
     gf(&c, "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\n\n");
     /* The local_size line is emitted AFTER the FS scan below, once c.nsampler
      * tells us which raster shape to build (see the comment there). */

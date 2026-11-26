@@ -54,6 +54,31 @@ __device__ static inline float q6k_row_dot(const uint8_t *row, const float *x,
     return acc;
 }
 
+__device__ static inline float q6kr_row_dot(const uint8_t *W, const float *x,
+                                            int row, int nb)
+{
+    int rg = row >> 4, gr = row & 15;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *G = W + ((size_t)rg * nb + b) * 3360;
+        float d = qk_h2f(qk_rd16(G + 256 + gr * 2));
+        const float *xb = x + b * 256;
+        for (int n = 0; n < 256; n += 128) {
+            int nh = n / 128;
+            const int8_t *sc = (const int8_t *)(G + gr * 16) + nh * 8;
+            for (int l = 0; l < 32; l++) {
+                int is = l / 16;
+                float dot = (float)sc[is]     * (float)qk_q6qr(G, gr, nh, l, 0) * xb[n + l]
+                          + (float)sc[is + 2] * (float)qk_q6qr(G, gr, nh, l, 1) * xb[n + l + 32]
+                          + (float)sc[is + 4] * (float)qk_q6qr(G, gr, nh, l, 2) * xb[n + l + 64]
+                          + (float)sc[is + 6] * (float)qk_q6qr(G, gr, nh, l, 3) * xb[n + l + 96];
+                acc += d * dot;
+            }
+        }
+    }
+    return acc;
+}
+
 #ifdef KUDA_SIM
 __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
@@ -66,6 +91,19 @@ __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
         return;
     for (int i = warp; i < N; i += nw)
         y[i] = q6k_row_dot(W + (size_t)i * nb * 210, x, nb);
+}
+
+__global__ void q6k_gemvr(const uint8_t *W, const float *x, float *y,
+                          int N, int K)
+{
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int warp = tid >> 5, lane = tid & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int nb = K / 256;
+    if (lane != 0)
+        return;
+    for (int i = warp; i < N; i += nw)
+        y[i] = q6kr_row_dot(W, x, i, nb);
 }
 
 __global__ void q6k_gemv3(const uint8_t *W0, float *y0, int N0,
@@ -85,6 +123,25 @@ __global__ void q6k_gemv3(const uint8_t *W0, float *y0, int N0,
         y1[i] = q6k_row_dot(W1 + (size_t)i * nb * 210, x, nb);
     for (int i = warp; i < N2; i += nw)
         y2[i] = q6k_row_dot(W2 + (size_t)i * nb * 210, x, nb);
+}
+
+__global__ void q6k_gemv3r(const uint8_t *W0, float *y0, int N0,
+                           const uint8_t *W1, float *y1, int N1,
+                           const uint8_t *W2, float *y2, int N2,
+                           const float *x, int K)
+{
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int warp = tid >> 5, lane = tid & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int nb = K / 256;
+    if (lane != 0)
+        return;
+    for (int i = warp; i < N0; i += nw)
+        y0[i] = q6kr_row_dot(W0, x, i, nb);
+    for (int i = warp; i < N1; i += nw)
+        y1[i] = q6kr_row_dot(W1, x, i, nb);
+    for (int i = warp; i < N2; i += nw)
+        y2[i] = q6kr_row_dot(W2, x, i, nb);
 }
 #else
 #define T6_SEG 8                     /* super-blocks per digit-table segment */
@@ -165,13 +222,27 @@ __device__ static inline int t6_sc(uint32_t word, int s, int is)
     T6_UNIT(nh, 3, QB0, QB1, HA, T6_R4, T6_R2); \
 } while (0)
 
+#define T6_HALFR(nh) do { \
+    const uint8_t *Q = G + 288 + (nh) * 1024 + lane * 8; \
+    uint2 QA0 = *(const uint2 *)Q, QB0 = *(const uint2 *)(Q + 512); \
+    uint2 QA1 = *(const uint2 *)(Q + 256), QB1 = *(const uint2 *)(Q + 768); \
+    const uint8_t *H = G + 2336 + (nh) * 512 + lane * 8; \
+    uint2 HA0 = *(const uint2 *)H, HA1 = *(const uint2 *)(H + 256); \
+    uint2 sc0 = *(const uint2 *)(G + g * 16 + (nh) * 8); \
+    uint2 sc1 = *(const uint2 *)(G + (g + 8) * 16 + (nh) * 8); \
+    T6_UNIT(nh, 0, QA0, QA1, HA, T6_ID, T6_L4); \
+    T6_UNIT(nh, 1, QB0, QB1, HA, T6_ID, T6_L2); \
+    T6_UNIT(nh, 2, QA0, QA1, HA, T6_R4, T6_ID); \
+    T6_UNIT(nh, 3, QB0, QB1, HA, T6_R4, T6_R2); \
+} while (0)
+
 /* Up to three matrices against the same x in one launch (q/k/v, gate/up):
  * the digit tables are built once and the 16-row groups of the matrices are
  * simply concatenated.  Unused matrices have N = 0. */
 __device__ __forceinline__ void t6_run(const uint8_t *W0, float *y0, int N0,
                                        const uint8_t *W1, float *y1, int N1,
                                        const uint8_t *W2, float *y2, int N2,
-                                       const float *x, int K)
+                                       const float *x, int K, int packed)
 {
     __shared__ uint2 BT[T6_SEG * 8 * 16 + 1];
     __shared__ uint32_t XB[T6_SEG * 32];
@@ -188,11 +259,14 @@ __device__ __forceinline__ void t6_run(const uint8_t *W0, float *y0, int N0,
         if (lane != 0)
             return;
         for (int i = warp; i < N0; i += nw)
-            y0[i] = q6k_row_dot(W0 + (size_t)i * nb * 210, x, nb);
+            y0[i] = packed ? q6kr_row_dot(W0, x, i, nb) :
+                             q6k_row_dot(W0 + (size_t)i * nb * 210, x, nb);
         for (int i = warp; i < N1; i += nw)
-            y1[i] = q6k_row_dot(W1 + (size_t)i * nb * 210, x, nb);
+            y1[i] = packed ? q6kr_row_dot(W1, x, i, nb) :
+                             q6k_row_dot(W1 + (size_t)i * nb * 210, x, nb);
         for (int i = warp; i < N2; i += nw)
-            y2[i] = q6k_row_dot(W2 + (size_t)i * nb * 210, x, nb);
+            y2[i] = packed ? q6kr_row_dot(W2, x, i, nb) :
+                             q6k_row_dot(W2 + (size_t)i * nb * 210, x, nb);
         return;
     }
     int G0 = (N0 + 15) / 16, G1 = (N1 + 15) / 16, G2 = (N2 + 15) / 16;
@@ -286,14 +360,26 @@ __device__ __forceinline__ void t6_run(const uint8_t *W0, float *y0, int N0,
             int r0 = i0 < N ? i0 : N - 1, r1 = i1 < N ? i1 : N - 1;
             float ra0 = 0.0f, ra1 = 0.0f;
             for (int b = 0; b < ns; b++) {
-                struct t6_blk k0 = t6_open(W + ((size_t)r0 * nb + sb0 + b) * 210);
-                struct t6_blk k1 = t6_open(W + ((size_t)r1 * nb + sb0 + b) * 210);
                 int lo0 = 0, hi0 = 0, lo1 = 0, hi1 = 0;
-                T6_HALF(0);
-                T6_HALF(1);
-                /* bias: scale bytes 4t..4t+3 against the digits of the sums */
-                uint32_t sa0 = (uint32_t)((((uint64_t)k0.w[49 + t] << 32) | k0.w[48 + t]) >> k0.sh);
-                uint32_t sa1 = (uint32_t)((((uint64_t)k1.w[49 + t] << 32) | k1.w[48 + t]) >> k1.sh);
+                uint32_t sa0, sa1, d0, d1;
+                if (packed) {
+                    const uint8_t *G = W + ((size_t)lg * nb + sb0 + b) * 3360;
+                    T6_HALFR(0);
+                    T6_HALFR(1);
+                    sa0 = *(const uint32_t *)(G + g * 16 + 4 * t);
+                    sa1 = *(const uint32_t *)(G + (g + 8) * 16 + 4 * t);
+                    d0 = qk_rd16(G + 256 + g * 2);
+                    d1 = qk_rd16(G + 256 + (g + 8) * 2);
+                } else {
+                    struct t6_blk k0 = t6_open(W + ((size_t)r0 * nb + sb0 + b) * 210);
+                    struct t6_blk k1 = t6_open(W + ((size_t)r1 * nb + sb0 + b) * 210);
+                    T6_HALF(0);
+                    T6_HALF(1);
+                    sa0 = (uint32_t)((((uint64_t)k0.w[49 + t] << 32) | k0.w[48 + t]) >> k0.sh);
+                    sa1 = (uint32_t)((((uint64_t)k1.w[49 + t] << 32) | k1.w[48 + t]) >> k1.sh);
+                    d0 = (k0.w[52] >> k0.sh) & 0xffffu;
+                    d1 = (k1.w[52] >> k1.sh) & 0xffffu;
+                }
                 int cc[4];
                 T6_IMMAS(cc, sa0, sa1, XB[b * 32 + lane], zero);
                 float xs = XS[b], xx = 32.0f * XX[b];
@@ -301,8 +387,8 @@ __device__ __forceinline__ void t6_run(const uint8_t *W0, float *y0, int N0,
                            xx * (float)(cc[0] + 256 * cc[1]);
                 float f1 = xs * ((float)lo1 + 256.0f * (float)hi1) -
                            xx * (float)(cc[2] + 256 * cc[3]);
-                ra0 += qk_h2f_hw((k0.w[52] >> k0.sh) & 0xffffu) * (pw * f0);
-                ra1 += qk_h2f_hw((k1.w[52] >> k1.sh) & 0xffffu) * (pw * f1);
+                ra0 += qk_h2f_hw(d0) * (pw * f0);
+                ra1 += qk_h2f_hw(d1) * (pw * f1);
             }
             ra0 += __shfl_xor_sync(0xffffffffu, ra0, 1);
             ra0 += __shfl_xor_sync(0xffffffffu, ra0, 2);
@@ -322,7 +408,13 @@ __device__ __forceinline__ void t6_run(const uint8_t *W0, float *y0, int N0,
 __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
-    t6_run(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K);
+    t6_run(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 0);
+}
+
+__global__ void q6k_gemvr(const uint8_t *W, const float *x, float *y,
+                          int N, int K)
+{
+    t6_run(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 1);
 }
 
 __global__ void q6k_gemv3(const uint8_t *W0, float *y0, int N0,
@@ -330,7 +422,15 @@ __global__ void q6k_gemv3(const uint8_t *W0, float *y0, int N0,
                           const uint8_t *W2, float *y2, int N2,
                           const float *x, int K)
 {
-    t6_run(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K);
+    t6_run(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 0);
+}
+
+__global__ void q6k_gemv3r(const uint8_t *W0, float *y0, int N0,
+                           const uint8_t *W1, float *y1, int N1,
+                           const uint8_t *W2, float *y2, int N2,
+                           const float *x, int K)
+{
+    t6_run(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 1);
 }
 #endif
 

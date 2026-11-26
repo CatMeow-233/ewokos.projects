@@ -33,12 +33,20 @@ LDFLAGS += -L $(EXTRA_LIBS_DIR)/lib
 # libGLESv2.a omits pglcompiler_frontend.o, so activating the app's
 # #ifdef PGL_G3D knob there would leave pglc_compile_set_cs_local_size
 # unresolved at link time.
-GPU_HWS := raspi5 raspix
+GPU_HWS := raspi5 raspix orin.nano
 ifeq ($(PGL_G3D),yes)
 ifneq ($(filter $(HW),$(GPU_HWS)),)
 CFLAGS   += -DPGL_G3D
 CXXFLAGS += -DPGL_G3D
 endif
+endif
+
+# The "qpudump" argv knob pokes v3d_mesa_debug, which only the VideoCore mesa
+# port exports; other PGL_G3D backends (orin.nano nvcompiler) do not have it.
+V3D_HWS := raspi5 raspix
+ifneq ($(filter $(HW),$(V3D_HWS)),)
+CFLAGS   += -DPGL_G3D_V3D
+CXXFLAGS += -DPGL_G3D_V3D
 endif
 
 # Build-time shader lint for GPU targets (the "must enter GPU" guard).  The

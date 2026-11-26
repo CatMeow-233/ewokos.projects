@@ -14,24 +14,42 @@ extern "C" {
 
 __global__ void q6k_row(const uint8_t *W, float *y, int row, int K)
 {
-    int b = blockIdx.x * blockDim.x + threadIdx.x;
     int nb = K / 256;
-    if (b >= nb)
-        return;
-    const uint8_t *blk = W + ((size_t)row * nb + b) * 210;
-    float d = qk_h2f(qk_rd16(blk + 208));
-    float *yb = y + b * 256;
-    for (int n = 0; n < 256; n += 128) {
-        const uint8_t *ql = blk + n / 2;
-        const uint8_t *qh = blk + 128 + n / 4;
-        const int8_t *sc = (const int8_t *)(blk + 192) + n / 16;
-        for (int l = 0; l < 32; l++) {
-            int is = l / 16;
-            yb[n + l]      = d * (float)sc[is]     * (float)qk_q6q(ql, qh, l, 0);
-            yb[n + l + 32] = d * (float)sc[is + 2] * (float)qk_q6q(ql, qh, l, 1);
-            yb[n + l + 64] = d * (float)sc[is + 4] * (float)qk_q6q(ql, qh, l, 2);
-            yb[n + l + 96] = d * (float)sc[is + 6] * (float)qk_q6q(ql, qh, l, 3);
-        }
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int nt = gridDim.x * blockDim.x;
+    for (int e = tid; e < nb * 64; e += nt) {
+        int b = e >> 6, nh = (e >> 5) & 1, l = e & 31;
+        int is = l >> 4;
+        const uint8_t *blk = W + ((size_t)row * nb + b) * 210;
+        float d = qk_h2f(qk_rd16(blk + 208));
+        const uint8_t *ql = blk + nh * 64;
+        const uint8_t *qh = blk + 128 + nh * 32;
+        const int8_t *sc = (const int8_t *)(blk + 192) + nh * 8;
+        float *yb = y + b * 256 + nh * 128 + l;
+        yb[0]  = d * (float)sc[is]     * (float)qk_q6q(ql, qh, l, 0);
+        yb[32] = d * (float)sc[is + 2] * (float)qk_q6q(ql, qh, l, 1);
+        yb[64] = d * (float)sc[is + 4] * (float)qk_q6q(ql, qh, l, 2);
+        yb[96] = d * (float)sc[is + 6] * (float)qk_q6q(ql, qh, l, 3);
+    }
+}
+
+__global__ void q6k_rowr(const uint8_t *W, float *y, int row, int K)
+{
+    int nb = K / 256;
+    int rg = row >> 4, gr = row & 15;
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int nt = gridDim.x * blockDim.x;
+    for (int e = tid; e < nb * 64; e += nt) {
+        int b = e >> 6, nh = (e >> 5) & 1, l = e & 31;
+        int is = l >> 4;
+        const uint8_t *G = W + ((size_t)rg * nb + b) * 3360;
+        float d = qk_h2f(qk_rd16(G + 256 + gr * 2));
+        const int8_t *sc = (const int8_t *)(G + gr * 16) + nh * 8;
+        float *yb = y + b * 256 + nh * 128 + l;
+        yb[0]  = d * (float)sc[is]     * (float)qk_q6qr(G, gr, nh, l, 0);
+        yb[32] = d * (float)sc[is + 2] * (float)qk_q6qr(G, gr, nh, l, 1);
+        yb[64] = d * (float)sc[is + 4] * (float)qk_q6qr(G, gr, nh, l, 2);
+        yb[96] = d * (float)sc[is + 6] * (float)qk_q6qr(G, gr, nh, l, 3);
     }
 }
 

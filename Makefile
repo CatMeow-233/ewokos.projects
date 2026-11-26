@@ -9,7 +9,10 @@ DIRS = macemu \
 	mine \
 	vulkan \
 	imgui \
-	re3
+	re3 \
+	cube \
+	oled_saver \
+	camera
 #	previous video saver minivmac nx11
 
 # qt needs the Qt tree that projects/qt/build.sh produces; if it is missing for
@@ -58,6 +61,13 @@ opengl: imgui
 # opengl is itself ordered after imgui above, so re3: opengl keeps the graph
 # cycle-free (same idiom as blender/opencl/vulkan).
 re3: opengl
+
+# cube is a self-contained GLES2 demo (projects/cube) that links libEGL/
+# libGLESv2/libimgui_gles and includes <EGL/egl.h> + <GLES2/gl2.h> from the
+# shared build_$(ARCH)/$(HW) include dir, so it must come after opengl (which
+# is itself ordered after imgui above) for the parallel machine build
+# (same idiom as re3).
+cube: opengl
 
 $(DIRS):
 	@$(MAKE) -C $@
