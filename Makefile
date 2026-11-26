@@ -4,16 +4,14 @@ DIRS = macemu \
 	opengl \
 	opencl \
 	blender \
-	doom \
-	cards \
-	mine \
+	games \
 	vulkan \
 	imgui \
-	re3 \
+	ereader \
 	cube \
 	oled_saver \
 	camera
-#	previous video saver minivmac nx11
+#	previous video saver minivmac nx11 re3
 
 # qt needs the Qt tree that projects/qt/build.sh produces; if it is missing for
 # the current ARCH/HW, qt's Makefile now runs build.sh automatically and then

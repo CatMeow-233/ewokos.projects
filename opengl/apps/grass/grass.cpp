@@ -79,7 +79,7 @@ extern "C" void pgl_g3d_set_render_scale(int scale);
 static int win_width  = 800;
 static int win_height = 600;
 /* Actual window (screen) size.  win_width/win_height track the render size,
- * which on stride-aligning backends (q8b) is the window rounded up; the mouse
+ * which on stride-aligning backends (qcom8gen3) is the window rounded up; the mouse
  * arrives in window pixels and is mapped into render space for iMouse. */
 static int scr_width  = 800;
 static int scr_height = 600;
@@ -274,16 +274,20 @@ static void init_quad(void)
  * on-device compiled sampler (TMU bilinear), so texB needs a single tap. */
 static void init_textures(void)
 {
+    /* Resolve against the executable's own dir (<app-dir>/res/) so the load
+     * survives install-layout moves (x_get_res_name, as X::getResFullName). */
+    char path[256];
+
     glGenTextures(1, &tex_noise_small);
     glBindTexture(GL_TEXTURE_2D, tex_noise_small);
-    if (!load_texture2D("/apps/grass/res/gray_noise_small.png",
+    if (!load_texture2D(x_get_res_name("gray_noise_small.png", path, sizeof(path)),
                         GL_LINEAR, GL_LINEAR, GL_REPEAT,
                         GL_FALSE, GL_FALSE, NULL, NULL))
         printf("grass: failed to load gray_noise_small.png\n");
 
     glGenTextures(1, &tex_noise_med);
     glBindTexture(GL_TEXTURE_2D, tex_noise_med);
-    if (!load_texture2D("/apps/grass/res/rgba_noise_medium.png",
+    if (!load_texture2D(x_get_res_name("rgba_noise_medium.png", path, sizeof(path)),
                         GL_LINEAR, GL_LINEAR, GL_REPEAT,
                         GL_FALSE, GL_FALSE, NULL, NULL))
         printf("grass: failed to load rgba_noise_medium.png\n");
@@ -386,7 +390,7 @@ static void render_frame(void)
     eglQuerySurface(egl_dpy, egl_surf, EGL_HEIGHT, &h);
     if (w > 0 && h > 0) { scr_width = w; scr_height = h; }
     /* Drive glViewport / iResolution / DisplaySize from the render size so they
-     * match the surface the engine renders into (== window size off q8b). */
+     * match the surface the engine renders into (== window size off qcom8gen3). */
     eglQuerySurface(egl_dpy, egl_surf, EGL_RENDER_WIDTH_EWOK, &rw);
     eglQuerySurface(egl_dpy, egl_surf, EGL_RENDER_HEIGHT_EWOK, &rh);
     if (rw > 0 && rh > 0 && (rw != win_width || rh != win_height)) {

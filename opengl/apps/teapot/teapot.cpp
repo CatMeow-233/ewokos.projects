@@ -44,7 +44,7 @@
 
 static int win_width = 640;
 static int win_height = 480;
-/* Actual window (screen) size.  On backends that need stride alignment (q8b)
+/* Actual window (screen) size.  On backends that need stride alignment (qcom8gen3)
  * win_width/win_height track the aligned *render* size while these track the
  * window; the mouse arrives in window coords and is scaled into render space. */
 static int scr_width = 640;
@@ -604,7 +604,7 @@ static GLuint compile_shader(GLenum type, const char *src)
     if (!ok) {
         char log[512];
         glGetShaderInfoLog(sh, sizeof(log), NULL, log);
-        klog("teapot: shader compile failed: %s\n", log);
+        slog("teapot: shader compile failed: %s\n", log);
         glDeleteShader(sh);
         return 0;
     }
@@ -714,7 +714,7 @@ static void init_teapot(void)
     if (!ok) {
         char log[512];
         glGetProgramInfoLog(program, sizeof(log), NULL, log);
-        klog("teapot: program link failed: %s\n", log);
+        slog("teapot: program link failed: %s\n", log);
         return;
     }
     glDeleteShader(vs);
@@ -727,7 +727,7 @@ static void init_teapot(void)
     attr_pos   = glGetAttribLocation(program, "aPosition");
     attr_color = glGetAttribLocation(program, "aColor");
     if (attr_pos < 0 || attr_color < 0) {
-        klog("teapot: attribute location query failed\n");
+        slog("teapot: attribute location query failed\n");
         return;
     }
 
@@ -925,7 +925,7 @@ static void render_frame(void)
     eglQuerySurface(egl_dpy, egl_surf, EGL_HEIGHT, &h);
     if (w > 0 && h > 0) { scr_width = w; scr_height = h; }
     /* Drive the GL viewport / projection from the render size so it matches the
-     * surface the engine actually renders into (== window size off q8b). */
+     * surface the engine actually renders into (== window size off qcom8gen3). */
     eglQuerySurface(egl_dpy, egl_surf, EGL_RENDER_WIDTH_EWOK, &rw);
     eglQuerySurface(egl_dpy, egl_surf, EGL_RENDER_HEIGHT_EWOK, &rh);
     if (rw > 0 && rh > 0 && (rw != win_width || rh != win_height))

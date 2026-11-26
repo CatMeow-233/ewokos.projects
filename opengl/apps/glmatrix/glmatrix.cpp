@@ -69,12 +69,12 @@ static EGLContext egl_ctx = EGL_NO_CONTEXT;
 #define GLYPH_PX     8
 #define NGLYPH_SET   72          /* distinct procedural marks            */
 
-#define NCOL         28          /* columns across X (2x github baseline 14) */
+#define NCOL         19          /* columns across X (2/3 of the old 28: rain density cut by 1/3) */
 #define NDEPTH       4           /* layers across Z (depth)              */
 #define NCOLS        (NCOL * NDEPTH)
 #define MAXTRAIL     24
 
-#define SPACE_X      0.725f      /* halved from baseline 1.45 so 2x columns fill the same field width; 0.725 > GLYPH_SIZE 0.62 keeps neighbours distinct (no wall) */
+#define SPACE_X      1.0875f     /* (28-1)*0.725/(19-1): keeps the same field width with 1/3 fewer columns; > GLYPH_SIZE 0.44 keeps neighbours distinct (no wall) */
 #define SPACE_Z      2.80f
 #define GY           0.85f       /* world distance between glyphs in a col */
 #define YTOP         14.00f      /* sim field raised from baseline +/-9 so the doubled trail (26*GY=22.1) fits without re-triggering reset every frame */
@@ -191,7 +191,12 @@ static float g_time = 0.0f;
 
 static void reset_column(int c)
 {
-    g_trail[c] = xrnd_range(12, 26);   /* 2x github baseline (6,13) */
+    /* Clamp to MAXTRAIL: g_cellglyph/g_cellflick are sized NCOLS*MAXTRAIL and
+     * indexed c*MAXTRAIL+k with k < g_trail[c]; a trail of 25/26 (the old
+     * xrnd_range(12,26) upper bound) wrote past the cell arrays into the
+     * adjacent globals (g_time, then the GL program handle), which silently
+     * broke glUseProgram and blacked out the rain mid-session. */
+    g_trail[c] = xrnd_range(12, MAXTRAIL);
     g_speed[c] = 3.5f + xrndf() * 4.0f;              /* world units / sec */
     g_head[c]  = YTOP + xrndf() * 6.0f;              /* restart above top */
 }
@@ -205,7 +210,7 @@ static void build_state(void)
             c = j * NCOL + i;
             g_colx[c] = ((float)i - (float)(NCOL - 1) * 0.5f) * SPACE_X;
             g_colz[c] = ((float)(NDEPTH - 1) * 0.5f - (float)j) * SPACE_Z;
-            g_trail[c] = xrnd_range(12, 26);   /* 2x github baseline (6,13) */
+            g_trail[c] = xrnd_range(12, MAXTRAIL);   /* <= MAXTRAIL: cell array bound */
             g_speed[c] = 3.5f + xrndf() * 4.0f;
             /* Spread initial heads through the field so rain is populated
              * on the first frame instead of falling in unison. */
@@ -397,7 +402,7 @@ static GLuint compile_shader(GLenum type, const char *src)
     if (!ok) {
         char log[512];
         glGetShaderInfoLog(sh, sizeof(log), NULL, log);
-        klog("glmatrix: shader compile failed: %s\n", log);
+        slog("glmatrix: shader compile failed: %s\n", log);
         glDeleteShader(sh);
         return 0;
     }
@@ -554,6 +559,18 @@ static void draw_rain(void)
         if (nvert + 6 > MAXVERTS) break;
     }
 
+    /* Forensic heartbeat: every ~5s of app time log the rain vertex count and
+     * the live GPU/CPU route so a black-screen event can be correlated with
+     * the engine's latch diagnostics in /dev/log. */
+    {
+        static float next_hb = 5.0f;
+        if (g_time >= next_hb) {
+            next_hb = g_time + 5.0f;
+            slog("glmatrix: hb t=%.1f nvert=%d gpu=%d\n",
+                 g_time, nvert, glGpuActiveEWOK() ? 1 : 0);
+        }
+    }
+
     if (nvert == 0) { glDisable(GL_DEPTH_TEST); return; }
 
     glBindBuffer(GL_ARRAY_BUFFER, g_posvbo);
@@ -571,14 +588,14 @@ static void draw_rain(void)
     glEnableVertexAttribArray((GLuint)attr_color);
 
     /* The V3D geometry staging buffer caps a single draw at PGL_G3D_MAX_VERTS
-     * (20480); a larger glDrawArrays is silently declined to the CPU interpreter
+     * (32768); a larger glDrawArrays is silently declined to the CPU interpreter
      * (see gpu_try_draw_arrays).  A full frame of run-length glyphs can exceed
-     * that, so submit it in <=20478-vertex chunks (a multiple of 6, so a chunk
+     * that, so submit it in <=32766-vertex chunks (a multiple of 6, so a chunk
      * border never splits a billboard quad).  Consecutive same-state chunks
      * coalesce on the GPU and flush per staging capacity, keeping the rain
      * hardware-drawn instead of falling back to the software rasteriser. */
     {
-        const int CHUNK = 20478;
+        const int CHUNK = 32766;
         int off = 0;
         while (off < nvert) {
             int c = nvert - off;
@@ -610,7 +627,7 @@ static void init_gl(void)
     if (!ok) {
         char log[512];
         glGetProgramInfoLog(program, sizeof(log), NULL, log);
-        klog("glmatrix: program link failed: %s\n", log);
+        slog("glmatrix: program link failed: %s\n", log);
         return;
     }
     glDeleteShader(vs);
@@ -622,7 +639,7 @@ static void init_gl(void)
     attr_color = glGetAttribLocation(program, "aColor");
     loc_mvp    = glGetUniformLocation(program, "uMVP");
     if (attr_pos < 0 || attr_color < 0) {
-        klog("glmatrix: attribute location query failed\n");
+        slog("glmatrix: attribute location query failed\n");
         return;
     }
 
@@ -726,7 +743,7 @@ static void render_frame(void)
     float dt;
     int gpu;
 
-    /* Query the render size (stride-aligned on q8b, == window elsewhere) so
+    /* Query the render size (stride-aligned on qcom8gen3, == window elsewhere) so
      * glViewport / projection / DisplaySize match the engine back buffer. */
     eglQuerySurface(egl_dpy, egl_surf, EGL_RENDER_WIDTH_EWOK, &w);
     eglQuerySurface(egl_dpy, egl_surf, EGL_RENDER_HEIGHT_EWOK, &h);

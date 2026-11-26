@@ -14,10 +14,10 @@
  * original samples them:
  *   iChannel0 = Uffizi Gallery cubemap (6 faces, res/uffizi_0..5.jpg) on unit 0
  *   iChannel1 = Rock Tiles 2D texture  (res/rock_tiles.jpg)          on unit 1
- * On a GPU target (raspi5 V3D, q8b Adreno) the engine compiles the shader to a
+ * On a GPU target (raspi5 V3D, qcom8gen3 Adreno) the engine compiles the shader to a
  * compute kernel through the fullscreen-quad route and samples BOTH the cubemap
  * and the 2D bump map on the GPU.  Both samplers use GL_LINEAR (no mipmapped
- * min-filter): the q8b Adreno texture path stages a SINGLE mip level, so a
+ * min-filter): the qcom8gen3 Adreno texture path stages a SINGLE mip level, so a
  * mipmapped min-filter makes gpu_ctex_slot request a multi-level image that the
  * layout/staging rejects, silently dropping the effect to the (unusably slow)
  * CPU GLSL interpreter.  raspi5 V3D accepts mip chains, but GL_LINEAR is the
@@ -195,18 +195,19 @@ static void init_quad(void)
  * in +X,-X,+Y,-Y,+Z,-Z order (the engine loader's fixed mapping); vflip=false
  * so no flip.  The Rock Tiles bump map uses GL_REPEAT wrap (the reference's
  * wrap=repeat) and a vertical flip (the reference's vflip=true).  BOTH samplers
- * use GL_LINEAR: q8b Adreno stages one mip level only, where a mipmapped
+ * use GL_LINEAR: qcom8gen3 Adreno stages one mip level only, where a mipmapped
  * min-filter would fail staging and drop the effect to the CPU (see header). */
 static void init_textures(void)
 {
-    static const char* faces[6] = {
-        "/apps/colorglass/res/uffizi_0.jpg",
-        "/apps/colorglass/res/uffizi_1.jpg",
-        "/apps/colorglass/res/uffizi_2.jpg",
-        "/apps/colorglass/res/uffizi_3.jpg",
-        "/apps/colorglass/res/uffizi_4.jpg",
-        "/apps/colorglass/res/uffizi_5.jpg"
-    };
+    /* Resolve against the executable's own dir (<app-dir>/res/) so the load
+     * survives install-layout moves (x_get_res_name, as X::getResFullName). */
+    static char paths[7][256];
+    const char* faces[6];
+    for (int i = 0; i < 6; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "uffizi_%d.jpg", i);
+        faces[i] = x_get_res_name(name, paths[i], sizeof(paths[i]));
+    }
     glGenTextures(1, &tex_cube);
     glBindTexture(GL_TEXTURE_CUBE_MAP, tex_cube);
     if (!load_texture_cubemap(faces, GL_LINEAR, GL_LINEAR,
@@ -215,7 +216,7 @@ static void init_textures(void)
 
     glGenTextures(1, &tex_rock);
     glBindTexture(GL_TEXTURE_2D, tex_rock);
-    if (!load_texture2D("/apps/colorglass/res/rock_tiles.jpg",
+    if (!load_texture2D(x_get_res_name("rock_tiles.jpg", paths[6], sizeof(paths[6])),
                         GL_LINEAR, GL_LINEAR, GL_REPEAT,
                         GL_TRUE, GL_FALSE, NULL, NULL))
         printf("colorglass: failed to load rock_tiles.jpg\n");
