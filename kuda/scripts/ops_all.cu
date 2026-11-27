@@ -17,6 +17,7 @@
 #include "../libs/kuda/ops/q4k_gemv.cu"
 #include "../libs/kuda/ops/q6k_gemv.cu"
 #include "../libs/kuda/ops/q46k_gemv.cu"
+#include "../libs/kuda/ops/gemv_an.cu"
 #include "../libs/kuda/ops/q4k_row.cu"
 #include "../libs/kuda/ops/q6k_row.cu"
 #include "../libs/kuda/ops/rope_neox.cu"

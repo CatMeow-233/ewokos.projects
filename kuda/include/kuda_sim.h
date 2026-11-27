@@ -18,7 +18,7 @@
 #define KUDA_SIM_H
 
 #define KUDA_SIM_MODULE_MAGIC 0x4553494du /* "ESIM" little-endian */
-#define KUDA_SIM_MAX_PARAMS   16
+#define KUDA_SIM_MAX_PARAMS   32
 
 /* The twin computes the whole launch in one call (sequential stand-in for a
  * kernel that needs __shared__/__syncthreads/warp primitives): the harness

@@ -1,6 +1,6 @@
 # projects/llm — 通用 GGUF 推理 + OpenAI 标准接口 移交文档
 
-> 状态：host 全链已测；orin.nano 交叉编译已通过；**板测未做（待用户批准）**；**改动均未 commit**。最后更新 2026-11-25。
+> 状态：host 全链已测；orin.nano 板上 `--gen`/`--selftest` 已测（经 gpud），decode 性能见 §4a；**`-s` HTTP 服务板测未完成**；改动已 commit、未 push。最后更新 2026-11-27。
 > 前身：`projects/qwen`（Qwen3-4B 专用）+ `projects/llama`（Llama-3.2-1B 专用），两者已被本项目取代，**专用移交文档已移除**，板端基础设施事实并入本文 §4。
 > 接手先读本文 + `projects/kuda`。
 
@@ -46,7 +46,7 @@
 | `scripts/build_host_server.sh` | host 编译 llm_server（shim + 真 tinyjson/mstr 源码） |
 | `scripts/test_openai.sh` | 协议回归 13 项（urllib） |
 | `tests/host/shim` + `vfs_shim.c` | host 兼容层（ewokos_config.h / vfs_readfile） |
-| `projects/kuda/libs/kuda/ops` | 新增 **attention_decode_gqa_sc**（attn softcap 变体，gemma2 用）；cubin/fatbin 已经 nvcc 重建 |
+| `projects/kuda/libs/kuda/ops` | 算子核（单源：nvcc 出 cubin，`-DKUDA_SIM` 出 C 孪生）。llm 专用：`attention_decode_gqa_sc`（attn softcap，gemma2）、`attention_decode_gqa3`（每 KV 头一个 block）、`argmax_f32`（设备端贪心）、`gemv_an.cu`（add+norm / silu×mul 并入 GEMV 的融合核，见 §4a）|
 
 产物名与 qwen/llama 项目不冲突：`libllmgguf.a / libllmtok.a / libllm.a`，头文件 `gguf.h / tok.h / llm.h`。
 
@@ -65,7 +65,52 @@
 8. **GMMU 表池 4096**：4KB 小页每 2MB VA = 1 PTE 表，大模型需 >1024 表 → `kuMemAlloc` OOM。扩到 4096（表占池 16MB）。
 9. **量化权重常驻 + fp32 KV**：fp32 权重装不下；保持 Q4_K/Q6_K 块态，GEMV 在线反量化（一线程一行）。KV fp32，全量 ctx 不可行 → cap 2048。
 10. **GGUF q/k 交错 rope 布局（根因，已测）**：GGUF `attn_q`/`attn_k` 按 ggml 交错布局存储（每头 `deq[2j]=HF[j]`、`deq[2j+1]=HF[half+j]`，HF 原版权重对拍 cos=0.997）；`attn_v`/`attn_output`/`ffn_*` 标准布局。llama/mistral 必须用交错对 rope（`rope_scaled`），llama3 频率再除 `rope_freqs.weight[j]`。用错 NeoX split-half 是退化生成的根因。
-11. **板端 decode 基线（已测，Llama-3.2-1B Q4_K_M）**：进程内无桌面 40.33 tok/s；gpud 无桌面 34.74；gpud+GPU 桌面 35.98（RPC 开销 ~15%，对比须同桌面条件）。Qwen3-4B Q4_K_M 板上 ~2.6 tok/s。
+11. **板端 decode 早期基线（已测 2026-11-25，Llama-3.2-1B Q4_K_M）**：进程内无桌面 40.33 tok/s；gpud 无桌面 34.74；gpud+GPU 桌面 35.98。Qwen3-4B Q4_K_M 板上 ~2.6 tok/s。此后的优化与现值见 §4a。
+
+## 4a. 板端 decode 性能（Orin Nano / GA10B，经 gpud）
+
+基准：Llama-3.2-1B-Instruct Q4_K_M，`--gen --prompt Count_from_1_to_30_separated_by_commas. --temp 0`。短基准 23 prompt + 64 gen；长上下文加 `--ignore-eos --tokens 1000`。
+
+**现值（已测 2026-11-27，gpud 无其它客户端）**：短基准 **99.3 tok/s**（≈10.07 ms/步），1000 token **92.2 tok/s**。
+
+| 优化 | 提交 | 板测 |
+|---|---|---|
+| 设备端贪心 argmax（只回传 4 字节）+ Q4/Q6 GEMV 调形 | projects `7a5cf239` | 短 92.5 → 96.3 |
+| `attention_decode_gqa3`：每 KV 头一个 block，K/V 行整组只取一次 | projects `9c97bf87` | 注意力 0.245 → 0.104 µs/位置/层；1000 token +10%，短基准不变 |
+| launch 信号量睡眠前自旋 20 ms（原 4 ms，长上下文每次排空多付 1 ms 轮询） | machines `1e3d07e6` | 1000 token +12.4% |
+| 客户端 `kuLaunchKernel` 打包瘦身（参数窗上栈、核 id 缓存） | projects `577f1de3` | 打包 150 → 85 µs/步；短 96.9 → 97.4 |
+| 算子融合：残差加 + RMS norm 并入 QKV GEMV；add + norm + gate/up + silu×mul 并为一次 launch（每层 8 → 5 次） | 本次 | 短 97.3 → 99.3（+2.1%）；1000 token 90.57 → 92.24（+1.8%） |
+
+以上各项 A/B 输出逐字符一致（短 md5 `51fb995d…`，长 md5 `2ed03217…`）。
+
+**融合核（`gemv_an.cu`）**
+
+- `q4k_gemv3r_rope_an` / `q4q6k_gemv3r_rope_an`：每个 block 在共享内存里重建归一化后的 x，分块与运算顺序同 `add_rmsnorm`（256 线程），block 0 负责写回残差和 s，随后进入原 Q4/Q6 GEMV 主体。
+- `q4k_ffn_an`：同样重建 x，一个 warp 负责同一 16 行组的 gate 与 up 两行，末尾直接写 `silu(gate)*up`。
+- 约束：K ≤ 2048 且 %256，指针 16 字节对齐，packed 权重布局；不满足、`--prof` 开启或 cubin 里没有这些核时，引擎自动走原来的分离路径。
+- 配套上限：`KUBIN_MAX_KERNELS` 40 → 64（cubin 现 43 个核）、`KUDA_SIM_MAX_PARAMS` 16 → 32（新核 17 个参数）。**gpud 链接同一份 `cubin.h`，必须同代重编**，旧 gpud 会拒收当前 cubin。
+
+**每步预算（已测，短基准，gpud prof）**
+
+- GEMV 占 ≈90%：FFN gate/up 16×221 µs，lm_head（Q6_K，215 MB）≈2.2 ms，down / o-proj / QKV 其余。
+- 注意力 16×21 µs；每次 launch 的 GPU 固定成本 ≈5.5 µs，现约 84 次/步。
+- 各 GEMV 已在内存总线（≈102.4 GB/s）的 85–97%：FFN ≈85 GB/s，lm_head ≈97 GB/s。每步权重读取量约 805 MB，按满带宽折算下限约 7.9 ms/步（推断）。
+
+**已证伪、不必重试（均已测）**
+
+- GEMV 数字表前导段外提：整段只占 3.6–5.3 µs/launch，上限 +2.2%。
+- K 步设备端 token 回馈：约 +0.3%。
+- GR 状态方法只发一次：8000 次探针 launch 44179 vs 44310 µs，无差别。
+- 建表期间预读首批权重以重叠权重流：重复读不命中缓存，短基准 99.4 → 91.4（预读 1 个超块）/ 90.7（2 个）。
+
+**余量（推断）**：融合核有 5 个同步阶段，合并为 2 个估计再得 0.5–1.4%，代价是归一化结果不再与 `add_rmsnorm` 逐位相同。
+
+**板测方法**
+
+- A/B 必须同一 gpud、相邻运行、桌面安静；gpud 起来后的第一次运行偏低（95.9 对 97.3），不计入。
+- 逐核耗时：`devcmd /dev/gpu prof reset|on` → 运行 → `prof dump|off`；prof 会拉低 tok/s，且引擎在 `--prof` 下不走融合路径。
+- 板上 `--selftest` 须在可写目录（如 `/tmp`）执行，会生成合成 GGUF。真 GPU 上为 273 过 / 39 败，39 项全是量化模型的 `batch==incr`（绝对容差 1e-5），融合前后相同，属容差问题而非回归。
+- 模型从 NFS 加载约 3–3.5 分钟/次。
 
 ## 5. llm_server 设计
 
@@ -76,7 +121,7 @@
 - **tinyjson 规避（未改系统库）**：系统 tinyjson 序列化器字符串转义未实现、解析器对畸形输入会死循环且不识别负数。llm_server 本地实现：① 自写 sb_t + 全转义 JSON 字符串输出；② 请求体 `\uXXXX`（含代理对）预处理为 UTF-8；③ 严格递归下降解析器（深度≤64）构建 tinyjson var 树，下游仍用 tinyjson getter。
 - host 兼容：`LLM_HOST` 分支处理 `sin_addr.s_addr`、SO_REUSEADDR、SIGPIPE 忽略。**EwokOS 无 SO_REUSEADDR 定义**，板端重启服务是否受 TIME_WAIT 影响属推断项，板测确认。
 
-## 6. 测试结果（全部已测，host）
+## 6. 测试结果（全部已测，host；板端见 §4a）
 
 | 项 | 结果 |
 |---|---|
@@ -114,17 +159,18 @@ llm_server model.gguf [ops.cubin] [--port 8080] [--ctx N]
 curl http://HOST:8080/v1/chat/completions -d '{"messages":[{"role":"user","content":"2+2=?"}],"stream":true}'
 ```
 
-## 8. 板测计划（待批准，未执行）
+## 8. 板测状态
 
-1. NFS（/Users/tony/work/nfs-orin，新挂载点）staging：`llm`、`llm_server`、cubin、Llama-3.2-1B Q4_K_M GGUF。
-2. 冒烟：板上 `llm --gen` 对拍 host 输出（预期与 llama_llm 板上 40 tok/s 同量级，推断）。
-3. 服务：板上 `llm model.gguf -s --port 8080`（或独立 llm_server），host 经板 IP curl 非流式/流式/断连/重启（验证 EwokOS socket/pthread/TIME_WAIT 行为）。
-4. Qwen3-4B 换载复测（可选）。
+1. 已做：NFS（/Users/tony/work/nfs-orin）staging `llm`、gpud、cubin、Llama-3.2-1B Q4_K_M GGUF；板上 `llm --gen` 与 `--selftest`（结果见 §4a）。
+2. 未完成：板上 `llm model.gguf -s --port 8080`（或独立 llm_server），host 经板 IP curl 非流式/流式/断连/重启（验证 EwokOS socket/pthread/TIME_WAIT 行为）。
+3. 未做：Qwen3-4B 在当前 cubin 下换载复测（可选）。
 
 风险点（推断）：EwokOS accept/pthread 语义按 httpd 模式实现但未实测；SO_REUSEADDR 缺失影响服务重启；gemma 系慢路径耗时未计。
 
 ## 9. 未决事项
 
-- 全部改动未 commit（等用户指示）。
-- 板测等批准。
+- 提交均未 push（等用户指示）。
+- 板上固化镜像里的 gpud 早于当前 cubin 格式上限，测试时用 NFS 上同代编译的 gpud 替换；更新镜像需另行安排。
+- `-s` HTTP 服务板测未完成。
+- 板上 `batch==incr` 自检容差（1e-5 绝对值）对量化模型在真 GPU 上过严，待定是否放宽。
 - gemma/gemma2/phi3/mistral/qwen2 仅合成自检，未用真模型验证（本机无对应 GGUF）。

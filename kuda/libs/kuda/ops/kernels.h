@@ -80,6 +80,21 @@ float q6kr_row_dot_sim(const uint8_t *W, const float *x, int row, int nb);
 void add_rmsnorm(const float *a, const float *b, float *s, const float *gamma,
                  float *y, int cols, float eps);
 void silu_mul(const float *g, const float *u, float *h, int n);
+void q4k_gemv3r_rope_an(const uint8_t *W0, float *y0, int N0,
+                        const uint8_t *W1, float *y1, int N1,
+                        const uint8_t *W2, float *y2, int N2,
+                        const float *res, const float *add, float *s,
+                        const float *gamma, int K, float eps,
+                        const float *cs, int hd);
+void q4q6k_gemv3r_rope_an(const uint8_t *W0, float *y0, int N0,
+                          const uint8_t *W1, float *y1, int N1,
+                          const uint8_t *W2, float *y2, int N2,
+                          const float *res, const float *add, float *s,
+                          const float *gamma, int K, float eps,
+                          const float *cs, int hd);
+void q4k_ffn_an(const uint8_t *Wg, const uint8_t *Wu, float *h, int N,
+                const float *res, const float *add, float *s,
+                const float *gamma, int K, float eps);
 void rope_qk(float *xq, int rows_q, int heads_q, float *xk, int rows_k,
              int heads_k, int cols, int pos0, float base, const float *ff,
              int neox);

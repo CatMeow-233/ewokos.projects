@@ -18,7 +18,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define KUBIN_MAX_KERNELS 40
+#define KUBIN_MAX_KERNELS 64
 #define KUBIN_MAX_PARAMS  32
 #define KUBIN_MAX_EXITS   32
 #define KUBIN_NAME_MAX    128

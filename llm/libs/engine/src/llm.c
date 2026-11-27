@@ -507,7 +507,8 @@ static CUfunction f_rms, f_gemv, f_silu, f_add, f_mul, f_rope, f_gqa, f_gqa_sc,
 static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
                   f_gqa2, f_q4k_gemvr, f_q4k_gemv3r, f_q4k_rowr,
                   f_q6k_gemvr, f_q6k_gemv3r, f_q6k_rowr, f_q4q6k_gemv3r,
-                  f_q4q6k_gemv3r_rope, f_q4k_gemv3r_rope, f_argmax, f_gqa3;
+                  f_q4q6k_gemv3r_rope, f_q4k_gemv3r_rope, f_argmax, f_gqa3,
+                  f_qkv_an, f_qkv46_an, f_ffn_an;
 /* greedy decode on device: argmax over dlogits, 4-byte read-back */
 static int gpu_greedy, greedy_tok;
 static CUdeviceptr dK, dV;   /* [L, ctx_max, n_head_kv, hd] each */
@@ -808,6 +809,33 @@ static void k_add_rms(CUdeviceptr a, CUdeviceptr b, CUdeviceptr s_,
     launch1d(f_add_rms, 256, 256, p);
 }
 
+/* the residual add + norm can ride in the GEMV launch that consumes it */
+static int an_ok(CUdeviceptr a, CUdeviceptr b, CUdeviceptr s_, CUdeviceptr g,
+                 int K)
+{
+    return !prof_on && K <= 2048 && (K & 255) == 0 &&
+           ((a | b | s_ | g) & 15) == 0;
+}
+
+/* q/k/v launch of layer l that takes the add + norm, NULL when it has none */
+static CUfunction qkv_an_func(int l, int *warps)
+{
+    if (ad->fused_qkv || ad->qkv_bias || ad->qk_norm || !d_rope_cs ||
+        !q4_packed || w_q[l].ti->type != GGML_TYPE_Q4_K ||
+        w_k[l].ti->type != GGML_TYPE_Q4_K)
+        return NULL;
+    int gq = (cfg->n_head * cfg->head_dim + 15) / 16;
+    int gk = (cfg->n_head_kv * cfg->head_dim + 15) / 16;
+    if (w_v[l].ti->type == GGML_TYPE_Q4_K) {
+        *warps = gq + 2 * gk > 192 ? 128 : gq + 2 * gk;
+        return f_qkv_an;
+    }
+    if (w_v[l].ti->type != GGML_TYPE_Q6_K || !q6_packed)
+        return NULL;
+    *warps = ((gq + gk + 7) & ~7) + gk;
+    return *warps <= 192 ? f_qkv46_an : NULL;
+}
+
 /* h = silu(g) * u */
 static void k_silu_mul(CUdeviceptr g, CUdeviceptr u, CUdeviceptr h, int n)
 {
@@ -882,7 +910,11 @@ static void step(int tok, int pos, float *logits)
     if (ad->embd_scale)
         k_mul(dx, d_escale, dx, E_);
     CUdeviceptr xs = dx;
-    int rope_done = 0;
+    int rope_done = 0, an_warps = 0;
+    float eps = cfg->rms_eps;
+    /* add + norm left to the next layer's q/k/v launch */
+    CUfunction an_f = NULL;
+    CUdeviceptr an_a = 0, an_b = 0, an_s = 0, an_g = 0;
     /* each residual add is fused with the norm that consumes its sum: the
      * FFN norm inside the layer, the next layer's (or the output) norm at
      * its end.  Only the first attention norm stands alone. */
@@ -905,6 +937,18 @@ static void step(int tok, int pos, float *logits)
             CHECK(kuMemcpyDtoD(dv, dqkv + (size_t)(QD + KD) * 4,
                                (size_t)KD * 4));
             CHECK(kuMemcpyDtoD(dq, dqkv, (size_t)QD * 4));
+        } else if (an_f) {
+            CUdeviceptr W[3] = { w_q[l].ptr, w_k[l].ptr, w_v[l].ptr };
+            CUdeviceptr Y[3] = { dq, dk, dv };
+            int NN[3] = { QD, KD, KD }, hd = cfg->head_dim;
+            CUdeviceptr cs = d_rope_cs + (size_t)pos * hd * 4;
+            void *p[17] = { &W[0], &Y[0], &NN[0], &W[1], &Y[1], &NN[1],
+                            &W[2], &Y[2], &NN[2], &an_a, &an_b, &an_s, &an_g,
+                            &E_, &eps, &cs, &hd };
+            prof_cat = P_Q4K;
+            launch1d(an_f, an_warps * 32, 256, p);
+            an_f = NULL;
+            rope_done = 1;
         } else {
             /* k/v are produced straight into their KV-cache slot */
             const weight *wq[3] = { &w_q[l], &w_k[l], &w_v[l] };
@@ -928,16 +972,31 @@ static void step(int tok, int pos, float *logits)
         w_gemv(&w_o[l], dao, dao2, E_, QD);
         if (ad->post_norms)
             k_rms(dao2, w_attn_post_norm[l].ptr, dao2, 1, E_);
-        k_add_rms(xs, dao2, dx2, w_ffn_norm[l].ptr, dxn2, E_);
-        if (ad->fused_gate_up) {
-            w_gemv(&w_gate_up[l], dxn2, dgu, 2 * FF, E_);
-            k_silu_mul(dgu, dgu + (size_t)FF * 4, dhid, FF);
+        int ffg = (FF + 15) / 16;
+        if (!ad->fused_gate_up && f_ffn_an && q4_packed && ffg >= 8 &&
+            w_gate[l].ti->type == GGML_TYPE_Q4_K &&
+            w_up[l].ti->type == GGML_TYPE_Q4_K &&
+            an_ok(xs, dao2, dx2, w_ffn_norm[l].ptr, E_)) {
+            /* add + norm, gate/up and silu*mul in one launch */
+            CUdeviceptr wg = w_gate[l].ptr, wu = w_up[l].ptr;
+            CUdeviceptr gn = w_ffn_norm[l].ptr;
+            int warps = ffg > 128 ? 128 : ffg;
+            void *p[10] = { &wg, &wu, &dhid, &FF, &xs, &dao2, &dx2, &gn,
+                            &E_, &eps };
+            prof_cat = P_Q4K;
+            launch1d(f_ffn_an, warps * 32, warps == 128 ? 512 : 256, p);
         } else {
-            const weight *wg[2] = { &w_gate[l], &w_up[l] };
-            CUdeviceptr yg[2] = { dgate, dup };
-            int ng[2] = { FF, FF };
-            w_gemv_n(wg, yg, ng, 2, dxn2, E_, -1);
-            k_silu_mul(dgate, dup, dhid, FF);
+            k_add_rms(xs, dao2, dx2, w_ffn_norm[l].ptr, dxn2, E_);
+            if (ad->fused_gate_up) {
+                w_gemv(&w_gate_up[l], dxn2, dgu, 2 * FF, E_);
+                k_silu_mul(dgu, dgu + (size_t)FF * 4, dhid, FF);
+            } else {
+                const weight *wg[2] = { &w_gate[l], &w_up[l] };
+                CUdeviceptr yg[2] = { dgate, dup };
+                int ng[2] = { FF, FF };
+                w_gemv_n(wg, yg, ng, 2, dxn2, E_, -1);
+                k_silu_mul(dgate, dup, dhid, FF);
+            }
         }
         w_gemv(&w_down[l], dhid, dff, E_, FF);
         if (ad->post_norms)
@@ -945,7 +1004,15 @@ static void step(int tok, int pos, float *logits)
         CUdeviceptr xo = (l & 1) ? dxb : dxa;
         const weight *nn = l + 1 < cfg->n_layers ? &w_attn_norm[l + 1]
                                                  : &w_out_norm;
-        k_add_rms(dx2, dff, xo, nn->ptr, dxn, E_);
+        if (l + 1 < cfg->n_layers && an_ok(dx2, dff, xo, nn->ptr, E_) &&
+            (an_f = qkv_an_func(l + 1, &an_warps)) != NULL) {
+            an_a = dx2;
+            an_b = dff;
+            an_s = xo;
+            an_g = nn->ptr;
+        } else {
+            k_add_rms(dx2, dff, xo, nn->ptr, dxn, E_);
+        }
         xs = xo;
     }
     if (!logits)
@@ -1402,6 +1469,9 @@ static int kuda_setup(const char *cubin_path)
         { &f_q4k_gemv3r_rope, "q4k_gemv3r_rope" },
         { &f_argmax, "argmax_f32" },
         { &f_gqa3, "attention_decode_gqa3" },
+        { &f_qkv_an, "q4k_gemv3r_rope_an" },
+        { &f_qkv46_an, "q4q6k_gemv3r_rope_an" },
+        { &f_ffn_an, "q4k_ffn_an" },
     };
     for (unsigned i = 0; i < sizeof(opt) / sizeof(opt[0]); i++)
         if (kuModuleGetFunction(opt[i].f, mod, opt[i].name) != KUDA_SUCCESS)
