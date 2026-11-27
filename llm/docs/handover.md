@@ -79,7 +79,7 @@
 | `attention_decode_gqa3`：每 KV 头一个 block，K/V 行整组只取一次 | projects `9c97bf87` | 注意力 0.245 → 0.104 µs/位置/层；1000 token +10%，短基准不变 |
 | launch 信号量睡眠前自旋 20 ms（原 4 ms，长上下文每次排空多付 1 ms 轮询） | machines `1e3d07e6` | 1000 token +12.4% |
 | 客户端 `kuLaunchKernel` 打包瘦身（参数窗上栈、核 id 缓存） | projects `577f1de3` | 打包 150 → 85 µs/步；短 96.9 → 97.4 |
-| 算子融合：残差加 + RMS norm 并入 QKV GEMV；add + norm + gate/up + silu×mul 并为一次 launch（每层 8 → 5 次） | 本次 | 短 97.3 → 99.3（+2.1%）；1000 token 90.57 → 92.24（+1.8%） |
+| 算子融合：残差加 + RMS norm 并入 QKV GEMV；add + norm + gate/up + silu×mul 并为一次 launch（每层 8 → 5 次） | projects `736d3f34` | 短 97.3 → 99.3（+2.1%）；1000 token 90.57 → 92.24（+1.8%） |
 
 以上各项 A/B 输出逐字符一致（短 md5 `51fb995d…`，长 md5 `2ed03217…`）。
 
