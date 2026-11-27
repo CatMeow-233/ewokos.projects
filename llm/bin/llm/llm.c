@@ -56,8 +56,11 @@ static void wr_str(FILE *f, const char *s)
     fwrite(s, 1, (size_t)len, f);
 }
 
-enum { T_E = 256, T_L = 2, T_H = 4, T_KV = 2, T_HD = 64, T_FF = 512,
-       T_V = 256, T_SEQ = 8, T_PROMPT = 3 };
+enum { T_E = 256, T_L = 2, T_KV = 2, T_HD = 64, T_FF = 512,
+       T_V = 256, T_SEQ = 8, T_PROMPT = 3, T_LONG = 100 };
+/* query heads and context of the model being written (the long-sequence
+ * check widens both) */
+static int T_H = 4, T_CTX = T_SEQ;
 #define T_QD (T_H * T_HD)
 #define T_KD (T_KV * T_HD)
 #define T_MAXNT (4 + T_L * 16)
@@ -173,10 +176,10 @@ static int syn_write(const fam_def *fd, const char *path, int quantized)
 #define KVF_A(suf, ff) do { snprintf(kbuf[kb], 96, "%s.%s", fd->arch, suf); \
     KVF(kbuf[kb], ff); kb++; } while (0)
     KVU_A("block_count", T_L);
-    KVU_A("context_length", T_SEQ);
+    KVU_A("context_length", (uint32_t)T_CTX);
     KVU_A("embedding_length", T_E);
     KVU_A("feed_forward_length", T_FF);
-    KVU_A("attention.head_count", T_H);
+    KVU_A("attention.head_count", (uint32_t)T_H);
     KVU_A("attention.head_count_kv", T_KV);
     KVU_A("attention.key_length", T_HD);
     KVF_A("rope.freq_base", 10000.0f);
@@ -354,6 +357,35 @@ static int run_checks(llm_engine *e, const char *label)
     return 1;
 }
 
+/* Attention over many positions: with 4 query heads per KV head and plen
+ * well past the kernel's stream count, every position stream runs several
+ * rounds and the checked lengths straddle the points where the two halves of
+ * a warp end unevenly. */
+static void run_long_checks(llm_engine *e, const char *label)
+{
+    const llm_cfg *c = llm_config(e);
+    printf("== %s: long sequence heads=%d/%d ctx=%d ==\n", label, c->n_head,
+           c->n_head_kv, llm_ctx(e));
+    static const int at[] = { 30, 31, 32, 33, 62, 63, 64, 65, T_LONG - 1 };
+    int tokens[T_LONG];
+    float *li = malloc((size_t)c->n_vocab * 4);
+    double *lr = malloc((size_t)c->n_vocab * 8);
+    unsigned k = 0;
+    for (int p = 0; p < T_LONG; p++) {
+        tokens[p] = (p * 37 + 11) % c->n_vocab;
+        int want = k < sizeof(at) / sizeof(at[0]) && at[k] == p;
+        llm_step(e, tokens[p], p, want ? li : NULL);
+        if (!want)
+            continue;
+        llm_ref_forward(e, tokens, p + 1, lr);
+        char lbl[64];
+        snprintf(lbl, sizeof(lbl), "long logits pos %d vs double ref", p);
+        report(lbl, max_diff(li, lr, c->n_vocab), 2e-3);
+        k++;
+    }
+    free(li); free(lr);
+}
+
 static void resolve_cubin(const char *arg, char *path, size_t cap)
 {
     size_t alen = strlen(arg);
@@ -391,6 +423,26 @@ static int selftest(const char *cubin_arg)
             remove(path);
         }
     }
+    T_H = 4 * T_KV;
+    T_CTX = T_LONG;
+    for (int q = 0; q < 2; q++) {
+        const char *path = "llm_selftest_long.gguf";
+        lcg = 777;
+        if (!syn_write(&fams[0], path, q)) {
+            printf("cannot write %s\n", path);
+            return 1;
+        }
+        llm_engine *e = llm_load(path, cubin, T_LONG);
+        if (!e) {
+            printf("load failed: %s\n", path);
+            return 1;
+        }
+        run_long_checks(e, q ? "llama quantized" : "llama F32");
+        llm_free(e);
+        remove(path);
+    }
+    T_H = 4;
+    T_CTX = T_SEQ;
     printf("selftest: %d passed, %d failed\n", n_pass, n_fail);
     return n_fail ? 1 : 0;
 }
@@ -473,6 +525,8 @@ int main(int argc, char **argv)
             stops[n_stop++] = argv[++i];
         else if (!strcmp(argv[i], "--prof"))
             prof = 1;
+        else if (!strcmp(argv[i], "--ignore-eos"))
+            llm_set_ignore_eos(1);
         else if (!strcmp(argv[i], "--turn"))
             turn = 1;
         else if (!model && argv[i][0] != '-')
@@ -489,7 +543,7 @@ int main(int argc, char **argv)
                "       llm --gen <model.gguf> [--cubin path] [--prompt text]\n"
                "           [--system text] [--turn] [--tokens N] [--ctx N]\n"
                "           [--temp F] [--top-p F] [--top-k N] [--seed N]\n"
-               "           [--stop S] [--prof]\n"
+               "           [--stop S] [--prof] [--ignore-eos]\n"
                "       llm --raw <model.gguf> --prompt text [options]\n");
         return 1;
     }

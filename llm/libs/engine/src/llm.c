@@ -507,7 +507,7 @@ static CUfunction f_rms, f_gemv, f_silu, f_add, f_mul, f_rope, f_gqa, f_gqa_sc,
 static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
                   f_gqa2, f_q4k_gemvr, f_q4k_gemv3r, f_q4k_rowr,
                   f_q6k_gemvr, f_q6k_gemv3r, f_q6k_rowr, f_q4q6k_gemv3r,
-                  f_q4q6k_gemv3r_rope, f_q4k_gemv3r_rope, f_argmax;
+                  f_q4q6k_gemv3r_rope, f_q4k_gemv3r_rope, f_argmax, f_gqa3;
 /* greedy decode on device: argmax over dlogits, 4-byte read-back */
 static int gpu_greedy, greedy_tok;
 static CUdeviceptr dK, dV;   /* [L, ctx_max, n_head_kv, hd] each */
@@ -548,6 +548,14 @@ static long prof_cnt[P_N];
 void llm_set_prof(int on)
 {
     prof_on = on;
+}
+
+/* benchmarking: keep generating to max_tokens through end tokens */
+static int ignore_eos;
+
+void llm_set_ignore_eos(int on)
+{
+    ignore_eos = on;
 }
 
 static double now_ms(void)
@@ -653,7 +661,17 @@ static void k_gqa(CUdeviceptr q, CUdeviceptr Kc, CUdeviceptr Vc,
     } else {
         void *p[10] = { &q, &Kc, &Vc, &out, &heads, &kv, &hd, &plen,
                         &ctx_max, &scale };
-        if (f_gqa2 && hd <= 128 && (hd & 3) == 0) {
+        int G = kv > 0 && heads % kv == 0 ? heads / kv : 0;
+        if (f_gqa3 && (G == 1 || G == 2 || G == 4) && hd <= 128 &&
+            (hd & 3) == 0) {
+            /* block-per-KV-head: each K/V row is fetched once for its whole
+             * query group.  Warps are bounded by the kernel's merge scratch
+             * (GQA3_SMEM floats in attention_decode_gqa.cu). */
+            int w = (8192 - 3) / (G * (hd + 3));
+            if (w > 16)
+                w = 16;
+            launch1d(f_gqa3, kv * w * 32, w * 32, p);
+        } else if (f_gqa2 && hd <= 128 && (hd & 3) == 0) {
             /* block-per-head online softmax: one pass, 4.6 KB smem */
             launch1d(f_gqa2, heads * 256, 256, p);
         } else {
@@ -1383,6 +1401,7 @@ static int kuda_setup(const char *cubin_path)
         { &f_q4q6k_gemv3r_rope, "q4q6k_gemv3r_rope" },
         { &f_q4k_gemv3r_rope, "q4k_gemv3r_rope" },
         { &f_argmax, "argmax_f32" },
+        { &f_gqa3, "attention_decode_gqa3" },
     };
     for (unsigned i = 0; i < sizeof(opt) / sizeof(opt[0]); i++)
         if (kuModuleGetFunction(opt[i].f, mod, opt[i].name) != KUDA_SUCCESS)
@@ -1547,7 +1566,7 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
         int tok = gpu_greedy ? greedy_tok
                              : sample_token(logits, cfg->n_vocab, p);
         double ts1 = prof_on ? now_ms() : 0;
-        if (is_eos(tok)) {
+        if (!ignore_eos && is_eos(tok)) {
             st->finish = LLM_FINISH_STOP;
             break;
         }

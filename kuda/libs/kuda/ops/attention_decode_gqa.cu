@@ -395,6 +395,258 @@ __global__ void attention_decode_gqa_sc(const float *q, const float *K,
     gqa_body(q, K, V, out, heads, kv_heads, hd, plen, scale, softcap);
 }
 
+/* Block-per-KV-head online softmax: a block serves its whole group of
+ * G = heads / kv_heads query heads in one pass, so every K/V row is fetched
+ * once (the block-per-query-head kernels above fetch it G times).  A row of
+ * hd <= 64 floats fills half a warp of float4 lanes and each warp then runs
+ * two position streams; stream partials (m, l, acc) merge by shuffle inside
+ * the warp and through shared memory across warps.
+ * Launch gridDim.x == kv_heads, blockDim.x = 32 * W with
+ * W * G * (hd + 3) + 3 <= GQA3_SMEM; G in {1, 2, 4}, hd <= 128, hd % 4 == 0,
+ * q/K/V 16-byte aligned.  Any other config runs one thread per query head. */
+#define GQA3_SMEM 8192
+#define GQA3_NEG (-3.0e38f)
+
+__device__ static inline int gqa3_fast(const float *q, const float *K,
+                                       const float *V, int heads,
+                                       int kv_heads, int hd)
+{
+    int G = kv_heads > 0 ? heads / kv_heads : 0;
+    int W = blockDim.x >> 5;
+    return gridDim.x == (unsigned)kv_heads && G * kv_heads == heads &&
+           (G == 1 || G == 2 || G == 4) && hd <= GQA_MAX_HD && (hd & 3) == 0 &&
+           (blockDim.x & 31) == 0 && W >= 1 && blockDim.y == 1 &&
+           W * G * (hd + 3) + 3 <= GQA3_SMEM &&
+           (((uintptr_t)q | (uintptr_t)K | (uintptr_t)V) & 15) == 0;
+}
+
+#ifndef KUDA_SIM
+}   /* templates need C++ linkage */
+
+template<int G>
+__device__ __forceinline__ void gqa3_run(const float *q, const float *K,
+                                         const float *V, float *out,
+                                         int kv_heads, int hd, int plen,
+                                         float scale, float *sm)
+{
+    int kvh = blockIdx.x;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int W = blockDim.x >> 5;
+    int nd = hd >> 2;
+    int hs = nd <= 16 ? 2 : 1;          /* position streams per warp */
+    int lw = 32 / hs;
+    int li = lane & (lw - 1), half = hs == 2 ? lane >> 4 : 0;
+    int act = li < nd;
+    int S = W * hs;
+    float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 qv[G], a[G];
+    float m[G], l[G];
+    for (int g = 0; g < G; g++) {
+        qv[g] = act ? ((const float4 *)(q + (size_t)(kvh * G + g) * hd))[li] : z4;
+        a[g] = z4;
+        m[g] = GQA3_NEG;
+        l[g] = 0.0f;
+    }
+    size_t row = (size_t)kv_heads * hd;
+    const float *Kh = K + (size_t)kvh * hd, *Vh = V + (size_t)kvh * hd;
+    /* the trip count depends on the warp only: both halves stay converged
+     * for the shuffles, a half past the end idles on a neutral update */
+    for (int p0 = wid * hs; p0 < plen; p0 += S) {
+        int p = p0 + half;
+        int ok = p < plen;
+        float4 k0 = z4, v0 = z4;
+        if (act && ok) {
+            k0 = ((const float4 *)(Kh + (size_t)p * row))[li];
+            v0 = ((const float4 *)(Vh + (size_t)p * row))[li];
+        }
+        float s[G];
+        for (int g = 0; g < G; g++)
+            s[g] = k0.x * qv[g].x + k0.y * qv[g].y + k0.z * qv[g].z +
+                   k0.w * qv[g].w;
+        for (int o = lw >> 1; o; o >>= 1)
+            for (int g = 0; g < G; g++)
+                s[g] += __shfl_xor_sync(0xffffffffu, s[g], o);
+        for (int g = 0; g < G; g++) {
+            /* one of exp(m - max), exp(s - max) is exp(0) */
+            float sg = s[g] * scale;
+            float d = sg - m[g];
+            float t = expf(-fabsf(d));
+            float r = d > 0.0f ? t : 1.0f, e = d > 0.0f ? 1.0f : t;
+            if (!ok) {
+                r = 1.0f;
+                e = 0.0f;
+                sg = m[g];
+            }
+            l[g] = l[g] * r + e;
+            a[g].x = a[g].x * r + e * v0.x;
+            a[g].y = a[g].y * r + e * v0.y;
+            a[g].z = a[g].z * r + e * v0.z;
+            a[g].w = a[g].w * r + e * v0.w;
+            m[g] = fmaxf(m[g], sg);
+        }
+    }
+    if (hs == 2) {
+        for (int g = 0; g < G; g++) {
+            float mo = __shfl_xor_sync(0xffffffffu, m[g], 16);
+            float lo = __shfl_xor_sync(0xffffffffu, l[g], 16);
+            float ox = __shfl_xor_sync(0xffffffffu, a[g].x, 16);
+            float oy = __shfl_xor_sync(0xffffffffu, a[g].y, 16);
+            float oz = __shfl_xor_sync(0xffffffffu, a[g].z, 16);
+            float ow = __shfl_xor_sync(0xffffffffu, a[g].w, 16);
+            float M = fmaxf(m[g], mo);
+            float r1 = expf(m[g] - M), r2 = expf(mo - M);
+            l[g] = l[g] * r1 + lo * r2;
+            a[g].x = a[g].x * r1 + ox * r2;
+            a[g].y = a[g].y * r1 + oy * r2;
+            a[g].z = a[g].z * r1 + oz * r2;
+            a[g].w = a[g].w * r1 + ow * r2;
+            m[g] = M;
+        }
+    }
+    int WG = W * G;
+    float *pm = sm, *pl = sm + WG, *rr = sm + 2 * WG;
+    float *pa = sm + ((3 * WG + 3) & ~3);
+    for (int g = 0; g < G; g++) {
+        if (lane == 0) {
+            pm[wid * G + g] = m[g];
+            pl[wid * G + g] = l[g];
+        }
+        if (half == 0 && act)
+            *(float4 *)(pa + (size_t)(wid * G + g) * hd + li * 4) = a[g];
+    }
+    __syncthreads();
+    if (tid < WG) {
+        int g = tid % G;
+        float M = pm[g];
+        for (int w = 1; w < W; w++)
+            M = fmaxf(M, pm[w * G + g]);
+        rr[tid] = expf(pm[tid] - M);
+    }
+    __syncthreads();
+    for (int i = tid; i < G * hd; i += blockDim.x) {
+        int g = i / hd, d = i - g * hd;
+        float acc = 0.0f, L = 0.0f;
+        for (int w = 0; w < W; w++) {
+            float r = rr[w * G + g];
+            acc += r * pa[(size_t)(w * G + g) * hd + d];
+            L += r * pl[w * G + g];
+        }
+        out[(size_t)(kvh * G + g) * hd + d] = acc / L;
+    }
+}
+
+extern "C" {
+#endif
+
+__global__ void attention_decode_gqa3(const float *q, const float *K,
+                                      const float *V, float *out, int heads,
+                                      int kv_heads, int hd, int plen,
+                                      int maxpos, float scale)
+{
+    (void)maxpos;
+#ifndef KUDA_SIM
+    __shared__ __align__(16) float sm[GQA3_SMEM];
+#endif
+    if (!gqa3_fast(q, K, V, heads, kv_heads, hd)) {
+        int h = blockIdx.x * blockDim.x + threadIdx.x;
+        if (h < heads)
+            gqa_head_scalar(q, K, V, out, h, heads, kv_heads, hd, plen,
+                            scale, 0.0f);
+        return;
+    }
+#ifdef KUDA_SIM
+    /* scalar twin of gqa3_run: same lane mapping, butterfly sum order,
+     * stream split, half merge and warp merge */
+    {
+        if (threadIdx.x != 0)
+            return;
+        int kvh = blockIdx.x, G = heads / kv_heads;
+        int W = blockDim.x >> 5, nd = hd >> 2;
+        int hs = nd <= 16 ? 2 : 1, lw = 32 / hs, S = W * hs;
+        size_t row = (size_t)kv_heads * hd;
+        for (int g = 0; g < G; g++) {
+            const float *qh = q + (size_t)(kvh * G + g) * hd;
+            float wm[32], wl[32], wa[32][GQA_MAX_HD];
+            for (int w = 0; w < W; w++) {
+                float hm[2], hl[2], ha[2][GQA_MAX_HD];
+                for (int half = 0; half < hs; half++) {
+                    float m = GQA3_NEG, l = 0.0f;
+                    float *a = ha[half];
+                    for (int d = 0; d < hd; d++)
+                        a[d] = 0.0f;
+                    for (int p = w * hs + half; p < plen; p += S) {
+                        const float *kp = K + (size_t)p * row + (size_t)kvh * hd;
+                        const float *vp = V + (size_t)p * row + (size_t)kvh * hd;
+                        float sv[32], tv[32];
+                        for (int i = 0; i < lw; i++)
+                            sv[i] = i < nd ?
+                                kp[4 * i] * qh[4 * i] +
+                                kp[4 * i + 1] * qh[4 * i + 1] +
+                                kp[4 * i + 2] * qh[4 * i + 2] +
+                                kp[4 * i + 3] * qh[4 * i + 3] : 0.0f;
+                        for (int o = lw >> 1; o; o >>= 1) {
+                            for (int i = 0; i < lw; i++)
+                                tv[i] = sv[i] + sv[i ^ o];
+                            for (int i = 0; i < lw; i++)
+                                sv[i] = tv[i];
+                        }
+                        float sg = sv[0] * scale;
+                        float dd = sg - m;
+                        float t = expf(-fabsf(dd));
+                        float r = dd > 0.0f ? t : 1.0f;
+                        float e = dd > 0.0f ? 1.0f : t;
+                        l = l * r + e;
+                        for (int d = 0; d < hd; d++)
+                            a[d] = a[d] * r + e * vp[d];
+                        m = fmaxf(m, sg);
+                    }
+                    hm[half] = m;
+                    hl[half] = l;
+                }
+                if (hs == 2) {
+                    float M = fmaxf(hm[0], hm[1]);
+                    float r1 = expf(hm[0] - M), r2 = expf(hm[1] - M);
+                    wm[w] = M;
+                    wl[w] = hl[0] * r1 + hl[1] * r2;
+                    for (int d = 0; d < hd; d++)
+                        wa[w][d] = ha[0][d] * r1 + ha[1][d] * r2;
+                } else {
+                    wm[w] = hm[0];
+                    wl[w] = hl[0];
+                    for (int d = 0; d < hd; d++)
+                        wa[w][d] = ha[0][d];
+                }
+            }
+            float M = wm[0], rw[32];
+            for (int w = 1; w < W; w++)
+                M = fmaxf(M, wm[w]);
+            for (int w = 0; w < W; w++)
+                rw[w] = expf(wm[w] - M);
+            for (int d = 0; d < hd; d++) {
+                float acc = 0.0f, L = 0.0f;
+                for (int w = 0; w < W; w++) {
+                    acc += rw[w] * wa[w][d];
+                    L += rw[w] * wl[w];
+                }
+                out[(size_t)(kvh * G + g) * hd + d] = acc / L;
+            }
+        }
+    }
+#else
+    switch (heads / kv_heads) {
+    case 1:
+        gqa3_run<1>(q, K, V, out, kv_heads, hd, plen, scale, sm);
+        break;
+    case 2:
+        gqa3_run<2>(q, K, V, out, kv_heads, hd, plen, scale, sm);
+        break;
+    default:
+        gqa3_run<4>(q, K, V, out, kv_heads, hd, plen, scale, sm);
+        break;
+    }
+#endif
+}
+
 #ifdef __cplusplus
 }
 #endif

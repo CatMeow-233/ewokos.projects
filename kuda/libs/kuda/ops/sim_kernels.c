@@ -268,6 +268,15 @@ static void inv_attention_decode_gqa2(const void *packed)
                           INT(b, 48), rdflt(b + 52));
 }
 
+static void inv_attention_decode_gqa3(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    attention_decode_gqa3(PTR(b, 0, const float *), PTR(b, 8, const float *),
+                          PTR(b, 16, const float *), PTR(b, 24, float *),
+                          INT(b, 32), INT(b, 36), INT(b, 40), INT(b, 44),
+                          INT(b, 48), rdflt(b + 52));
+}
+
 /* q4k_gemv3 / q6k_gemv3(W0@0, y0@8, N0@16, W1@24, y1@32, N1@40, W2@48, y2@56,
  *                       N2@64, x@72, K@80) */
 static void inv_q4k_gemv3(const void *packed)
@@ -397,6 +406,8 @@ static const struct kuda_sim_kernel sim_kernels[] = {
       inv_attention_decode_gqa, 0 },
     { "attention_decode_gqa2", 10, { 8, 8, 8, 8, 4, 4, 4, 4, 4, 4 },
       inv_attention_decode_gqa2, 0 },
+    { "attention_decode_gqa3", 10, { 8, 8, 8, 8, 4, 4, 4, 4, 4, 4 },
+      inv_attention_decode_gqa3, 0 },
     { "attention_decode_gqa_sc", 11, { 8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 4 },
       inv_attention_decode_gqa_sc, 0 },
     { "q4k_gemv3", 11, { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4 }, inv_q4k_gemv3, 0 },

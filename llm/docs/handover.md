@@ -42,7 +42,7 @@
 | `include/llm.h` | 对外 API：llm_load/llm_free/llm_chat/llm_complete/llm_step/llm_batch/llm_ref_forward |
 | `bin/llm` | CLI：默认交互式 chat / `-s` HTTP 服务 / --gen / --raw + 7 家族×{F32,量化} 合成自检（合成 GGUF 生成器内置） |
 | `bin/llm_server` | OpenAI HTTP 服务（详见 §5） |
-| `scripts/run_sim_selftest.sh` | host KUDA_SIM 编译 + 294 项自检（真 nvcc cubin + fatbin 双 loader） |
+| `scripts/run_sim_selftest.sh` | host KUDA_SIM 编译 + 312 项自检（真 nvcc cubin + fatbin 双 loader） |
 | `scripts/build_host_server.sh` | host 编译 llm_server（shim + 真 tinyjson/mstr 源码） |
 | `scripts/test_openai.sh` | 协议回归 13 项（urllib） |
 | `tests/host/shim` + `vfs_shim.c` | host 兼容层（ewokos_config.h / vfs_readfile） |
@@ -80,7 +80,7 @@
 
 | 项 | 结果 |
 |---|---|
-| 合成自检（7 家族 × F32/量化 × 21 检查，cubin+fatbin） | **294 / 0** |
+| 合成自检（7 家族 × F32/量化 × 21 检查 + 长序列 G=4 × 18，cubin+fatbin） | **312 / 0** |
 | 真模型对拍：Llama-3.2-1B chat "2+2=" | "4."，20 prompt/2 gen，与 llama_llm 一致 |
 | 真模型对拍：Qwen3-4B chat | "2 + 2 = 4."，18/8，与 qwen_llm 一致 |
 | llama 采样（temp0.8/top-k40/seed42）/ stop "5" / 多轮 --turn | 连贯 / finish=stop / "Your name is Alice." 均正确 |

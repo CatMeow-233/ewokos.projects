@@ -33,6 +33,7 @@ int llm_ctx(const llm_engine *e);
 int llm_chat_style(const llm_engine *e);
 tok *llm_tokenizer(llm_engine *e);   /* lazy load, NULL if no metadata */
 void llm_set_prof(int on);
+void llm_set_ignore_eos(int on);   /* benchmarking: run to max_tokens */
 
 typedef struct {
 	float temperature;   /* <= 0: greedy argmax */

@@ -48,6 +48,9 @@ void attention_decode_gqa_sc(const float *q, const float *K, const float *V,
 void attention_decode_gqa2(const float *q, const float *K, const float *V,
                            float *out, int heads, int kv_heads, int hd,
                            int plen, int maxpos, float scale);
+void attention_decode_gqa3(const float *q, const float *K, const float *V,
+                           float *out, int heads, int kv_heads, int hd,
+                           int plen, int maxpos, float scale);
 
 void q4k_gemv3(const uint8_t *W0, float *y0, int N0,
                const uint8_t *W1, float *y1, int N1,
