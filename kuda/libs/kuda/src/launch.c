@@ -109,11 +109,18 @@ CUresult kuLaunchKernel(CUfunction f,
     if (smem_total > (uint64_t)optin)
         return KUDA_ERROR_LAUNCH_OUT_OF_RESOURCES;
 
-    void *window = NULL;
+    /* a decode step is hundreds of launches: the usual small window lives
+     * on the stack */
+    uint64_t small[64];
+    void *heap = NULL, *window = NULL;
     if (k->param_total) {
-        window = calloc(1, k->param_total);
-        if (!window)
-            return KUDA_ERROR_OUT_OF_MEMORY;
+        window = small;
+        if (k->param_total > sizeof(small)) {
+            window = heap = malloc(k->param_total);
+            if (!window)
+                return KUDA_ERROR_OUT_OF_MEMORY;
+        }
+        memset(window, 0, k->param_total);
     }
     if (extra) {
         const void *buf;
@@ -122,7 +129,7 @@ CUresult kuLaunchKernel(CUfunction f,
         if (!r && size > k->param_total)
             r = KUDA_ERROR_INVALID_VALUE;
         if (r) {
-            free(window);
+            free(heap);
             return r;
         }
         if (size)
@@ -130,7 +137,7 @@ CUresult kuLaunchKernel(CUfunction f,
     } else if (k->nparams > 0) {
         if (!kernelParams ||
             cubin_pack_params(k, kernelParams, window, k->param_total) != KUBIN_OK) {
-            free(window);
+            free(heap);
             return KUDA_ERROR_INVALID_VALUE;
         }
     }
@@ -140,6 +147,6 @@ CUresult kuLaunchKernel(CUfunction f,
     cfg.params = window;
     cfg.params_size = k->param_total;
     r = ctx->be->launch(ctx, f, &cfg);
-    free(window);
+    free(heap);
     return r;
 }

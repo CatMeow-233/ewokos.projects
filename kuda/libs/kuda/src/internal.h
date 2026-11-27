@@ -46,6 +46,7 @@ struct CUfunc_st {
     const struct cubin_kernel *kernel;
     uint32_t max_dyn_smem;    /* valid when dyn_smem_set */
     int dyn_smem_set;         /* kuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE) */
+    int be_id;                /* backend kernel id, -1 until first launch */
     struct CUfunc_st *next;
 };
 

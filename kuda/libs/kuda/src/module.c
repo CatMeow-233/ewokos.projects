@@ -238,6 +238,7 @@ CUresult kuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name)
         return KUDA_ERROR_OUT_OF_MEMORY;
     f->mod = hmod;
     f->kernel = k;
+    f->be_id = -1;
     f->next = hmod->funcs;
     hmod->funcs = f;
     *hfunc = f;

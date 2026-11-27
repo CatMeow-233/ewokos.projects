@@ -372,9 +372,13 @@ static CUresult ga10b_launch(CUcontext ctx, CUfunction f, const struct kuda_laun
         return KUDA_ERROR_INVALID_VALUE;
     uint32_t dyn = cfg->smem - k->shared_size;
     ga10b_module_t *m = (ga10b_module_t *)f->mod->be_priv;
-    int kid = ga10b_module_kernel(m, k->name);
-    if (kid < 0)
-        return KUDA_ERROR_NOT_FOUND;
+    int kid = f->be_id;
+    if (kid < 0) {
+        kid = ga10b_module_kernel(m, k->name);
+        if (kid < 0)
+            return KUDA_ERROR_NOT_FOUND;
+        f->be_id = kid;
+    }
     /* The core packed the params into the cbank0 window; hand the driver
      * pointers back into it, one per ordinal. */
     void *args[KUBIN_MAX_PARAMS];
