@@ -2,9 +2,11 @@
  * gemv_an.cu - packed quantized GEMVs that also do the residual add + RMS
  * norm producing their x:  s = a + b;  x = gamma * s / sqrt(mean(s^2) + eps).
  * Every block rebuilds x in shared memory with add_rmsnorm's arithmetic for a
- * 256-thread launch; block 0 stores s.  Needs K <= GEMV_AN_KMAX (a no-op
- * beyond it), K % 256 == 0, 16-byte aligned a/b/s/gamma, blocks of >= 256
- * threads, s not aliasing a/b.
+ * 256-thread launch; block 0 stores s.  Needs K <= KMAX (a no-op beyond it),
+ * K % 256 == 0, 16-byte aligned a/b/s/gamma, blocks of >= 256 threads, s not
+ * aliasing a/b.  cs == NULL skips the rope (qk_norm models rope after norm).
+ * Two shared-memory sizes are instantiated: 2048 (llama-class E) and 2560
+ * (qwen3-4b-class E); the 2048 kernels keep their original codegen.
  * The nvcc aggregation TU includes this file after q4k/q6k/q46k_gemv.cu.
  */
 #ifdef KUDA_SIM
@@ -15,10 +17,11 @@
 #include <math.h>
 
 #define GEMV_AN_KMAX 2048
+#define GEMV_AN_KMAX2 2560
 
 #ifdef KUDA_SIM
 
-static float an_xn[GEMV_AN_KMAX];
+static float an_xn[GEMV_AN_KMAX2];
 
 static void an_sim(const float *res, const float *add, float *s,
                    const float *gamma, int K, float eps)
@@ -33,46 +36,43 @@ static void an_sim(const float *res, const float *add, float *s,
         an_xn[j] = gamma[j] * s[j] * inv;
 }
 
-void q4k_gemv3r_rope_an(const uint8_t *W0, float *y0, int N0,
-                        const uint8_t *W1, float *y1, int N1,
-                        const uint8_t *W2, float *y2, int N2,
-                        const float *res, const float *add, float *s,
-                        const float *gamma, int K, float eps,
-                        const float *cs, int hd)
-{
-    if (K > GEMV_AN_KMAX)
-        return;
-    an_sim(res, add, s, gamma, K, eps);
-    q4k_gemv3r_rope(W0, y0, N0, W1, y1, N1, W2, y2, N2, an_xn, K, cs, hd);
+#define SIM_ROPE_AN(fn, base, kmax) \
+void fn(const uint8_t *W0, float *y0, int N0, \
+        const uint8_t *W1, float *y1, int N1, \
+        const uint8_t *W2, float *y2, int N2, \
+        const float *res, const float *add, float *s, \
+        const float *gamma, int K, float eps, \
+        const float *cs, int hd) \
+{ \
+    if (K > kmax) \
+        return; \
+    an_sim(res, add, s, gamma, K, eps); \
+    base(W0, y0, N0, W1, y1, N1, W2, y2, N2, an_xn, K, cs, hd); \
 }
 
-void q4q6k_gemv3r_rope_an(const uint8_t *W0, float *y0, int N0,
-                          const uint8_t *W1, float *y1, int N1,
-                          const uint8_t *W2, float *y2, int N2,
-                          const float *res, const float *add, float *s,
-                          const float *gamma, int K, float eps,
-                          const float *cs, int hd)
-{
-    if (K > GEMV_AN_KMAX)
-        return;
-    an_sim(res, add, s, gamma, K, eps);
-    q4q6k_gemv3r_rope(W0, y0, N0, W1, y1, N1, W2, y2, N2, an_xn, K, cs, hd);
+SIM_ROPE_AN(q4k_gemv3r_rope_an, q4k_gemv3r_rope, GEMV_AN_KMAX)
+SIM_ROPE_AN(q4k_gemv3r_rope_an_2560, q4k_gemv3r_rope, GEMV_AN_KMAX2)
+SIM_ROPE_AN(q4q6k_gemv3r_rope_an, q4q6k_gemv3r_rope, GEMV_AN_KMAX)
+SIM_ROPE_AN(q4q6k_gemv3r_rope_an_2560, q4q6k_gemv3r_rope, GEMV_AN_KMAX2)
+
+#define SIM_FFN_AN(fn, kmax) \
+void fn(const uint8_t *Wg, const uint8_t *Wu, float *h, int N, \
+        const float *res, const float *add, float *s, \
+        const float *gamma, int K, float eps) \
+{ \
+    int nb = K / 256; \
+    if (K > kmax) \
+        return; \
+    an_sim(res, add, s, gamma, K, eps); \
+    for (int i = 0; i < N; i++) { \
+        float v = q4kr_row_dot_sim(Wg, an_xn, i, nb); \
+        float u = q4kr_row_dot_sim(Wu, an_xn, i, nb); \
+        h[i] = v / (1.0f + expf(-v)) * u; \
+    } \
 }
 
-void q4k_ffn_an(const uint8_t *Wg, const uint8_t *Wu, float *h, int N,
-                const float *res, const float *add, float *s,
-                const float *gamma, int K, float eps)
-{
-    int nb = K / 256;
-    if (K > GEMV_AN_KMAX)
-        return;
-    an_sim(res, add, s, gamma, K, eps);
-    for (int i = 0; i < N; i++) {
-        float v = q4kr_row_dot_sim(Wg, an_xn, i, nb);
-        float u = q4kr_row_dot_sim(Wu, an_xn, i, nb);
-        h[i] = v / (1.0f + expf(-v)) * u;
-    }
-}
+SIM_FFN_AN(q4k_ffn_an, GEMV_AN_KMAX)
+SIM_FFN_AN(q4k_ffn_an_2560, GEMV_AN_KMAX2)
 
 #else
 
@@ -114,33 +114,34 @@ __device__ __forceinline__ void an_build(const float *res, const float *add,
     __syncthreads();
 }
 
-extern "C" {
+#define ROPE_AN_PARAMS \
+    const uint8_t *W0, float *y0, int N0, \
+    const uint8_t *W1, float *y1, int N1, \
+    const uint8_t *W2, float *y2, int N2, \
+    const float *res, const float *add, float *s, \
+    const float *gamma, int K, float eps, \
+    const float *cs, int hd
 
-__global__ void q4k_gemv3r_rope_an(const uint8_t *W0, float *y0, int N0,
-                                   const uint8_t *W1, float *y1, int N1,
-                                   const uint8_t *W2, float *y2, int N2,
-                                   const float *res, const float *add, float *s,
-                                   const float *gamma, int K, float eps,
-                                   const float *cs, int hd)
+#define ROPE_AN_ARGS W0, y0, N0, W1, y1, N1, W2, y2, N2, res, add, s, \
+                     gamma, K, eps, cs, hd
+
+template<int KMAX>
+__device__ __forceinline__ void q4k_rope_an_body(ROPE_AN_PARAMS)
 {
-    __shared__ __align__(16) float XN[GEMV_AN_KMAX];
+    __shared__ __align__(16) float XN[KMAX];
     __shared__ float red[8];
-    if (K > GEMV_AN_KMAX)
+    if (K > KMAX)
         return;
     an_build(res, add, s, gamma, K, eps, XN, red);
     t4_run<8>(W0, y0, N0, W1, y1, N1, W2, y2, N2, XN, K, 1, cs, hd);
 }
 
-__global__ void q4q6k_gemv3r_rope_an(const uint8_t *W0, float *y0, int N0,
-                                     const uint8_t *W1, float *y1, int N1,
-                                     const uint8_t *W2, float *y2, int N2,
-                                     const float *res, const float *add, float *s,
-                                     const float *gamma, int K, float eps,
-                                     const float *cs, int hd)
+template<int KMAX>
+__device__ __forceinline__ void q4q6_rope_an_body(ROPE_AN_PARAMS)
 {
-    __shared__ __align__(16) float XN[GEMV_AN_KMAX];
+    __shared__ __align__(16) float XN[KMAX];
     __shared__ float red[8];
-    if (K > GEMV_AN_KMAX)
+    if (K > KMAX)
         return;
     an_build(res, add, s, gamma, K, eps, XN, red);
     int wpb = blockDim.x >> 5;
@@ -155,18 +156,22 @@ __global__ void q4q6k_gemv3r_rope_an(const uint8_t *W0, float *y0, int N0,
 }
 
 /* gate and up rows of a 16-row group share a warp: h = silu(gate) * up */
-__global__ void q4k_ffn_an(const uint8_t *Wg, const uint8_t *Wu, float *h, int N,
-                           const float *res, const float *add, float *s,
-                           const float *gamma, int K, float eps)
+template<int KMAX>
+__device__ __forceinline__ void q4k_ffn_an_body(const uint8_t *Wg,
+                                                const uint8_t *Wu, float *h,
+                                                int N, const float *res,
+                                                const float *add, float *s,
+                                                const float *gamma, int K,
+                                                float eps)
 {
-    __shared__ __align__(16) float XN[GEMV_AN_KMAX];
+    __shared__ __align__(16) float XN[KMAX];
     __shared__ float red[8];
-    __shared__ uint2 BT[GEMV_AN_KMAX / 256 * 4 * 32];
-    __shared__ float X[GEMV_AN_KMAX / 256 * 8];
-    __shared__ float M[GEMV_AN_KMAX / 256 * 8];
-    __shared__ float QS[GEMV_AN_KMAX / 256];
-    __shared__ float XS[GEMV_AN_KMAX / 256];
-    if (K > GEMV_AN_KMAX)
+    __shared__ uint2 BT[KMAX / 256 * 4 * 32];
+    __shared__ float X[KMAX / 256 * 8];
+    __shared__ float M[KMAX / 256 * 8];
+    __shared__ float QS[KMAX / 256];
+    __shared__ float XS[KMAX / 256];
+    if (K > KMAX)
         return;
     an_build(res, add, s, gamma, K, eps, XN, red);
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -263,6 +268,42 @@ __global__ void q4k_ffn_an(const uint8_t *Wg, const uint8_t *Wu, float *h, int N
                 h[i1] = r1[0] / (1.0f + expf(-r1[0])) * r1[1];
         }
     }
+}
+
+extern "C" {
+
+__global__ void q4k_gemv3r_rope_an(ROPE_AN_PARAMS)
+{
+    q4k_rope_an_body<GEMV_AN_KMAX>(ROPE_AN_ARGS);
+}
+
+__global__ void q4k_gemv3r_rope_an_2560(ROPE_AN_PARAMS)
+{
+    q4k_rope_an_body<GEMV_AN_KMAX2>(ROPE_AN_ARGS);
+}
+
+__global__ void q4q6k_gemv3r_rope_an(ROPE_AN_PARAMS)
+{
+    q4q6_rope_an_body<GEMV_AN_KMAX>(ROPE_AN_ARGS);
+}
+
+__global__ void q4q6k_gemv3r_rope_an_2560(ROPE_AN_PARAMS)
+{
+    q4q6_rope_an_body<GEMV_AN_KMAX2>(ROPE_AN_ARGS);
+}
+
+__global__ void q4k_ffn_an(const uint8_t *Wg, const uint8_t *Wu, float *h, int N,
+                           const float *res, const float *add, float *s,
+                           const float *gamma, int K, float eps)
+{
+    q4k_ffn_an_body<GEMV_AN_KMAX>(Wg, Wu, h, N, res, add, s, gamma, K, eps);
+}
+
+__global__ void q4k_ffn_an_2560(const uint8_t *Wg, const uint8_t *Wu, float *h,
+                                int N, const float *res, const float *add,
+                                float *s, const float *gamma, int K, float eps)
+{
+    q4k_ffn_an_body<GEMV_AN_KMAX2>(Wg, Wu, h, N, res, add, s, gamma, K, eps);
 }
 
 }

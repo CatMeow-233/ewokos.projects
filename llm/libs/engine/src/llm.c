@@ -508,7 +508,8 @@ static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
                   f_gqa2, f_q4k_gemvr, f_q4k_gemv3r, f_q4k_rowr,
                   f_q6k_gemvr, f_q6k_gemv3r, f_q6k_rowr, f_q4q6k_gemv3r,
                   f_q4q6k_gemv3r_rope, f_q4k_gemv3r_rope, f_argmax, f_gqa3,
-                  f_qkv_an, f_qkv46_an, f_ffn_an;
+                  f_qkv_an, f_qkv46_an, f_ffn_an,
+                  f_qkv_an_2560, f_qkv46_an_2560, f_ffn_an_2560;
 /* greedy decode on device: argmax over dlogits, 4-byte read-back */
 static int gpu_greedy, greedy_tok;
 static CUdeviceptr dK, dV;   /* [L, ctx_max, n_head_kv, hd] each */
@@ -811,29 +812,38 @@ static void k_add_rms(CUdeviceptr a, CUdeviceptr b, CUdeviceptr s_,
 
 /* the residual add + norm can ride in the GEMV launch that consumes it */
 static int an_ok(CUdeviceptr a, CUdeviceptr b, CUdeviceptr s_, CUdeviceptr g,
-                 int K)
+                 int K, int kmax)
 {
-    return !prof_on && K <= 2048 && (K & 255) == 0 &&
+    return !prof_on && K <= kmax && (K & 255) == 0 &&
            ((a | b | s_ | g) & 15) == 0;
 }
 
-/* q/k/v launch of layer l that takes the add + norm, NULL when it has none */
+/* q/k/v launch of layer l that takes the add + norm, NULL when it has none.
+ * qk_norm models run the fused GEMV without rope (cs = NULL) and keep their
+ * separate per-head norm + rope_qk launches afterwards. */
 static CUfunction qkv_an_func(int l, int *warps)
 {
-    if (ad->fused_qkv || ad->qkv_bias || ad->qk_norm || !d_rope_cs ||
-        !q4_packed || w_q[l].ti->type != GGML_TYPE_Q4_K ||
+    if (ad->fused_qkv || ad->qkv_bias || !q4_packed ||
+        w_q[l].ti->type != GGML_TYPE_Q4_K ||
         w_k[l].ti->type != GGML_TYPE_Q4_K)
         return NULL;
+    if (!ad->qk_norm && !d_rope_cs)
+        return NULL;
+    int big = cfg->n_embd > 2048;
+    CUfunction fq4 = big ? f_qkv_an_2560 : f_qkv_an;
+    CUfunction fq46 = big ? f_qkv46_an_2560 : f_qkv46_an;
     int gq = (cfg->n_head * cfg->head_dim + 15) / 16;
     int gk = (cfg->n_head_kv * cfg->head_dim + 15) / 16;
     if (w_v[l].ti->type == GGML_TYPE_Q4_K) {
         *warps = gq + 2 * gk > 192 ? 128 : gq + 2 * gk;
-        return f_qkv_an;
+        return fq4;
     }
     if (w_v[l].ti->type != GGML_TYPE_Q6_K || !q6_packed)
         return NULL;
+    /* the mixed kernel splits blocks statically between Q/K and V: it needs
+     * all warps resident (grid-stride covers the Q/K part within its blocks) */
     *warps = ((gq + gk + 7) & ~7) + gk;
-    return *warps <= 192 ? f_qkv46_an : NULL;
+    return fq46;
 }
 
 /* h = silu(g) * u */
@@ -941,14 +951,17 @@ static void step(int tok, int pos, float *logits)
             CUdeviceptr W[3] = { w_q[l].ptr, w_k[l].ptr, w_v[l].ptr };
             CUdeviceptr Y[3] = { dq, dk, dv };
             int NN[3] = { QD, KD, KD }, hd = cfg->head_dim;
-            CUdeviceptr cs = d_rope_cs + (size_t)pos * hd * 4;
+            /* qk_norm: rope must follow the per-head norm, so the fused
+             * launch skips it (cs = NULL) and rope_qk runs afterwards */
+            CUdeviceptr cs = ad->qk_norm ? 0 :
+                             d_rope_cs + (size_t)pos * hd * 4;
             void *p[17] = { &W[0], &Y[0], &NN[0], &W[1], &Y[1], &NN[1],
                             &W[2], &Y[2], &NN[2], &an_a, &an_b, &an_s, &an_g,
                             &E_, &eps, &cs, &hd };
             prof_cat = P_Q4K;
             launch1d(an_f, an_warps * 32, 256, p);
             an_f = NULL;
-            rope_done = 1;
+            rope_done = !ad->qk_norm;
         } else {
             /* k/v are produced straight into their KV-cache slot */
             const weight *wq[3] = { &w_q[l], &w_k[l], &w_v[l] };
@@ -973,10 +986,12 @@ static void step(int tok, int pos, float *logits)
         if (ad->post_norms)
             k_rms(dao2, w_attn_post_norm[l].ptr, dao2, 1, E_);
         int ffg = (FF + 15) / 16;
-        if (!ad->fused_gate_up && f_ffn_an && q4_packed && ffg >= 8 &&
+        CUfunction ffn_an = E_ <= 2048 ? f_ffn_an : f_ffn_an_2560;
+        if (!ad->fused_gate_up && ffn_an && q4_packed && ffg >= 8 &&
             w_gate[l].ti->type == GGML_TYPE_Q4_K &&
             w_up[l].ti->type == GGML_TYPE_Q4_K &&
-            an_ok(xs, dao2, dx2, w_ffn_norm[l].ptr, E_)) {
+            an_ok(xs, dao2, dx2, w_ffn_norm[l].ptr, E_,
+                  E_ <= 2048 ? 2048 : 2560)) {
             /* add + norm, gate/up and silu*mul in one launch */
             CUdeviceptr wg = w_gate[l].ptr, wu = w_up[l].ptr;
             CUdeviceptr gn = w_ffn_norm[l].ptr;
@@ -984,7 +999,7 @@ static void step(int tok, int pos, float *logits)
             void *p[10] = { &wg, &wu, &dhid, &FF, &xs, &dao2, &dx2, &gn,
                             &E_, &eps };
             prof_cat = P_Q4K;
-            launch1d(f_ffn_an, warps * 32, warps == 128 ? 512 : 256, p);
+            launch1d(ffn_an, warps * 32, warps == 128 ? 512 : 256, p);
         } else {
             k_add_rms(xs, dao2, dx2, w_ffn_norm[l].ptr, dxn2, E_);
             if (ad->fused_gate_up) {
@@ -1004,7 +1019,8 @@ static void step(int tok, int pos, float *logits)
         CUdeviceptr xo = (l & 1) ? dxb : dxa;
         const weight *nn = l + 1 < cfg->n_layers ? &w_attn_norm[l + 1]
                                                  : &w_out_norm;
-        if (l + 1 < cfg->n_layers && an_ok(dx2, dff, xo, nn->ptr, E_) &&
+        if (l + 1 < cfg->n_layers &&
+            an_ok(dx2, dff, xo, nn->ptr, E_, E_ <= 2048 ? 2048 : 2560) &&
             (an_f = qkv_an_func(l + 1, &an_warps)) != NULL) {
             an_a = dx2;
             an_b = dff;
@@ -1472,6 +1488,9 @@ static int kuda_setup(const char *cubin_path)
         { &f_qkv_an, "q4k_gemv3r_rope_an" },
         { &f_qkv46_an, "q4q6k_gemv3r_rope_an" },
         { &f_ffn_an, "q4k_ffn_an" },
+        { &f_qkv_an_2560, "q4k_gemv3r_rope_an_2560" },
+        { &f_qkv46_an_2560, "q4q6k_gemv3r_rope_an_2560" },
+        { &f_ffn_an_2560, "q4k_ffn_an_2560" },
     };
     for (unsigned i = 0; i < sizeof(opt) / sizeof(opt[0]); i++)
         if (kuModuleGetFunction(opt[i].f, mod, opt[i].name) != KUDA_SUCCESS)

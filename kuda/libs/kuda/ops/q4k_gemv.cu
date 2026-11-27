@@ -181,15 +181,17 @@ __global__ void q4k_gemv3r_rope(const uint8_t *W0, float *y0, int N0,
         y1[i] = q4kr_row_dot(W1, x, i, nb);
     for (int i = 0; i < N2; i++)
         y2[i] = q4kr_row_dot(W2, x, i, nb);
-    for (int m = 0; m < 2; m++) {
-        float *y = m ? y1 : y0;
-        int N = m ? N1 : N0;
-        for (int i = 0; i < N; i += 2) {
-            int j = i % hd;
-            float a = y[i], b = y[i + 1];
-            float c = cs[j], s = cs[j + 1];
-            y[i] = a * c - b * s;
-            y[i + 1] = a * s + b * c;
+    if (cs) {
+        for (int m = 0; m < 2; m++) {
+            float *y = m ? y1 : y0;
+            int N = m ? N1 : N0;
+            for (int i = 0; i < N; i += 2) {
+                int j = i % hd;
+                float a = y[i], b = y[i + 1];
+                float c = cs[j], s = cs[j + 1];
+                y[i] = a * c - b * s;
+                y[i + 1] = a * s + b * c;
+            }
         }
     }
 }

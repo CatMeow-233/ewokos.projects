@@ -373,6 +373,18 @@ static void inv_q4q6k_gemv3r_rope_an(const void *packed)
     INV_ROPE_AN(q4q6k_gemv3r_rope_an);
 }
 
+static void inv_q4k_gemv3r_rope_an_2560(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    INV_ROPE_AN(q4k_gemv3r_rope_an_2560);
+}
+
+static void inv_q4q6k_gemv3r_rope_an_2560(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    INV_ROPE_AN(q4q6k_gemv3r_rope_an_2560);
+}
+
 /* q4k_ffn_an(Wg@0, Wu@8, h@16, N@24, res@32, add@40, s@48, gamma@56, K@64, eps@68) */
 static void inv_q4k_ffn_an(const void *packed)
 {
@@ -381,6 +393,15 @@ static void inv_q4k_ffn_an(const void *packed)
                PTR(b, 16, float *), INT(b, 24), PTR(b, 32, const float *),
                PTR(b, 40, const float *), PTR(b, 48, float *),
                PTR(b, 56, const float *), INT(b, 64), rdflt(b + 68));
+}
+
+static void inv_q4k_ffn_an_2560(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    q4k_ffn_an_2560(PTR(b, 0, const uint8_t *), PTR(b, 8, const uint8_t *),
+                    PTR(b, 16, float *), INT(b, 24), PTR(b, 32, const float *),
+                    PTR(b, 40, const float *), PTR(b, 48, float *),
+                    PTR(b, 56, const float *), INT(b, 64), rdflt(b + 68));
 }
 
 /* silu_mul(g@0, u@8, h@16, n@24) */
@@ -459,6 +480,14 @@ static const struct kuda_sim_kernel sim_kernels[] = {
       inv_q4q6k_gemv3r_rope_an, KUDA_SIM_KERNEL_WHOLE_LAUNCH },
     { "q4k_ffn_an", 10, { 8, 8, 8, 4, 8, 8, 8, 8, 4, 4 }, inv_q4k_ffn_an,
       KUDA_SIM_KERNEL_WHOLE_LAUNCH },
+    { "q4k_gemv3r_rope_an_2560", 17,
+      { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 8, 8, 8, 4, 4, 8, 4 },
+      inv_q4k_gemv3r_rope_an_2560, KUDA_SIM_KERNEL_WHOLE_LAUNCH },
+    { "q4q6k_gemv3r_rope_an_2560", 17,
+      { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 8, 8, 8, 4, 4, 8, 4 },
+      inv_q4q6k_gemv3r_rope_an_2560, KUDA_SIM_KERNEL_WHOLE_LAUNCH },
+    { "q4k_ffn_an_2560", 10, { 8, 8, 8, 4, 8, 8, 8, 8, 4, 4 },
+      inv_q4k_ffn_an_2560, KUDA_SIM_KERNEL_WHOLE_LAUNCH },
     { "rope_qk", 11, { 8, 4, 4, 8, 4, 4, 4, 4, 4, 8, 4 }, inv_rope_qk, 0 },
     { "argmax_f32", 3, { 8, 4, 8 }, inv_argmax_f32,
       KUDA_SIM_KERNEL_WHOLE_LAUNCH },

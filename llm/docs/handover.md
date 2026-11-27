@@ -73,6 +73,8 @@
 
 **现值（已测 2026-11-27，gpud 无其它客户端）**：短基准 **99.3 tok/s**（≈10.07 ms/步），1000 token **92.2 tok/s**。
 
+**Qwen3-4B-Instruct-2507 Q4_K_M（已测 2026-11-27，gpud65，桌面安静、decode 期间无其它 gpud 客户）**：同基准 prompt。融合移植前（llm65+ops65）短基准（22 prompt + 64 gen）**27.01 tok/s**、1000 token **24.89 tok/s**。移植后（llm66+ops66）相邻 A/B/A：短 **27.91 / 27.51（对照）/ 27.92**（**+1.5%**，三轮文本 md5 一致）；1000 token **25.21 对 24.88（对照）**（**+1.3%**，尾部文本 md5 一致）；prefill 746→712 ms。Llama 回归 **99.20 tok/s**，全文 md5 `51fb995d…` 与基线逐字节一致。输出正确（1–30 计数；长测过 EOS 后继续生成，同 Llama 行为）。KV fp32 ctx2048 ≈604 MB + 权重 2.32 GiB，总 ~3 GiB 在 4000M GPU 池内。NFS 加载 ~6.5–8 min/次。§4.11 的 ~2.6 tok/s 为优化前旧基线，已被取代。
+
 | 优化 | 提交 | 板测 |
 |---|---|---|
 | 设备端贪心 argmax（只回传 4 字节）+ Q4/Q6 GEMV 调形 | projects `7a5cf239` | 短 92.5 → 96.3 |
@@ -80,6 +82,7 @@
 | launch 信号量睡眠前自旋 20 ms（原 4 ms，长上下文每次排空多付 1 ms 轮询） | machines `1e3d07e6` | 1000 token +12.4% |
 | 客户端 `kuLaunchKernel` 打包瘦身（参数窗上栈、核 id 缓存） | projects `577f1de3` | 打包 150 → 85 µs/步；短 96.9 → 97.4 |
 | 算子融合：残差加 + RMS norm 并入 QKV GEMV；add + norm + gate/up + silu×mul 并为一次 launch（每层 8 → 5 次） | projects `736d3f34` | 短 97.3 → 99.3（+2.1%）；1000 token 90.57 → 92.24（+1.8%） |
+| 融合核移植 Qwen3：KMAX 2560 变体 + qk_norm 走 cs=NULL + mixed warp 上限解除（每层 ~11 → 8 次） | 未 commit | Qwen 短 27.5 → 27.9（+1.5%）；1000 token 24.88 → 25.21（+1.3%）；Llama 99.2 无回归、md5 一致 |
 
 以上各项 A/B 输出逐字符一致（短 md5 `51fb995d…`，长 md5 `2ed03217…`）。
 
@@ -88,7 +91,8 @@
 - `q4k_gemv3r_rope_an` / `q4q6k_gemv3r_rope_an`：每个 block 在共享内存里重建归一化后的 x，分块与运算顺序同 `add_rmsnorm`（256 线程），block 0 负责写回残差和 s，随后进入原 Q4/Q6 GEMV 主体。
 - `q4k_ffn_an`：同样重建 x，一个 warp 负责同一 16 行组的 gate 与 up 两行，末尾直接写 `silu(gate)*up`。
 - 约束：K ≤ 2048 且 %256，指针 16 字节对齐，packed 权重布局；不满足、`--prof` 开启或 cubin 里没有这些核时，引擎自动走原来的分离路径。
-- 配套上限：`KUBIN_MAX_KERNELS` 40 → 64（cubin 现 43 个核）、`KUDA_SIM_MAX_PARAMS` 16 → 32（新核 17 个参数）。**gpud 链接同一份 `cubin.h`，必须同代重编**，旧 gpud 会拒收当前 cubin。
+- `*_an_2560` 变体（模板 KMAX=2560，2048 变体 codegen 不变）：覆盖 E=2560 的 qwen3 类模型，按 E 自动选择，旧 cubin 无变体时回退分离路径。qk_norm 模型传 cs=NULL 跳过核内 rope，per-head norm 与 rope_qk 保持分离 launch（顺序：融合 QKV → qk_norm → rope_qk）。mixed Q4/Q6 核按 block 静态分割 Q/K 与 V，需全部 warps 驻留（qwen3 需 384），原 192 上限解除。
+- 配套上限：`KUBIN_MAX_KERNELS` 40 → 64（cubin 现 46 个核）、`KUDA_SIM_MAX_PARAMS` 16 → 32（新核 17 个参数）。**gpud 链接同一份 `cubin.h`，必须同代重编**，旧 gpud 会拒收当前 cubin。
 
 **每步预算（已测，短基准，gpud prof）**
 
@@ -133,6 +137,8 @@
 | `llm -s` 合并二进制服务 | /v1/models + chat 非流式 "4" + SSE 流式 role/content/finish/[DONE] 均正确 |
 | kuda 全回归（ops/api/orin/bench/mini_llm/qwen/llama） | 全绿（28/338/163/18/23+21/57/42×2/42×2） |
 | tokenizer 回归 | 59/57/22 |
+| 真模型 host SIM 对拍（Qwen3-4B，step 对 double 参考，22 位置） | max_diff ≤1.7e-4，argmax/top5 全一致；chat 贪心输出 "1,2,3,4," 正确 |
+| sim 后端 WHOLE_LAUNCH 索引复位（backend_sim.c，修复既有缺陷） | 修复前 argmax 孪生继承上一核 blockIdx/threadIdx 残值早退 → host 贪心恒 token 0；仅 host 受影响，GPU 无涉 |
 | OpenAI 协议 battery（test_openai.sh，13 项） | **13/13**（含中文 \u 提示、stop、多轮、畸形 JSON 400、早断连存活） |
 | OpenAI Python SDK 2.41.1 | models.list / chat 非流式+流式 / completions / 中文 全通 |
 
@@ -163,7 +169,7 @@ curl http://HOST:8080/v1/chat/completions -d '{"messages":[{"role":"user","conte
 
 1. 已做：NFS（/Users/tony/work/nfs-orin）staging `llm`、gpud、cubin、Llama-3.2-1B Q4_K_M GGUF；板上 `llm --gen` 与 `--selftest`（结果见 §4a）。
 2. 未完成：板上 `llm model.gguf -s --port 8080`（或独立 llm_server），host 经板 IP curl 非流式/流式/断连/重启（验证 EwokOS socket/pthread/TIME_WAIT 行为）。
-3. 未做：Qwen3-4B 在当前 cubin 下换载复测（可选）。
+3. 已做：Qwen3-4B 在当前 cubin 下换载复测（2026-11-27，长短上下文性能见 §4a）。
 
 风险点（推断）：EwokOS accept/pthread 语义按 httpd 模式实现但未实测；SO_REUSEADDR 缺失影响服务重启；gemma 系慢路径耗时未计。
 

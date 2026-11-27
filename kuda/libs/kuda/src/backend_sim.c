@@ -272,6 +272,10 @@ static CUresult sim_launch(CUcontext ctx, CUfunction f, const struct kuda_launch
     kuda_sim_blockDim.z = cfg->block[2];
 
     if (sk->flags & KUDA_SIM_KERNEL_WHOLE_LAUNCH) {
+        /* the twin runs the whole launch itself; indices must start at 0,
+         * not inherit the last thread of a previous per-thread launch */
+        kuda_sim_blockIdx.x = kuda_sim_blockIdx.y = kuda_sim_blockIdx.z = 0;
+        kuda_sim_threadIdx.x = kuda_sim_threadIdx.y = kuda_sim_threadIdx.z = 0;
         sk->invoke(cfg->params);
         return KUDA_SUCCESS;
     }
