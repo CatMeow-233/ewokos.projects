@@ -634,6 +634,18 @@ static void update_coverage(void)
     ef.width = f.width;
     ef.height = f.height;
     olddisp_encode(&ef, T.cov_grid, (uint8_t *)T.cov_map);
+    /* The mapping stays live, so flush is the only signal that its pixels
+     * changed: the GPU backend re-tiles a sampled image only when its backing's
+     * content version moves, and would otherwise keep sampling the first stamp. */
+    {
+        VkMappedMemoryRange mr;
+        memset(&mr, 0, sizeof(mr));
+        mr.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        mr.memory = T.cov_mem;
+        mr.offset = 0;
+        mr.size = VK_WHOLE_SIZE;
+        vkFlushMappedMemoryRanges(T.device, 1, &mr);
+    }
     cov_phase = phase;
     cov_rev = term_rev;
     cov_w = f.width;
@@ -1536,6 +1548,11 @@ static int run(const char *mnt_point)
     /* multi_task: the shell blocks on read() for long stretches; worker
      * threads must serve it while the GUI thread renders (nxterm lesson). */
     device_run(&dev, mnt_point, FS_TYPE_CHAR, 0600, true);
+    /* Serving ended (a refused mount, or a stop signal).  The shell already
+     * holds this console on its stdio, and a live holder keeps the mount slot
+     * allocated after we die - so leaving it behind leaks one of the 32 vfsd
+     * mount slots per failed run until no console can mount at all. */
+    terminate_shell_session();
     syscall1(SYS_EXIT, (ewokos_addr_t)0);
     __builtin_unreachable();
 }
@@ -1558,8 +1575,13 @@ static int set_stdio(const char *dev)
 int main(int argc, char *argv[])
 {
     char dev[128];
+    uint32_t tic = 0;
     (void)argc; (void)argv;
-    snprintf(dev, 127, "/dev/vkconsole%d", getpid());
+    /* pid alone is not unique: pids are recycled, and a node left behind by an
+     * earlier instance makes vfs_mount refuse the name (0600, foreign owner).
+     * The boot tick keeps every run's console node distinct. */
+    kernel_tic32(NULL, NULL, &tic);
+    snprintf(dev, 127, "/dev/vkconsole%d_%u", getpid(), tic);
 
     int pid = fork();
     if (pid == 0) {
