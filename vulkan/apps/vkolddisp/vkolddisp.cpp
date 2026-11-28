@@ -1,52 +1,92 @@
 /*
- * vkolddisp.cpp - "Improved 96-bit 8x12 Font" (Shadertoy lc3BRn, JoostAB,
- * fork of Flyguy's Mt2GWD) rendered through the EwokOS Vulkan software device.
+ * vkolddisp.cpp - retro CRT console: the "Improved 96-bit 8x12 Font" look
+ * (Shadertoy lc3BRn, JoostAB, fork of Flyguy's Mt2GWD) wrapping a real
+ * terminal, wired to /bin/shell exactly like system/xwin/apps/xterm.
  *
- * Split like vkmatrix: the reference's Common + Buffer A font engine is a
- * per-pixel character-macro chain, far too heavy for the SPIR-V interpreter,
- * so olddisp.c stamps the identical glyph sequence natively into a coverage
- * grid (values 0..2, 2 = GLOW).  The grid is expanded into a window-sized
- * RGBA8 texture, losslessly encoded (R = cov>=1, G = cov>=2), and uploaded
- * bottom-up into a host-visible linear image - the same texture path
- * vkfonts uses for its atlas, rewritten here whenever the clock second,
- * the blink phase or the window size changes.
+ * Shell plumbing (xterm precedent): main() forks; the child publishes
+ * /dev/vkconsole<pid> as a char device (tty line discipline from libewoksys)
+ * and runs the GUI in a pthread; the parent sets that device as stdio and
+ * proc_exec()s /bin/shell.  Shell output lands in an output queue, keyboard
+ * events go through tty_input() (echo back through the same queue), and
+ * gterminal parses the byte stream into a scrollback textgrid - the same
+ * engine xterm uses, so ANSI colours/attributes, cursor addressing, CPR
+ * replies (vi geometry probe) and selection all behave identically.
  *
- * The VERBATIM Buffer B (scanlines) + Image tabs run as the fragment shader
- * (the res/ glsl tabs flattened by shaders/vkolddisp.frag, embedded SPIR-V in
- * vkolddisp_spirv.h): olddisp_fetchA() reconstructs Buffer A's exact float
- * color from the coverage texel, so GLOW's 1.8 green survives the RGBA8
- * round-trip.  iDate comes from time()/localtime_r(), iTime accumulates.
+ * Display: the textgrid is re-stamped through the lc3BRn font engine
+ * (olddisp.c) into a coverage grid whenever the content, cursor-blink phase
+ * or window size changes - bold/bright maps to GLOW, reverse
+ * video and selection to INVERT, SGR flash to BLINK, underline to UNDERLINE,
+ * all on the reference's green phosphor.  The grid is expanded into a
+ * window-sized RGBA8 texture, losslessly encoded
+ * (R = cov>=1, G = cov>=2) and uploaded bottom-up into a host-visible linear
+ * image.  The VERBATIM Buffer B (scanlines) + Image tabs run as the fragment
+ * shader (shaders/vkolddisp.frag, embedded SPIR-V in vkolddisp_spirv.h), so
+ * the retro scanline background is preserved pixel-exactly.
  *
  * Presentation rides the EwokOS WSI path as in vkfonts/vkmatrix:
  * vkCreateEwokOSSurfaceVK + a present callback blitting into the window graph.
- * A Dear ImGui HUD shows FPS, back-end and the shader's live iTime/iFrame.
+ * The mouse serves the terminal: drag-select, wheel scrollback, right-click
+ * paste.
  */
 #include <vulkan/vulkan.h>
 #include <x/x.h>
 #include <x/xwin.h>
 #include <x/xcntl.h>
 #include <graph/graph.h>
+#include <gterminal/gterminal.h>
+#include <clipboard/clipboard.h>
 #include <ewoksys/kernel_tic.h>
+#include <ewoksys/vfs.h>
+#include <ewoksys/vdevice.h>
+#include <ewoksys/charbuf.h>
+#include <ewoksys/proc.h>
+#include <ewoksys/syscall.h>
+extern "C" {
+#include <ewoksys/signal.h>   /* no __cplusplus guard of its own */
+}
+#include <ewoksys/keydef.h>
+#include <ewoksys/tty.h>
+#include <ewoksys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <time.h>
 #include <unistd.h>
-
-#include "imgui/imgui.h"
-#include "imgui/backends/imgui_impl_vulkan.h"
+#include <fcntl.h>
+#include <signal.h>
+#include <setenv.h>
+#include <pthread.h>
+#include <string>
 
 #include "olddisp.h"
 #include "vkolddisp_spirv.h"
+
+/* Fullscreen coverage mesh.  The GPU geom rasterizer runs a TEXTURED fragment
+ * shader in its cooperative shape: ONE 8x8 workgroup per triangle, the 64 lanes
+ * striding that triangle's screen bbox.  A single fullscreen triangle therefore
+ * serialises the whole panel onto 64 lanes (~64000 px/lane at 2560x1600), which
+ * overruns the Adreno dispatch watchdog and wedges the board.  Partitioning the
+ * screen into a grid of small triangles spreads the raster across many
+ * workgroups (the same regime imgui's font atlas uses), each with a tiny bbox.
+ * The fragment shader depends only on gl_FragCoord, so the subdivision leaves
+ * every pixel's colour unchanged.  40x25 cells = 6000 vertices (<= the 20480
+ * vertex staging cap); at 2560x1600 each cell is 64x64 px. */
+#define OD_GRID_X 40
+#define OD_GRID_Y 25
+#define OD_VERTS  (OD_GRID_X * OD_GRID_Y * 6)
 
 /* the EwokOS surface entry (a WSI extension: resolve via proc addr) */
 typedef VkResult (VKAPI_PTR *PFN_vkCreateEwokOSSurfaceVK_t)(
     VkInstance instance, uint32_t width, uint32_t height, VkFormat format,
     void *present_fn, void *user, VkSurfaceKHR *pSurface);
 
-#define OLDDISP_W 640
-#define OLDDISP_H 360
+#define OLDDISP_W 800
+#define OLDDISP_H 480
+
+/* one 8x12 font cell at the reference's DOWN_SCALE=2 */
+#define CELL_W 16
+#define CELL_H 24
 
 /* ---- app state ----------------------------------------------------------- */
 #define MAX_SC_IMAGES 4
@@ -106,19 +146,174 @@ typedef struct {
 
 static vk_olddisp T;
 static graph_t *g_cur;
-static int g_gpu = 0;
 
-/* effect state (HUD-editable time scale) */
-static float time_scale  = 1.0f;
+/* effect state */
 static float effect_time = 0.0f;   /* accumulated iTime */
 static int   effect_frame = 0;     /* iFrame */
 
 /* coverage cache key: re-stamp only when one of these changes */
-static int cov_sec = -1, cov_phase = -1, cov_w = 0, cov_h = 0;
+static int cov_phase = -1, cov_w = 0, cov_h = 0;
+static uint32_t cov_rev = 0;
 
-/* Dear ImGui input state, latched by on_event */
-static int  mouse_x = 0, mouse_y = 0;
-static bool mouse_buttons[3] = { false, false, false };
+/* ---- terminal state (xterm precedent) ------------------------------------ */
+static gterminal_t term;
+static pthread_mutex_t term_lock;       /* guards term + _tty against dcntl */
+static uint32_t term_rev = 0;           /* bumped on any content/view change */
+static olddisp_cell *t_cells = NULL;    /* stamp staging, UI thread only */
+static int t_cells_cap = 0;
+
+static charbuf_t *_buffer;              /* terminal -> shell read buffer */
+static vdevice_t *_dev = NULL;
+static pthread_mutex_t _buffer_lock;
+static pthread_mutex_t _output_lock;
+static std::string *_output_pending = NULL;   /* shell -> terminal queue */
+static int _shell_pid = -1;
+static tty_state_t _tty;                /* shared terminal line discipline */
+static volatile bool _win_opened = false;
+static volatile bool _win_failed = false;
+
+/* left-drag selection tracking */
+static bool sel_pressed = false, sel_active = false;
+static gpos_t sel_anchor = { 0, 0 };
+
+static inline void buffer_push_char(char c)
+{
+    pthread_mutex_lock(&_buffer_lock);
+    charbuf_push(_buffer, c, false);
+    pthread_mutex_unlock(&_buffer_lock);
+}
+
+static inline int buffer_pop_char(char *c)
+{
+    int ret;
+    pthread_mutex_lock(&_buffer_lock);
+    ret = charbuf_pop(_buffer, c);
+    pthread_mutex_unlock(&_buffer_lock);
+    return ret;
+}
+
+static inline bool buffer_is_empty(void)
+{
+    bool empty;
+    pthread_mutex_lock(&_buffer_lock);
+    empty = charbuf_is_empty(_buffer);
+    pthread_mutex_unlock(&_buffer_lock);
+    return empty;
+}
+
+static inline void output_queue_push(const char *buf, int size)
+{
+    if (buf == NULL || size <= 0) return;
+    pthread_mutex_lock(&_output_lock);
+    if (_output_pending != NULL)
+        _output_pending->append(buf, size);
+    pthread_mutex_unlock(&_output_lock);
+}
+
+static inline std::string output_queue_take(void)
+{
+    std::string out;
+    pthread_mutex_lock(&_output_lock);
+    if (_output_pending != NULL)
+        out.swap(*_output_pending);
+    pthread_mutex_unlock(&_output_lock);
+    return out;
+}
+
+/* Line-discipline emit callbacks: queue bytes for read(), and echo typed
+ * bytes back through the normal output path (a separate lock, so no
+ * deadlock with the term_lock held by the input path). */
+static void emit_read(void *arg, const char *buf, int size)
+{
+    (void)arg;
+    for (int i = 0; i < size; i++)
+        buffer_push_char(buf[i]);
+}
+
+static void emit_echo(void *arg, const char *buf, int size)
+{
+    (void)arg;
+    output_queue_push(buf, size);
+}
+
+/* gterminal output_callback: CPR / DSR replies go to the shell's stdin. */
+static void term_reply(void *arg, const char *buf, int size)
+{
+    (void)arg;
+    for (int i = 0; i < size; i++)
+        buffer_push_char(buf[i]);
+    if (_dev != NULL)
+        vfs_wakeup(_dev->mnt_info.node, VFS_EVT_RD);
+}
+
+/* Drain the shell output queue into the terminal engine (UI thread). */
+static bool flush_output(void)
+{
+    std::string out = output_queue_take();
+    if (out.empty()) return false;
+    pthread_mutex_lock(&term_lock);
+    gterminal_put(&term, out.c_str(), (int)out.size());
+    term_rev++;
+    pthread_mutex_unlock(&term_lock);
+    return true;
+}
+
+/* Feed one byte through the line discipline (caller holds term_lock). */
+static void term_input_char(char ch)
+{
+    tty_input(&_tty, &ch, 1, emit_read, NULL, emit_echo, NULL);
+}
+
+/* Derive the textgrid geometry from the window size.  Mirrors
+ * gterminal_resize() without the font dependency (the cell size is fixed
+ * by the bitmap font). */
+static void resize_terminal(uint32_t w, uint32_t h)
+{
+    uint32_t cols = w / CELL_W;
+    uint32_t rows = h / CELL_H;
+    if (cols < 1) cols = 1;
+    if (rows < 1) rows = 1;
+
+    pthread_mutex_lock(&term_lock);
+    term.char_w = CELL_W;
+    term.char_h = CELL_H;
+    if (cols != term.cols || rows != term.rows) {
+        term.cols = cols;
+        term.rows = rows;
+        textgrid_reset(term.textgrid, cols);
+        term.scroll_top = 0;
+        term.scroll_bottom = UINT32_MAX;
+        int32_t start = (int32_t)term.textgrid->rows - (int32_t)rows;
+        term.textgrid_start_row = start < 0 ? 0 : start;
+        if (term.scroll_offset > 0)
+            term.scroll_offset = 0;
+        else if (-term.scroll_offset > term.textgrid_start_row)
+            term.scroll_offset = -term.textgrid_start_row;
+        term.selection.visible = false;
+        tty_set_winsize(&_tty, (unsigned short)rows, (unsigned short)cols);
+        term_rev++;
+    }
+    pthread_mutex_unlock(&term_lock);
+}
+
+/* Feed the clipboard to the shell through the line discipline. */
+static void paste_clipboard(void)
+{
+    char *text = clipboard_get_text();
+    if (text == NULL) return;
+    if (text[0] != 0) {
+        pthread_mutex_lock(&term_lock);
+        for (uint32_t i = 0; text[i] != 0; i++)
+            term_input_char(text[i]);
+        gterminal_scroll(&term, 0);
+        term_rev++;
+        pthread_mutex_unlock(&term_lock);
+        if (_dev != NULL)
+            vfs_wakeup(_dev->mnt_info.node, VFS_EVT_RD);
+        flush_output();
+    }
+    free(text);
+}
 
 /* present callback: blit the rendered swapchain image into the window graph. */
 static void VKAPI_CALL olddisp_present(void *user, const void *pixels,
@@ -217,7 +412,7 @@ static void destroy_coverage(void)
     if (T.cov_mem)  { vkFreeMemory(T.device, T.cov_mem, NULL); T.cov_mem = VK_NULL_HANDLE; }
     free(T.cov_grid);
     T.cov_grid = NULL;
-    cov_sec = cov_phase = -1;
+    cov_phase = -1;
     cov_w = cov_h = 0;
 }
 
@@ -312,30 +507,135 @@ static void fill_date(float date[4])
     date[3] = (float)(lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec);
 }
 
-/* Re-stamp the glyphs only when the clock second, the blink phase
- * (floor(iTime*BLINKRATE) mod 2) or the window size changed. */
+/* gterminal cell state bits (private to gterminal.c, mirrored here). */
+#define GST_UNDERLINE 0x01
+#define GST_REVERSE   0x02
+#define GST_FLASH     0x04
+#define GST_HIDE      0x08
+#define GST_BOLD      0x10
+
+/* Map a textgrid cell onto the phosphor text modes: the display is a
+ * monochrome green CRT, so hue collapses to intensity - bright colours and
+ * bold glow, reverse video / coloured backgrounds / selection invert. */
+static uint8_t cell_mode(const textchar_t *tc)
+{
+    uint8_t m = OLDDISP_NORMAL;
+    if (tc->state & GST_REVERSE)   m |= OLDDISP_INVERT;
+    if (tc->state & GST_UNDERLINE) m |= OLDDISP_UNDERLINE;
+    if (tc->state & GST_FLASH)     m |= OLDDISP_BLINK;
+    if (tc->state & GST_BOLD)      m |= OLDDISP_GLOW;
+    if (tc->bg_color != 0)         m |= OLDDISP_INVERT;
+    if (tc->color != 0) {
+        uint32_t rgb = tc->color & 0x00ffffffu;
+        uint32_t luma = ((rgb >> 16) & 0xff) * 3 +
+                        ((rgb >> 8) & 0xff) * 6 + (rgb & 0xff);
+        if (luma > 0x80 * 10) m |= OLDDISP_GLOW;
+    }
+    return m;
+}
+
+/* The bitmap font covers ASCII 32..126 only. */
+static uint16_t cell_char(UNICODE16 c, uint16_t state)
+{
+    if (state & GST_HIDE) return ' ';
+    if (c >= 32 && c <= 126) return c;
+    if (c > 126) return '?';
+    return ' ';
+}
+
+static bool cell_in_selection(int32_t row, int32_t col)
+{
+    const gterm_selection_t *s = &term.selection;
+    if (!s->visible) return false;
+    int32_t r1 = s->anchor_row, c1 = s->anchor_col;
+    int32_t r2 = s->cur_row,    c2 = s->cur_col;
+    if (r1 > r2 || (r1 == r2 && c1 > c2)) {
+        int32_t t = r1; r1 = r2; r2 = t;
+        t = c1; c1 = c2; c2 = t;
+    }
+    if (row < r1 || row > r2) return false;
+    if ((row == r1 && col < c1) || (row == r2 && col > c2)) return false;
+    return true;
+}
+
+/* Re-stamp the glyphs only when the terminal content/view, the blink
+ * phase (floor(iTime*BLINKRATE) mod 2) or the window size changed. */
 static void update_coverage(void)
 {
-    olddisp_frame f;
-    int sec, phase;
+    olddisp_term_frame f;
+    olddisp_frame ef;
+    int phase;
 
     if (!T.cov_map || !T.cov_grid) return;
-    fill_date(f.date);
-    sec = (int)f.date[3];
     phase = (int)floorf(effect_time * 2.0f) & 1;
-    if (sec == cov_sec && phase == cov_phase &&
+    if (phase == cov_phase && cov_rev == term_rev &&
         cov_w == (int)T.width && cov_h == (int)T.height)
         return;
 
     f.width = (int)T.width;
     f.height = (int)T.height;
     f.itime = effect_time;
-    olddisp_render(&f, T.cov_grid);
+
+    pthread_mutex_lock(&term_lock);
+    term.flash_show = (phase == 0);
+    f.cols = (int)term.cols;
+    f.rows = (int)term.rows;
+    if (f.cols * f.rows > t_cells_cap) {
+        free(t_cells);
+        t_cells_cap = f.cols * f.rows;
+        t_cells = (olddisp_cell *)malloc((size_t)t_cells_cap * sizeof(olddisp_cell));
+    }
+    f.cells = t_cells;
+    f.cursor_col = f.cursor_row = -1;
+
+    if (t_cells != NULL && term.textgrid != NULL) {
+        textgrid_t *tg = term.textgrid;
+        int32_t first = term.textgrid_start_row + term.scroll_offset;
+        if (first < 0) first = 0;
+        for (int r = 0; r < f.rows; r++) {
+            int32_t gr = first + r;
+            for (int c = 0; c < f.cols; c++) {
+                olddisp_cell *cell = &t_cells[r * f.cols + c];
+                if (gr < (int32_t)tg->rows && tg->grid != NULL) {
+                    const textchar_t *tc = &tg->grid[(size_t)gr * tg->cols + c];
+                    cell->ch = cell_char(tc->c, tc->state);
+                    cell->mode = cell_in_selection(gr, c) ?
+                                 OLDDISP_INVERT : cell_mode(tc);
+                } else {
+                    cell->ch = ' ';
+                    cell->mode = cell_in_selection(gr, c) ?
+                                 OLDDISP_INVERT : OLDDISP_NORMAL;
+                }
+            }
+        }
+        /* blinking block cursor, only on the live view (mirrors draw_curs) */
+        if (term.show_curs && term.flash_show && term.scroll_offset == 0 &&
+            tg->grid != NULL && tg->rows > 0) {
+            int32_t cr = tg->curs_y - first;
+            int32_t cc = tg->curs_x;
+            uint32_t at = (uint32_t)tg->curs_x + (uint32_t)tg->curs_y * tg->cols;
+            if (at < tg->total_rows * tg->cols && tg->grid[at].c == '\n') {
+                cc = 0;
+                cr++;
+            }
+            if (cc >= f.cols) cc = f.cols - 1;
+            if (cr >= 0 && cr < f.rows) {
+                f.cursor_col = cc;
+                f.cursor_row = cr;
+            }
+        }
+    }
+    pthread_mutex_unlock(&term_lock);
+
+    if (t_cells == NULL) return;
+    olddisp_render_term(&f, T.cov_grid);
     /* rows bottom-up: v=0 addresses the screen's bottom row, matching the
      * Y flip in shaders/vkolddisp.frag (Shadertoy's bottom-left origin). */
-    olddisp_encode(&f, T.cov_grid, (uint8_t *)T.cov_map);
-    cov_sec = sec;
+    ef.width = f.width;
+    ef.height = f.height;
+    olddisp_encode(&ef, T.cov_grid, (uint8_t *)T.cov_map);
     cov_phase = phase;
+    cov_rev = term_rev;
     cov_w = f.width;
     cov_h = f.height;
 }
@@ -436,6 +736,7 @@ static void recreate_swapchain(uint32_t w, uint32_t h)
         return;
     }
     write_cov_descriptor();
+    resize_terminal(w, h);
 }
 
 /* ---- init ---------------------------------------------------------------- */
@@ -531,13 +832,6 @@ static int init_vulkan(uint32_t width, uint32_t height)
     }
     vkGetDeviceQueue(T.device, T.qfi, 0, &T.queue);
 
-    {
-        VkPhysicalDeviceProperties pprops;
-        vkGetPhysicalDeviceProperties(T.phys, &pprops);
-        g_gpu = (pprops.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
-                 pprops.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
-    }
-
     T.format = VK_FORMAT_B8G8R8A8_UNORM;
     {
         uint32_t nfmt = 1;
@@ -579,17 +873,37 @@ static int init_vulkan(uint32_t width, uint32_t height)
         printf("vkolddisp: swapchain views/framebuffers failed\n"); return -1;
     }
 
-    /* fullscreen triangle: one oversized vec2 triangle clipped to the
-     * viewport covers every pixel exactly once (no diagonal seam). */
+    /* Fullscreen coverage as a grid of small triangles (see OD_GRID_* above).
+     * NDC [-1,1]^2 is partitioned into OD_GRID_X x OD_GRID_Y cells, each split
+     * into two triangles; cull is NONE so winding is free.  Every pixel is still
+     * covered and the FS reads only gl_FragCoord, so the image is unchanged. */
     {
-        static const float tri_pos[3 * 2] = {
-            -1, -1,   3, -1,   -1, 3,
-        };
-        if (hbuf_create(T.device, T.phys, &T.pos, sizeof(tri_pos),
-                        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) != 0) {
-            printf("vkolddisp: triangle buffer failed\n"); return -1;
+        const int gx = OD_GRID_X, gy = OD_GRID_Y;
+        size_t nbytes = (size_t)OD_VERTS * 2 * sizeof(float);
+        float *mesh = (float *)malloc(nbytes);
+        size_t o = 0;
+        int cx, cy;
+        if (!mesh) { printf("vkolddisp: mesh alloc failed\n"); return -1; }
+        for (cy = 0; cy < gy; cy++) {
+            float y0 = -1.0f + 2.0f * (float)cy / (float)gy;
+            float y1 = -1.0f + 2.0f * (float)(cy + 1) / (float)gy;
+            for (cx = 0; cx < gx; cx++) {
+                float x0 = -1.0f + 2.0f * (float)cx / (float)gx;
+                float x1 = -1.0f + 2.0f * (float)(cx + 1) / (float)gx;
+                mesh[o++] = x0; mesh[o++] = y0;
+                mesh[o++] = x1; mesh[o++] = y0;
+                mesh[o++] = x1; mesh[o++] = y1;
+                mesh[o++] = x0; mesh[o++] = y0;
+                mesh[o++] = x1; mesh[o++] = y1;
+                mesh[o++] = x0; mesh[o++] = y1;
+            }
         }
-        memcpy(T.pos.map, tri_pos, sizeof(tri_pos));
+        if (hbuf_create(T.device, T.phys, &T.pos, nbytes,
+                        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) != 0) {
+            printf("vkolddisp: triangle buffer failed\n"); free(mesh); return -1;
+        }
+        memcpy(T.pos.map, mesh, nbytes);
+        free(mesh);
     }
     if (hbuf_create(T.device, T.phys, &T.ubo, sizeof(olddisp_ubo_t),
                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) != 0) {
@@ -806,7 +1120,7 @@ static void render_frame(uint32_t idx, float dt)
     VkResult res;
     olddisp_ubo_t *u = (olddisp_ubo_t *)T.ubo.map;
 
-    effect_time += dt * time_scale;
+    effect_time += dt;
     u->resolution[0] = (float)T.width;
     u->resolution[1] = (float)T.height;
     u->time = effect_time;
@@ -849,9 +1163,7 @@ static void render_frame(uint32_t idx, float dt)
     vkCmdSetScissor(T.cmd, 0, 1, &sc);
 
     vkCmdBindVertexBuffers(T.cmd, 0, 1, &T.pos.buf, &offset);
-    vkCmdDraw(T.cmd, 3, 1, 0, 0);
-
-    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), T.cmd);
+    vkCmdDraw(T.cmd, OD_VERTS, 1, 0, 0);
 
     vkCmdEndRenderPass(T.cmd);
     if (vkEndCommandBuffer(T.cmd) != VK_SUCCESS) return;
@@ -876,30 +1188,92 @@ static void render_frame(uint32_t idx, float dt)
 /* ---- input --------------------------------------------------------------- */
 static void on_event(xwin_t *xwin, xevent_t *ev)
 {
+    (void)xwin;
     if (ev->type == XEVT_IM) {
-        if (ev->value.im.value == 27 && ev->state == XIM_STATE_PRESS)
-            xwin_close(xwin);
+        if (ev->state == XIM_STATE_PRESS) {
+            int c = ev->value.im.value;
+            /* Every key goes to the shell (ESC included: vi needs it);
+             * modifier-only presses are swallowed as in xterm. */
+            if (c > 0 && c < 128 &&
+                c != KEY_LSHIFT && c != KEY_RSHIFT && c != KEY_CTRL) {
+                pthread_mutex_lock(&term_lock);
+                term_input_char((char)c);
+                gterminal_scroll(&term, 0);
+                term_rev++;
+                pthread_mutex_unlock(&term_lock);
+                if (_dev != NULL)
+                    vfs_wakeup(_dev->mnt_info.node, VFS_EVT_RD);
+                flush_output();
+            }
+        }
     }
     else if (ev->type == XEVT_MOUSE) {
         gpos_t pos = xwin_get_inside_pos(xwin, ev->value.mouse.x, ev->value.mouse.y);
         int32_t state  = ev->state;
         int32_t button = ev->value.mouse.button;
-        bool down = (state == MOUSE_STATE_DOWN || state == MOUSE_STATE_DRAG);
 
-        mouse_x = pos.x;
-        mouse_y = pos.y;
-        if (button == MOUSE_BUTTON_LEFT)
-            mouse_buttons[0] = down;
-        else if (button == MOUSE_BUTTON_RIGHT)
-            mouse_buttons[1] = down;
-        else if (button == MOUSE_BUTTON_MID)
-            mouse_buttons[2] = down;
+        if (state == MOUSE_STATE_MOVE) {
+            if (button == MOUSE_BUTTON_SCROLL_UP ||
+                button == MOUSE_BUTTON_SCROLL_DOWN) {
+                pthread_mutex_lock(&term_lock);
+                if (gterminal_scroll(&term,
+                        button == MOUSE_BUTTON_SCROLL_UP ? 1 : -1))
+                    term_rev++;
+                pthread_mutex_unlock(&term_lock);
+            }
+            return;
+        }
+
+        if (button == MOUSE_BUTTON_RIGHT) {
+            if (state == MOUSE_STATE_DOWN)
+                paste_clipboard();
+            return;
+        }
+
+        if (button == MOUSE_BUTTON_LEFT) {
+            if (state == MOUSE_STATE_DOWN) {
+                sel_pressed = true;
+                sel_active = false;
+                sel_anchor = pos;
+            }
+            else if (state == MOUSE_STATE_DRAG && sel_pressed) {
+                /* classic terminal drag-select; the grid paints from the
+                 * window's top-left corner */
+                pthread_mutex_lock(&term_lock);
+                if (!sel_active) {
+                    gterminal_select_begin_at(&term, sel_anchor.x,
+                                              sel_anchor.y);
+                    sel_active = true;
+                }
+                gterminal_select_extend_at(&term, pos.x, pos.y);
+                term_rev++;
+                pthread_mutex_unlock(&term_lock);
+            }
+            else if (state == MOUSE_STATE_UP && sel_pressed) {
+                pthread_mutex_lock(&term_lock);
+                if (sel_active) {
+                    /* release copies the selection, X11-style */
+                    gterminal_select_end(&term);
+                    char *text = gterminal_select_copy(&term);
+                    if (text != NULL) {
+                        if (text[0] != 0)
+                            clipboard_set_text(text);
+                        free(text);
+                    }
+                } else {
+                    gterminal_select_clear(&term);
+                }
+                term_rev++;
+                pthread_mutex_unlock(&term_lock);
+                sel_pressed = false;
+                sel_active = false;
+            }
+        }
     }
 }
 
-/* ---- fps accounting ------------------------------------------------------ */
-static int   fps_count = 0, fps = 0;
-static uint32_t last_tic = 0, last_frame_tic = 0;
+/* ---- frame timing -------------------------------------------------------- */
+static uint32_t last_frame_tic = 0;
 
 static float frame_dt(void)
 {
@@ -911,83 +1285,6 @@ static float frame_dt(void)
     last_frame_tic = cur;
     if (dt > 0.1f) dt = 0.1f;
     return dt;
-}
-
-static void update_fps(void)
-{
-    uint32_t low = 0;
-    kernel_tic32(NULL, NULL, &low);
-    if (last_tic == 0 || (low - last_tic) >= 1000000) {
-        last_tic = low;
-        fps = fps_count;
-        fps_count = 0;
-    }
-    fps_count++;
-}
-
-/* ---- Dear ImGui overlay -------------------------------------------------- */
-static void imgui_check_vk(VkResult err)
-{
-    if (err != VK_SUCCESS)
-        printf("vkolddisp: imgui vulkan error %d\n", (int)err);
-}
-
-static void init_imgui(void)
-{
-    ImGui_ImplVulkan_InitInfo init_info;
-    IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
-    ImGuiIO& io = ImGui::GetIO();
-    io.IniFilename = NULL;
-    io.DisplaySize = ImVec2((float)T.width, (float)T.height);
-    ImGui::StyleColorsDark();
-
-    memset(&init_info, 0, sizeof(init_info));
-    init_info.ApiVersion         = VK_API_VERSION_1_3;
-    init_info.Instance           = T.instance;
-    init_info.PhysicalDevice     = T.phys;
-    init_info.Device             = T.device;
-    init_info.QueueFamily        = T.qfi;
-    init_info.Queue              = T.queue;
-    init_info.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_IMAGE_SAMPLER_POOL_SIZE;
-    init_info.MinImageCount      = 2;
-    init_info.ImageCount         = (T.sc_count >= 2) ? T.sc_count : 2;
-    init_info.CheckVkResultFn    = imgui_check_vk;
-    init_info.PipelineInfoMain.RenderPass = T.rp;
-    init_info.PipelineInfoMain.Subpass    = 0;
-    if (!ImGui_ImplVulkan_Init(&init_info))
-        printf("vkolddisp: ImGui_ImplVulkan_Init failed\n");
-    io.Fonts->AddFontFromFileTTF("/usr/system/fonts/system.ttf", 16.0f);
-}
-
-static void process_imgui_frame(void)
-{
-    ImGuiIO& io = ImGui::GetIO();
-
-    io.DisplaySize  = ImVec2((float)T.width, (float)T.height);
-    io.MousePos     = ImVec2((float)mouse_x, (float)mouse_y);
-    io.MouseDown[0] = mouse_buttons[0];
-    io.MouseDown[1] = mouse_buttons[1];
-    io.MouseDown[2] = mouse_buttons[2];
-
-    ImGui_ImplVulkan_NewFrame();
-    ImGui::NewFrame();
-
-    /* Park the HUD in the empty band left of the centred title, collapsed
-     * by default: the reference render stays unobstructed until expanded. */
-    ImGui::SetNextWindowPos(ImVec2(8.0f, 172.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowCollapsed(true, ImGuiCond_Once);
-    ImGui::SetNextWindowBgAlpha(0.55f);
-    ImGui::Begin("vkolddisp", NULL, ImGuiWindowFlags_AlwaysAutoResize);
-    ImGui::Text("FPS: %d", fps);
-    ImGui::TextColored(g_gpu ? ImVec4(0.40f, 1.00f, 0.55f, 1.0f)
-                             : ImVec4(1.00f, 0.70f, 0.30f, 1.0f),
-                       "Renderer: %s", g_gpu ? "GPU" : "CPU");
-    ImGui::Text("Resolution: %ux%u", T.width, T.height);
-    ImGui::Text("iTime: %.2f  iFrame: %d", effect_time, effect_frame);
-    ImGui::SliderFloat("time scale", &time_scale, 0.0f, 3.0f, "%.2f");
-    ImGui::TextUnformatted("Shadertoy lc3BRn (JoostAB / Flyguy)");
-    ImGui::End();
 }
 
 static void on_repaint(xwin_t *xwin, graph_t *g)
@@ -1006,14 +1303,12 @@ static void on_repaint(xwin_t *xwin, graph_t *g)
         return;
     if (idx >= T.sc_count) idx = 0;
     dt = frame_dt();
-    process_imgui_frame();
-    ImGui::Render();
     render_frame(idx, dt);
-    update_fps();
 }
 
 static void loop(void *p)
 {
+    flush_output();
     xwin_repaint((xwin_t *)p);
     usleep(1000);
 }
@@ -1044,36 +1339,244 @@ static void cleanup_vulkan(void)
     if (T.instance) vkDestroyInstance(T.instance, NULL);
 }
 
-int main(int argc, char *argv[])
+/* ---- shell session lifecycle (xterm precedent) --------------------------- */
+static volatile bool _console_live = false;
+
+static void terminate_shell_session(void)
+{
+    if (_shell_pid <= 0)
+        return;
+    uint32_t live_uuid = proc_get_uuid(_shell_pid);
+    if (live_uuid == 0)
+        return;
+    kill(_shell_pid, SIGKILL);
+    for (int i = 0; i < 100; i++) {
+        if (proc_get_uuid(_shell_pid) == 0)
+            break;
+        usleep(10000);
+    }
+}
+
+/* GUI thread: owns the window, the Vulkan device and the terminal engine.
+ * The main thread stays parked in device_run() serving the shell. */
+static void *thread_loop(void *p)
 {
     x_t x;
     xwin_t *xwin;
-    (void)argc; (void)argv;
+    (void)p;
 
     if (init_vulkan(OLDDISP_W, OLDDISP_H) != 0) {
-        printf("vkolddisp: Vulkan init failed\n");
         cleanup_vulkan();
-        return -1;
+        _win_failed = true;
+        _win_opened = true;
+        return NULL;
     }
-    init_imgui();
 
     x_init(&x, NULL);
     x.on_loop = loop;
-    xwin = xwin_open(&x, -1, 32, 32, OLDDISP_W, OLDDISP_H, "vkolddisp", XWIN_STYLE_NORMAL);
+    xwin = xwin_open(&x, -1, 32, 32, OLDDISP_W, OLDDISP_H, "vkolddisp",
+                     XWIN_STYLE_NORMAL);
     if (xwin == NULL) {
         cleanup_vulkan();
-        return -1;
+        _win_failed = true;
+        _win_opened = true;
+        return NULL;
     }
     xwin->on_event = on_event;
     xwin->on_repaint = on_repaint;
+    xwin_fullscreen(xwin);
     xwin_set_visible(xwin, true);
+    _console_live = true;
+    _win_opened = true;
 
     x_run(&x, xwin);
 
-    ImGui_ImplVulkan_Shutdown();
-    ImGui::DestroyContext();
-
+    /* window closed: tear down the UI, then release the device and shell */
+    _console_live = false;
     xwin_destroy(xwin);
     cleanup_vulkan();
+    pthread_mutex_lock(&term_lock);
+    gterminal_close(&term);
+    pthread_mutex_unlock(&term_lock);
+    free(t_cells);
+    t_cells = NULL;
+    t_cells_cap = 0;
+    vfs_wakeup(_dev->mnt_info.node, VFS_EVT_RD | VFS_EVT_CLOSE);
+    terminate_shell_session();
+    device_stop(_dev);
+    return NULL;
+}
+
+static int console_write(vdevice_t *dev, int fd, int from_pid, fsinfo_t *info,
+                         const void *buf, int size, off_t offset, void *p)
+{
+    (void)dev; (void)fd; (void)from_pid; (void)info; (void)offset; (void)p;
+    if (size <= 0 || !_console_live)
+        return 0;
+
+    if ((_tty.tio.c_oflag & OPOST) == 0) {
+        output_queue_push((const char *)buf, size);
+    }
+    else {
+        /* OPOST may expand NL->CRLF, so give tty_output room to grow. */
+        char *tmp = (char *)malloc((size_t)size * 2);
+        if (tmp != NULL) {
+            int m = tty_output(&_tty, (const char *)buf, size, tmp, size * 2);
+            output_queue_push(tmp, m);
+            free(tmp);
+        }
+        else {
+            output_queue_push((const char *)buf, size);
+        }
+    }
+    return size;
+}
+
+static int console_read(vdevice_t *dev, int fd, int from_pid, fsinfo_t *info,
+                        void *buf, int size, off_t offset, void *p)
+{
+    (void)dev; (void)fd; (void)info; (void)offset; (void)p;
+
+    pthread_mutex_lock(&term_lock);
+    tty_set_foreground(&_tty, from_pid);
+    pthread_mutex_unlock(&term_lock);
+
+    if (!_console_live)
+        return 0;   /* closed */
+    if (size <= 0)
+        return VFS_ERR_RETRY;
+
+    int i;
+    for (i = 0; i < size; i++) {
+        char c;
+        if (buffer_pop_char(&c) != 0)
+            break;
+        ((char *)buf)[i] = c;
+    }
+    return (i == 0) ? VFS_ERR_RETRY : i;
+}
+
+static uint32_t console_check_poll_events(vdevice_t *dev, int fd, int from_pid,
+                                          fsinfo_t *info, void *p)
+{
+    (void)dev; (void)fd; (void)from_pid; (void)info; (void)p;
+    if (!_console_live)
+        return VFS_EVT_CLOSE;
+    if (!buffer_is_empty())
+        return VFS_EVT_RD;
+    return 0;
+}
+
+static int console_loop(vdevice_t *dev, void *p)
+{
+    (void)dev; (void)p;
+    usleep(20000);
+    return 0;
+}
+
+static int console_dcntl(vdevice_t *dev, int from_pid, int cmd,
+                         proto_t *in, proto_t *ret, void *p)
+{
+    (void)dev; (void)from_pid; (void)p;
+    int rc;
+    /* Report the live textgrid geometry so TIOCGWINSZ answers without a
+     * probe; term_lock serialises _tty against the GUI input path. */
+    pthread_mutex_lock(&term_lock);
+    if (term.textgrid != NULL)
+        tty_set_winsize(&_tty, (unsigned short)term.rows,
+                        (unsigned short)term.cols);
+    rc = tty_dev_cntl(&_tty, cmd, in, ret);
+    pthread_mutex_unlock(&term_lock);
+    return rc;
+}
+
+static void do_signal(int sig, void *p)
+{
+    (void)sig; (void)p;
+    _dev->terminated = true;
+}
+
+static int run(const char *mnt_point)
+{
+    sys_signal_init();
+    sys_signal(SYS_SIG_STOP, do_signal, NULL);
+    _buffer = charbuf_new(4096);
+    pthread_mutex_init(&_buffer_lock, NULL);
+    pthread_mutex_init(&_output_lock, NULL);
+    pthread_mutex_init(&term_lock, NULL);
+    _output_pending = new std::string();
+    tty_init(&_tty);
+
+    gterminal_init(&term);
+    gterminal_set_max_rows(&term, 1024);
+    term.output_callback = term_reply;   /* CPR/DSR replies reach the shell */
+    resize_terminal(OLDDISP_W, OLDDISP_H);
+
+    vdevice_t dev;
+    memset(&dev, 0, sizeof(vdevice_t));
+    strcpy(dev.desc, "vkconsole");
+    dev.write = console_write;
+    dev.read = console_read;
+    dev.loop_step = console_loop;
+    dev.check_poll_events = console_check_poll_events;
+    dev.dev_cntl = console_dcntl;
+    _dev = &dev;
+
+    pthread_t tid;
+    pthread_create(&tid, NULL, thread_loop, NULL);
+
+    while (!_win_opened)
+        usleep(100000);
+
+    /* Without a window there is nothing to attach a shell to; bail out
+     * instead of publishing a console device that can never show anything. */
+    if (_win_failed)
+        return -1;
+
+    /* multi_task: the shell blocks on read() for long stretches; worker
+     * threads must serve it while the GUI thread renders (nxterm lesson). */
+    device_run(&dev, mnt_point, FS_TYPE_CHAR, 0600, true);
+    syscall1(SYS_EXIT, (ewokos_addr_t)0);
+    __builtin_unreachable();
+}
+
+static int set_stdio(const char *dev)
+{
+    int fd = open(dev, O_RDWR);
+    if (fd > 0) {
+        dup2(fd, 0);
+        dup2(fd, 1);
+        dup2(fd, VFS_BACKUP_FD0);
+        dup2(fd, VFS_BACKUP_FD1);
+        close(fd);
+        setenv("CONSOLE_ID", dev);
+        return 0;
+    }
+    return -1;
+}
+
+int main(int argc, char *argv[])
+{
+    char dev[128];
+    (void)argc; (void)argv;
+    snprintf(dev, 127, "/dev/vkconsole%d", getpid());
+
+    int pid = fork();
+    if (pid == 0) {
+        _shell_pid = getppid();
+        if (run(dev) != 0)
+            exit(-1);
+    }
+
+    /* Wait for the child to publish the console device, but give up as soon
+     * as the child is gone, otherwise a failed window open hangs us forever. */
+    uint32_t child_uuid = proc_get_uuid(pid);
+    while (set_stdio(dev) != 0) {
+        if (child_uuid == 0 || proc_get_uuid(pid) != child_uuid)
+            exit(-1);
+        usleep(10000);
+    }
+    proc_exec("/bin/shell");
+    ewok_waitpid(pid);
     return 0;
 }

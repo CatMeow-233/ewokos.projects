@@ -16,13 +16,13 @@
 #include <math.h>
 #include <string.h>
 
-/* text modes, res/common.glsl */
-#define NORMAL    0x00
-#define INVERT    0x01
-#define UNDERLINE 0x02
-#define BLINVERT  0x04
-#define BLINK     0x08
-#define GLOW      0x10
+/* text modes, res/common.glsl (shared with the console API in olddisp.h) */
+#define NORMAL    OLDDISP_NORMAL
+#define INVERT    OLDDISP_INVERT
+#define UNDERLINE OLDDISP_UNDERLINE
+#define BLINVERT  OLDDISP_BLINVERT
+#define BLINK     OLDDISP_BLINK
+#define GLOW      OLDDISP_GLOW
 
 #define BLINKRATE 2.0f
 #define MAX_INT_DIGITS 4
@@ -145,12 +145,32 @@ static void olddisp_int(olddisp_ctx *c, float number, int zeros)
     }
 }
 
+/* dd/mm/yyyy hh:mm:ss clock, 19 character cells starting at (col, line). */
+static void olddisp_clock(olddisp_ctx *c, const float date[4], int col, int line)
+{
+    float hour   = floorf(date[3] / 60.0f / 60.0f);
+    float minute = floorf(fmodf(date[3] / 60.0f, 60.0f));
+    float second = floorf(fmodf(date[3], 60.0f));
+
+    olddisp_cursor(c, col, line);
+    olddisp_int(c, date[2], 2);            /* day   */
+    olddisp_str(c, "/");
+    olddisp_int(c, date[1] + 1.0f, 2);     /* month */
+    olddisp_str(c, "/");
+    olddisp_int(c, date[0], 4);            /* year  */
+    olddisp_str(c, " ");
+    olddisp_int(c, hour, 2);
+    olddisp_str(c, ":");
+    olddisp_int(c, minute, 2);
+    olddisp_str(c, ":");
+    olddisp_int(c, second, 2);
+}
+
 /* text() from res/buffera.glsl, character macros expanded. */
 static void olddisp_text(olddisp_ctx *c, const float date[4])
 {
     int lastcol  = (int)(c->resx / 8.0f) - 1;
     int lastline = (int)(c->resy / 12.0f) - 1;
-    float hour, minute, second;
 
     /* Credits */
     c->mode = NORMAL;
@@ -211,22 +231,7 @@ static void olddisp_text(olddisp_ctx *c, const float date[4])
     olddisp_str(c, "The quick brown fox jumps over the lazy dog.");
 
     /* Clock */
-    hour   = floorf(date[3] / 60.0f / 60.0f);
-    minute = floorf(fmodf(date[3] / 60.0f, 60.0f));
-    second = floorf(fmodf(date[3], 60.0f));
-
-    olddisp_cursor(c, lastcol - 18, 0);
-    olddisp_int(c, date[2], 2);            /* day   */
-    olddisp_str(c, "/");
-    olddisp_int(c, date[1] + 1.0f, 2);     /* month */
-    olddisp_str(c, "/");
-    olddisp_int(c, date[0], 4);            /* year  */
-    olddisp_str(c, " ");
-    olddisp_int(c, hour, 2);
-    olddisp_str(c, ":");
-    olddisp_int(c, minute, 2);
-    olddisp_str(c, ":");
-    olddisp_int(c, second, 2);
+    olddisp_clock(c, date, lastcol - 18, 0);
 }
 
 void olddisp_render(const olddisp_frame *f, uint8_t *cov)
@@ -243,6 +248,38 @@ void olddisp_render(const olddisp_frame *f, uint8_t *cov)
 
     memset(cov, 0, (size_t)c.rw * c.rh);
     olddisp_text(&c, f->date);
+}
+
+void olddisp_render_term(const olddisp_term_frame *f, uint8_t *cov)
+{
+    olddisp_ctx c;
+    int r, cc;
+
+    memset(&c, 0, sizeof(c));
+    c.rw = olddisp_font_w(f->width);
+    c.rh = olddisp_font_h(f->height);
+    c.cov = cov;
+    c.resx = (float)f->width / 2.0f;
+    c.resy = (float)f->height / 2.0f;
+    c.itime = f->itime;
+
+    memset(cov, 0, (size_t)c.rw * c.rh);
+
+    /* terminal grid from the top of the screen down */
+    for (r = 0; r < f->rows; r++) {
+        for (cc = 0; cc < f->cols; cc++) {
+            const olddisp_cell *cell = &f->cells[r * f->cols + cc];
+            int idx = (int)cell->ch - 32;
+            int mode = cell->mode;
+            if (idx < 0 || idx >= 96)
+                idx = 0;
+            if (r == f->cursor_row && cc == f->cursor_col)
+                mode |= INVERT;
+            c.mode = mode;
+            olddisp_cursor(&c, cc, r);
+            olddisp_char(&c, olddisp_font[idx]);
+        }
+    }
 }
 
 void olddisp_encode(const olddisp_frame *f, const uint8_t *cov, uint8_t *rgba)
