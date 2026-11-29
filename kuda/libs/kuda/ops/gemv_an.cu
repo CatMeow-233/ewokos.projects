@@ -76,9 +76,11 @@ SIM_FFN_AN(q4k_ffn_an_2560, GEMV_AN_KMAX2)
 
 #else
 
+template<bool FFN>
 __device__ __forceinline__ void an_build(const float *res, const float *add,
                                          float *s, const float *gamma, int K,
-                                         float eps, float *xn, float *red)
+                                         float eps, float *xn, float *red,
+                                         float *xsum, float *xmax)
 {
     int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
     const float4 *a4 = (const float4 *)res, *b4 = (const float4 *)add;
@@ -105,10 +107,35 @@ __device__ __forceinline__ void an_build(const float *res, const float *add,
         tot += red[w];
     float inv = rsqrtf(tot / (float)K + eps);
     if (tid < 256) {
-        for (int j = tid; j < K >> 2; j += 256) {
-            float4 w = x4[j], g = g4[j];
-            x4[j] = make_float4(w.x * inv * g.x, w.y * inv * g.y,
-                                w.z * inv * g.z, w.w * inv * g.w);
+        if (FFN) {
+            for (int k = tid; k < K >> 2; k += 256) {
+                float4 w = x4[k], g = g4[k];
+                float4 v = make_float4(w.x * inv * g.x, w.y * inv * g.y,
+                                       w.z * inv * g.z, w.w * inv * g.w);
+                x4[k] = v;
+                float sm = (v.x + v.y) + (v.z + v.w);
+                float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)),
+                                fmaxf(fabsf(v.z), fabsf(v.w)));
+                int base = lane & ~7;
+                for (int i = 1; i < 8; i++) {
+                    float os = __shfl_sync(0xffffffffu, sm, base + i);
+                    float om = __shfl_sync(0xffffffffu, m, base + i);
+                    if (lane == base) {
+                        sm += os;
+                        m = fmaxf(m, om);
+                    }
+                }
+                if (lane == base) {
+                    xsum[k >> 3] = sm;
+                    xmax[k >> 3] = m;
+                }
+            }
+        } else {
+            for (int j = tid; j < K >> 2; j += 256) {
+                float4 w = x4[j], g = g4[j];
+                x4[j] = make_float4(w.x * inv * g.x, w.y * inv * g.y,
+                                    w.z * inv * g.z, w.w * inv * g.w);
+            }
         }
     }
     __syncthreads();
@@ -132,7 +159,7 @@ __device__ __forceinline__ void q4k_rope_an_body(ROPE_AN_PARAMS)
     __shared__ float red[8];
     if (K > KMAX)
         return;
-    an_build(res, add, s, gamma, K, eps, XN, red);
+    an_build<false>(res, add, s, gamma, K, eps, XN, red, NULL, NULL);
     t4_run<8>(W0, y0, N0, W1, y1, N1, W2, y2, N2, XN, K, 1, cs, hd);
 }
 
@@ -143,7 +170,7 @@ __device__ __forceinline__ void q4q6_rope_an_body(ROPE_AN_PARAMS)
     __shared__ float red[8];
     if (K > KMAX)
         return;
-    an_build(res, add, s, gamma, K, eps, XN, red);
+    an_build<false>(res, add, s, gamma, K, eps, XN, red, NULL, NULL);
     int wpb = blockDim.x >> 5;
     int g4 = (N0 + 15) / 16 + (N1 + 15) / 16;
     int b4 = (g4 + wpb - 1) / wpb;
@@ -169,11 +196,10 @@ __device__ __forceinline__ void q4k_ffn_an_body(const uint8_t *Wg,
     __shared__ uint2 BT[KMAX / 256 * 4 * 32];
     __shared__ float X[KMAX / 256 * 8];
     __shared__ float M[KMAX / 256 * 8];
-    __shared__ float QS[KMAX / 256];
     __shared__ float XS[KMAX / 256];
     if (K > KMAX)
         return;
-    an_build(res, add, s, gamma, K, eps, XN, red);
+    an_build<true>(res, add, s, gamma, K, eps, XN, red, X, M);
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     int nw = (gridDim.x * blockDim.x) >> 5;
@@ -184,30 +210,19 @@ __device__ __forceinline__ void q4k_ffn_an_body(const uint8_t *Wg,
     float pw = t == 0 ? 1.0f : t == 1 ? 256.0f : t == 2 ? 65536.0f : 16777216.0f;
     int zero = 0;
     const int packed = 1;
-    for (int j = threadIdx.x; j < nb * 8; j += blockDim.x) {
-        const float4 *p = (const float4 *)(XN + j * 32);
-        float sm = 0.0f, m = 0.0f;
-        for (int i = 0; i < 8; i++) {
-            float4 v = p[i];
-            sm += (v.x + v.y) + (v.z + v.w);
-            m = fmaxf(fmaxf(m, fmaxf(fabsf(v.x), fabsf(v.y))),
-                      fmaxf(fabsf(v.z), fabsf(v.w)));
-        }
-        X[j] = sm;
-        M[j] = m;
-    }
-    __syncthreads();
     for (int b = threadIdx.x; b < nb; b += blockDim.x) {
         float m = 0.0f;
         for (int i = 0; i < 8; i++)
             m = fmaxf(m, M[b * 8 + i]);
-        QS[b] = m > 0.0f ? T4_LIM / m : 0.0f;
         XS[b] = m / T4_LIM;
     }
-    __syncthreads();
     for (int e = threadIdx.x; e < nb * 16; e += blockDim.x) {
         int b = e >> 4, p = (e >> 2) & 3, tt = e & 3;
-        float qs = QS[b];
+        float m = M[b * 8 + (e & 7)];
+        unsigned qmask = 0xffu << (threadIdx.x & 24);
+        for (int o = 1; o < 8; o <<= 1)
+            m = fmaxf(m, __shfl_xor_sync(qmask, m, o));
+        float qs = m > 0.0f ? T4_LIM / m : 0.0f;
         const float *xl = XN + b * 256 + (2 * p) * 32 + 8 * tt;
         const float *xh = xl + 32;
         uint32_t ev[8], od[8];
