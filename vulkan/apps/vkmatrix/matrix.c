@@ -11,6 +11,8 @@
  *   - the per-pixel camera rotations are hoisted into one per-frame 3x3
  *     matrix (they are linear maps applied to (uv.x, 2, uv.y)),
  *   - sin()/cos() use the float libm variants (GLSL highp float semantics).
+ * One intentional visual deviation: strips carry a per-strip tint (mostly the
+ * reference green, a minority of other bright hues), see strip_tint().
  * The verbatim reference pass is kept alongside in res/reference.glsl.
  */
 #include "matrix.h"
@@ -191,6 +193,31 @@ static float random_char(matrix_cache *cc, float outerx, float outery, float ux,
 
 /* ---- digital rain --------------------------------------------------------- */
 
+/* Per-strip tint (deviation from the reference, mirrored in matrix.comp):
+ * the reference never reads cell_hash2.y, so it selects one colour for the
+ * whole strip.  Entries are {body rgb, head rgb}; index 0 is the reference
+ * green pair, the others are bright hues (head = body + (1-body)*0.6) and
+ * none of them is black.  Selection: sel < 0.88 -> green, else 1..6. */
+static const float g_tints[7][6] = {
+    { 0.25f, 0.80f, 0.40f, 0.67f, 1.00f, 0.82f },   /* green (reference) */
+    { 0.25f, 0.80f, 0.85f, 0.70f, 0.92f, 0.94f },   /* cyan    */
+    { 0.85f, 0.75f, 0.20f, 0.94f, 0.90f, 0.68f },   /* amber   */
+    { 0.80f, 0.25f, 0.75f, 0.92f, 0.70f, 0.90f },   /* magenta */
+    { 0.85f, 0.25f, 0.25f, 0.94f, 0.70f, 0.70f },   /* red     */
+    { 0.30f, 0.45f, 0.95f, 0.72f, 0.78f, 0.98f },   /* blue    */
+    { 0.75f, 0.75f, 0.75f, 0.90f, 0.90f, 0.90f },   /* white   */
+};
+
+static const float *strip_tint(float sel)
+{
+    int idx = 0;
+    if (sel >= 0.88f) {
+        idx = 1 + (int)floorf((sel - 0.88f) / 0.12f * 6.0f);
+        if (idx > 6) idx = 6;
+    }
+    return g_tints[idx];
+}
+
 /* xy - horizontal, z - vertical.  Returns premultiplied rgb in out[3]. */
 static void rain(matrix_cache *cc, const float ro3[3], const float rd3[3], float time,
                  int iterations, float out[3])
@@ -317,11 +344,13 @@ static void rain(matrix_cache *cc, const float ro3[3], const float rd3[3], float
                                             fmaxf(1.0f, 3.0f - c / 2.0f) * 0.2f);
                             a *= clampf((chars_count - 0.5f - c) / 2.0f, 0.0f, 1.0f);
                             if (a > 0.0f) {
+                                const float *tc;
                                 att = 1.0f + sq(0.06f * tmin / t3_to_t2);
+                                tc = strip_tint(ch2[1]);
                                 if (c == 0.0f) {
-                                    col[0] = 0.67f / att; col[1] = 1.00f / att; col[2] = 0.82f / att;
+                                    col[0] = tc[3] / att; col[1] = tc[4] / att; col[2] = tc[5] / att;
                                 } else {
-                                    col[0] = 0.25f / att; col[1] = 0.80f / att; col[2] = 0.40f / att;
+                                    col[0] = tc[0] / att; col[1] = tc[1] / att; col[2] = tc[2] / att;
                                 }
                                 a1 = result[3];
                                 result[3] = a1 + (1.0f - a1) * a;

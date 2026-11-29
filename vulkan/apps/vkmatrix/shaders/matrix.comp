@@ -14,7 +14,9 @@
  *   - fragCoord is bottom-left (fy = H - 0.5 - row), pixel centres +0.5;
  *   - the reference `continue` (gap cells) becomes an inverted guard, and the
  *     early `return result.xyz` becomes a done flag + structured breaks;
- *   - output packing matches the graph canvas: r | g<<8 | b<<16 | 0xff000000.
+ *   - output packing matches the graph canvas: r | g<<8 | b<<16 | 0xff000000;
+ *   - intentional deviation: each strip gets a tint from cell_hash2.y (mostly
+ *     the reference green, a minority of other bright hues), same as matrix.c.
  *
  * params p[]: [0]=time [1]=W [2]=H [3..5]=ro [6..14]=M (column-major)
  * out px[]:   W*H packed pixels, row-major from the TOP row.
@@ -98,6 +100,25 @@ void main()
                     cv.x * 271.9 + cv.y * 269.5 + cv.z * 311.7))
                     * 43758.5453123);
                 vec4 cell_hash2 = fract(cell_hash * vec4(127.1, 311.7, 271.9, 124.6));
+                /* per-strip tint (EwokOS deviation from the reference, mirrored
+                 * in matrix.c): cell_hash2.y is unused by the reference, so it
+                 * selects a colour for the whole strip.  ~88% keep the reference
+                 * green pair; the rest pick one of six bright hues (never black).
+                 * Constant-only ternary chain keeps glslang on OpSelect. */
+                float tsel = cell_hash2.y;
+                float tidx = tsel < 0.88 ? 0.0 :
+                             min(1.0 + floor((tsel - 0.88) / 0.12 * 6.0), 6.0);
+                vec3 body_col = vec3(0.25, 0.80, 0.40);
+                vec3 head_col = vec3(0.67, 1.00, 0.82);
+                if (tidx >= 0.5) {
+                    body_col = tidx < 1.5 ? vec3(0.25, 0.80, 0.85) :   /* cyan    */
+                               tidx < 2.5 ? vec3(0.85, 0.75, 0.20) :   /* amber   */
+                               tidx < 3.5 ? vec3(0.80, 0.25, 0.75) :   /* magenta */
+                               tidx < 4.5 ? vec3(0.85, 0.25, 0.25) :   /* red     */
+                               tidx < 5.5 ? vec3(0.30, 0.45, 0.95) :   /* blue    */
+                                            vec3(0.75, 0.75, 0.75);    /* white   */
+                    head_col = body_col + (vec3(1.0) - body_col) * 0.6;
+                }
                 float chars_count = cell_hash.w * 33.0 + 7.0;
                 float target_length = chars_count * 0.15;
                 float target_rad = 0.05;                 /* STRIP_CHAR_WIDTH/2 */
@@ -164,8 +185,7 @@ void main()
                                 if (a > 0.0) {
                                     float attenuation = 1.0 +
                                         pow(0.06 * tmin / t3_to_t2, 2.0);
-                                    vec3 col = (c == 0.0 ? vec3(0.67, 1.0, 0.82)
-                                                         : vec3(0.25, 0.80, 0.40))
+                                    vec3 col = (c == 0.0 ? head_col : body_col)
                                                / attenuation;
                                     float a1 = result.a;
                                     result.a = a1 + (1.0 - a1) * a;
