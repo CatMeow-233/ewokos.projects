@@ -1,6 +1,6 @@
 # projects/llm — 通用 GGUF 推理 + OpenAI 标准接口 移交文档
 
-> 状态：host 全链已测；orin.nano 板上 `--gen`/`--selftest` 已测（经 gpud），decode 性能见 §4a；**`-s` HTTP 服务板测未完成**；改动已 commit、未 push。最后更新 2026-11-27。
+> 状态：host 全链已测；orin.nano 板上 `--gen`/`--selftest` 已测（经 gpud），decode 性能见 §4a；**`-s` HTTP 服务板测未完成**；改动已 commit、未 push。最后更新 2026-11-29。
 > 前身：`projects/qwen`（Qwen3-4B 专用）+ `projects/llama`（Llama-3.2-1B 专用），两者已被本项目取代，**专用移交文档已移除**，板端基础设施事实并入本文 §4。
 > 接手先读本文 + `projects/kuda`。
 
@@ -71,7 +71,7 @@
 
 基准：Llama-3.2-1B-Instruct Q4_K_M，`--gen --prompt Count_from_1_to_30_separated_by_commas. --temp 0`。短基准 23 prompt + 64 gen；长上下文加 `--ignore-eos --tokens 1000`。
 
-**现值（已测 2026-11-27，gpud 无其它客户端）**：短基准 **99.3 tok/s**（≈10.07 ms/步），1000 token **92.2 tok/s**。
+**历史增量构建值（已测 2026-11-27，gpud 无其它客户端）**：短基准 **99.3 tok/s**（≈10.07 ms/步），1000 token **92.2 tok/s**。2026-11-29 查明该数值依赖 `f93e2466e` 之前的陈旧 `libewoksys` 对象，不能由同一源码树的干净重建复现，不再作为 clean-build 对照基线。
 
 **Qwen3-4B-Instruct-2507 Q4_K_M（已测 2026-11-27，gpud65，桌面安静、decode 期间无其它 gpud 客户）**：同基准 prompt。融合移植前（llm65+ops65）短基准（22 prompt + 64 gen）**27.01 tok/s**、1000 token **24.89 tok/s**。移植后（llm66+ops66）相邻 A/B/A：短 **27.91 / 27.51（对照）/ 27.92**（**+1.5%**，三轮文本 md5 一致）；1000 token **25.21 对 24.88（对照）**（**+1.3%**，尾部文本 md5 一致）；prefill 746→712 ms。Llama 回归 **99.20 tok/s**，全文 md5 `51fb995d…` 与基线逐字节一致。输出正确（1–30 计数；长测过 EOS 后继续生成，同 Llama 行为）。KV fp32 ctx2048 ≈604 MB + 权重 2.32 GiB，总 ~3 GiB 在 4000M GPU 池内。NFS 加载 ~6.5–8 min/次。§4.11 的 ~2.6 tok/s 为优化前旧基线，已被取代。
 
@@ -85,6 +85,13 @@
 | 融合核移植 Qwen3：KMAX 2560 变体 + qk_norm 走 cs=NULL + mixed warp 上限解除（每层 ~11 → 8 次） | projects `643b87b0` | Qwen 短 27.5 → 27.9（+1.5%）；1000 token 24.88 → 25.21（+1.3%）；Llama 99.2 无回归、md5 一致 |
 
 以上各项 A/B 输出逐字符一致（短 md5 `51fb995d…`，长 md5 `2ed03217…`）。
+
+**2026-11-29 clean-build 退化根因与修复（已板测）**
+
+- 根因：`f93e2466e` 将 `ipc_call()` 的首次忙/未返回重试直接改为 500µs 起步的睡眠退避。gpud 是 single-task 服务，批量 launch RPC 的短等待因此被 tick 量化，GPU 核耗时不变但提交间隙增大。旧 `llm66` 的反汇编是首次重试立即继续，干净构建的 `llm83` 则含 `usleep`，证实旧高性能来自未随源码重编的 `libewoksys`。
+- 修复：`ipc_call()` 先 64 次快速轮询，再至多 2048 次 `sched_yield()`，持续冲突后仍进入原有指数睡眠退避；不恢复无界忙等，不改 GPU/DMA/信号量路径。
+- 同一 gpud、`ops66.cubin`、相邻 `llm83 → llm84 → llm83 → llm84`：decode **92.08 / 97.82 / 90.83 / 97.04 tok/s**；prefill **218 / 191 / 217 / 192 ms**。修复版两轮均值 97.43，对照两轮均值 91.46，提升 6.5%。四轮输出均为正确的 1–30 计数且文本一致。
+- `llm83`/`llm84` 的符号对照只有 `ipc_call` 与 `ipc_call_wait` 大小变化；host 合成自检 312/0。Qwen 与 1000-token 路径本轮未测，不外推。
 
 **融合核（`gemv_an.cu`）**
 
