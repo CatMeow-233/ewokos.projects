@@ -9,8 +9,10 @@
 #   vkfonts  - "Better Text in Shaders" (Shadertoy 43t3WX): verbatim Common/Image
 #              tabs run as the SPIR-V fragment shader over a font-atlas texture,
 #              fullscreen-triangle VS -> present (GUI app)
-#   vkolddisp - "Improved 96-bit 8x12 Font" (Shadertoy lc3BRn): native font-engine
-#              port uploads a coverage texture, verbatim Buffer B/Image tabs run
+#   vkolddisp - retro CRT console: "Improved 96-bit 8x12 Font" (Shadertoy
+#              lc3BRn) look wrapping a real terminal (xterm-style shell
+#              plumbing + gterminal engine); the native font-engine port
+#              uploads a coverage texture, verbatim Buffer B/Image tabs run
 #              as the SPIR-V fragment shader, fullscreen-triangle VS -> present
 DIRS := vkteapot vkmatrix vkfonts vkolddisp
 

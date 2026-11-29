@@ -150,35 +150,36 @@ private:
 
     LayoutMetrics getLayout() const {
         LayoutMetrics layout;
-        int widgetW = area.w > 0 ? area.w : DEFAULT_WIN_W;
-        int widgetH = area.h > 0 ? area.h : DEFAULT_WIN_H;
+        int widgetW = area.w > 0 ? area.w : X::hidpiSize(DEFAULT_WIN_W);
+        int widgetH = area.h > 0 ? area.h : X::hidpiSize(DEFAULT_WIN_H);
 
-        layout.outerPad = 12;
-        layout.sectionGap = 10;
-        layout.faceSize = 30;
-        layout.digitW = 14;
-        layout.digitH = 26;
-        layout.buttonH = 24;
-        layout.buttonW = 48;
-        layout.fontSize = 12;
-        layout.hintFontSize = 10;
+        layout.outerPad = X::hidpiSize(12);
+        layout.sectionGap = X::hidpiSize(10);
+        layout.faceSize = X::hidpiSize(30);
+        layout.digitW = X::hidpiSize(14);
+        layout.digitH = X::hidpiSize(26);
+        layout.buttonH = X::hidpiSize(24);
+        layout.buttonW = X::hidpiSize(48);
+        layout.fontSize = X::hidpiSize(12);
+        layout.hintFontSize = X::hidpiSize(10);
 
-        int buttonsRowW = LEVEL_COUNT * layout.buttonW + (LEVEL_COUNT - 1) * 8;
-        int framePad = 6;
-        int availableBoardH = widgetH - layout.outerPad * 3 - 70 - layout.buttonH - 24;
+        int buttonGap = X::hidpiSize(8);
+        int buttonsRowW = LEVEL_COUNT * layout.buttonW + (LEVEL_COUNT - 1) * buttonGap;
+        int framePad = X::hidpiSize(6);
+        int availableBoardH = widgetH - layout.outerPad * 3 - X::hidpiSize(70) - layout.buttonH - X::hidpiSize(24);
         int availableBoardW = widgetW - layout.outerPad * 2 - framePad * 2;
-        if(availableBoardH < 80) {
-            availableBoardH = 80;
+        if(availableBoardH < X::hidpiSize(80)) {
+            availableBoardH = X::hidpiSize(80);
         }
-        if(availableBoardW < 80) {
-            availableBoardW = 80;
+        if(availableBoardW < X::hidpiSize(80)) {
+            availableBoardW = X::hidpiSize(80);
         }
 
         layout.cell = minInt(availableBoardW / cols, availableBoardH / rows);
-        layout.cell = clampInt(layout.cell, 12, 36);
+        layout.cell = clampInt(layout.cell, X::hidpiSize(12), X::hidpiSize(36));
         layout.boardW = layout.cell * cols;
         layout.boardH = layout.cell * rows;
-        layout.contentW = maxInt(layout.boardW + framePad * 2, buttonsRowW + 12);
+        layout.contentW = maxInt(layout.boardW + framePad * 2, buttonsRowW + X::hidpiSize(12));
         if(layout.contentW > widgetW - layout.outerPad * 2) {
             layout.contentW = widgetW - layout.outerPad * 2;
         }
@@ -188,24 +189,24 @@ private:
         }
 
         layout.topPanelY = layout.outerPad;
-        layout.topPanelH = 78;
-        layout.boardPanelY = layout.topPanelY + layout.topPanelH + layout.sectionGap + layout.buttonH + 10;
+        layout.topPanelH = X::hidpiSize(78);
+        layout.boardPanelY = layout.topPanelY + layout.topPanelH + layout.sectionGap + layout.buttonH + X::hidpiSize(10);
         layout.boardPanelH = layout.boardH + framePad * 2;
         layout.boardX = layout.contentX + (layout.contentW - layout.boardW) / 2;
         layout.boardY = layout.boardPanelY + framePad;
 
-        int counterW = layout.digitW * 3 + 10;
-        int counterH = layout.digitH + 6;
-        int statusY = layout.topPanelY + 10;
-        layout.minesRect = makeRect(layout.contentX + 8, statusY, counterW, counterH);
-        layout.timeRect = makeRect(layout.contentX + layout.contentW - counterW - 8, statusY, counterW, counterH);
+        int counterW = layout.digitW * 3 + X::hidpiSize(10);
+        int counterH = layout.digitH + X::hidpiSize(6);
+        int statusY = layout.topPanelY + X::hidpiSize(10);
+        layout.minesRect = makeRect(layout.contentX + X::hidpiSize(8), statusY, counterW, counterH);
+        layout.timeRect = makeRect(layout.contentX + layout.contentW - counterW - X::hidpiSize(8), statusY, counterW, counterH);
         layout.faceRect = makeRect(layout.contentX + (layout.contentW - layout.faceSize) / 2,
                 statusY + (counterH - layout.faceSize) / 2, layout.faceSize, layout.faceSize);
 
         int buttonsStartX = layout.contentX + (layout.contentW - buttonsRowW) / 2;
         int buttonsY = layout.topPanelY + layout.topPanelH + layout.sectionGap;
         for(int i = 0; i < LEVEL_COUNT; i++) {
-            layout.difficultyRect[i] = makeRect(buttonsStartX + i * (layout.buttonW + 8),
+            layout.difficultyRect[i] = makeRect(buttonsStartX + i * (layout.buttonW + buttonGap),
                     buttonsY, layout.buttonW, layout.buttonH);
         }
         return layout;
@@ -550,7 +551,7 @@ private:
             mask = 0x40;
         }
 
-        int thick = maxInt(2, r.w / 5);
+        int thick = maxInt(X::hidpiSize(2), r.w / 5);
         int midY = r.y + r.h / 2 - thick / 2;
         int rightX = r.x + r.w - thick;
         int bottomY = r.y + r.h - thick;
@@ -567,7 +568,8 @@ private:
     void drawCounter(graph_t* g, const grect_t& outer, int value, int digitW, int digitH) const {
         drawPanel(g, outer, true);
 
-        grect_t inner = makeRect(outer.x + 2, outer.y + 2, outer.w - 4, outer.h - 4);
+        int inset = X::hidpiSize(2);
+        grect_t inner = makeRect(outer.x + inset, outer.y + inset, outer.w - inset * 2, outer.h - inset * 2);
         graph_fill_rect(g, inner.x, inner.y, inner.w, inner.h, COLOR_COUNTER_BG);
 
         char chars[3];
@@ -589,7 +591,7 @@ private:
             chars[2] = (char)('0' + value % 10);
         }
 
-        int gap = 1;
+        int gap = X::hidpiSize(1);
         int totalW = digitW * 3 + gap * 2;
         int startX = inner.x + (inner.w - totalW) / 2;
         int startY = inner.y + (inner.h - digitH) / 2;
@@ -602,27 +604,32 @@ private:
     void drawMine(graph_t* g, const grect_t& r) const {
         int cx = r.x + r.w / 2;
         int cy = r.y + r.h / 2;
-        int radius = maxInt(3, r.w / 5);
+        int radius = maxInt(X::hidpiSize(3), r.w / 5);
+        int spike = X::hidpiSize(3);
+        int diag = X::hidpiSize(2);
         graph_fill_circle(g, cx, cy, radius, COLOR_MINE);
-        graph_line(g, cx - radius - 3, cy, cx + radius + 3, cy, COLOR_MINE);
-        graph_line(g, cx, cy - radius - 3, cx, cy + radius + 3, COLOR_MINE);
-        graph_line(g, cx - radius - 2, cy - radius - 2, cx + radius + 2, cy + radius + 2, COLOR_MINE);
-        graph_line(g, cx - radius - 2, cy + radius + 2, cx + radius + 2, cy - radius - 2, COLOR_MINE);
-        graph_fill_circle(g, cx - radius / 2, cy - radius / 2, maxInt(1, radius / 3), 0xFFFFFFFF);
+        graph_line(g, cx - radius - spike, cy, cx + radius + spike, cy, COLOR_MINE);
+        graph_line(g, cx, cy - radius - spike, cx, cy + radius + spike, COLOR_MINE);
+        graph_line(g, cx - radius - diag, cy - radius - diag, cx + radius + diag, cy + radius + diag, COLOR_MINE);
+        graph_line(g, cx - radius - diag, cy + radius + diag, cx + radius + diag, cy - radius - diag, COLOR_MINE);
+        graph_fill_circle(g, cx - radius / 2, cy - radius / 2, maxInt(X::hidpiSize(1), radius / 3), 0xFFFFFFFF);
     }
 
     void drawFlag(graph_t* g, const grect_t& r, bool wrong) const {
-        int poleX = r.x + r.w / 2 - 1;
-        int poleTop = r.y + maxInt(2, r.h / 5);
-        int poleBottom = r.y + r.h - maxInt(3, r.h / 5);
-        graph_fill_rect(g, poleX, poleTop, 2, poleBottom - poleTop, 0xFF202020);
-        graph_line(g, poleX + 1, poleTop, poleX + r.w / 4, poleTop + r.h / 4, COLOR_FLAG);
-        graph_line(g, poleX + r.w / 4, poleTop + r.h / 4, poleX + 1, poleTop + r.h / 2 - 1, COLOR_FLAG);
-        graph_fill_rect(g, poleX + 1, poleTop + 1, maxInt(3, r.w / 4 - 1), maxInt(3, r.h / 4), COLOR_FLAG);
-        graph_fill_rect(g, poleX - r.w / 4, poleBottom, r.w / 2, 2, 0xFF202020);
+        int unit = X::hidpiSize(1);
+        int poleX = r.x + r.w / 2 - unit;
+        int poleTop = r.y + maxInt(X::hidpiSize(2), r.h / 5);
+        int poleBottom = r.y + r.h - maxInt(X::hidpiSize(3), r.h / 5);
+        graph_fill_rect(g, poleX, poleTop, unit * 2, poleBottom - poleTop, 0xFF202020);
+        graph_line(g, poleX + unit, poleTop, poleX + r.w / 4, poleTop + r.h / 4, COLOR_FLAG);
+        graph_line(g, poleX + r.w / 4, poleTop + r.h / 4, poleX + unit, poleTop + r.h / 2 - unit, COLOR_FLAG);
+        graph_fill_rect(g, poleX + unit, poleTop + unit, maxInt(X::hidpiSize(3), r.w / 4 - unit), maxInt(X::hidpiSize(3), r.h / 4), COLOR_FLAG);
+        graph_fill_rect(g, poleX - r.w / 4, poleBottom, r.w / 2, unit * 2, 0xFF202020);
         if(wrong) {
-            graph_line(g, r.x + 2, r.y + 2, r.x + r.w - 3, r.y + r.h - 3, 0xFF000000);
-            graph_line(g, r.x + 2, r.y + r.h - 3, r.x + r.w - 3, r.y + 2, 0xFF000000);
+            int inset = X::hidpiSize(2);
+            int inset2 = X::hidpiSize(3);
+            graph_line(g, r.x + inset, r.y + inset, r.x + r.w - inset2, r.y + r.h - inset2, 0xFF000000);
+            graph_line(g, r.x + inset, r.y + r.h - inset2, r.x + r.w - inset2, r.y + inset, 0xFF000000);
         }
     }
 
@@ -630,34 +637,37 @@ private:
         graph_fill_3d(g, r.x, r.y, r.w, r.h, COLOR_PANEL, facePressed);
         int cx = r.x + r.w / 2;
         int cy = r.y + r.h / 2;
-        int radius = r.w / 2 - 5;
+        int radius = r.w / 2 - X::hidpiSize(5);
+        int unit = X::hidpiSize(1);
+        int eye = X::hidpiSize(2);
+        int eyeY = X::hidpiSize(4);
         graph_fill_circle(g, cx, cy, radius, COLOR_FACE);
-        graph_circle(g, cx, cy, radius, 1, 0xFF000000);
+        graph_circle(g, cx, cy, radius, unit, 0xFF000000);
 
         if(lost) {
-            graph_line(g, cx - radius / 2 - 2, cy - 4, cx - radius / 2 + 2, cy, 0xFF000000);
-            graph_line(g, cx - radius / 2 - 2, cy, cx - radius / 2 + 2, cy - 4, 0xFF000000);
-            graph_line(g, cx + radius / 2 - 2, cy - 4, cx + radius / 2 + 2, cy, 0xFF000000);
-            graph_line(g, cx + radius / 2 - 2, cy, cx + radius / 2 + 2, cy - 4, 0xFF000000);
+            graph_line(g, cx - radius / 2 - eye, cy - eyeY, cx - radius / 2 + eye, cy, 0xFF000000);
+            graph_line(g, cx - radius / 2 - eye, cy, cx - radius / 2 + eye, cy - eyeY, 0xFF000000);
+            graph_line(g, cx + radius / 2 - eye, cy - eyeY, cx + radius / 2 + eye, cy, 0xFF000000);
+            graph_line(g, cx + radius / 2 - eye, cy, cx + radius / 2 + eye, cy - eyeY, 0xFF000000);
             graph_line(g, cx - radius / 2, cy + radius / 2, cx + radius / 2, cy + radius / 2, 0xFF000000);
         }
         else if(won) {
-            graph_fill_rect(g, cx - radius / 2 - 2, cy - 5, 6, 3, 0xFF000000);
-            graph_fill_rect(g, cx + radius / 2 - 4, cy - 5, 6, 3, 0xFF000000);
-            graph_line(g, cx - radius / 2 + 4, cy - 4, cx + radius / 2 - 4, cy - 4, 0xFF000000);
-            graph_line(g, cx - radius / 2, cy + radius / 3, cx - 1, cy + radius / 2, 0xFF000000);
-            graph_line(g, cx - 1, cy + radius / 2, cx + radius / 2, cy + radius / 3, 0xFF000000);
+            graph_fill_rect(g, cx - radius / 2 - eye, cy - X::hidpiSize(5), X::hidpiSize(6), X::hidpiSize(3), 0xFF000000);
+            graph_fill_rect(g, cx + radius / 2 - X::hidpiSize(4), cy - X::hidpiSize(5), X::hidpiSize(6), X::hidpiSize(3), 0xFF000000);
+            graph_line(g, cx - radius / 2 + eyeY, cy - eyeY, cx + radius / 2 - eyeY, cy - eyeY, 0xFF000000);
+            graph_line(g, cx - radius / 2, cy + radius / 3, cx - unit, cy + radius / 2, 0xFF000000);
+            graph_line(g, cx - unit, cy + radius / 2, cx + radius / 2, cy + radius / 3, 0xFF000000);
         }
         else if(leftDown) {
-            graph_fill_circle(g, cx - radius / 2, cy - 4, 2, 0xFF000000);
-            graph_fill_circle(g, cx + radius / 2, cy - 4, 2, 0xFF000000);
-            graph_circle(g, cx, cy + radius / 3, maxInt(2, radius / 3), 1, 0xFF000000);
+            graph_fill_circle(g, cx - radius / 2, cy - eyeY, eye, 0xFF000000);
+            graph_fill_circle(g, cx + radius / 2, cy - eyeY, eye, 0xFF000000);
+            graph_circle(g, cx, cy + radius / 3, maxInt(eye, radius / 3), unit, 0xFF000000);
         }
         else {
-            graph_fill_circle(g, cx - radius / 2, cy - 4, 2, 0xFF000000);
-            graph_fill_circle(g, cx + radius / 2, cy - 4, 2, 0xFF000000);
-            graph_line(g, cx - radius / 2, cy + radius / 4, cx - 1, cy + radius / 2, 0xFF000000);
-            graph_line(g, cx - 1, cy + radius / 2, cx + radius / 2, cy + radius / 4, 0xFF000000);
+            graph_fill_circle(g, cx - radius / 2, cy - eyeY, eye, 0xFF000000);
+            graph_fill_circle(g, cx + radius / 2, cy - eyeY, eye, 0xFF000000);
+            graph_line(g, cx - radius / 2, cy + radius / 4, cx - unit, cy + radius / 2, 0xFF000000);
+            graph_line(g, cx - unit, cy + radius / 2, cx + radius / 2, cy + radius / 4, 0xFF000000);
         }
     }
 
@@ -678,8 +688,9 @@ private:
         drawCounter(g, layout.timeRect, elapsedSec, layout.digitW, layout.digitH);
         drawFace(g, layout.faceRect);
 
-        grect_t labelRect = makeRect(layout.contentX + 6, layout.topPanelY + layout.topPanelH - 22,
-                layout.contentW - 12, 12);
+        grect_t labelRect = makeRect(layout.contentX + X::hidpiSize(6),
+                layout.topPanelY + layout.topPanelH - X::hidpiSize(22),
+                layout.contentW - X::hidpiSize(12), X::hidpiSize(12));
         drawCenteredText(g, theme, labelRect, "R: restart   1/2/3: level", layout.hintFontSize, COLOR_HINT);
     }
 
@@ -690,7 +701,7 @@ private:
         uint32_t tw, th;
         font_text_size(text, theme->getFont(), fontSize, &tw, &th);
         int tx = r.x + (r.w - (int)tw) / 2;
-        int ty = r.y + (r.h - (int)th) / 2 - 1;
+        int ty = r.y + (r.h - (int)th) / 2 - X::hidpiSize(1);
         graph_draw_text_font(g, tx, ty, text, theme->getFont(), fontSize, getNumberColor(number));
     }
 
@@ -710,7 +721,7 @@ private:
                 drawFlag(g, r, true);
             }
             else if(cell.adjacent > 0) {
-                drawNumberCell(g, theme, r, cell.adjacent, maxInt(10, layout.cell * 2 / 3));
+                drawNumberCell(g, theme, r, cell.adjacent, maxInt(X::hidpiSize(10), layout.cell * 2 / 3));
             }
         }
         else {
@@ -740,9 +751,9 @@ protected:
             }
         }
 
-        if(area.h > layout.boardPanelY + layout.boardPanelH + 18) {
-            grect_t hintRect = makeRect(layout.contentX, layout.boardPanelY + layout.boardPanelH + 6,
-                    layout.contentW, 12);
+        if(area.h > layout.boardPanelY + layout.boardPanelH + X::hidpiSize(18)) {
+            grect_t hintRect = makeRect(layout.contentX, layout.boardPanelY + layout.boardPanelH + X::hidpiSize(6),
+                    layout.contentW, X::hidpiSize(12));
             drawCenteredText(g, theme, hintRect,
                     "Click: flag   Double click: open",
                     layout.hintFontSize, COLOR_HINT);
@@ -951,8 +962,8 @@ int main(int argc, char** argv) {
     grect_t wr;
     wr.x = 120;
     wr.y = 60;
-    wr.w = DEFAULT_WIN_W;
-    wr.h = DEFAULT_WIN_H;
+    wr.w = X::hidpiSize(DEFAULT_WIN_W);
+    wr.h = X::hidpiSize(DEFAULT_WIN_H);
 
     win.open(&x, -1, wr, "Mine", XWIN_STYLE_NORMAL, true);
     win.max();

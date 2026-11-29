@@ -377,15 +377,15 @@ private:
             scale = 0.0f;
         }
 
-        layout.cardW = scaleMetric(BASE_CARD_W, scale, 18);
-        layout.cardH = scaleMetric(BASE_CARD_H, scale, 26);
-        layout.cardOffsetOpen = scaleMetric(BASE_CARD_OFFSET_OPEN, scale, 6);
-        layout.cardOffsetClose = scaleMetric(BASE_CARD_OFFSET_CLOSE, scale, 3);
-        layout.pileSpacingX = scaleMetric(BASE_PILE_SPACING_X, scale, 4);
-        layout.pileSpacingY = scaleMetric(BASE_PILE_SPACING_Y, scale, 6);
-        layout.headerHeight = BASE_HEADER_HEIGHT;
-        layout.leftPadding = scaleMetric(BASE_LEFT_PADDING, scale, 4);
-        layout.topPadding = layout.headerHeight + scaleMetric(8, scale, 4);
+        layout.cardW = scaleMetric(BASE_CARD_W, scale, X::hidpiSize(18));
+        layout.cardH = scaleMetric(BASE_CARD_H, scale, X::hidpiSize(26));
+        layout.cardOffsetOpen = scaleMetric(BASE_CARD_OFFSET_OPEN, scale, X::hidpiSize(6));
+        layout.cardOffsetClose = scaleMetric(BASE_CARD_OFFSET_CLOSE, scale, X::hidpiSize(3));
+        layout.pileSpacingX = scaleMetric(BASE_PILE_SPACING_X, scale, X::hidpiSize(4));
+        layout.pileSpacingY = scaleMetric(BASE_PILE_SPACING_Y, scale, X::hidpiSize(6));
+        layout.headerHeight = X::hidpiSize(BASE_HEADER_HEIGHT);
+        layout.leftPadding = scaleMetric(BASE_LEFT_PADDING, scale, X::hidpiSize(4));
+        layout.topPadding = layout.headerHeight + scaleMetric(8, scale, X::hidpiSize(4));
         layout.topRowHeight = layout.cardH + layout.pileSpacingY;
         layout.boardW = layout.leftPadding * 2 +
             7 * layout.cardW + 6 * layout.pileSpacingX;
@@ -405,13 +405,13 @@ private:
             }
         }
 
-        int bottomPadding = scaleMetric(BASE_BOTTOM_PADDING, scale, 8);
+        int bottomPadding = scaleMetric(BASE_BOTTOM_PADDING, scale, X::hidpiSize(8));
         layout.boardH = layout.tableauBaseY + maxTableauHeight + bottomPadding;
-        layout.infoFontSize = 12;
-        layout.cardFontSize = clampInt(scaleMetric(12, scale, 8), 8, 24);
-        layout.foundationHintSize = scaleMetric(24, scale, 10);
-        layout.centerSuitSize = scaleMetric(32, scale, 12);
-        layout.smallSuitSize = scaleMetric(10, scale, 4);
+        layout.infoFontSize = X::hidpiSize(12);
+        layout.cardFontSize = clampInt(scaleMetric(12, scale, 8), X::hidpiSize(8), X::hidpiSize(24));
+        layout.foundationHintSize = scaleMetric(24, scale, X::hidpiSize(10));
+        layout.centerSuitSize = scaleMetric(32, scale, X::hidpiSize(12));
+        layout.smallSuitSize = scaleMetric(10, scale, X::hidpiSize(4));
         return layout;
     }
 
@@ -420,8 +420,8 @@ private:
     }
 
     LayoutMetrics getLayoutMetrics() const {
-        int widgetW = area.w > 0 ? area.w : BASE_BOARD_W;
-        int widgetH = area.h > 0 ? area.h : BASE_BOARD_H;
+        int widgetW = area.w > 0 ? area.w : X::hidpiSize(BASE_BOARD_W);
+        int widgetH = area.h > 0 ? area.h : X::hidpiSize(BASE_BOARD_H);
 
         float low = 0.0f;
         float high = 1.0f;
@@ -482,9 +482,9 @@ private:
 
     grect_t getNewGameButtonRect(const LayoutMetrics& layout) const {
         grect_t rect;
-        rect.w = scaleMetric(84, (float)layout.cardW / (float)BASE_CARD_W, 56);
-        rect.h = clampInt(layout.headerHeight - 4, 12, layout.headerHeight - 2);
-        rect.x = area.w - rect.w - scaleMetric(8, (float)layout.cardW / (float)BASE_CARD_W, 6);
+        rect.w = scaleMetric(84, (float)layout.cardW / (float)BASE_CARD_W, X::hidpiSize(56));
+        rect.h = clampInt(layout.headerHeight - X::hidpiSize(4), X::hidpiSize(12), layout.headerHeight - X::hidpiSize(2));
+        rect.x = area.w - rect.w - scaleMetric(8, (float)layout.cardW / (float)BASE_CARD_W, X::hidpiSize(6));
         rect.y = (layout.headerHeight - rect.h) / 2;
         return rect;
     }
@@ -660,7 +660,7 @@ private:
             // Waste shows up to three spread cards
             int visible = p->count - idx;
             if(visible > 3) visible = 3;
-            cx += (3 - visible) * scaleMetric(14, (float)layout.cardW / (float)BASE_CARD_W, 4);
+            cx += (3 - visible) * scaleMetric(14, (float)layout.cardW / (float)BASE_CARD_W, X::hidpiSize(4));
         }
     }
 
@@ -915,7 +915,7 @@ private:
         int dx = autoMoveAnim.endX - autoMoveAnim.startX;
         int dy = autoMoveAnim.endY - autoMoveAnim.startY;
         int distance = abs(dx) + abs(dy);
-        int distanceSteps = distance / scaleMetric(36, (float)layout.cardW / (float)BASE_CARD_W, 12);
+        int distanceSteps = distance / scaleMetric(36, (float)layout.cardW / (float)BASE_CARD_W, X::hidpiSize(12));
         // Keep the same step count as before, but drive the timer faster so
         // the animation completes in roughly half the time.
         int timeSteps = (AUTO_FINISH_MOVE_MS * AUTO_FINISH_STEP_FPS + 999) / 1000;
@@ -1089,23 +1089,23 @@ protected:
         // Draw the top status bar so piles never overlap it
         graph_fill_rect(g, r.x, r.y, r.w, layout.headerHeight, COLOR_TITLE_BAR);
         // Bottom border of the status bar
-        graph_line(g, r.x, r.y + layout.headerHeight - 1,
-            r.x + r.w, r.y + layout.headerHeight - 1, 0xFF000000);
+        graph_fill_rect(g, r.x, r.y + layout.headerHeight - X::hidpiSize(1),
+            r.w, X::hidpiSize(1), 0xFF000000);
 
         // Draw the score and move count
         char info[64];
         snprintf(info, sizeof(info), "Score: %d   Moves: %d", score, moves);
         uint32_t tw, th;
         font_text_size(info, theme->getFont(), layout.infoFontSize, &tw, &th);
-        graph_draw_text_font(g, r.x + 8, r.y + (layout.headerHeight - th) / 2, info,
+        graph_draw_text_font(g, r.x + X::hidpiSize(8), r.y + (layout.headerHeight - th) / 2, info,
             theme->getFont(), layout.infoFontSize, COLOR_TITLE_TEXT);
 
         // Draw the top restart button for mouse-friendly reset
-        int btnRadius = scaleMetric(5, (float)layout.cardH / (float)BASE_CARD_H, 3);
+        int btnRadius = scaleMetric(5, (float)layout.cardH / (float)BASE_CARD_H, X::hidpiSize(3));
         graph_fill_round(g, newGameBtn.x, newGameBtn.y, newGameBtn.w, newGameBtn.h,
             btnRadius, COLOR_BTN_BG);
         graph_round(g, newGameBtn.x, newGameBtn.y, newGameBtn.w, newGameBtn.h,
-            btnRadius, 1, COLOR_CARD_BORDER);
+            btnRadius, X::hidpiSize(1), COLOR_CARD_BORDER);
         const char* restartText = "Restart";
         uint32_t rw, rh;
         font_text_size(restartText, theme->getFont(), layout.infoFontSize, &rw, &rh);
@@ -1118,12 +1118,12 @@ protected:
         const char* hint = "S:Stock  Dbl:Auto";
         uint32_t hw, hh;
         font_text_size(hint, theme->getFont(), layout.infoFontSize, &hw, &hh);
-        int hintRight = newGameBtn.x - scaleMetric(10, (float)layout.cardW / (float)BASE_CARD_W, 6);
+        int hintRight = newGameBtn.x - scaleMetric(10, (float)layout.cardW / (float)BASE_CARD_W, X::hidpiSize(6));
         graph_draw_text_font(g, hintRight - hw, r.y + (layout.headerHeight - hh) / 2, hint,
             theme->getFont(), layout.infoFontSize, COLOR_TITLE_TEXT);
 
         // Draw stock pile
-        int pileLabelFont = clampInt(layout.cardFontSize - 1, 8, 14);
+        int pileLabelFont = clampInt(layout.cardFontSize - X::hidpiSize(1), X::hidpiSize(8), X::hidpiSize(14));
         drawPileLabel(g, stock.x, stock.y, layout.cardW, "Stock",
             theme, pileLabelFont, COLOR_TITLE_TEXT);
         drawPileSlot(g, stock.x, stock.y, stock.count == 0, layout);
@@ -1188,8 +1188,8 @@ protected:
                     int baseX, baseY;
                     getCardPos(&foundation[i], foundation[i].count - 1, baseX, baseY, layout);
                     // Give each card a different time-based float offset
-                    int offsetY = ((phase + i * 3) % 7 - 3) * 2;
-                    int offsetX = ((phase + i * 2) % 5 - 2) * 2;
+                    int offsetY = ((phase + i * 3) % 7 - 3) * X::hidpiSize(2);
+                    int offsetX = ((phase + i * 2) % 5 - 2) * X::hidpiSize(2);
                     // Redraw the top card with the floating offset
                     Card c = foundation[i].cards[foundation[i].count - 1];
                     drawCard(g, baseX + offsetX, baseY + offsetY, c, theme, true, layout);
@@ -1203,7 +1203,7 @@ protected:
                 int x = r.x + (seed % r.w);
                 seed = (seed * 7 + i * 31) % 1000;
                 int y = r.y + (seed % r.h);
-                int sz = 8 + ((phase + i) % 14);
+                int sz = X::hidpiSize(8) + X::hidpiSize((phase + i) % 14);
                 int suit = (phase + i) % 4;
                 drawSuit(g, x, y, sz, suit);
             }
@@ -1215,17 +1215,17 @@ protected:
                 int x = r.x + (seed % r.w);
                 seed = (seed * 11 + i * 23) % 1000;
                 int y = r.y + (seed % r.h);
-                graph_fill_circle(g, x, y, 2, starColor);
+                graph_fill_circle(g, x, y, X::hidpiSize(2), starColor);
             }
 
             // Victory message box
-            int winBoxW = scaleMetric(220, (float)layout.cardW / (float)BASE_CARD_W, 120);
-            int winBoxH = scaleMetric(70, (float)layout.cardH / (float)BASE_CARD_H, 42);
-            int winBoxR = scaleMetric(14, (float)layout.cardH / (float)BASE_CARD_H, 8);
+            int winBoxW = scaleMetric(220, (float)layout.cardW / (float)BASE_CARD_W, X::hidpiSize(120));
+            int winBoxH = scaleMetric(70, (float)layout.cardH / (float)BASE_CARD_H, X::hidpiSize(42));
+            int winBoxR = scaleMetric(14, (float)layout.cardH / (float)BASE_CARD_H, X::hidpiSize(8));
             char win[64];
             snprintf(win, sizeof(win), "You Win!  Score: %d", score);
             uint32_t ww, wh;
-            int winFontSize = clampInt(layout.infoFontSize + 2, 12, 28);
+            int winFontSize = clampInt(layout.infoFontSize + X::hidpiSize(2), X::hidpiSize(12), X::hidpiSize(28));
             font_text_size(win, theme->getFont(), winFontSize, &ww, &wh);
             const char* hint = "Press N for new game";
             font_text_size(hint, theme->getFont(), layout.infoFontSize, &hw, &hh);
@@ -1234,8 +1234,8 @@ protected:
             if((int)hw > winTextW) {
                 winTextW = (int)hw;
             }
-            int winBoxPadX = scaleMetric(20, (float)layout.cardW / (float)BASE_CARD_W, 12);
-            int winBoxMarginX = scaleMetric(20, (float)layout.cardW / (float)BASE_CARD_W, 8);
+            int winBoxPadX = scaleMetric(20, (float)layout.cardW / (float)BASE_CARD_W, X::hidpiSize(12));
+            int winBoxMarginX = scaleMetric(20, (float)layout.cardW / (float)BASE_CARD_W, X::hidpiSize(8));
             int desiredWinBoxW = winTextW + winBoxPadX * 2;
             if(desiredWinBoxW > winBoxW) {
                 winBoxW = desiredWinBoxW;
@@ -1248,10 +1248,10 @@ protected:
             graph_fill_round(g, r.x + r.w/2 - winBoxW/2, r.y + r.h/2 - winBoxH/2,
                 winBoxW, winBoxH, winBoxR, 0xFF000080);
             graph_round(g, r.x + r.w/2 - winBoxW/2, r.y + r.h/2 - winBoxH/2,
-                winBoxW, winBoxH, winBoxR, 3, 0xFFFFFFFF);
+                winBoxW, winBoxH, winBoxR, X::hidpiSize(3), 0xFFFFFFFF);
             graph_draw_text_font(g, r.x + r.w/2 - ww/2, r.y + r.h/2 - wh,
                 win, theme->getFont(), winFontSize, 0xFFFFFFFF);
-            graph_draw_text_font(g, r.x + r.w/2 - hw/2, r.y + r.h/2 + 4,
+            graph_draw_text_font(g, r.x + r.w/2 - hw/2, r.y + r.h/2 + X::hidpiSize(4),
                 hint, theme->getFont(), layout.infoFontSize, 0xFFFFFF00);
         }
     }
@@ -1259,9 +1259,9 @@ protected:
     // Draw an empty pile slot
     void drawPileSlot(graph_t* g, int x, int y, bool empty, const LayoutMetrics& layout) {
         if(empty) {
-            int radius = scaleMetric(6, (float)layout.cardH / (float)BASE_CARD_H, 2);
+            int radius = scaleMetric(6, (float)layout.cardH / (float)BASE_CARD_H, X::hidpiSize(2));
             graph_fill_round(g, x, y, layout.cardW, layout.cardH, radius, COLOR_SLOT);
-            graph_round(g, x, y, layout.cardW, layout.cardH, radius, 2, COLOR_SLOT_BORDER);
+            graph_round(g, x, y, layout.cardW, layout.cardH, radius, X::hidpiSize(2), COLOR_SLOT_BORDER);
         }
     }
 
@@ -1270,7 +1270,7 @@ protected:
         uint32_t tw, th;
         font_text_size(label, theme->getFont(), fontSize, &tw, &th);
         int labelX = x + (width - (int)tw) / 2;
-        int labelY = y - (int)th - 1;
+        int labelY = y - (int)th - X::hidpiSize(1);
         if(labelY < 0) {
             labelY = 0;
         }
@@ -1333,21 +1333,21 @@ protected:
 
     void renderCardSurface(graph_t* g, int x, int y, Card c, XTheme* theme,
             bool faceUp, const LayoutMetrics& layout) {
-        int radius = scaleMetric(4, (float)layout.cardH / (float)BASE_CARD_H, 2);
+        int radius = scaleMetric(4, (float)layout.cardH / (float)BASE_CARD_H, X::hidpiSize(2));
         if(faceUp) {
             // Card face background
             graph_fill_round(g, x, y, layout.cardW, layout.cardH, radius, COLOR_CARD_BG);
-            graph_round(g, x, y, layout.cardW, layout.cardH, radius, 1, COLOR_CARD_BORDER);
+            graph_round(g, x, y, layout.cardW, layout.cardH, radius, X::hidpiSize(1), COLOR_CARD_BORDER);
 
             // Card color based on suit
             uint32_t col = isRed(c.suit) ? COLOR_RED : COLOR_BLACK;
             const char* vs = getValueChar(c.value);
 
             // Top-left corner: value + suit icon
-            int textPadX = scaleMetric(3, (float)layout.cardW / (float)BASE_CARD_W, 2);
-            int textPadY = scaleMetric(2, (float)layout.cardH / (float)BASE_CARD_H, 1);
-            int iconGapX = scaleMetric(5, (float)layout.cardW / (float)BASE_CARD_W, 3);
-            int iconGapY = scaleMetric(6, (float)layout.cardH / (float)BASE_CARD_H, 3);
+            int textPadX = scaleMetric(3, (float)layout.cardW / (float)BASE_CARD_W, X::hidpiSize(2));
+            int textPadY = scaleMetric(2, (float)layout.cardH / (float)BASE_CARD_H, X::hidpiSize(1));
+            int iconGapX = scaleMetric(5, (float)layout.cardW / (float)BASE_CARD_W, X::hidpiSize(3));
+            int iconGapY = scaleMetric(6, (float)layout.cardH / (float)BASE_CARD_H, X::hidpiSize(3));
             graph_draw_text_font(g, x + textPadX, y + textPadY, vs, theme->getFont(),
                 layout.cardFontSize, col);
             // Small suit icon (top-left)
@@ -1376,7 +1376,7 @@ protected:
                 graph_blt_fit_alpha(imgCardBack, 0, 0, imgCardBack->w, imgCardBack->h,
                     g, x, y, layout.cardW, layout.cardH, 0xff);
             }
-            graph_round(g, x, y, layout.cardW, layout.cardH, radius, 1, COLOR_CARD_BORDER);
+            graph_round(g, x, y, layout.cardW, layout.cardH, radius, X::hidpiSize(1), COLOR_CARD_BORDER);
         }
     }
 
@@ -1478,7 +1478,7 @@ protected:
             }
         }
         else if(p->type == PILE_WASTE) {
-            int visibleW = scaleMetric(14, (float)layout.cardW / (float)BASE_CARD_W, 4);
+            int visibleW = scaleMetric(14, (float)layout.cardW / (float)BASE_CARD_W, X::hidpiSize(4));
             if(visibleW < 1) {
                 visibleW = 1;
             }
@@ -1822,8 +1822,8 @@ int main(int argc, char** argv) {
     grect_t wr;
     wr.x = 100;
     wr.y = 60;
-    wr.w = BASE_BOARD_W;
-    wr.h = BASE_BOARD_H;
+    wr.w = X::hidpiSize(BASE_BOARD_W);
+    wr.h = X::hidpiSize(BASE_BOARD_H);
 
     win.open(&x, -1, wr, "Cards", XWIN_STYLE_NORMAL, true);
     win.max();

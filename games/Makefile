@@ -1,7 +1,5 @@
-DIRS = doom \
-	cards \
-	mine \
-	sdl_tetris
+DIRS = cards \
+	mine
 
 all: $(DIRS)
 
