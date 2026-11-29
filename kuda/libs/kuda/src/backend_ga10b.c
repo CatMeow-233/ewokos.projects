@@ -20,8 +20,6 @@
 #include <string.h>
 #include <time.h>
 #include <sys/stat.h>
-#include <ewoksys/sys.h>
-#include <ewoksys/syscall.h>
 #ifdef __aarch64__
 #include <arm_neon.h>
 
@@ -66,8 +64,7 @@ static void nc_read_copy(void *dst, const void *src, size_t n)
 struct ga10b_alloc {
     struct ga10b_alloc *next;
     uint64_t gpu_va;
-    void *cpu_va;      /* uncached alias: writes */
-    void *cached_va;   /* cacheable mirror alias: reads (NULL if unavailable) */
+    void *cpu_va;      /* uncached alias */
     size_t size;
 };
 
@@ -201,7 +198,6 @@ static CUresult ga10b_mem_alloc(CUcontext ctx, CUdeviceptr *dptr, size_t n)
         return KUDA_ERROR_OUT_OF_MEMORY;
     }
     a->size = n;
-    a->cached_va = sys_dma_map_cached(a->cpu_va, (uint32_t)n);
     a->next = gc->allocs;
     gc->allocs = a;
     gc->used += n;
@@ -212,8 +208,6 @@ static CUresult ga10b_mem_alloc(CUcontext ctx, CUdeviceptr *dptr, size_t n)
 
 static void ga10b_alloc_release(struct ga10b_alloc *a)
 {
-    if (a->cached_va != NULL)
-        syscall1(SYS_DMA_UNMAP, (ewokos_addr_t)a->cached_va);
     ga10b_dev_free(a->cpu_va, a->gpu_va, (uint32_t)a->size);
 }
 
@@ -280,25 +274,13 @@ static CUresult ga10b_memcpy_h2d(CUcontext ctx, CUdeviceptr dst, const void *src
     return KUDA_SUCCESS;
 }
 
-/* CPU read of device memory: GPU L2 flush puts the data in DRAM; drop any
- * stale CPU lines from the cacheable mirror alias, then read at cache speed
- * (falls back to the MLP-unrolled NC read when the alias is unavailable). */
+/* CPU read of device memory: GPU L2 flush puts the data in DRAM, then the
+ * MLP-unrolled NC copy overlaps DRAM read latency. */
 static int ga10b_dev_read(CUcontext ctx, void *dst, CUdeviceptr src, size_t n)
 {
-    struct ga10b_ctx *gc = (struct ga10b_ctx *)ctx->be_priv;
     if (ga10b_dev_sync_to_cpu() != 0)
         return -1; /* a queued launch failed: the data is not there */
     __asm__ volatile("dsb sy" ::: "memory");
-    for (struct ga10b_alloc *a = gc->allocs; a; a = a->next) {
-        CUdeviceptr base = (CUdeviceptr)a->gpu_va;
-        if (a->cached_va != NULL && src >= base && src - base <= a->size &&
-            n <= a->size - (size_t)(src - base)) {
-            void *cp = (uint8_t *)a->cached_va + (size_t)(src - base);
-            sys_dma_sync(cp, (uint32_t)n, 1);
-            memcpy(dst, cp, n);
-            return 0;
-        }
-    }
     void *p = ga10b_range(ctx, src, n);
     if (p != NULL)
         nc_read_copy(dst, p, n);
@@ -321,23 +303,12 @@ static CUresult ga10b_memcpy_d2d(CUcontext ctx, CUdeviceptr dst, CUdeviceptr src
         return KUDA_ERROR_INVALID_VALUE;
     ga10b_dev_sync_to_cpu();
     __asm__ volatile("dsb sy" ::: "memory");
-    /* disjoint ranges: read src through the cacheable alias, write dst NC */
+    /* NC source reads benefit from MLP; overlapping ranges keep memmove. */
     uint8_t *dl = (uint8_t *)d, *sl = (uint8_t *)s;
-    if (dl + n <= sl || sl + n <= dl) {
-        struct ga10b_ctx *gc = (struct ga10b_ctx *)ctx->be_priv;
-        for (struct ga10b_alloc *a = gc->allocs; a; a = a->next) {
-            CUdeviceptr base = (CUdeviceptr)a->gpu_va;
-            if (a->cached_va != NULL && src >= base && src - base <= a->size &&
-                n <= a->size - (size_t)(src - base)) {
-                void *cp = (uint8_t *)a->cached_va + (size_t)(src - base);
-                sys_dma_sync(cp, (uint32_t)n, 1);
-                memcpy(d, cp, n);
-                gc->cpu_dirty = 1;
-                return KUDA_SUCCESS;
-            }
-        }
-    }
-    memmove(d, s, n);
+    if (dl + n <= sl || sl + n <= dl)
+        nc_read_copy(d, s, n);
+    else
+        memmove(d, s, n);
     ((struct ga10b_ctx *)ctx->be_priv)->cpu_dirty = 1;
     return KUDA_SUCCESS;
 }
