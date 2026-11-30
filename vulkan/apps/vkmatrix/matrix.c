@@ -11,6 +11,15 @@
  *   - the per-pixel camera rotations are hoisted into one per-frame 3x3
  *     matrix (they are linear maps applied to (uv.x, 2, uv.y)),
  *   - sin()/cos() use the float libm variants (GLSL highp float semantics).
+ * One intentional visual deviation: strips carry a per-strip tint (mostly the
+ * reference green, a minority of other bright hues), see strip_tint().
+ * Another intentional deviation (mirrored in matrix.comp): the rain rides a
+ * floating-origin clock wrapped to [0,128) with wrap-invariant rates/hashes,
+ * because the V3D GPU sin reduction (float32 round-and-subtract) collapses
+ * fract(sin(...)*43758) once hash arguments grow past ~1e7, freezing every
+ * rune into the same glyph after a couple of minutes.  See matrix.comp's
+ * header for the seamlessness construction; the CPU libm sin does not need
+ * this, but both paths must render the same field.
  * The verbatim reference pass is kept alongside in res/reference.glsl.
  */
 #include "matrix.h"
@@ -31,6 +40,15 @@
 #define BLOCK_GAP          2
 #define WALK_SPEED         (1.0f * XYCELL_SIZE)
 #define BLOCKS_BEFORE_TURN 3.0f
+
+/* floating-origin clock wrap (see file header / matrix.comp): 128 is a power
+ * of two, so 6/128 and 8/128 are exact binary fractions and the wrap jump of
+ * every derived quantity is an exact integer multiple of its hash modulus */
+#define RAIN_LOOP_T      128.0f
+#define SCROLL_QUANTUM   0.046875f  /* 6/128: z_shift wrap jump = 6k */
+#define MUT_QUANTUM      0.0625f   /* 8/128: time_factor wrap jump = 8m */
+#define CHAR_Z_MOD       40.0f     /* 6/0.15: char_z_shift wrap jump = 40k */
+#define TF_MOD           8.0f
 
 static float fractf(float x) { return x - floorf(x); }
 static float clampf(float x, float a, float b) { return x < a ? a : (x > b ? b : x); }
@@ -57,7 +75,7 @@ static float pow16(float x){ float x2 = x * x, x4 = x2 * x2, x8 = x4 * x4; retur
 
 typedef struct {
     int   cx, cy, stamp;
-    float h, z_shift, char_z_shift;
+    float h, z_shift, char_z_shift, zk;
 } xy_entry;
 typedef struct {
     int   cx, cy, zcell, stamp;
@@ -191,6 +209,31 @@ static float random_char(matrix_cache *cc, float outerx, float outery, float ux,
 
 /* ---- digital rain --------------------------------------------------------- */
 
+/* Per-strip tint (deviation from the reference, mirrored in matrix.comp):
+ * the reference never reads cell_hash2.y, so it selects one colour for the
+ * whole strip.  Entries are {body rgb, head rgb}; index 0 is the reference
+ * green pair, the others are bright hues (head = body + (1-body)*0.6) and
+ * none of them is black.  Selection: sel < 0.88 -> green, else 1..6. */
+static const float g_tints[7][6] = {
+    { 0.25f, 0.80f, 0.40f, 0.67f, 1.00f, 0.82f },   /* green (reference) */
+    { 0.25f, 0.80f, 0.85f, 0.70f, 0.92f, 0.94f },   /* cyan    */
+    { 0.85f, 0.75f, 0.20f, 0.94f, 0.90f, 0.68f },   /* amber   */
+    { 0.80f, 0.25f, 0.75f, 0.92f, 0.70f, 0.90f },   /* magenta */
+    { 0.85f, 0.25f, 0.25f, 0.94f, 0.70f, 0.70f },   /* red     */
+    { 0.30f, 0.45f, 0.95f, 0.72f, 0.78f, 0.98f },   /* blue    */
+    { 0.75f, 0.75f, 0.75f, 0.90f, 0.90f, 0.90f },   /* white   */
+};
+
+static const float *strip_tint(float sel)
+{
+    int idx = 0;
+    if (sel >= 0.88f) {
+        idx = 1 + (int)floorf((sel - 0.88f) / 0.12f * 6.0f);
+        if (idx > 6) idx = 6;
+    }
+    return g_tints[idx];
+}
+
 /* xy - horizontal, z - vertical.  Returns premultiplied rgb in out[3]. */
 static void rain(matrix_cache *cc, const float ro3[3], const float rd3[3], float time,
                  int iterations, float out[3])
@@ -202,6 +245,10 @@ static void rain(matrix_cache *cc, const float ro3[3], const float rd3[3], float
     float t3_to_t2, t2 = 0.0f;
     int cell_side[3], cell_shift[3], next_cell[2];
     int prefer_dx;
+
+    /* floating-origin wrap: only the rain rides the wrapped clock, the
+     * camera (built by the caller) keeps the raw time */
+    time = time - RAIN_LOOP_T * floorf(time / RAIN_LOOP_T);
 
     if (rl == 0.0f) rl = 1.0f;
     rd2[0] /= rl; rd2[1] /= rl;
@@ -220,7 +267,7 @@ static void rain(matrix_cache *cc, const float ro3[3], const float rd3[3], float
         int cell[2] = { next_cell[0], next_cell[1] };
         float t2s = t2;
         float side[2], t2_side[2], cib[2], gap = (float)BLOCK_GAP / (float)BLOCK_SIZE;
-        float t3s, pos_z, z_shift, char_z_shift;
+        float t3s, pos_z, z_shift, char_z_shift, zk;
         int zcell;
 
         /* nearest side of the current xy-cell along the ray */
@@ -251,16 +298,21 @@ static void rain(matrix_cache *cc, const float ro3[3], const float rd3[3], float
                                 (uint32_t)cell[1] * 19349663u);
             xy_entry *xe = &cc->xy[hh & (XY_CACHE_N - 1)];
             if (xe->stamp != cc->stamp || xe->cx != cell[0] || xe->cy != cell[1]) {
-                float zs;
+                float zs, rate;
                 xe->stamp = cc->stamp; xe->cx = cell[0]; xe->cy = cell[1];
                 xe->h = hash2f((float)cell[0], (float)cell[1]);
-                zs = xe->h * 11.0f - time * (0.5f + xe->h +
-                     xe->h * xe->h + pow16(xe->h) * 3.0f);
+                /* scroll rate quantized to k*6/128 (k >= 11): the wrap jump
+                 * of z_shift is then exactly 6k, absorbed by zcell, and the
+                 * column hash below reads zcell mod k -> seamless field */
+                rate = 0.5f + xe->h + xe->h * xe->h + pow16(xe->h) * 3.0f;
+                xe->zk = floorf(rate * (RAIN_LOOP_T / 6.0f) + 0.5f);
+                zs = xe->h * 11.0f - time * (xe->zk * SCROLL_QUANTUM);
                 xe->char_z_shift = floorf(zs / STRIP_CHAR_HEIGHT);
                 xe->z_shift = xe->char_z_shift * STRIP_CHAR_HEIGHT;
             }
             char_z_shift = xe->char_z_shift;
             z_shift = xe->z_shift;
+            zk = xe->zk;
         }
         zcell = (int)floorf((pos_z - z_shift) / ZCELL_SIZE);
 
@@ -275,8 +327,12 @@ static void rain(matrix_cache *cc, const float ro3[3], const float rd3[3], float
 
             if (ce->stamp != cc->stamp || ce->cx != cell[0] || ce->cy != cell[1] ||
                 ce->zcell != zcell) {
-                float ch[4];
-                hash4_v3((float)cell[0], (float)cell[1], (float)zcell, ch);
+                float ch[4], zc;
+                /* zcell mod k: k >= 11 exceeds the visible z depth (no repeat
+                 * within a frame) and the wrap jump of zcell is exactly k,
+                 * so the strip hashes are wrap-invariant */
+                zc = (float)zcell - zk * floorf((float)zcell / zk);
+                hash4_v3((float)cell[0], (float)cell[1], zc, ch);
                 ce->stamp = cc->stamp; ce->cx = cell[0]; ce->cy = cell[1]; ce->zcell = zcell;
                 ce->ch2[0] = fractf(ch[0] * 127.1f);
                 ce->ch2[1] = fractf(ch[1] * 311.7f);
@@ -306,22 +362,37 @@ static void rain(matrix_cache *cc, const float ro3[3], const float rd3[3], float
                     z = ro3[2] + rd3[2] * tmin / t3_to_t2;
                     v = (z - target_z) / target_length;
                     if (v >= 0.0f && v < 1.0f) {
+                        float czs, mr;
                         c = floorf(v * chars_count);
                         q = fractf(v * chars_count);
-                        hash2(c + char_z_shift, ch2[0], char_hash);
+                        /* char_z_shift mod 40: its wrap jump is exactly 40k,
+                         * keeping char identity seamless and the hash
+                         * argument bounded */
+                        czs = char_z_shift -
+                              CHAR_Z_MOD * floorf(char_z_shift / CHAR_Z_MOD);
+                        hash2(c + czs, ch2[0], char_hash);
                         if (char_hash[0] >= 0.1f || c == 0.0f) {
-                            tf = floorf(c == 0.0f ? time * 5.0f :
-                                 time * (ch2[2] + ch2[3] * ch2[3] * 4.0f *
-                                         pow4(char_hash[1])));
+                            /* mutation rate quantized to m*8/128 so the wrap
+                             * jump of floor(time*rate) is a multiple of 8 */
+                            mr = ch2[2] + ch2[3] * ch2[3] * 4.0f *
+                                 pow4(char_hash[1]);
+                            mr = floorf(mr * (RAIN_LOOP_T / TF_MOD) + 0.5f) *
+                                 MUT_QUANTUM;
+                            tf = floorf(c == 0.0f ? time * 5.0f : time * mr);
+                            /* mod 8 bounds the rune seed; the head rate 5 is
+                             * seamless too: 5*128 = 640 = 80*8 */
+                            tf -= TF_MOD * floorf(tf / TF_MOD);
                             a = random_char(cc, char_hash[0], tf, u, q,
                                             fmaxf(1.0f, 3.0f - c / 2.0f) * 0.2f);
                             a *= clampf((chars_count - 0.5f - c) / 2.0f, 0.0f, 1.0f);
                             if (a > 0.0f) {
+                                const float *tc;
                                 att = 1.0f + sq(0.06f * tmin / t3_to_t2);
+                                tc = strip_tint(ch2[1]);
                                 if (c == 0.0f) {
-                                    col[0] = 0.67f / att; col[1] = 1.00f / att; col[2] = 0.82f / att;
+                                    col[0] = tc[3] / att; col[1] = tc[4] / att; col[2] = tc[5] / att;
                                 } else {
-                                    col[0] = 0.25f / att; col[1] = 0.80f / att; col[2] = 0.40f / att;
+                                    col[0] = tc[0] / att; col[1] = tc[1] / att; col[2] = tc[2] / att;
                                 }
                                 a1 = result[3];
                                 result[3] = a1 + (1.0f - a1) * a;
