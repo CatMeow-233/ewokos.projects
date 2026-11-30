@@ -1,5 +1,6 @@
 
-DIRS = macemu \
+DIRS = sdl2 \
+	macemu \
 	nesemu \
 	opengl \
 	opencl \
@@ -48,6 +49,14 @@ vulkan: opengl
 # already ordered after opengl above -- keeps the parallel machine build cycle-free
 # and guarantees the archive exists before any consumer links it.
 opengl: imgui
+
+# sdl2 (moved here from system/xwin/libs/SDL2) stages libSDL2 + the
+# image/mixer/gfx/ttf companions into build_$(ARCH)/$(HW).  It compiles against
+# the libx headers the system build staged before projs runs, so it carries no
+# prerequisites of its own; everything that LINKS its archives must come after
+# it: opengl's demos (still link the SDL2 stack) and video's mp4player.
+opengl: sdl2
+video: sdl2
 
 # re3 (see projects/re3/Makefile) compiles its librw gl3 backend against the
 # EGL/GLES2 headers and links libglcommon/libEGL/libGLESv2 that opengl stages
