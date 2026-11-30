@@ -17,6 +17,23 @@
  *   - output packing matches the graph canvas: r | g<<8 | b<<16 | 0xff000000;
  *   - intentional deviation: each strip gets a tint from cell_hash2.y (mostly
  *     the reference green, a minority of other bright hues), same as matrix.c.
+ *   - intentional deviation: floating-origin clock wrap (mirrored in matrix.c).
+ *     The V3D sin reduction is round-and-subtract in float32 (ntq_fsincos):
+ *     once a hash argument grows past ~1e7 the reduced angle quantizes to a
+ *     few levels and fract(sin(...)*43758) collapses, so after a couple of
+ *     minutes every rune snaps to the SAME glyph.  Fix: rain time is wrapped
+ *     to [0,128) and every time-driven quantity is made wrap-invariant:
+ *       scroll rate quantized to k*6/128 (k integer >= 11), so at the wrap
+ *       z_shift jumps by exactly 6k = k*ZCELL_SIZE, absorbed by zcell; the
+ *       cell hash then reads zcell mod k, leaving the whole strip field
+ *       (positions AND hashes) identical across the wrap.  k >= 11 exceeds
+ *       the visible z depth, so the mod never repeats within one frame;
+ *       char_z_shift enters char_hash mod 40 (=6/0.15, its exact wrap jump);
+ *       mutation rate quantized to m*8/128 with time_factor mod 8 (the head
+ *       rate 5 needs no quantizing: 5*128=640 is a multiple of 8).
+ *     128 is a power of two so 6/128 and 8/128 are exact binary fractions and
+ *     all wrap arithmetic is float-exact.  Hash arguments stay <= ~8.3e5,
+ *     inside the verified V3D precision zone, for any run duration.
  *
  * params p[]: [0]=time [1]=W [2]=H [3..5]=ro [6..14]=M (column-major)
  * out px[]:   W*H packed pixels, row-major from the TOP row.
@@ -32,7 +49,9 @@ void main()
     uint H = uint(p[2]);
     if (id >= W * H) return;
 
-    float time = p[0];
+    /* floating-origin wrap (see header): the camera in params is built from
+     * the raw clock, only the rain math rides the wrapped time */
+    float time = p[0] - 128.0 * floor(p[0] / 128.0);
     float fw = float(W);
     float fh = float(H);
     float fx = float(id % W) + 0.5;
@@ -85,14 +104,22 @@ void main()
             float pos_z = ro.z + rd.z * t3s;
             float xycell_hash = fract(sin(dot(vec2(cell), vec2(5.3983, 5.4427)))
                                       * 43758.5453123);
-            float z_shift = xycell_hash * 11.0 - time *
-                (0.5 + xycell_hash + xycell_hash * xycell_hash +
-                 pow(xycell_hash, 16.0) * 3.0);
+            /* scroll rate quantized to k * 6/128 (k integer >= 11): at the
+             * clock wrap z_shift jumps by exactly 6k, absorbed by zcell, and
+             * the cell hash below reads zcell mod k -> wrap-invariant field */
+            float scroll_rate = 0.5 + xycell_hash + xycell_hash * xycell_hash +
+                                pow(xycell_hash, 16.0) * 3.0;
+            float zk = floor(scroll_rate * (128.0 / 6.0) + 0.5);
+            float z_shift = xycell_hash * 11.0 - time * (zk * 0.046875);
             float char_z_shift = floor(z_shift / 0.15);  /* STRIP_CHAR_HEIGHT */
             z_shift = char_z_shift * 0.15;
             int zcell = int(floor((pos_z - z_shift) / 6.0));  /* ZCELL_SIZE */
             for (int j = 0; j < 2; j++) {
-                vec3 cv = vec3(float(cell.x), float(cell.y), float(zcell));
+                /* zcell mod k: k >= 11 exceeds the visible z depth, so this
+                 * never repeats within a frame, and the wrap jump of zcell
+                 * is exactly k -> the strip hashes are wrap-invariant */
+                float zc = float(zcell) - zk * floor(float(zcell) / zk);
+                vec3 cv = vec3(float(cell.x), float(cell.y), zc);
                 vec4 cell_hash = fract(sin(vec4(
                     cv.x * 127.1 + cv.y * 311.7 + cv.z * 74.7,
                     cv.x * 269.5 + cv.y * 183.3 + cv.z * 246.1,
@@ -139,16 +166,31 @@ void main()
                         if (floor(vv) == 0.0) {
                             float c = floor(vv * chars_count);
                             float q = fract(vv * chars_count);
+                            /* char_z_shift mod 40: its wrap jump is exactly
+                             * 40k, so char identity stays seamless and the
+                             * hash argument stays bounded */
+                            float czs = char_z_shift -
+                                        40.0 * floor(char_z_shift / 40.0);
                             vec2 char_hash = fract(sin(vec2(
-                                (c + char_z_shift) * 127.1 + cell_hash2.x * 269.5,
-                                (c + char_z_shift) * 311.7 + cell_hash2.x * 183.3))
+                                (c + czs) * 127.1 + cell_hash2.x * 269.5,
+                                (c + czs) * 311.7 + cell_hash2.x * 183.3))
                                 * 43758.5453123);
                             /* char_hash.x>=0.1 || c==0, without || */
                             bool keep = (char_hash.x >= 0.1) ? true : (c == 0.0);
                             if (keep) {
+                                /* mutation rate quantized to m * 8/128 so
+                                 * floor(time*rate) jumps by a multiple of 8
+                                 * at the wrap (seamless glyph mutation) */
+                                float mut_rate = cell_hash2.z + cell_hash2.w *
+                                                 cell_hash2.w * 4.0 *
+                                                 pow(char_hash.y, 4.0);
+                                mut_rate = floor(mut_rate * 16.0 + 0.5) * 0.0625;
                                 float time_factor = floor(c == 0.0 ? time * 5.0 :
-                                    time * (cell_hash2.z + cell_hash2.w *
-                                            cell_hash2.w * 4.0 * pow(char_hash.y, 4.0)));
+                                                          time * mut_rate);
+                                /* mod 8 bounds the rune seed; the head rate 5
+                                 * is seamless too: 5*128 = 640 = 80*8 */
+                                time_factor = time_factor -
+                                              8.0 * floor(time_factor / 8.0);
                                 /* random_char + rune inlined */
                                 vec2 outer = vec2(char_hash.x, time_factor);
                                 vec2 seed = vec2(dot(outer, vec2(269.5, 183.3)),

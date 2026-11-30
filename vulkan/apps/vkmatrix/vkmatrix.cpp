@@ -573,7 +573,7 @@ static void probe_compute(void)
 
     if (hbuf_create(T.device, T.phys, &out, PW * PH * 4,
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) != 0) {
-        fprintf(stderr, "vkmatrix: compute probe buffer failed\n");
+        printf("vkmatrix: compute probe buffer failed\n");
         return;
     }
     memset(&f, 0, sizeof(f));
@@ -617,7 +617,7 @@ static void probe_compute(void)
         if (vkQueueSubmit(T.queue, 1, &si, T.fence) != VK_SUCCESS) break;
         if (vkWaitForFences(T.device, 1, &T.fence, VK_TRUE,
                             10000000000ull) != VK_SUCCESS) {
-            fprintf(stderr, "vkmatrix: compute probe fence timeout (pass %d)\n", pass);
+            printf("vkmatrix: compute probe fence timeout (pass %d)\n", pass);
             return;   /* work may still be in flight: keep the probe buffer */
         }
         ms = ms_since(t0);
@@ -633,7 +633,7 @@ static void probe_compute(void)
     if (ms < 150.0f && nonzero > PW * PH / 100) {
         g_compute = 1;
     } else {
-        fprintf(stderr, "vkmatrix: compute probe declined (%.1f ms, %d/%d lit) -> CPU rain\n",
+        printf("vkmatrix: compute probe declined (%.1f ms, %d/%d lit) -> CPU rain\n",
                 ms, nonzero, PW * PH);
     }
     hbuf_destroy(T.device, &out);
@@ -739,6 +739,7 @@ static int init_vulkan(uint32_t width, uint32_t height)
     VkFenceCreateInfo fci;
     VkSemaphoreCreateInfo semci;
 
+    printf("DBG: iv entry\n"); fflush(stdout);
     memset(&T, 0, sizeof(T));
     T.width = width; T.height = height;
 
@@ -753,6 +754,7 @@ static int init_vulkan(uint32_t width, uint32_t height)
         printf("vkmatrix: vkCreateInstance failed\n"); return -1;
     }
 
+    printf("DBG: instance ok\n"); fflush(stdout);
     pfnCreateSurface = (PFN_vkCreateEwokOSSurfaceVK_t)(void *)
         vkGetInstanceProcAddr(T.instance, "vkCreateEwokOSSurfaceVK");
     if (!pfnCreateSurface) { printf("vkmatrix: no EwokOS surface entry\n"); return -1; }
@@ -760,6 +762,7 @@ static int init_vulkan(uint32_t width, uint32_t height)
                          (void *)matrix_present, NULL, &T.surface) != VK_SUCCESS) {
         printf("vkmatrix: vkCreateEwokOSSurfaceVK failed\n"); return -1;
     }
+    printf("DBG: surface ok\n"); fflush(stdout);
 
     if (vkEnumeratePhysicalDevices(T.instance, &nphys, NULL) != VK_SUCCESS || nphys == 0) {
         printf("vkmatrix: no physical devices\n"); return -1;
@@ -784,6 +787,7 @@ static int init_vulkan(uint32_t width, uint32_t height)
         printf("vkmatrix: vkCreateDevice failed\n"); return -1;
     }
     vkGetDeviceQueue(T.device, T.qfi, 0, &T.queue);
+    printf("DBG: device ok\n"); fflush(stdout);
 
     {
         VkPhysicalDeviceProperties pprops;
@@ -1029,8 +1033,10 @@ static int init_vulkan(uint32_t width, uint32_t height)
      * the CPU rain bands (never a silent slow path on a GPU-capable board) */
     pfnBufShm = (PFN_vkGetBufferMemoryShmEWOK_t)(void *)
         vkGetInstanceProcAddr(T.instance, "vkGetBufferMemoryShmEWOK");
+    printf("DBG: create_compute start\n"); fflush(stdout);
     if (create_compute() == 0)
         probe_compute();
+    printf("DBG: probe done\n"); fflush(stdout);
 
     T.ready = 1;
     return 0;
@@ -1497,20 +1503,26 @@ int main(int argc, char *argv[])
     (void)argc;
     (void)argv;
 
+    printf("DBG: main start\n"); fflush(stdout);
     if (init_vulkan(MATRIX_W, MATRIX_H) != 0) {
         printf("vkmatrix: Vulkan init failed\n");
         cleanup_vulkan();
         return -1;
     }
+    printf("DBG: vulkan ok\n"); fflush(stdout);
     init_imgui();
+    printf("DBG: imgui ok\n"); fflush(stdout);
 
     x_init(&x, NULL);
+    printf("DBG: x_init ok\n"); fflush(stdout);
     x.on_loop = loop;
     xwin = xwin_open(&x, -1, 32, 32, MATRIX_W, MATRIX_H, "vkmatrix", XWIN_STYLE_NORMAL);
     if (xwin == NULL) {
+        printf("DBG: xwin_open NULL\n"); fflush(stdout);
         cleanup_vulkan();
         return -1;
     }
+    printf("DBG: xwin ok\n"); fflush(stdout);
     xwin->on_event = on_event;
     xwin->on_repaint = on_repaint;
     g_xwin = xwin;
