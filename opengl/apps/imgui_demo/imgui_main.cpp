@@ -958,7 +958,16 @@ int main(int argc, char* argv[])
     x_init(&x, NULL);
     x.on_loop = loop;
 
-    xwin = xwin_open(&x, -1, 32, 32, win_width, win_height, "ImGui Demo", XWIN_STYLE_NORMAL);
+    // HiDPI: x_init refreshed the libx hidpi cache, so scale the native
+    // window geometry like every other xwin app (X::hidpiSize).  The ImGui
+    // style/fonts scale centrally in the GLES2 backend; the demo window
+    // literals scale with style._MainScale inside imgui_demo.cpp.
+    win_width = x_hidpi_size(640);
+    win_height = x_hidpi_size(480);
+    scr_width = win_width;
+    scr_height = win_height;
+
+    xwin = xwin_open(&x, -1, x_hidpi_size(32), x_hidpi_size(32), win_width, win_height, "ImGui Demo", XWIN_STYLE_NORMAL);
     if (!xwin) {
         printf("Failed to open window\n");
         return 1;

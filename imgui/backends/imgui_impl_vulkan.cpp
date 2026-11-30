@@ -102,6 +102,13 @@
 #ifndef IMGUI_DISABLE
 #include "imgui_impl_vulkan.h"
 #include <stdio.h>
+
+// HiDPI ratio from libx (system/xwin/libs/x, declared in <x/x.h>).  Declared
+// here instead of including the header so the imgui archives keep building
+// from checked-in headers only (x/x.h pulls the graph/ewoksys header chain);
+// every consumer is an xwin app that already links libx through x_init.
+extern "C" float x_hidpi_ratio(void);
+
 #ifndef IM_MAX
 #define IM_MAX(A, B)    (((A) >= (B)) ? (A) : (B))
 #endif
@@ -271,6 +278,8 @@ struct ImGui_ImplVulkan_Data
 
     // Render buffers for main window
     ImGui_ImplVulkan_WindowRenderBuffers MainWindowRenderBuffers;
+
+    bool                        HidpiApplied;
 
     ImGui_ImplVulkan_Data()
     {
@@ -1323,7 +1332,25 @@ void ImGui_ImplVulkan_NewFrame()
 {
     ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
     IM_ASSERT(bd != nullptr && "Context or backend not initialized! Did you call ImGui_ImplVulkan_Init()?");
-    IM_UNUSED(bd);
+
+    // HiDPI adaptation.  EwokOS windows, mouse events and the swapchain are
+    // all in physical pixels, so imgui space stays physical too; the UI
+    // metrics instead scale by the libx hidpi ratio (the same cache
+    // X::hidpiSize reads, refreshed by x_init).  Applied on the first frame
+    // rather than in Init because apps may init the backend before x_init.
+    // This backend supports RendererHasTextures, so FontScaleMain re-bakes
+    // glyphs dynamically at the scaled size (crisp, no magnification).
+    if (!bd->HidpiApplied)
+    {
+        bd->HidpiApplied = true;
+        float ratio = x_hidpi_ratio();
+        if (ratio > 1.0f)
+        {
+            ImGuiStyle& style = ImGui::GetStyle();
+            style.ScaleAllSizes(ratio);
+            style.FontScaleMain = ratio;
+        }
+    }
 }
 
 void ImGui_ImplVulkan_SetMinImageCount(uint32_t min_image_count)

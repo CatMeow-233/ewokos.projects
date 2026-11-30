@@ -39,6 +39,12 @@
 
 #include <GLES2/gl2.h>
 
+// HiDPI ratio from libx (system/xwin/libs/x, declared in <x/x.h>).  Declared
+// here instead of including the header so the imgui archives keep building
+// from checked-in headers only (x/x.h pulls the graph/ewoksys header chain);
+// every consumer is an xwin app that already links libx through x_init.
+extern "C" float x_hidpi_ratio(void);
+
 // [Debugging]
 //#define IMGUI_IMPL_OPENGL_DEBUG
 #ifdef IMGUI_IMPL_OPENGL_DEBUG
@@ -61,6 +67,7 @@ struct ImGui_ImplGLES2_Data
     GLuint          VboHandle, ElementsHandle;
     GLsizeiptr      VertexBufferSize;
     GLsizeiptr      IndexBufferSize;
+    bool            HidpiApplied;
 
     ImGui_ImplGLES2_Data() { memset((void*)this, 0, sizeof(*this)); }
 };
@@ -104,6 +111,39 @@ void    ImGui_ImplGLES2_NewFrame()
 {
     ImGui_ImplGLES2_Data* bd = ImGui_ImplGLES2_GetBackendData();
     IM_ASSERT(bd != NULL && "Did you call ImGui_ImplGLES2_Init()?");
+
+    // HiDPI adaptation.  EwokOS windows, mouse events and the GL back buffer
+    // are all in physical pixels, so imgui space stays physical too; the UI
+    // metrics instead scale by the libx hidpi ratio (the same cache
+    // X::hidpiSize reads, refreshed by x_init).  Applied on the first frame
+    // rather than in Init because apps may init the backend before x_init.
+    if (!bd->HidpiApplied)
+    {
+        bd->HidpiApplied = true;
+        float ratio = x_hidpi_ratio();
+        if (ratio > 1.0f)
+        {
+            ImGuiIO& io = ImGui::GetIO();
+            ImGui::GetStyle().ScaleAllSizes(ratio);
+            if (io.Fonts->Fonts.Size > 0 && !io.Fonts->TexIsBuilt)
+            {
+                // This legacy backend locks the atlas at the sizes baked by
+                // GetTexDataAsRGBA32() below, so scale the requested bake
+                // sizes themselves: glyphs rasterise crisply at the scaled
+                // size and style.FontSizeBase defaults to the scaled
+                // LegacySize, keeping layout and bake in agreement.
+                for (ImFont* font : io.Fonts->Fonts)
+                    font->LegacySize *= ratio;
+            }
+            else
+            {
+                // No app font (built-in bitmap font cannot re-bake larger) or
+                // atlas already built: scale layout and magnify the baked
+                // glyphs instead.
+                ImGui::GetStyle().FontScaleMain = ratio;
+            }
+        }
+    }
 
     if (!bd->ShaderHandle)
         ImGui_ImplGLES2_CreateDeviceObjects();

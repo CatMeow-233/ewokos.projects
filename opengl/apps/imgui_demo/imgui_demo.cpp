@@ -398,9 +398,20 @@ void ImGui::ShowDemoWindow(bool* p_open)
 
     // We specify a default position/size in case there's no data in the .ini file.
     // We only do it to make the demo applications a little more welcoming, but typically this isn't required.
+    // HiDPI: scale the literals by style._MainScale (set by the backend's
+    // ScaleAllSizes from the libx hidpi ratio; 1.0 on normal DPI), and keep
+    // the scaled window inside the host work area, which on EwokOS is the
+    // app's own (much smaller than a desktop) window.
     const ImGuiViewport* main_viewport = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(main_viewport->WorkPos.x + 650, main_viewport->WorkPos.y + 20), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(550, 680), ImGuiCond_FirstUseEver);
+    const float ui_scale = ImGui::GetStyle()._MainScale;
+    ImVec2 demo_size(550 * ui_scale, 680 * ui_scale);
+    ImVec2 demo_pos(main_viewport->WorkPos.x + 650 * ui_scale, main_viewport->WorkPos.y + 20 * ui_scale);
+    float fit_x = main_viewport->WorkSize.x - demo_size.x; if (fit_x < 0.0f) fit_x = 0.0f;
+    float fit_y = main_viewport->WorkSize.y - demo_size.y; if (fit_y < 0.0f) fit_y = 0.0f;
+    if (demo_pos.x > main_viewport->WorkPos.x + fit_x) demo_pos.x = main_viewport->WorkPos.x + fit_x;
+    if (demo_pos.y > main_viewport->WorkPos.y + fit_y) demo_pos.y = main_viewport->WorkPos.y + fit_y;
+    ImGui::SetNextWindowPos(demo_pos, ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(demo_size, ImGuiCond_FirstUseEver);
 
     // Main body of the Demo window starts here.
     if (!ImGui::Begin("Dear ImGui Demo", p_open, window_flags))
@@ -8823,7 +8834,8 @@ struct ExampleAppConsole
 
     void    Draw(const char* title, bool* p_open)
     {
-        ImGui::SetNextWindowSize(ImVec2(520, 600), ImGuiCond_FirstUseEver);
+        const float ui_scale = ImGui::GetStyle()._MainScale; // HiDPI (backend ScaleAllSizes)
+        ImGui::SetNextWindowSize(ImVec2(520 * ui_scale, 600 * ui_scale), ImGuiCond_FirstUseEver);
         if (!ImGui::Begin(title, p_open))
         {
             ImGui::End();
@@ -9258,7 +9270,8 @@ static void ShowExampleAppLog(bool* p_open)
     // For the demo: add a debug button _BEFORE_ the normal log window contents
     // We take advantage of a rarely used feature: multiple calls to Begin()/End() are appending to the _same_ window.
     // Most of the contents of the window will be added by the log.Draw() call.
-    ImGui::SetNextWindowSize(ImVec2(500, 400), ImGuiCond_FirstUseEver);
+    const float ui_scale = ImGui::GetStyle()._MainScale; // HiDPI (backend ScaleAllSizes)
+    ImGui::SetNextWindowSize(ImVec2(500 * ui_scale, 400 * ui_scale), ImGuiCond_FirstUseEver);
     ImGui::Begin("Example: Log", p_open);
     IMGUI_DEMO_MARKER("Examples/Log");
     if (ImGui::SmallButton("[Debug] Add 5 entries"))
@@ -9288,7 +9301,8 @@ static void ShowExampleAppLog(bool* p_open)
 // Demonstrate create a window with multiple child windows.
 static void ShowExampleAppLayout(bool* p_open)
 {
-    ImGui::SetNextWindowSize(ImVec2(500, 440), ImGuiCond_FirstUseEver);
+    const float ui_scale = ImGui::GetStyle()._MainScale; // HiDPI (backend ScaleAllSizes)
+    ImGui::SetNextWindowSize(ImVec2(500 * ui_scale, 440 * ui_scale), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Example: Simple layout", p_open, ImGuiWindowFlags_MenuBar))
     {
         IMGUI_DEMO_MARKER("Examples/Simple layout");
@@ -9485,7 +9499,8 @@ struct ExampleAppPropertyEditor
 // Demonstrate creating a simple property editor.
 static void ShowExampleAppPropertyEditor(bool* p_open, ImGuiDemoWindowData* demo_data)
 {
-    ImGui::SetNextWindowSize(ImVec2(430, 450), ImGuiCond_FirstUseEver);
+    const float ui_scale = ImGui::GetStyle()._MainScale; // HiDPI (backend ScaleAllSizes)
+    ImGui::SetNextWindowSize(ImVec2(430 * ui_scale, 450 * ui_scale), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("Example: Property editor", p_open))
     {
         ImGui::End();
@@ -9508,7 +9523,8 @@ static void ShowExampleAppPropertyEditor(bool* p_open, ImGuiDemoWindowData* demo
 // Demonstrate/test rendering huge amount of text, and the incidence of clipping.
 static void ShowExampleAppLongText(bool* p_open)
 {
-    ImGui::SetNextWindowSize(ImVec2(520, 600), ImGuiCond_FirstUseEver);
+    const float ui_scale = ImGui::GetStyle()._MainScale; // HiDPI (backend ScaleAllSizes)
+    ImGui::SetNextWindowSize(ImVec2(520 * ui_scale, 600 * ui_scale), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("Example: Long text display", p_open))
     {
         ImGui::End();
