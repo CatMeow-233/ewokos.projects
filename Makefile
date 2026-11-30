@@ -7,8 +7,9 @@ DIRS = sdl2 \
 	vulkan \
 	imgui \
 	games \
-	ereader
-#	video saver minivmac nx11 re3 blender
+	ereader \
+	video
+#	saver minivmac nx11 re3 blender
 
 # qt needs the Qt tree that projects/qt/build.sh produces; if it is missing for
 # the current ARCH/HW, qt's Makefile now runs build.sh automatically and then

@@ -369,8 +369,8 @@ int main(int argc, char** argv) {
 	win.setRoot(root);
 
 	Menubar* menubar = new Menubar();
-	menubar->fix(0, 24);
-	menubar->setItemSize(50);
+	menubar->fix(0, X::hidpiSize(24));
+	menubar->setItemSize(X::hidpiSize(50));
 	menubar->add(0, "Open", NULL, NULL, onOpen, &win);
 	root->add(menubar);
 
@@ -380,45 +380,45 @@ int main(int argc, char** argv) {
 	win.setVideo(video);
 
 	ProgressBar* progressBar = new ProgressBar();
-	progressBar->fix(0, 16);
+	progressBar->fix(0, X::hidpiSize(16));
 	progressBar->setSeekCallback(onSeekProgress, &win);
 	root->add(progressBar);
 	win.setProgressBar(progressBar);
 
 	Container* controls = new Container();
 	controls->setType(Container::HORIZONTAL);
-	controls->fix(0, 24);
+	controls->fix(0, X::hidpiSize(24));
 	root->add(controls);
 
 	LabelButton* playBtn = new LabelButton(">");
-	playBtn->fix(40, 0);
+	playBtn->fix(X::hidpiSize(40), 0);
 	playBtn->setEventFunc(onPlayClick, &win);
 	controls->add(playBtn);
 	win.setPlayBtn(playBtn);
 
 	Label* timeLabel = new Label("00:00 / 00:00");
-	timeLabel->fix(140, 0);
+	timeLabel->fix(X::hidpiSize(140), 0);
 	controls->add(timeLabel);
 	win.setTimeLabel(timeLabel);
 
 	LabelButton* stopBtn = new LabelButton("[]");
-	stopBtn->fix(40, 0);
+	stopBtn->fix(X::hidpiSize(40), 0);
 	stopBtn->setEventFunc(onStopClick, &win);
 	controls->add(stopBtn);
 
 	LabelButton* muteBtn = new LabelButton("Sound");
-	muteBtn->fix(64, 0);
+	muteBtn->fix(X::hidpiSize(64), 0);
 	muteBtn->setEventFunc(onMuteClick, &win);
 	controls->add(muteBtn);
 	win.setMuteBtn(muteBtn);
 
 	LabelButton* loopBtn = new LabelButton("Loop");
-	loopBtn->fix(64, 0);
+	loopBtn->fix(X::hidpiSize(64), 0);
 	loopBtn->setEventFunc(onLoopClick, &win);
 	controls->add(loopBtn);
 	win.setLoopBtn(loopBtn);
 
-	win.open(&x, -1, -1, -1, 420, 300, "VideoPlayer",
+	win.open(&x, -1, -1, -1, X::hidpiSize(420), X::hidpiSize(300), "VideoPlayer",
 			XWIN_STYLE_NORMAL | XWIN_STYLE_NO_BG_EFFECT, true);
 	/*
 	 * Widget repaint is timer-driven; use a higher timer so video present
