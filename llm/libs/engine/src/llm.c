@@ -518,6 +518,7 @@ static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
                   f_qkv_an_2560, f_qkv46_an_2560, f_ffn_an_2560;
 /* greedy decode on device: argmax over dlogits, 4-byte read-back */
 static int gpu_greedy, greedy_tok;
+static int gemv_warp_cap = 128;
 static CUdeviceptr dK, dV;   /* [L, ctx_max, n_head_kv, hd] each */
 static CUdeviceptr dx, dxn, dq, dqkv, dao, dao2, dx2, dxn2,
                    dgate, dup, dgu, dhid, dff, dxa, dxb, dlogits, d_greedy;
@@ -706,8 +707,8 @@ static void w_gemv(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
         /* one warp per 16 rows, grid-stride; 16 blocks saturate the memory
          * bus and more only add per-block table builds */
         int warps = (N + 15) / 16;
-        if (warps > 128)
-            warps = 128;
+        if (warps > gemv_warp_cap)
+            warps = gemv_warp_cap;
         void *p[5] = { &wp, &x, &y, &N, &K };
         launch1d(w->ti->type == GGML_TYPE_Q4_K ?
                  (q4_packed ? f_q4k_gemvr : f_q4k_gemv) :
@@ -791,8 +792,12 @@ static int w_gemv_n(const weight *const *w, const CUdeviceptr *y, const int *N,
         }
         /* Q/K/V and Q/K need 192/160 groups: one warp each avoids a second
          * half-empty wave.  Larger launches keep the 16-block table amortization. */
-        if (warps > 192)
+        if (gemv_warp_cap > 192) {
+            if (warps > gemv_warp_cap)
+                warps = gemv_warp_cap;
+        } else if (warps > 192) {
             warps = 128;
+        }
         void *p[11] = { &W[0], &Y[0], &NN[0], &W[1], &Y[1], &NN[1],
                         &W[2], &Y[2], &NN[2], &x, &K };
         launch1d(f3, warps * 32, warps == 128 ? 512 : 256, p);
@@ -1452,6 +1457,16 @@ static void dev_free(int with_batch)
 
 static int kuda_setup(const char *cubin_path)
 {
+    const char *cap = getenv("KUDA_GEMV_WARPS");
+    if (cap && *cap) {
+        int v = atoi(cap);
+        if (v < 16 || v > 1024) {
+            printf("llm: KUDA_GEMV_WARPS must be 16..1024\n");
+            return 0;
+        }
+        gemv_warp_cap = v;
+        printf("llm: GEMV warp cap %d\n", v);
+    }
     CHECK(kuInit(0));
     int ndev = 0;
     CHECK(kuDeviceGetCount(&ndev));
@@ -1464,6 +1479,12 @@ static int kuda_setup(const char *cubin_path)
     char name[128];
     CHECK(kuDeviceGetName(name, sizeof(name), dev));
     printf("llm: device 0: %s\n", name);
+    if (!cap || !*cap) {
+        int warp_size = 0;
+        if (kuDeviceGetAttribute(&warp_size, KU_DEVICE_ATTRIBUTE_WARP_SIZE, dev) == KUDA_SUCCESS &&
+            warp_size == 64)
+            gemv_warp_cap = 1024;
+    }
     CHECK(kuCtxCreate(&ctx_handle, 0, dev));
     CHECK(kuStreamCreate(&stream, KU_STREAM_DEFAULT));
     CHECK(kuModuleLoad(&mod_handle, cubin_path));
@@ -1853,7 +1874,7 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
            "vocab %d | ctx %d\n",
            llm_name(NULL), ad->arch, cfg->n_layers, cfg->n_embd,
            cfg->n_head, cfg->n_head_kv, cfg->head_dim, cfg->n_vocab, ctx_max);
-    if (!kuda_setup(cubin_path) || !weights_upload() || !kv_alloc(1, 8)) {
+    if (!kuda_setup(cubin_path) || !kv_alloc(1, 8) || !weights_upload()) {
         gguf_close(gguf);
         gguf = NULL;
         return NULL;
