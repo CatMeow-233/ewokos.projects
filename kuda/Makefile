@@ -1,4 +1,8 @@
+ifeq ($(HW),8gen3)
+DIRS = libs
+else
 DIRS = libs bin
+endif
 
 all: $(DIRS)
 

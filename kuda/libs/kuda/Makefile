@@ -3,6 +3,16 @@ include $(PROJS_ROOT_DIR)/make.inc
 
 BUILD_DIR = $(EWOKOS_SYS_DIR)/build_$(ARCH)/$(HW)
 
+ifeq ($(HW),8gen3)
+all:
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/machines/qcom/8gen3/system/libs/kuda ARCH=$(ARCH) HW=$(HW)
+
+clean:
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/machines/qcom/8gen3/system/libs/kuda ARCH=$(ARCH) HW=$(HW) clean
+
+.PHONY: all clean
+else
+
 # Object dir keyed by ARCH+HW (same idiom as libs/opencl): switching machines
 # is always a fresh compile.
 OBJDIR = $(ARCH)/$(HW)
@@ -70,3 +80,4 @@ install_cubin:
 clean:
 	rm -rf $(ALL_ARCH_DIRS)
 	rm -f $(KUDA_LIB)
+endif

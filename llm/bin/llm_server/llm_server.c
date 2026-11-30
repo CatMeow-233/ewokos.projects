@@ -943,7 +943,8 @@ int llm_server_main(int argc, char **argv)
     char cubin_path[512];
     size_t alen = strlen(cubin);
     if ((alen > 6 && !strcmp(cubin + alen - 6, ".cubin")) ||
-        (alen > 7 && !strcmp(cubin + alen - 7, ".fatbin")))
+        (alen > 7 && !strcmp(cubin + alen - 7, ".fatbin")) ||
+        (alen > 4 && !strcmp(cubin + alen - 4, ".q8b")))
         snprintf(cubin_path, sizeof(cubin_path), "%s", cubin);
     else
         snprintf(cubin_path, sizeof(cubin_path), "%s/ops.cubin", cubin);

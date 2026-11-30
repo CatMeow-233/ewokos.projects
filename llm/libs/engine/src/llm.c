@@ -457,7 +457,13 @@ static int weights_upload(void)
             nb = pnb;
         }
         CUdeviceptr p;
-        CHECK(kuMemAlloc(&p, (size_t)nb));
+        CUresult alloc_rc = kuMemAlloc(&p, (size_t)nb);
+        if (alloc_rc != KUDA_SUCCESS) {
+            printf("llm: device alloc failed %s (%" PRIu64 " B), rc=%d\n",
+                   ti->name, nb, alloc_rc);
+            free(buf);
+            return 0;
+        }
         CHECK(kuMemcpyHtoD(p, buf, (size_t)nb));
         free(buf);
         total += nb;
@@ -604,7 +610,7 @@ static void k_rms(CUdeviceptr x, CUdeviceptr g, CUdeviceptr y,
     float eps = cfg->rms_eps;
     void *p[6] = { &x, &g, &y, &rows, &cols, &eps };
     prof_cat = P_RMS;
-    launch1d(f_rms, rows, 64, p);
+    launch1d(f_rms, rows * 64, 64, p);
 }
 
 static void k_add(CUdeviceptr a, CUdeviceptr b, CUdeviceptr c, int n)
