@@ -1386,6 +1386,51 @@ protected:
         }
     }
 
+    // The card-back PNG is opaque and square-cornered; fade its corner pixels
+    // with the same 4x4 subpixel disk coverage round.c uses, anchored on the
+    // border's outer radius (r+0.5) so the cached back matches the rounded
+    // face silhouette. Only ever applied to the private cache bitmap.
+    void maskBackCorners(graph_t* g, int r) {
+        if(r <= 1 || g == NULL) {
+            return;
+        }
+        if(r > g->w/2) r = g->w/2;
+        if(r > g->h/2) r = g->h/2;
+        static const float offsets[4] = {0.125f, 0.375f, 0.625f, 0.875f};
+        float outerR = (float)r + 0.5f;
+        float outerSq = outerR * outerR;
+        for(int corner = 0; corner < 4; corner++) {
+            bool mx = (corner == 0 || corner == 2); // left corners mirror x
+            bool my = (corner == 0 || corner == 1); // top corners mirror y
+            int ox = mx ? 0 : g->w - r;
+            int oy = my ? 0 : g->h - r;
+            int cx = mx ? r - 1 : 0;
+            int cy = my ? r - 1 : 0;
+            for(int dy = 0; dy < r; dy++) {
+                for(int dx = 0; dx < r; dx++) {
+                    int covered = 0;
+                    for(int sy = 0; sy < 4; sy++) {
+                        float yy = (float)dy + offsets[sy];
+                        for(int sx = 0; sx < 4; sx++) {
+                            float xx = (float)dx + offsets[sx];
+                            if(xx*xx + yy*yy <= outerSq) {
+                                covered++;
+                            }
+                        }
+                    }
+                    if(covered >= 16) {
+                        continue;
+                    }
+                    int px = ox + cx + (mx ? -dx : dx);
+                    int py = oy + cy + (my ? -dy : dy);
+                    uint32_t p = graph_get_pixel(g, px, py);
+                    uint32_t a = ((p >> 24) & 0xFF) * covered / 16;
+                    graph_set(g, px, py, 1, 1, (p & 0x00FFFFFF) | (a << 24));
+                }
+            }
+        }
+    }
+
     graph_t* buildCardImage(Card c, XTheme* theme, bool faceUp, const LayoutMetrics& layout) {
         graph_t* cardImage;
 
@@ -1402,6 +1447,9 @@ protected:
         // through; drawCachedCardRegion alpha-blits the corner bands.
         graph_clear(cardImage, 0x00000000);
         renderCardSurface(cardImage, 0, 0, c, theme, faceUp, layout);
+        if(!faceUp) {
+            maskBackCorners(cardImage, cardCornerRadius(layout));
+        }
         return cardImage;
     }
 
