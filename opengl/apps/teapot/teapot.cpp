@@ -695,10 +695,12 @@ static void draw_teapot(void)
     glVertexAttribPointer(attr_color, 4, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), 0);
     glEnableVertexAttribArray(attr_color);
 
-    /* One draw call per patch keeps every dispatch small while sharing VBOs. */
-    int p;
-    for (p = 0; p < NPATCH; p++)
-        glDrawArrays(GL_TRIANGLES, teapot.patch_first[p], teapot.patch_count[p]);
+    /* The patches are laid out back-to-back in the shared VBOs, so the whole
+     * mesh goes out in ONE glDrawArrays - one GPU dispatch per frame, matching
+     * vkteapot's single vkCmdDraw. Per-patch draws cost 32 staging+dispatch
+     * round trips for the same triangles (PGL_G3D_MAX_VERTS=32768 covers the
+     * 19200-vertex mesh). */
+    glDrawArrays(GL_TRIANGLES, 0, teapot.nvertices);
 
     glDisableVertexAttribArray(attr_color);
     glDisableVertexAttribArray(attr_pos);

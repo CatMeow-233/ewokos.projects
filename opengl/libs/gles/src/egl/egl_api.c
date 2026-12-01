@@ -267,7 +267,22 @@ static void egl_on_repaint(xwin_t *xwin, graph_t *g)
     if (dw != bw || dh != bh) {
         src.shm_id = -1;
     }
-    graph_clear(g, 0xFF000000u);
+    /* The workspace canvas is NOCACHE shm on g2d boards, so a full-window
+       graph_clear is a whole-frame uncached CPU write every present - the
+       Vulkan teapot's present does no clear at all. When the blit covers the
+       whole window it overwrites every pixel, so skip the clear; only the
+       letterbox/pillarbox bars (scaled presents) need blackening, and those
+       go through graph_fill_rect, which offloads to g2d on shm canvases. */
+    if (dx != 0 || dy != 0 || dw != g->w || dh != g->h) {
+        if (dy > 0)
+            graph_fill_rect(g, 0, 0, g->w, dy, 0xFF000000u);
+        if (dy + dh < g->h)
+            graph_fill_rect(g, 0, dy + dh, g->w, g->h - dy - dh, 0xFF000000u);
+        if (dx > 0)
+            graph_fill_rect(g, 0, dy, dx, dh, 0xFF000000u);
+        if (dx + dw < g->w)
+            graph_fill_rect(g, dx + dw, dy, g->w - dx - dw, dh, 0xFF000000u);
+    }
     if (egl_profile_enabled())
         blit_start = egl_profile_us();
     /* fps_async normally copies ws_g to ws_g2 after this callback.  The GPU
