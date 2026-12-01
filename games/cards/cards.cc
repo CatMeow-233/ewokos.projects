@@ -345,6 +345,12 @@ private:
         return scaled;
     }
 
+    // Corner radius shared by card rendering, cache compositing and fan strips
+    // so transparent corner pixels always line up across those paths.
+    int cardCornerRadius(const LayoutMetrics& layout) const {
+        return scaleMetric(4, (float)layout.cardH / (float)BASE_CARD_H, X::hidpiSize(2));
+    }
+
     float clampFloat(float value, float minValue, float maxValue) const {
         if(value < minValue) return minValue;
         if(value > maxValue) return maxValue;
@@ -1333,7 +1339,7 @@ protected:
 
     void renderCardSurface(graph_t* g, int x, int y, Card c, XTheme* theme,
             bool faceUp, const LayoutMetrics& layout) {
-        int radius = scaleMetric(4, (float)layout.cardH / (float)BASE_CARD_H, X::hidpiSize(2));
+        int radius = cardCornerRadius(layout);
         if(faceUp) {
             // Card face background
             graph_fill_round(g, x, y, layout.cardW, layout.cardH, radius, COLOR_CARD_BG);
@@ -1380,6 +1386,51 @@ protected:
         }
     }
 
+    // The card-back PNG is opaque and square-cornered; fade its corner pixels
+    // with the same 4x4 subpixel disk coverage round.c uses, anchored on the
+    // border's outer radius (r+0.5) so the cached back matches the rounded
+    // face silhouette. Only ever applied to the private cache bitmap.
+    void maskBackCorners(graph_t* g, int r) {
+        if(r <= 1 || g == NULL) {
+            return;
+        }
+        if(r > g->w/2) r = g->w/2;
+        if(r > g->h/2) r = g->h/2;
+        static const float offsets[4] = {0.125f, 0.375f, 0.625f, 0.875f};
+        float outerR = (float)r + 0.5f;
+        float outerSq = outerR * outerR;
+        for(int corner = 0; corner < 4; corner++) {
+            bool mx = (corner == 0 || corner == 2); // left corners mirror x
+            bool my = (corner == 0 || corner == 1); // top corners mirror y
+            int ox = mx ? 0 : g->w - r;
+            int oy = my ? 0 : g->h - r;
+            int cx = mx ? r - 1 : 0;
+            int cy = my ? r - 1 : 0;
+            for(int dy = 0; dy < r; dy++) {
+                for(int dx = 0; dx < r; dx++) {
+                    int covered = 0;
+                    for(int sy = 0; sy < 4; sy++) {
+                        float yy = (float)dy + offsets[sy];
+                        for(int sx = 0; sx < 4; sx++) {
+                            float xx = (float)dx + offsets[sx];
+                            if(xx*xx + yy*yy <= outerSq) {
+                                covered++;
+                            }
+                        }
+                    }
+                    if(covered >= 16) {
+                        continue;
+                    }
+                    int px = ox + cx + (mx ? -dx : dx);
+                    int py = oy + cy + (my ? -dy : dy);
+                    uint32_t p = graph_get_pixel(g, px, py);
+                    uint32_t a = ((p >> 24) & 0xFF) * covered / 16;
+                    graph_set(g, px, py, 1, 1, (p & 0x00FFFFFF) | (a << 24));
+                }
+            }
+        }
+    }
+
     graph_t* buildCardImage(Card c, XTheme* theme, bool faceUp, const LayoutMetrics& layout) {
         graph_t* cardImage;
 
@@ -1392,9 +1443,13 @@ protected:
             return NULL;
         }
 
-        // Keep the cached bitmap fully opaque so the final draw path can use graph_blt().
-        graph_clear(cardImage, COLOR_BG);
+        // Leave the rounded-corner pixels transparent so overlapping cards show
+        // through; drawCachedCardRegion alpha-blits the corner bands.
+        graph_clear(cardImage, 0x00000000);
         renderCardSurface(cardImage, 0, 0, c, theme, faceUp, layout);
+        if(!faceUp) {
+            maskBackCorners(cardImage, cardCornerRadius(layout));
+        }
         return cardImage;
     }
 
@@ -1442,7 +1497,28 @@ protected:
             if(srcH > cardImage->h) {
                 srcH = cardImage->h;
             }
-            graph_blt(cardImage, 0, 0, srcW, srcH, g, x, y, srcW, srcH);
+            // Only the corner-radius bands hold transparent pixels; alpha-blit
+            // those so cards below show through the rounded corners, and keep
+            // the fast raw blit for the opaque middle.
+            int radius = cardCornerRadius(layout);
+            if(radius > srcH) {
+                radius = srcH;
+            }
+            int topH = radius;
+            int botH = (srcH == cardImage->h) ? radius : 0;
+            if(topH > 0) {
+                graph_blt_alpha(cardImage, 0, 0, srcW, topH,
+                    g, x, y, srcW, topH, 0xff);
+            }
+            int midH = srcH - topH - botH;
+            if(midH > 0) {
+                graph_blt(cardImage, 0, topH, srcW, midH,
+                    g, x, y + topH, srcW, midH);
+            }
+            if(botH > 0) {
+                graph_blt_alpha(cardImage, 0, srcH - botH, srcW, botH,
+                    g, x, y + srcH - botH, srcW, botH, 0xff);
+            }
             return;
         }
 
@@ -1466,10 +1542,17 @@ protected:
             return;
         }
 
+        // Extend covered strips by the corner radius so this card's body fills
+        // the transparent corners of the card stacked on top of it.
+        int radius = cardCornerRadius(layout);
         if(p->type == PILE_TABLEAU) {
             int visibleH = c.faceUp ? layout.cardOffsetOpen : layout.cardOffsetClose;
             if(visibleH < 1) {
                 visibleH = 1;
+            }
+            visibleH += radius;
+            if(visibleH > layout.cardH) {
+                visibleH = layout.cardH;
             }
             if(visibleH < layout.cardH) {
                 drawCachedCardRegion(g, x, y, layout.cardW, visibleH,
@@ -1481,6 +1564,10 @@ protected:
             int visibleW = scaleMetric(14, (float)layout.cardW / (float)BASE_CARD_W, X::hidpiSize(4));
             if(visibleW < 1) {
                 visibleW = 1;
+            }
+            visibleW += radius;
+            if(visibleW > layout.cardW) {
+                visibleW = layout.cardW;
             }
             if(visibleW < layout.cardW) {
                 drawCachedCardRegion(g, x, y, visibleW, layout.cardH,

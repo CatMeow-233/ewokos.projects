@@ -90,8 +90,11 @@ CUresult kuInit(unsigned int Flags)
         return KUDA_ERROR_INVALID_VALUE;
     if (kuda_initialized)
         return KUDA_SUCCESS;
-    kuda_be = kuda_backend_orin();
-    kuda_ndev = kuda_be->probe();
+    kuda_be = kuda_backend_bsp();
+    if (!kuda_be)
+        kuda_ndev = 0;
+    else
+        kuda_ndev = kuda_be->probe();
     if (kuda_ndev == 0) {
         /* No GPU driver node: route operators to local CPU compute. */
         kuda_be = kuda_backend_sim();

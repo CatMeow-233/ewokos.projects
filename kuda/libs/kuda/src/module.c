@@ -1,15 +1,14 @@
 /*
- * module.c - cubin module loading and function query.
+ * module.c - module loading and function query (machine-independent).
  *
- * Accepts cubin images (nvcc -cubin) and fatbin containers (nvcc -fatbin:
- * the best uncompressed cubin entry for the device SM is extracted; PTX JIT
- * is out of scope by design -- kernels are compiled offline for sm_87).
- * The CPU simulation backend additionally accepts sim descriptor modules
- * (kuda_sim.h): C kernel tables converted into the same cubin_image param
- * layout so the launch/packing path is identical.
+ * Binary images (cubin, fatbin, ...) are validated, copied and parsed by the
+ * BSP's module_load_image hook, which fills the format-neutral kernel table;
+ * the core owns the image copy and the handle lifetime.  The CPU simulation
+ * backend additionally accepts sim descriptor modules (kuda_sim.h): C kernel
+ * tables converted into the same parameter-window layout so the launch
+ * packing path is identical.
  */
 #include "internal.h"
-#include "fatbin.h"
 #include <kuda_sim.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,7 +45,7 @@ void kuda_module_destroy(CUmodule mod)
 static CUresult module_load_sim(CUmodule *module, CUcontext ctx,
                                 const struct kuda_sim_module *sm)
 {
-    if (sm->nkernels == 0 || sm->nkernels > KUBIN_MAX_KERNELS || !sm->kernels)
+    if (sm->nkernels == 0 || sm->nkernels > KUDA_MAX_KERNELS || !sm->kernels)
         return KUDA_ERROR_INVALID_IMAGE;
     for (unsigned i = 0; i < sm->nkernels; i++) {
         const struct kuda_sim_kernel *sk = &sm->kernels[i];
@@ -64,13 +63,12 @@ static CUresult module_load_sim(CUmodule *module, CUcontext ctx,
         return KUDA_ERROR_OUT_OF_MEMORY;
     mod->ctx = ctx;
     mod->be_priv = (void *)sm;
-    mod->img.sm = KUDA_GA10B_SM; /* simulated device semantics */
-    mod->img.nkernels = (int)sm->nkernels;
+    mod->nkernels = (int)sm->nkernels;
     for (unsigned i = 0; i < sm->nkernels; i++) {
         const struct kuda_sim_kernel *sk = &sm->kernels[i];
-        struct cubin_kernel *k = &mod->img.kernels[i];
-        strncpy(k->name, sk->name, KUBIN_NAME_MAX - 1);
-        k->name[KUBIN_NAME_MAX - 1] = '\0';
+        struct kuda_kernel_info *k = &mod->kernels[i];
+        strncpy(k->name, sk->name, KUDA_NAME_MAX - 1);
+        k->name[KUDA_NAME_MAX - 1] = '\0';
         k->nparams = (uint16_t)sk->nparams;
         k->param_base = 0x160;
         unsigned off = 0;
@@ -111,53 +109,13 @@ static CUresult module_load_data(CUmodule *module, const void *image,
     if (magic == KUDA_SIM_MODULE_MAGIC)
         return module_load_sim(module, ctx, (const struct kuda_sim_module *)image);
 
-    if (fatbin_probe(image, size_hint < 16 ? size_hint : 16)) {
-        size_t extent = fatbin_image_size(image);
-        if (extent == 0 || (size_hint != (size_t)-1 && size_hint < extent))
-            return KUDA_ERROR_INVALID_IMAGE;
-        int major = 0, minor = 0;
-        ctx->be->device_attr(ctx->dev,
-                             KU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, &major);
-        ctx->be->device_attr(ctx->dev,
-                             KU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, &minor);
-        const uint8_t *cub = NULL;
-        size_t cub_size = 0;
-        int rc = fatbin_select(image, extent, major * 10 + minor, &cub, &cub_size);
-        if (rc == FATBIN_ERR_COMPRESSED)
-            return KUDA_ERROR_NOT_SUPPORTED;
-        if (rc == FATBIN_ERR_NO_BINARY)
-            return KUDA_ERROR_NO_BINARY_FOR_GPU;
-        if (rc != FATBIN_OK)
-            return KUDA_ERROR_INVALID_IMAGE;
-        image = cub;
-        size_hint = cub_size;
-    }
-
-    size_t size = cubin_image_size(image, size_hint);
-    if (size == 0)
-        return KUDA_ERROR_INVALID_IMAGE;
-    uint8_t *copy = (uint8_t *)malloc(size);
-    if (!copy)
-        return KUDA_ERROR_OUT_OF_MEMORY;
-    memcpy(copy, image, size);
-
     CUmodule mod = (CUmodule)calloc(1, sizeof(*mod));
-    if (!mod) {
-        free(copy);
+    if (!mod)
         return KUDA_ERROR_OUT_OF_MEMORY;
-    }
     mod->ctx = ctx;
-    mod->image_copy = copy;
-    int rc = cubin_parse(&mod->img, copy, size);
-    if (rc != KUBIN_OK) {
-        free(copy);
-        free(mod);
-        return rc == KUBIN_ERR_RESOURCES ? KUDA_ERROR_OUT_OF_MEMORY
-                                         : KUDA_ERROR_INVALID_IMAGE;
-    }
-    r = ctx->be->module_load(mod);
+    r = ctx->be->module_load_image(mod, image, size_hint);
     if (r) {
-        free(copy);
+        free(mod->image_copy);
         free(mod);
         return r;
     }
@@ -168,7 +126,7 @@ static CUresult module_load_data(CUmodule *module, const void *image,
 
 CUresult kuModuleLoadData(CUmodule *module, const void *image)
 {
-    /* No size argument: derive the extent from the ELF structure itself. */
+    /* No size argument: the BSP derives the extent from the image itself. */
     return module_load_data(module, image, (size_t)-1);
 }
 
@@ -222,7 +180,13 @@ CUresult kuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name)
         return KUDA_ERROR_INVALID_VALUE;
     if (!kuda_mod_live(hmod))
         return KUDA_ERROR_INVALID_VALUE;
-    const struct cubin_kernel *k = cubin_find_kernel(&hmod->img, name);
+    const struct kuda_kernel_info *k = NULL;
+    for (int i = 0; i < hmod->nkernels; i++) {
+        if (strcmp(hmod->kernels[i].name, name) == 0) {
+            k = &hmod->kernels[i];
+            break;
+        }
+    }
     if (!k)
         return KUDA_ERROR_NOT_FOUND;
     /* One handle per kernel: repeated lookups return the same object, and
@@ -277,7 +241,7 @@ CUresult kuFuncGetAttribute(int *pi, CUfunction_attribute attrib, CUfunction hfu
         return KUDA_ERROR_INVALID_VALUE;
     if (!kuda_func_live(hfunc))
         return KUDA_ERROR_INVALID_HANDLE;
-    const struct cubin_kernel *k = hfunc->kernel;
+    const struct kuda_kernel_info *k = hfunc->kernel;
     switch (attrib) {
     case KU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK:
         *pi = 1024;
@@ -286,19 +250,19 @@ CUresult kuFuncGetAttribute(int *pi, CUfunction_attribute attrib, CUfunction hfu
         *pi = (int)k->shared_size;
         break;
     case KU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES:
-        *pi = (int)k->cbank[0].size;
+        *pi = (int)k->cbank0_size;
         break;
     case KU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES:
-        *pi = k->frame_size;
+        *pi = (int)k->frame_size;
         break;
     case KU_FUNC_ATTRIBUTE_NUM_REGS:
-        *pi = k->reg_count;
+        *pi = (int)k->reg_count;
         break;
     case KU_FUNC_ATTRIBUTE_PTX_VERSION:
-        *pi = 0; /* cubin-only: no PTX embedded */
+        *pi = 0; /* binary-only: no PTX embedded */
         break;
     case KU_FUNC_ATTRIBUTE_BINARY_VERSION:
-        *pi = hfunc->mod->img.sm;
+        *pi = hfunc->mod->arch;
         break;
     case KU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: {
         uint32_t dyn;

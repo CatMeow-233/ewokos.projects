@@ -2,6 +2,7 @@
 #include <Widget/RootWidget.h>
 #include <Widget/WidgetWin.h>
 #include <x++/XTheme.h>
+#include <x++/X.h>
 
 #include <ewoksys/devcmd.h>
 #include <ewoksys/kernel_tic.h>
@@ -2138,7 +2139,7 @@ void WidgetVideo::setAttr(const string& attr, json_var_t* value) {
 }
 
 gsize_t WidgetVideo::getMinSize(void) {
-	gsize_t sz = {160 + marginH * 2, 120 + marginV * 2};
+	gsize_t sz = {X::hidpiSize(160) + marginH * 2, X::hidpiSize(120) + marginV * 2};
 
 	pthread_mutex_lock(&renderMutex);
 	if(frameGraph != NULL) {

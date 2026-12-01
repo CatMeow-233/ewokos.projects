@@ -1,15 +1,35 @@
 /*
  * launch.c - kuLaunchKernel validation and parameter packing.
  *
- * Grid/block limits follow the KUDA programming guide (sm_87): grid x up to
- * 2^31-1, y/z up to 65535; block x/y up to 1024, z up to 64, 1024 threads.
- * Parameters are packed into the kernel's cbank0 window using the cubin's
- * KPARAM_INFO layout, or copied from the KU_LAUNCH_PARAM_BUFFER_POINTER/SIZE
+ * Grid/block limits come from the backend's device attributes.  Parameters
+ * are packed into the kernel's parameter window using the BSP-provided
+ * offset/size table, or copied from the KU_LAUNCH_PARAM_BUFFER_POINTER/SIZE
  * extra list.  Either way the backend receives a full, zero-padded window.
  */
 #include "internal.h"
 #include <stdlib.h>
 #include <string.h>
+
+/* Pack kernelParams (array of pointers to each argument, indexed by
+ * ordinal) into the parameter window image. */
+static CUresult pack_params(const struct kuda_kernel_info *k,
+                            void *const *params, void *buf, size_t bufsize)
+{
+    if (k->nparams == 0)
+        return KUDA_SUCCESS;
+    if (!params || !buf || bufsize < k->param_total)
+        return KUDA_ERROR_INVALID_VALUE;
+    memset(buf, 0, k->param_total);
+    for (unsigned i = 0; i < k->nparams; i++) {
+        const struct kuda_param *p = &k->params[i];
+        if (p->size == 0)
+            continue; /* unused parameter slot */
+        if (!params[i])
+            return KUDA_ERROR_INVALID_VALUE;
+        memcpy((uint8_t *)buf + p->offset, params[i], p->size);
+    }
+    return KUDA_SUCCESS;
+}
 
 static CUresult parse_extra(void **extra, const void **buf, size_t *size)
 {
@@ -93,7 +113,7 @@ CUresult kuLaunchKernel(CUfunction f,
     /* The dynamic request is bounded by the function's limit (default: what
      * is left of the 48KB per-block budget; raised by kuFuncSetAttribute up
      * to the opt-in maximum).  Sum in 64 bits: sharedMemBytes is caller data. */
-    const struct cubin_kernel *k = f->kernel;
+    const struct kuda_kernel_info *k = f->kernel;
     uint32_t max_dyn;
     r = kuda_func_max_dyn_smem(f, &max_dyn);
     if (r)
@@ -135,10 +155,10 @@ CUresult kuLaunchKernel(CUfunction f,
         if (size)
             memcpy(window, buf, size);
     } else if (k->nparams > 0) {
-        if (!kernelParams ||
-            cubin_pack_params(k, kernelParams, window, k->param_total) != KUBIN_OK) {
+        r = pack_params(k, kernelParams, window, k->param_total);
+        if (r) {
             free(heap);
-            return KUDA_ERROR_INVALID_VALUE;
+            return r;
         }
     }
 

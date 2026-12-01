@@ -1,7 +1,7 @@
 /*
- * occupancy.c - launch occupancy estimates from cubin metadata + device
- * attributes.  Machine-independent: the same model serves the sim and GPU
- * backends (both report GA10B limits).
+ * occupancy.c - launch occupancy estimates from kernel metadata + device
+ * attributes.  Machine-independent: the model is driven entirely by the
+ * backend's device attributes and the BSP-filled kernel descriptor.
  *
  * The model is the sm_8x path of NVIDIA's occupancy calculator
  * (kuda_occupancy.h) and is checked against it differentially:
@@ -58,7 +58,7 @@ static uint64_t round_up(uint64_t v, uint64_t unit)
     return (v + unit - 1) / unit * unit;
 }
 
-static int blocks_per_sm(const struct occ_dev *d, const struct cubin_kernel *k,
+static int blocks_per_sm(const struct occ_dev *d, const struct kuda_kernel_info *k,
                          uint32_t max_dyn, int block_size, size_t dyn)
 {
     if (block_size > d->threads_block || dyn > max_dyn)

@@ -6,9 +6,10 @@
  * Device memory is host malloc (CUdeviceptr is a host pointer), launches run
  * the registered C kernel twins sequentially over the grid/block hierarchy,
  * and events time with CLOCK_MONOTONIC.  Device attributes come from the
- * shared GA10B model (ga10b.c), so app-side resource checks behave the same
- * as on the GPU path.  Execution is synchronous: streams are no-ops.  The
- * dim3 harness state is global, so launches are not reentrant.
+ * BSP-supplied sim model (kuda_sim_device_attr), so app-side resource checks
+ * behave the same as on the machine's GPU path.  Execution is synchronous:
+ * streams are no-ops.  The dim3 harness state is global, so launches are not
+ * reentrant.
  */
 #include "internal.h"
 #include <kuda_sim.h>
@@ -80,7 +81,7 @@ static CUresult sim_device_name(CUdevice dev, char *name, int len)
 static CUresult sim_device_attr(CUdevice dev, CUdevice_attribute attrib, int *pi)
 {
     (void)dev;
-    return kuda_ga10b_device_attr(attrib, pi);
+    return kuda_sim_device_attr(attrib, pi);
 }
 
 static CUresult sim_device_total_mem(CUdevice dev, size_t *bytes)
@@ -120,18 +121,23 @@ static CUresult sim_ctx_sync(CUcontext ctx)
 
 static CUresult sim_module_load(CUmodule mod)
 {
-    /* Real cubin: executable here when a CPU twin is registered for the
-     * kernel name (launch binds to the built-in ops registry).  Same sm_8x
-     * forward-compat rule as the orin backend.  Device globals/relocations
-     * are irrelevant: the twin is native C. */
-    if (mod->image_copy && mod->img.sm / 10 != KUDA_GA10B_SM / 10)
+    /* Real binary image: executable here when a CPU twin is registered for
+     * the kernel name (launch binds to the BSP ops registry).  The BSP
+     * decides which image archs the sim accepts.  Device globals /
+     * relocations are irrelevant: the twin is native C. */
+    if (mod->image_copy && !kuda_sim_arch_ok(mod->arch))
         return KUDA_ERROR_NO_BINARY_FOR_GPU;
     return KUDA_SUCCESS;
 }
 
 static CUresult sim_module_unload(CUmodule mod)
 {
-    (void)mod;
+    /* Binary images carry a BSP-allocated parse state; sim descriptor
+     * modules point at a static table that must not be freed. */
+    if (mod->image_copy) {
+        free(mod->be_priv);
+        mod->be_priv = NULL;
+    }
     return KUDA_SUCCESS;
 }
 
@@ -223,10 +229,10 @@ static CUresult sim_memset_d32(CUcontext ctx, CUdeviceptr dst, unsigned int v, s
     return KUDA_SUCCESS;
 }
 
-/* A real cubin kernel is bound to its twin by name only, and the twin's
- * invoker unpacks fixed offsets: refuse the launch unless the cubin's
- * nvcc-generated KPARAM layout is exactly the twin's natural-alignment one. */
-static int sim_abi_matches(const struct cubin_kernel *k,
+/* A real binary kernel is bound to its twin by name only, and the twin's
+ * invoker unpacks fixed offsets: refuse the launch unless the image's
+ * parameter layout is exactly the twin's natural-alignment one. */
+static int sim_abi_matches(const struct kuda_kernel_info *k,
                            const struct kuda_sim_kernel *sk)
 {
     if (k->nparams != sk->nparams)
@@ -245,13 +251,13 @@ static int sim_abi_matches(const struct cubin_kernel *k,
 static CUresult sim_launch(CUcontext ctx, CUfunction f, const struct kuda_launch_cfg *cfg)
 {
     (void)ctx;
-    /* Sim descriptor modules carry their own table; real cubins bind to the
-     * built-in operator registry by kernel name. */
-    const struct kuda_sim_module *sm =
-        (const struct kuda_sim_module *)f->mod->be_priv;
-    int from_cubin = !sm;
-    if (from_cubin)
-        sm = &kuda_sim_module_ops;
+    /* Sim descriptor modules carry their own table in be_priv; real
+     * binaries (image_copy set, be_priv = BSP parse state) bind to the BSP
+     * operator registry by kernel name. */
+    int from_image = f->mod->image_copy != NULL;
+    const struct kuda_sim_module *sm = from_image
+        ? &kuda_sim_module_ops
+        : (const struct kuda_sim_module *)f->mod->be_priv;
     const struct kuda_sim_kernel *sk = NULL;
     for (unsigned i = 0; i < sm->nkernels; i++) {
         if (strcmp(sm->kernels[i].name, f->kernel->name) == 0) {
@@ -261,7 +267,7 @@ static CUresult sim_launch(CUcontext ctx, CUfunction f, const struct kuda_launch
     }
     if (!sk)
         return KUDA_ERROR_NOT_FOUND;
-    if (from_cubin && !sim_abi_matches(f->kernel, sk))
+    if (from_image && !sim_abi_matches(f->kernel, sk))
         return KUDA_ERROR_NOT_SUPPORTED;
 
     kuda_sim_gridDim.x = cfg->grid[0];
@@ -360,6 +366,7 @@ static const struct kuda_backend sim_backend = {
     .ctx_create = sim_ctx_create,
     .ctx_destroy = sim_ctx_destroy,
     .ctx_sync = sim_ctx_sync,
+    .module_load_image = kuda_sim_module_load_image,
     .module_load = sim_module_load,
     .module_unload = sim_module_unload,
     .mem_alloc = sim_mem_alloc,

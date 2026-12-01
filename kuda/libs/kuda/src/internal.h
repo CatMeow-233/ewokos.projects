@@ -1,11 +1,18 @@
 /*
- * internal.h - libkuda core state and backend contract.
+ * internal.h - libkuda core state and backend contract (machine-independent).
  *
- * The core (api/module/mem/launch/stream) owns handle validation, object
- * lifetime and the machine-independent cubin/QMD machinery; a backend owns
- * everything touching hardware.  M0 ships the orin backend skeleton: static
- * GA10B device properties + /dev/nvgpu probe, with hardware paths returning
- * KUDA_ERROR_NOT_SUPPORTED until the nvgpu GR driver (M1) plugs in here.
+ * The core (api/module/mem/launch/stream/occupancy) owns handle validation,
+ * object lifetime and launch parameter packing.  Everything touching a
+ * device or an image format lives in a BSP library (libkudabsp.a, built per
+ * machine under machines/<vendor>/<hw>/system/libs/kuda): binary image
+ * parsing, device models, hardware backends and the operator set.
+ *
+ * Link contract: the core references four BSP symbols (kuda_backend_bsp,
+ * kuda_sim_module_ops, kuda_sim_device_attr, kuda_sim_arch_ok).  Weak
+ * fallbacks in bsp_default.c keep a core-only link alive (sim backend, no
+ * operators); to make the linker pull the strong definitions out of the BSP
+ * archive, link it BEFORE libkuda.a inside --start-group and force the
+ * references with -u kuda_backend_bsp -u kuda_sim_module_ops.
  *
  * Ownership: a context owns its modules, streams and events (intrusive
  * lists), a module owns the function handles it handed out.  Destroying the
@@ -19,7 +26,33 @@
 
 #include <kuda.h>
 #include <stdint.h>
-#include "cubin.h"
+
+#define KUDA_MAX_KERNELS 64
+#define KUDA_MAX_PARAMS  32
+#define KUDA_NAME_MAX    128
+
+/* One launch parameter: byte offset/size within the kernel's parameter
+ * window (the BSP decides where that window lives in device memory). */
+struct kuda_param {
+    uint16_t ordinal;
+    uint16_t offset;
+    uint16_t size;
+};
+
+/* Format-neutral kernel descriptor.  The BSP fills one per kernel at
+ * module load, from whatever image format it consumes (cubin KPARAM, sim
+ * descriptor tables, ...). */
+struct kuda_kernel_info {
+    char name[KUDA_NAME_MAX];
+    uint16_t nparams;
+    struct kuda_param params[KUDA_MAX_PARAMS]; /* indexed by ordinal */
+    uint16_t param_base;   /* window origin metadata (cubin cbank0: 0x160) */
+    uint16_t param_total;  /* total parameter window bytes */
+    uint32_t shared_size;  /* static shared bytes */
+    uint32_t frame_size;   /* per-thread local memory bytes */
+    uint32_t reg_count;    /* registers per thread */
+    uint32_t cbank0_size;  /* constant bank 0 bytes (params + constants) */
+};
 
 struct CUctx_st {
     const struct kuda_backend *be;
@@ -34,8 +67,11 @@ struct CUctx_st {
 
 struct CUmod_st {
     CUcontext ctx;
-    uint8_t *image_copy;      /* owned cubin buffer */
-    struct cubin_image img;   /* pointers into image_copy */
+    uint8_t *image_copy;      /* owned binary image buffer (NULL for sim) */
+    size_t image_size;
+    int arch;                 /* image arch tag (cubin SM; 0 for sim) */
+    int nkernels;
+    struct kuda_kernel_info kernels[KUDA_MAX_KERNELS];
     void *be_priv;
     struct CUfunc_st *funcs;
     struct CUmod_st *next;
@@ -43,7 +79,7 @@ struct CUmod_st {
 
 struct CUfunc_st {
     CUmodule mod;
-    const struct cubin_kernel *kernel;
+    const struct kuda_kernel_info *kernel;
     uint32_t max_dyn_smem;    /* valid when dyn_smem_set */
     int dyn_smem_set;         /* kuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE) */
     int be_id;                /* backend kernel id, -1 until first launch */
@@ -69,7 +105,7 @@ struct kuda_launch_cfg {
     unsigned block[3];
     unsigned smem;            /* static + dynamic bytes */
     CUstream stream;          /* NULL = default stream */
-    const void *params;       /* cbank0 param window, k->param_total bytes */
+    const void *params;       /* packed parameter window, param_total bytes */
     size_t params_size;
 };
 
@@ -84,7 +120,11 @@ struct kuda_backend {
     /* Releases every device allocation still owned by the context. */
     CUresult (*ctx_destroy)(CUcontext ctx);
     CUresult (*ctx_sync)(CUcontext ctx);
-    /* img is already parsed; validate arch and upload code/constants. */
+    /* Binary images: validate the format, take ownership of a copy
+     * (mod->image_copy/image_size), fill mod->arch/kernels/nkernels and
+     * upload code/constants.  Sim descriptor modules skip this and go
+     * through module_load with the core-filled table. */
+    CUresult (*module_load_image)(CUmodule mod, const void *image, size_t size_hint);
     CUresult (*module_load)(CUmodule mod);
     CUresult (*module_unload)(CUmodule mod);
     CUresult (*mem_alloc)(CUcontext ctx, CUdeviceptr *dptr, size_t bytes);
@@ -110,16 +150,20 @@ struct kuda_backend {
     CUresult (*event_elapsed)(CUevent start, CUevent end, float *ms);
 };
 
-const struct kuda_backend *kuda_backend_orin(void);
+/* CPU simulation backend (backend_sim.c), the no-GPU fallback. */
 const struct kuda_backend *kuda_backend_sim(void);
 
-/* GA10B (sm_87) device model shared by the orin backend and the simulator
- * (ga10b.c): attribute table and the SM shared-memory carveout list. */
-#define KUDA_GA10B_SM               87
-#define KUDA_GA10B_MAX_WARPS_PER_SM 48
-#define KUDA_GA10B_NSMEM            8
-extern const uint16_t kuda_ga10b_smem_kb[KUDA_GA10B_NSMEM];
-CUresult kuda_ga10b_device_attr(CUdevice_attribute attrib, int *pi);
+/* BSP-provided (strong definitions in libkudabsp.a; weak fallbacks in
+ * bsp_default.c).  The hardware backend selector: NULL routes kuInit to the
+ * CPU sim backend. */
+const struct kuda_backend *kuda_backend_bsp(void);
+/* Sim device model and image-arch acceptance, supplied by the BSP so the
+ * simulator reports the same limits as the machine's GPU path. */
+CUresult kuda_sim_device_attr(CUdevice_attribute attrib, int *pi);
+int kuda_sim_arch_ok(int arch);
+/* Binary-image parsing for the sim backend (no GPU upload): the BSP's
+ * format parser fills the module table so real images can bind CPU twins. */
+CUresult kuda_sim_module_load_image(CUmodule mod, const void *image, size_t size_hint);
 
 /* Core state (api.c) */
 extern int kuda_initialized;
