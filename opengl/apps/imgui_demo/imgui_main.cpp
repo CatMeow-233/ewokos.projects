@@ -832,6 +832,11 @@ static void render_frame(void)
     last_frame_tic = current_tic;
     if (dt > 0.1f) dt = 0.1f;
 
+    /* ImGui derives its HUD FPS from io.DeltaTime, and the GLES2 backend's
+     * NewFrame never sets it. Feed the real frame delta here, otherwise
+     * io.DeltaTime stays at the 1/60 default and the readout is pinned to 60. */
+    ImGui::GetIO().DeltaTime = (dt > 1e-6f) ? dt : (1.0f / 60.0f);
+
     angle += 240.0f * dt;
     if (angle >= 360.0f) angle -= 360.0f;
     camera_angle += 30.0f * dt;
