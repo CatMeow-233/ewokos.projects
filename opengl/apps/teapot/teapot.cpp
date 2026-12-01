@@ -43,6 +43,9 @@
 
 static int win_width = 640;
 static int win_height = 480;
+/* Diagnostic: when set (argv[4]=="nohud"), skip the ImGui overlay entirely
+ * (init + per-frame render) to A/B-measure its cost.  Default 0 = HUD on. */
+static int g_nohud = 0;
 /* Actual window (screen) size.  On backends that need stride alignment (qcom8gen3)
  * win_width/win_height track the aligned *render* size while these track the
  * window; the mouse arrives in window coords and is scaled into render space. */
@@ -735,7 +738,8 @@ static void init_teapot(void)
 
     build_teapot();
 
-    init_imgui();
+    if (!g_nohud)
+        init_imgui();
 }
 
 static void reshape(int width, int height)
@@ -949,9 +953,11 @@ static void render_frame(void)
      * engine reports the currently-bound program and ImGui binds its own next.
      * The readout is then presented as a Dear ImGui window drawn on top. */
     gpu = glGpuActiveEWOK();
-    process_imgui_frame(gpu);
-    ImGui::Render();
-    ImGui_ImplGLES2_RenderDrawData(ImGui::GetDrawData());
+    if (!g_nohud) {
+        process_imgui_frame(gpu);
+        ImGui::Render();
+        ImGui_ImplGLES2_RenderDrawData(ImGui::GetDrawData());
+    }
 
     eglSwapBuffers(egl_dpy, egl_surf);
     update_fps();
@@ -959,6 +965,12 @@ static void render_frame(void)
 
 static void on_event(xwin_t* xwin, xevent_t* ev)
 {
+    if (g_nohud) {
+        if (ev->type == XEVT_IM && ev->value.im.value == 27 &&
+            ev->state == XIM_STATE_PRESS)
+            xwin_close(xwin);
+        return;
+    }
     ImGuiIO& io = ImGui::GetIO();
 
     if (ev->type == XEVT_IM) {
@@ -1039,6 +1051,9 @@ int main(int argc, char* argv[])
 
     (void)argc;
     if (argc > 1) g_fpslog = argv[1];   /* optional FPS log path (see g_fpslog) */
+    if (argc > 3) { win_width = atoi(argv[2]); win_height = atoi(argv[3]);
+                    scr_width = win_width; scr_height = win_height; }
+    if (argc > 4 && strcmp(argv[4], "nohud") == 0) g_nohud = 1;
 
     x_init(&x, NULL);
     x.on_loop = loop;
@@ -1062,8 +1077,10 @@ int main(int argc, char* argv[])
     xwin_set_visible(xwin, true);
     x_run(&x, xwin);
 
-    ImGui_ImplGLES2_Shutdown();
-    ImGui::DestroyContext();
+    if (!g_nohud) {
+        ImGui_ImplGLES2_Shutdown();
+        ImGui::DestroyContext();
+    }
 
     xwin_destroy(xwin);
     eglMakeCurrent(egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
