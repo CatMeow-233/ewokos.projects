@@ -24,12 +24,11 @@
  *
  * The HUD is a Dear ImGui window (same 16px TTF font, titled auto-resize panel,
  * FPS + colour-coded Renderer as city / waterdrop).  ImGui rasterizes through a
- * GPU-eligible texcol program, which cannot composite with the scene's
- * fullscreen-compute dispatch in one frame, so this app calls the narrower
- * glForceCpuRasterEWOK(): that lever declines ONLY the mesh/texcol raster
- * dispatches to the CPU interpreter -- ImGui then composites into the same
- * NOCACHE fb the GPU scene wrote -- while gpu_try_fullscreen keeps the scene on
- * the V3D GPU and gpu_bringup/g_gpu_ready are untouched.
+ * GPU-eligible texcol program whose kernel implements imgui's SRC_ALPHA-over
+ * blend and LOADs the fb the fullscreen-compute scene already wrote, so scene
+ * and HUD composite in one frame entirely on the GPU.  An earlier revision
+ * forced the HUD onto the CPU interpreter via glForceCpuRasterEWOK() on the
+ * (now obsolete) belief that the two dispatches could not share a frame.
  *
  * The reference reads iMouse for two interactive controls (X = rain intensity,
  * Y = condensation on the glass).  This app binds iMouse neutral (0,0,0,0) so
@@ -217,11 +216,10 @@ static void init_shaders(void)
 
 /* ------------------------------------------------------------------
  * Dear ImGui HUD: a display-only stats window drawn on top of the rain
- * scene.  ImGui is C++ and renders through the GLES2 backend; the app
- * calls glForceCpuRasterEWOK() once in main so ImGui's texcol raster
- * falls back to the CPU interpreter and composites into the same fb the
- * GPU fullscreen scene wrote.  The HUD is read-only, so no xwin input is
- * forwarded and the window is marked NoInputs.
+ * scene.  ImGui is C++ and renders through the GLES2 backend; its texcol
+ * program blends on the GPU over the fb the fullscreen scene wrote.  The
+ * HUD is read-only, so no xwin input is forwarded and the window is marked
+ * NoInputs.
  * ------------------------------------------------------------------ */
 static void init_imgui(void)
 {
@@ -325,11 +323,9 @@ static void render_frame(void)
 
     /* Overlay the FPS / Renderer readout as a Dear ImGui window.  Query the
      * route while the rain program is still bound (the engine reports the
-     * currently-bound program and ImGui binds its own next).
-     * glForceCpuRasterEWOK() (called once in main) makes ImGui's texcol raster
-     * fall back to the CPU interpreter so it composites into the same fb the
-     * GPU fullscreen scene wrote -- correctly overlaying on both virt and
-     * raspi5. */
+     * currently-bound program and ImGui binds its own next).  ImGui's texcol
+     * draw blends on the GPU over the fb the fullscreen scene wrote, so the
+     * overlay composites in the same frame on every PGL_G3D target. */
     int gpu = glGpuActiveEWOK();
     process_imgui_frame(gpu);
     ImGui::Render();
@@ -447,11 +443,10 @@ int main(int argc, char** argv)
     init_quad();
     init_shaders();
 
-    /* Force ONLY the mesh/texcol raster dispatches (Dear ImGui's HUD) onto the
-     * CPU interpreter so they composite into the same fb the GPU fullscreen
-     * rain scene wrote; gpu_try_fullscreen keeps the scene on the V3D GPU.
-     * Must be set before the first frame is presented. */
-    glForceCpuRasterEWOK();
+    /* The ImGui HUD composites on the GPU: its texcol kernel implements
+     * imgui's SRC_ALPHA-over blend and LOADs the fb the fullscreen rain scene
+     * already wrote, so scene + HUD share one frame on the GPU.  The old
+     * glForceCpuRasterEWOK() CPU-interpreter fallback is removed. */
     init_imgui();
 
     start_time = kernel_tic_ms(0);

@@ -23,8 +23,8 @@
  * VS + ImGui HUD).  On raspi5 the engine's gpu_try_fullscreen recognises
  * the passthrough VS / gl_FragCoord FS pair and dispatches the shader as
  * a V3D compute kernel; glGpuActiveEWOK() reports which route is live for
- * the HUD.  glForceCpuRasterEWOK() is called once in main so ImGui's
- * texcol raster composites into the same fb the GPU scene wrote.
+ * the HUD.  ImGui's texcol program blends (SRC_ALPHA-over) on the GPU over
+ * the fb the scene wrote, so scene + HUD composite in one frame.
  *
  * The reference has 60 march steps and 90 soft-shadow steps; those are
  * hard-coded #defines in the original and exposed here via argv knobs
@@ -703,10 +703,10 @@ int main(int argc, char** argv)
     init_textures();
     init_shaders();
 
-    /* Decline ONLY the mesh/texcol raster dispatches (Dear ImGui's HUD) to
-     * the CPU interpreter so they composite into the same fb the GPU
-     * fullscreen scene wrote. */
-    glForceCpuRasterEWOK();
+    /* The ImGui HUD composites on the GPU: its texcol kernel implements
+     * imgui's SRC_ALPHA-over blend and LOADs the fb the fullscreen scene
+     * already wrote, so scene + HUD share one frame on the GPU.  The old
+     * glForceCpuRasterEWOK() CPU-interpreter fallback is removed. */
     init_imgui();
 
     start_time = kernel_tic_ms(0);

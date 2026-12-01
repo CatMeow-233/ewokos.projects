@@ -18,6 +18,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <time.h>
+#include <unistd.h>   /* TEMP diagnostic: access() file levers */
 
 #include <x/xwin.h>
 #include <graph/graph.h>
@@ -122,6 +123,10 @@ static int egl_profile_enabled(void)
     if (g_egl_profile < 0) {
         const char *v = getenv("PGL_PROFILE");
         g_egl_profile = v && atoi(v) != 0;
+        /* TEMP diagnostic: env does not propagate on this image, so a flag
+         * file enables the profiler for a board-side A/B run. */
+        if (access("/home/root/pgl_prof", F_OK) == 0)
+            g_egl_profile = 1;
     }
     return g_egl_profile;
 }
@@ -136,6 +141,9 @@ static int egl_direct_allowed(void)
          * black window.  The direct path remains available for an explicit
          * board-side A/B run with PGL_PRESENT_DIRECT=1. */
         g_egl_direct_allowed = v && atoi(v) != 0;
+        /* TEMP diagnostic: flag-file A/B lever (env does not propagate). */
+        if (access("/home/root/pgl_direct", F_OK) == 0)
+            g_egl_direct_allowed = 1;
     }
     return g_egl_direct_allowed;
 }
@@ -153,22 +161,40 @@ static int egl_native_render_size(int *w, int *h)
 static void egl_profile_report(unsigned long long now, int bw, int bh,
                                int dw, int dh, int shm)
 {
+    FILE *fp;
     if (!egl_profile_enabled())
         return;
+    /* TEMP diagnostic: stdout is reset to the console on exec, so also append
+     * the breakdown to a fixed file the host can fetch back. */
+    fp = fopen("/home/root/eglprof.txt", "a");
     if (!g_egl_epoch) {
         g_egl_epoch = now;
         printf("EGL_PROFILE present backbuffer=%dx%d window=%dx%d shm=%d direct_allowed=%d\n",
                bw, bh, dw, dh, shm, egl_direct_allowed());
         fflush(stdout);
+        if (fp) {
+            fprintf(fp, "EGL_PROFILE present backbuffer=%dx%d window=%dx%d shm=%d direct_allowed=%d\n",
+                    bw, bh, dw, dh, shm, egl_direct_allowed());
+        }
     }
     ++g_egl_frames;
-    if (now - g_egl_epoch < 5000000ull)
+    if (now - g_egl_epoch < 5000000ull) {
+        if (fp) fclose(fp);
         return;
+    }
     printf("EGL_PROFILE frames=%u swap=%.1fms flush=%.1fms repaint=%.1fms blit=%.1fms direct=%u fallback=%u\n",
            g_egl_frames, g_egl_swap_us / 1000.0, g_egl_flush_us / 1000.0,
            g_egl_repaint_us / 1000.0, g_egl_blit_us / 1000.0,
            g_egl_direct, g_egl_fallback);
     fflush(stdout);
+    if (fp) {
+        unsigned n = g_egl_frames ? g_egl_frames : 1;
+        fprintf(fp, "EGL_PROFILE frames=%u per-frame swap=%.2fms flush=%.2fms repaint=%.2fms blit=%.2fms direct=%u fallback=%u\n",
+                g_egl_frames, g_egl_swap_us / 1000.0 / n, g_egl_flush_us / 1000.0 / n,
+                g_egl_repaint_us / 1000.0 / n, g_egl_blit_us / 1000.0 / n,
+                g_egl_direct, g_egl_fallback);
+        fclose(fp);
+    }
     g_egl_epoch = now;
     g_egl_frames = 0;
     g_egl_swap_us = g_egl_flush_us = g_egl_repaint_us = g_egl_blit_us = 0;

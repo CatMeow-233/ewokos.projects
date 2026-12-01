@@ -620,6 +620,12 @@ static GLuint compile_shader(GLenum type, const char *src)
  * target, with no GPU dependency. */
 #endif /* PGL_G3D */
 
+/* TEMP timing diagnostic: accumulate per-stage microsecond sums over 1s and
+ * write the per-frame averages to a device file (stdout is lost on exec). */
+static uint64_t g_sum_draw = 0, g_sum_swap = 0, g_sum_compute = 0, g_sum_frame = 0;
+static uint32_t g_tic_draw = 0, g_tic_swap = 0, g_tic_compute = 0, g_tic_frame = 0;
+static inline uint32_t tic_now(void) { uint32_t lo; kernel_tic32(NULL, NULL, &lo); return lo; }
+
 static void draw_teapot(void)
 {
     GLfloat view[16];
@@ -671,7 +677,9 @@ static void draw_teapot(void)
     /* Light every vertex on the CPU (Blinn-Phong, formerly the vertex shader)
      * and refresh the dynamic colour VBO; the trivial passthrough VS then runs
      * on libGLESv2's native gouraud fast-path instead of the GLSL interpreter. */
+    g_tic_compute = tic_now();
     compute_colors(model_view, normal_matrix, le);
+    g_sum_compute += (uint32_t)(tic_now() - g_tic_compute);
 
     glUniformMatrix4fv(loc_mvp, 1, GL_FALSE, mvp);
 
@@ -770,6 +778,19 @@ static void update_fps(void)
     if (last_tic == 0 || (low - last_tic) >= 1000000) {
         last_tic = low;
         fps = count;
+        /* TEMP timing diagnostic: per-frame stage averages over the last 1s. */
+        if (count > 0) {
+            FILE* tf = fopen("/home/root/tpot_timing.txt", "w");
+            if (tf) {
+                fprintf(tf, "draw=%.2fms swap=%.2fms compute=%.2fms frame=%.2fms n=%d\n",
+                        (double)g_sum_draw / count / 1000.0,
+                        (double)g_sum_swap / count / 1000.0,
+                        (double)g_sum_compute / count / 1000.0,
+                        (double)g_sum_frame / count / 1000.0, count);
+                fclose(tf);
+            }
+        }
+        g_sum_draw = g_sum_swap = g_sum_compute = g_sum_frame = 0;
         count = 0;
         if (g_fpslog) {
             FILE* fp = fopen(g_fpslog, "w");
@@ -947,7 +968,10 @@ static void render_frame(void)
     camera_angle += 20.0f * dt;
     if (camera_angle >= 360.0f) camera_angle -= 360.0f;
 
+    g_tic_frame = tic_now();
+    g_tic_draw = tic_now();
     draw_teapot();
+    g_sum_draw += (uint32_t)(tic_now() - g_tic_draw);
 
     /* Query the GPU/CPU route while the teapot program is still bound: the
      * engine reports the currently-bound program and ImGui binds its own next.
@@ -959,7 +983,10 @@ static void render_frame(void)
         ImGui_ImplGLES2_RenderDrawData(ImGui::GetDrawData());
     }
 
+    g_tic_swap = tic_now();
     eglSwapBuffers(egl_dpy, egl_surf);
+    g_sum_swap += (uint32_t)(tic_now() - g_tic_swap);
+    g_sum_frame += (uint32_t)(tic_now() - g_tic_frame);
     update_fps();
 }
 

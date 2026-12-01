@@ -499,12 +499,12 @@ int main(int argc, char **argv)
     }
     if (g_steps < 8) g_steps = 8; else if (g_steps > 256) g_steps = 256;
     if (g_shsteps < 1) g_shsteps = 1; else if (g_shsteps > 64) g_shsteps = 64;
-    /* Optional quality-neutral HUD routing (argv "cpuraster"): decline ONLY the
-     * ImGui mesh/texcol raster dispatches to the CPU interpreter so they
-     * composite into the same fb the GPU fullscreen scene wrote (the grass
-     * idiom), while gpu_try_fullscreen keeps the raymarch on the V3D GPU.  The
-     * scene pixels are untouched, so this is a pure overhead lever.  Must be
-     * set before the render loop. */
+    /* Optional CPU-overhead A/B lever (argv "cpuraster", OFF by default): decline
+     * ONLY the ImGui mesh/texcol raster dispatches to the CPU interpreter while
+     * gpu_try_fullscreen keeps the raymarch on the GPU.  The default GPU path
+     * already composites the HUD into the same fb the fullscreen scene wrote
+     * (the texcol kernel LOADs it), so this lever is purely a raster-cost probe,
+     * not a compositing requirement.  Must be set before the render loop. */
     if (cpu_raster) glForceCpuRasterEWOK();
 #ifdef PGL_G3D
     /* Apply the (possibly argv-overridden) scale unconditionally so the default
