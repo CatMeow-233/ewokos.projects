@@ -59,7 +59,7 @@ typedef struct {
     int post_norms;
     int softcaps;          /* read final/attn logit softcap KVs */
     int chat;
-    const char *eos_marks[3];   /* end-token strings resolved via the vocab */
+    const char *eos_marks[4];   /* end-token strings resolved via the vocab */
 } arch_def;
 
 static const arch_def archs[] = {
@@ -75,6 +75,8 @@ static const arch_def archs[] = {
       { "<eos>", "<end_of_turn>", NULL } },
     { "gemma2",  ROPE_NEOX, 0, 0, 0, 0, 1, 1, 1, 1, TOK_CHAT_GEMMA,
       { "<eos>", "<end_of_turn>", NULL } },
+    { "gemma4",  ROPE_NEOX, 1, 0, 0, 0, 0, 1, 0, 1, TOK_CHAT_GEMMA4,
+      { "<eos>", "<turn|>", "<|tool_response>", NULL } },
     { "phi3",    ROPE_NEOX, 0, 0, 1, 1, 0, 0, 0, 0, TOK_CHAT_PHI3,
       { "<|end|>", "<|endoftext|>", NULL } },
 };
@@ -118,6 +120,16 @@ static weight *w_attn_norm, *w_q, *w_k, *w_v, *w_o, *w_qkv,
               *w_qb, *w_kb, *w_vb, *w_q_norm, *w_k_norm,
               *w_ffn_norm, *w_gate, *w_up, *w_down, *w_gate_up,
               *w_attn_post_norm, *w_ffn_post_norm;
+static weight w_ple_emb, w_ple_proj, w_ple_norm;
+static weight *w_inp_gate, *w_proj, *w_ple_post_norm, *w_layer_scale;
+typedef struct {
+    int swa, hd, kv_source;
+    float rope_base;
+} g4_layer;
+static g4_layer g4_layers[64];
+static int g4_ple, g4_producer;
+static CUdeviceptr g4ple, g4u, d_ple_scale, d_ones4;
+static CUdeviceptr d_row_src;
 static int q4_packed, q6_packed;
 
 /* ---------------- config ---------------- */
@@ -196,6 +208,51 @@ static int cfg_read(void)
 #undef KEY
 }
 
+static int is_g4(void)
+{
+    return strcmp(ad->arch, "gemma4") == 0;
+}
+
+static int g4_config(void)
+{
+    if (!is_g4())
+        return 1;
+    uint64_t v;
+    float f;
+    g4_ple = 0;
+    if (gguf_u64(gguf, "gemma4.embedding_length_per_layer_input", &v))
+        g4_ple = (int)v;
+    int shared = 0;
+    if (gguf_u64(gguf, "gemma4.attention.shared_kv_layers", &v))
+        shared = (int)v;
+    g4_producer = cfg->n_layers - shared;
+    int swa_hd = cfg->head_dim / 2;
+    if (gguf_u64(gguf, "gemma4.attention.key_length_swa", &v))
+        swa_hd = (int)v;
+    float swa_base = 10000.0f;
+    if (gguf_f32(gguf, "gemma4.rope.freq_base_swa", &f))
+        swa_base = f;
+    const gguf_kv *pat = gguf_kv_find(gguf, "gemma4.attention.sliding_window_pattern");
+    const uint8_t *pb = pat && pat->type == GGUF_TYPE_ARRAY &&
+                        pat->v.arr.elem_type == GGUF_TYPE_BOOL &&
+                        pat->v.arr.count == (uint64_t)cfg->n_layers ?
+                        (const uint8_t *)pat->v.arr.data : NULL;
+    if (g4_ple <= 0 || g4_producer < 2 || swa_hd <= 0)
+        return 0;
+    for (int l = 0; l < cfg->n_layers; l++) {
+        int swa = pb ? pb[l] != 0 : (l % 6) != 5;
+        g4_layers[l].swa = swa;
+        g4_layers[l].hd = swa ? swa_hd : cfg->head_dim;
+        g4_layers[l].rope_base = swa ? swa_base : cfg->rope_theta;
+        g4_layers[l].kv_source = l < g4_producer ? l :
+                                 swa ? g4_producer - 2 : g4_producer - 1;
+        if (g4_layers[l].kv_source < 0 ||
+            g4_layers[l].kv_source >= g4_producer)
+            return 0;
+    }
+    return 1;
+}
+
 /* ---------------- weight binding ---------------- */
 
 static int weight_bind(weight *w, const char *name, int optional)
@@ -210,7 +267,8 @@ static int weight_bind(weight *w, const char *name, int optional)
         return optional;
     }
     uint32_t t = w->ti->type;
-    if (t != GGML_TYPE_F32 && t != GGML_TYPE_Q4_K && t != GGML_TYPE_Q6_K) {
+    if (t != GGML_TYPE_F32 && t != GGML_TYPE_BF16 &&
+        t != GGML_TYPE_Q4_K && t != GGML_TYPE_Q5_K && t != GGML_TYPE_Q6_K) {
         printf("llm: tensor %s: unsupported type %s\n", name, ggml_type_name(t));
         return 0;
     }
@@ -219,13 +277,17 @@ static int weight_bind(weight *w, const char *name, int optional)
 
 static size_t row_bytes(const weight *w, int K)
 {
-    if (w->ti->type == GGML_TYPE_F32)
+    if (w->ti->type == GGML_TYPE_F32 || w->ti->type == GGML_TYPE_BF16)
         return (size_t)K * 4;
     return (size_t)(K / 256) * ggml_type_size(w->ti->type);
 }
 
+static int weights_bind4(void);
+
 static int weights_bind(void)
 {
+    if (is_g4())
+        return weights_bind4();
     char name[64];
     if (!weight_bind(&w_emb, "token_embd.weight", 0) ||
         !weight_bind(&w_out_norm, "output_norm.weight", 0))
@@ -290,6 +352,62 @@ static int weights_bind(void)
         }
         if (ad->fused_gate_up)
             w_up[l].row0 = cfg->n_ff;
+    }
+    return 1;
+}
+
+static int weights_bind4(void)
+{
+    char name[64];
+    if (!weight_bind(&w_emb, "token_embd.weight", 0) ||
+        !weight_bind(&w_out_norm, "output_norm.weight", 0) ||
+        !weight_bind(&w_ple_emb, "per_layer_token_embd.weight", 0) ||
+        !weight_bind(&w_ple_proj, "per_layer_model_proj.weight", 0) ||
+        !weight_bind(&w_ple_norm, "per_layer_proj_norm.weight", 0))
+        return 0;
+    weight_bind(&w_output, "output.weight", 1);
+    if (!weight_bind(&w_rope_freqs, "rope_freqs.weight", 0))
+        return 0;
+    int L = cfg->n_layers;
+#define ALLOC(arr) arr = calloc((size_t)L, sizeof(weight))
+    ALLOC(w_attn_norm); ALLOC(w_q); ALLOC(w_k); ALLOC(w_v); ALLOC(w_o);
+    ALLOC(w_qkv); ALLOC(w_qb); ALLOC(w_kb); ALLOC(w_vb);
+    ALLOC(w_q_norm); ALLOC(w_k_norm);
+    ALLOC(w_ffn_norm); ALLOC(w_gate); ALLOC(w_up); ALLOC(w_down);
+    ALLOC(w_gate_up); ALLOC(w_attn_post_norm); ALLOC(w_ffn_post_norm);
+    ALLOC(w_inp_gate); ALLOC(w_proj); ALLOC(w_ple_post_norm); ALLOC(w_layer_scale);
+#undef ALLOC
+    if (!w_attn_norm || !w_q || !w_k || !w_v || !w_o || !w_qkv ||
+        !w_qb || !w_kb || !w_vb || !w_q_norm || !w_k_norm ||
+        !w_ffn_norm || !w_gate || !w_up || !w_down || !w_gate_up ||
+        !w_attn_post_norm || !w_ffn_post_norm || !w_inp_gate || !w_proj ||
+        !w_ple_post_norm || !w_layer_scale)
+        return 0;
+    for (int l = 0; l < L; l++) {
+#define BIND(arr, suf, opt) do { \
+        snprintf(name, sizeof(name), "blk.%d.%s", l, suf); \
+        if (!weight_bind(&arr[l], name, opt)) return 0; \
+    } while (0)
+        BIND(w_attn_norm, "attn_norm.weight", 0);
+        BIND(w_q, "attn_q.weight", 0);
+        BIND(w_q_norm, "attn_q_norm.weight", 0);
+        BIND(w_o, "attn_output.weight", 0);
+        if (l < g4_producer) {
+            BIND(w_k, "attn_k.weight", 0);
+            BIND(w_k_norm, "attn_k_norm.weight", 0);
+            BIND(w_v, "attn_v.weight", 0);
+        }
+        BIND(w_attn_post_norm, "post_attention_norm.weight", 0);
+        BIND(w_ffn_norm, "ffn_norm.weight", 0);
+        BIND(w_gate, "ffn_gate.weight", 0);
+        BIND(w_up, "ffn_up.weight", 0);
+        BIND(w_down, "ffn_down.weight", 0);
+        BIND(w_ffn_post_norm, "post_ffw_norm.weight", 0);
+        BIND(w_inp_gate, "inp_gate.weight", 0);
+        BIND(w_proj, "proj.weight", 0);
+        BIND(w_ple_post_norm, "post_norm.weight", 0);
+        BIND(w_layer_scale, "layer_output_scale.weight", 0);
+#undef BIND
     }
     return 1;
 }
@@ -399,7 +517,8 @@ static int weights_upload(void)
     for (uint64_t i = 0; i < gguf->n_tensors; i++) {
         const gguf_tensor_info *ti = &gguf->tensors[i];
         /* upload only bound primary tensors */
-        weight *primaries[] = { &w_emb, &w_out_norm, &w_output, &w_rope_freqs };
+        weight *primaries[] = { &w_emb, &w_out_norm, &w_output, &w_rope_freqs,
+                                &w_ple_emb, &w_ple_proj, &w_ple_norm };
         int bound = 0;
         for (size_t k = 0; k < sizeof(primaries) / sizeof(primaries[0]); k++)
             if (primaries[k]->ti == ti)
@@ -409,7 +528,9 @@ static int weights_upload(void)
                 &w_v[l], &w_o[l], &w_qb[l], &w_kb[l], &w_vb[l],
                 &w_q_norm[l], &w_k_norm[l], &w_ffn_norm[l], &w_gate_up[l],
                 &w_gate[l], &w_up[l], &w_down[l],
-                &w_attn_post_norm[l], &w_ffn_post_norm[l] };
+                &w_attn_post_norm[l], &w_ffn_post_norm[l],
+                &w_inp_gate[l], &w_proj[l], &w_ple_post_norm[l],
+                &w_layer_scale[l] };
             for (size_t k = 0; k < sizeof(arr) / sizeof(arr[0]); k++)
                 if (arr[k]->ti == ti &&
                     !(ad->fused_qkv && (arr[k] == &w_k[l] || arr[k] == &w_v[l])) &&
@@ -435,6 +556,26 @@ static int weights_upload(void)
             float *fp = (float *)buf;
             for (uint64_t k = 0; k < nb / 4; k++)
                 fp[k] += 1.0f;
+        }
+        if (is_g4() && strcmp(ti->name, "per_layer_proj_norm.weight") == 0) {
+            float *fp = (float *)buf;
+            for (uint64_t k = 0; k < nb / 4; k++)
+                fp[k] *= 0.7071067811865475244f;
+        }
+        if (ti->type == GGML_TYPE_BF16) {
+            size_t nf = (size_t)nb / 2;
+            uint16_t *src = (uint16_t *)buf;
+            uint32_t *dst = malloc((size_t)nb * 2);
+            if (!dst) {
+                printf("llm: oom converting %s to F32\n", ti->name);
+                free(buf);
+                return 0;
+            }
+            for (size_t k = 0; k < nf; k++)
+                dst[k] = (uint32_t)src[k] << 16;
+            free(buf);
+            buf = (uint8_t *)dst;
+            nb *= 2;
         }
         int is_q4 = q4_packed && ti->type == GGML_TYPE_Q4_K;
         int is_q6 = q6_packed && ti->type == GGML_TYPE_Q6_K;
@@ -476,7 +617,9 @@ static int weights_upload(void)
                 &w_v[l], &w_o[l], &w_qb[l], &w_kb[l], &w_vb[l],
                 &w_q_norm[l], &w_k_norm[l], &w_ffn_norm[l], &w_gate_up[l],
                 &w_gate[l], &w_up[l], &w_down[l],
-                &w_attn_post_norm[l], &w_ffn_post_norm[l] };
+                &w_attn_post_norm[l], &w_ffn_post_norm[l],
+                &w_inp_gate[l], &w_proj[l], &w_ple_post_norm[l],
+                &w_layer_scale[l] };
             for (size_t k = 0; k < sizeof(arr) / sizeof(arr[0]); k++)
                 if (arr[k]->ti == ti)
                     arr[k]->ptr = p;
@@ -507,8 +650,10 @@ static int weights_upload(void)
 static CUstream stream;
 static CUcontext ctx_handle;
 static CUmodule mod_handle;
-static CUfunction f_rms, f_gemv, f_silu, f_add, f_mul, f_rope, f_gqa, f_gqa_sc,
-                  f_q4k_gemv, f_q6k_gemv, f_q4k_row, f_q6k_row;
+static CUfunction f_rms, f_gemv, f_silu, f_add, f_mul, f_rope, f_rope_plain,
+                  f_gqa, f_gqa_sc,
+                  f_q4k_gemv, f_q6k_gemv, f_q4k_row, f_q6k_row,
+                  f_q5k_row, f_gelu, f_scale;
 /* two-token step kernels (two x columns / one row per workgroup); NULL with a
  * cubin that lacks them */
 static CUfunction f_q4k_gemv2, f_q6k_gemv2, f_q4k_gemv3x2, f_add_rms_rows,
@@ -519,7 +664,8 @@ static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
                   f_q6k_gemvr, f_q6k_gemv3r, f_q6k_rowr, f_q4q6k_gemv3r,
                   f_q4q6k_gemv3r_rope, f_q4k_gemv3r_rope, f_argmax, f_gqa3,
                   f_qkv_an, f_qkv46_an, f_ffn_an,
-                  f_qkv_an_2560, f_qkv46_an_2560, f_ffn_an_2560;
+                  f_qkv_an_2560, f_qkv46_an_2560, f_ffn_an_2560,
+                  f_gelu_mul, f_rms_add, f_rms_add_scale, f_q4k_r8s1;
 /* greedy decode on device: argmax over dlogits, 4-byte read-back */
 static int gpu_greedy, greedy_tok;
 static int gemv_warp_cap = 128;
@@ -614,13 +760,18 @@ static void launch1d(CUfunction f, int n, int block, void **p)
     }
 }
 
-static void k_rms(CUdeviceptr x, CUdeviceptr g, CUdeviceptr y,
-                  int rows, int cols)
+static void k_rms_eps(CUdeviceptr x, CUdeviceptr g, CUdeviceptr y,
+                      int rows, int cols, float eps)
 {
-    float eps = cfg->rms_eps;
     void *p[6] = { &x, &g, &y, &rows, &cols, &eps };
     prof_cat = P_RMS;
     launch1d(f_rms, rows * 64, 64, p);
+}
+
+static void k_rms(CUdeviceptr x, CUdeviceptr g, CUdeviceptr y,
+                  int rows, int cols)
+{
+    k_rms_eps(x, g, y, rows, cols, cfg->rms_eps);
 }
 
 static void k_add(CUdeviceptr a, CUdeviceptr b, CUdeviceptr c, int n)
@@ -644,6 +795,71 @@ static void k_silu(CUdeviceptr x, int n)
     launch1d(f_silu, n, 128, p);
 }
 
+static void k_gelu(CUdeviceptr x, int n)
+{
+    void *p[2] = { &x, &n };
+    prof_cat = P_ELT;
+    launch1d(f_gelu, n, 128, p);
+}
+
+static void k_scale(CUdeviceptr x, CUdeviceptr scale, int n);
+
+static void k_gelu_mul(CUdeviceptr g, CUdeviceptr u, CUdeviceptr h, int n)
+{
+    if (!f_gelu_mul) {
+        k_gelu(g, n);
+        k_mul(g, u, h, n);
+        return;
+    }
+    void *p[4] = { &g, &u, &h, &n };
+    prof_cat = P_ELT;
+    launch1d(f_gelu_mul, n, 128, p);
+}
+
+/* y = residual + rmsnorm(x) * gain, T rows sharing the gain row */
+static void k_rms_add(CUdeviceptr x, CUdeviceptr g, CUdeviceptr r,
+                      CUdeviceptr y, int rows, int cols)
+{
+    if (!f_rms_add) {
+        k_rms(x, g, y, rows, cols);
+        k_add(r, y, y, rows * cols);
+        return;
+    }
+    float eps = cfg->rms_eps;
+    void *p[7] = { &x, &g, &r, &y, &rows, &cols, &eps };
+    prof_cat = P_RMS;
+    launch1d(f_rms_add, rows * 64, 64, p);
+}
+
+/* y = (residual + rmsnorm(x) * gain) * scale[0] */
+static void k_rms_add_scale(CUdeviceptr x, CUdeviceptr g, CUdeviceptr r,
+                            CUdeviceptr s, CUdeviceptr y, int rows, int cols)
+{
+    if (!f_rms_add_scale) {
+        k_rms_add(x, g, r, y, rows, cols);
+        k_scale(y, s, rows * cols);
+        return;
+    }
+    float eps = cfg->rms_eps;
+    void *p[8] = { &x, &g, &r, &s, &y, &rows, &cols, &eps };
+    prof_cat = P_RMS;
+    launch1d(f_rms_add_scale, rows * 64, 64, p);
+}
+
+static void k_scale(CUdeviceptr x, CUdeviceptr scale, int n)
+{
+#ifdef LLM_HOST
+    float *xp = (float *)(uintptr_t)x;
+    float s = *(const float *)(uintptr_t)scale;
+    for (int i = 0; i < n; i++)
+        xp[i] *= s;
+#else
+    void *p[3] = { &x, &scale, &n };
+    prof_cat = P_ELT;
+    launch1d(f_scale, n, 128, p);
+#endif
+}
+
 static void k_rope(CUdeviceptr x, int rows, int heads, int pos0)
 {
     int cols = cfg->head_dim;
@@ -663,6 +879,38 @@ static void k_rope(CUdeviceptr x, int rows, int heads, int pos0)
         void *p[6] = { &x, &rows, &cols, &heads, &pos0, &base };
         launch1d(f_rope, rows * (cols / 2), 64, p);
     }
+}
+
+static void k_rope4(CUdeviceptr x, int rows, int heads, int pos0,
+                    int cols, float base, CUdeviceptr ff)
+{
+    prof_cat = P_ROPE;
+    if (ff) {
+        void *p[7] = { &x, &rows, &cols, &heads, &pos0, &base, &ff };
+        launch1d(f_rope, rows * (cols / 2), 64, p);
+    } else {
+        void *p[6] = { &x, &rows, &cols, &heads, &pos0, &base };
+        launch1d(f_rope_plain, rows * (cols / 2), 64, p);
+    }
+}
+
+static void k_gqa4(CUdeviceptr q, CUdeviceptr Kc, CUdeviceptr Vc,
+                   CUdeviceptr out, int hd, int plen)
+{
+    int heads = cfg->n_head, kv = cfg->n_head_kv;
+    float scale = 1.0f;
+    void *p[10] = { &q, &Kc, &Vc, &out, &heads, &kv, &hd, &plen,
+                    &ctx_max, &scale };
+    prof_cat = P_GQA;
+    launch1d(f_gqa, heads * 256, 256, p);
+}
+
+static size_t g4_kv_offset(int l)
+{
+    size_t off = 0;
+    for (int i = 0; i < l; i++)
+        off += (size_t)ctx_max * cfg->n_head_kv * g4_layers[i].hd;
+    return off;
 }
 
 static void k_gqa(CUdeviceptr q, CUdeviceptr Kc, CUdeviceptr Vc,
@@ -708,21 +956,30 @@ static void w_gemv(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
                w->ti->type == GGML_TYPE_Q4_K ? P_Q4K : P_Q6K;
     if (prof_on)
         prof_bytes[prof_cat] += (double)gguf_tensor_nbytes(w->ti);
-    if (w->ti->type == GGML_TYPE_F32) {
+    if (w->ti->type == GGML_TYPE_F32 || w->ti->type == GGML_TYPE_BF16) {
         CUdeviceptr nb = 0;
         void *p[6] = { &wp, &x, &nb, &y, &N, &K };
         launch1d(f_gemv, N * 32, 256, p);
     } else {
-        /* one warp per 16 rows, grid-stride; 16 blocks saturate the memory
-         * bus and more only add per-block table builds */
-        int warps = (N + 15) / 16;
-        if (warps > gemv_warp_cap)
-            warps = gemv_warp_cap;
-        void *p[5] = { &wp, &x, &y, &N, &K };
-        launch1d(w->ti->type == GGML_TYPE_Q4_K ?
-                 (q4_packed ? f_q4k_gemvr : f_q4k_gemv) :
-                 (q6_packed ? f_q6k_gemvr : f_q6k_gemv),
-                 warps * 32, warps == 128 ? 512 : 256, p);
+        /* Keep large vocabulary launches within the Q4_K kernel's tested row range. */
+        int chunk = w->ti->type == GGML_TYPE_Q4_K && N > 65536 ? 65536 : N;
+        for (int row = 0; row < N; row += chunk) {
+            int nr = N - row < chunk ? N - row : chunk;
+            CUdeviceptr wr = wp + (size_t)row * (K / 256) * 144;
+            CUdeviceptr yr = y + (size_t)row * 4;
+            int warps = (nr + 15) / 16;
+            if (warps > gemv_warp_cap)
+                warps = gemv_warp_cap;
+            void *p[5] = { &wr, &x, &yr, &nr, &K };
+            /* R8S1 wins on large-N short-K Q4_K rows (gemma gate/up/q, head
+             * chunks); long-K down and small N keep the R4S2 baseline */
+            CUfunction f = w->ti->type == GGML_TYPE_Q4_K ?
+                     (q4_packed ? f_q4k_gemvr :
+                      (K <= 2560 && nr >= 4096 && f_q4k_r8s1 ?
+                       f_q4k_r8s1 : f_q4k_gemv)) :
+                     (q6_packed ? f_q6k_gemvr : f_q6k_gemv);
+            launch1d(f, warps * 32, warps == 128 ? 512 : 256, p);
+        }
     }
 }
 
@@ -904,6 +1161,18 @@ static void emb_row(int tok, CUdeviceptr y)
     if (w_emb.ti->type == GGML_TYPE_F32) {
         CHECK(kuMemcpyDtoD(y, w_emb.ptr + (CUdeviceptr)tok * K * 4,
                            (size_t)K * 4));
+    } else if (d_row_src && !q4_packed && !q6_packed) {
+        int rb = (K / 256) * (w_emb.ti->type == GGML_TYPE_Q4_K ? 144 : 210);
+        CHECK(kuMemcpyDtoD(d_row_src, w_emb.ptr + (size_t)tok * rb,
+                           (size_t)rb));
+        int row = 0;
+        void *p[4] = { &d_row_src, &y, &row, &K };
+        prof_cat = P_EMB;
+        /* q4k_row decodes with 64 lanes per block; q6k_row is still serial */
+        if (w_emb.ti->type == GGML_TYPE_Q4_K)
+            launch1d(f_q4k_row, (K / 256) * 64, 64, p);
+        else
+            launch1d(f_q6k_row, K / 256, 64, p);
     } else {
         void *p[4] = { &w_emb.ptr, &y, &tok, &K };
         prof_cat = P_EMB;
@@ -932,8 +1201,14 @@ static void post_final_softcap(float *logits)
 
 /* logits == NULL: only the KV cache is wanted (a prompt token that is not the
  * last one), the output projection and the read-back are skipped */
+static void step4(int tok, int pos, float *logits);
+
 static void step(int tok, int pos, float *logits)
 {
+    if (is_g4()) {
+        step4(tok, pos, logits);
+        return;
+    }
     int E_ = cfg->n_embd, FF = cfg->n_ff;
     int QD = cfg->n_head * cfg->head_dim, KD = cfg->n_head_kv * cfg->head_dim;
     emb_row(tok, dx);
@@ -1083,6 +1358,13 @@ static void step(int tok, int pos, float *logits)
 static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
                     int T)
 {
+    /* Single-column large-vocab Q4_K stays within the tested 65536-row
+     * chunks; the multi-column kernels grid-stride over all N, so T columns
+     * share one weight read instead of T chunked passes. */
+    if (w->ti->type == GGML_TYPE_Q4_K && N > 65536 && T == 1) {
+        w_gemv(w, x, y, N, K);
+        return;
+    }
     CUfunction f = NULL;
     if (T == 2)
         f = w->ti->type == GGML_TYPE_Q4_K ? f_q4k_gemv2 :
@@ -1207,11 +1489,149 @@ static void k_add_rms_rows(CUdeviceptr a, CUdeviceptr b, CUdeviceptr s_,
     launch1d(f_add_rms_rows, T * 256, 256, p);
 }
 
+static void g4_ple_prepare(const int *toks, CUdeviceptr x, int T)
+{
+    int L = cfg->n_layers, P = g4_ple, LP = L * P, E_ = cfg->n_embd;
+    for (int t = 0; t < T; t++) {
+        CUdeviceptr dst = g4ple + (size_t)t * LP * 4;
+        int tok = toks[t];
+#ifdef LLM_HOST
+        const uint8_t *src = (const uint8_t *)(uintptr_t)w_ple_emb.ptr +
+                             (size_t)tok * (LP / 256) * 176;
+        if (ggml_dequantize(GGML_TYPE_Q5_K, src, (float *)(uintptr_t)dst, LP) != 0)
+            exit(1);
+#else
+        /* copy the quantized row into the small scratch: launching against
+         * the 1.9 GiB PLE segment pays a multi-ms attach every time */
+        size_t rb = (size_t)(LP / 256) * 176;
+        CHECK(kuMemcpyDtoD(d_row_src, w_ple_emb.ptr + (size_t)tok * rb, rb));
+        int row = 0;
+        void *p[4] = { &d_row_src, &dst, &row, &LP };
+        prof_cat = P_EMB;
+        launch1d(f_q5k_row, (LP / 256) * 64, 64, p);
+#endif
+        k_mul(dst, d_ple_scale, dst, LP);
+    }
+    w_gemvN(&w_ple_proj, x, g4u, LP, E_, T);
+    /* all T*L rows share the gain and eps; g4u/g4ple are [t][l][P] contiguous */
+    k_rms_eps(g4u, w_ple_norm.ptr, g4u, T * L, P, cfg->rms_eps * E_);
+    k_add(g4u, g4ple, g4u, T * LP);
+}
+
+static void g4_forward_device(const int *toks, int T, int pos0, int *out,
+                              float *logitsN)
+{
+    int E_ = cfg->n_embd, FF = cfg->n_ff, L = cfg->n_layers, P = g4_ple;
+    int nv = cfg->n_vocab, nh = cfg->n_head, nkv = cfg->n_head_kv;
+    for (int t = 0; t < T; t++) {
+        emb_row(toks[t], bx + (size_t)t * E_ * 4);
+        CUdeviceptr r = bx + (size_t)t * E_ * 4;
+        k_mul(r, d_escale, r, E_);
+    }
+    g4_ple_prepare(toks, bx, T);
+    CUdeviceptr xs = bx;
+    for (int l = 0; l < L; l++) {
+        int hd = g4_layers[l].hd, QD = nh * hd, KD = nkv * hd;
+        k_rms(xs, w_attn_norm[l].ptr, bxn, T, E_);
+        w_gemvN(&w_q[l], bxn, bq, QD, E_, T);
+        k_rms(bq, w_q_norm[l].ptr, bq, T * nh, hd);
+        if (l < g4_producer) {
+            CUdeviceptr bk = dK + (g4_kv_offset(l) + (size_t)pos0 * KD) * 4;
+            CUdeviceptr bv = dV + (g4_kv_offset(l) + (size_t)pos0 * KD) * 4;
+            w_gemvN(&w_k[l], bxn, bk, KD, E_, T);
+            w_gemvN(&w_v[l], bxn, bv, KD, E_, T);
+            k_rms(bk, w_k_norm[l].ptr, bk, T * nkv, hd);
+            k_rms(bv, d_ones4, bv, T * nkv, hd);
+            CUdeviceptr ff = g4_layers[l].swa ? 0 : w_rope_freqs.ptr;
+            k_rope4(bk, T * nkv, nkv, pos0, hd, g4_layers[l].rope_base, ff);
+        }
+        CUdeviceptr ff = g4_layers[l].swa ? 0 : w_rope_freqs.ptr;
+        k_rope4(bq, T * nh, nh, pos0, hd, g4_layers[l].rope_base, ff);
+        int src = g4_layers[l].kv_source;
+        for (int t = 0; t < T; t++) {
+            int pos = pos0 + t;
+            int start = g4_layers[l].swa && E.sliding_window > 0 &&
+                        pos >= E.sliding_window ? pos - E.sliding_window + 1 : 0;
+            CUdeviceptr kc = dK + (g4_kv_offset(src) + (size_t)start * KD) * 4;
+            CUdeviceptr vc = dV + (g4_kv_offset(src) + (size_t)start * KD) * 4;
+            k_gqa4(bq + (size_t)t * QD * 4, kc, vc,
+                   bao + (size_t)t * QD * 4, hd, pos - start + 1);
+        }
+        w_gemvN(&w_o[l], bao, bx2, E_, QD, T);
+        k_rms_add(bx2, w_attn_post_norm[l].ptr, xs, bx2, T, E_);
+        k_rms(bx2, w_ffn_norm[l].ptr, bxn2, T, E_);
+        w_gemvN(&w_gate[l], bxn2, bg, FF, E_, T);
+        w_gemvN(&w_up[l], bxn2, bu, FF, E_, T);
+        k_gelu_mul(bg, bu, bh, T * FF);
+        w_gemvN(&w_down[l], bh, bf, E_, FF, T);
+        CUdeviceptr xo = xs == bx ? bxm : bx;
+        k_rms_add(bf, w_ffn_post_norm[l].ptr, bx2, xo, T, E_);
+        w_gemvN(&w_inp_gate[l], xo, bg, P, E_, T);
+        for (int t = 0; t < T; t++) {
+            CUdeviceptr u = g4u + ((size_t)t * L + l) * P * 4;
+            k_gelu_mul(bg + (size_t)t * P * 4, u, bg + (size_t)t * P * 4, P);
+        }
+        w_gemvN(&w_proj[l], bg, bxn, E_, P, T);
+        k_rms_add_scale(bxn, w_ple_post_norm[l].ptr, xo,
+                        w_layer_scale[l].ptr, xo, T, E_);
+        xs = xo;
+    }
+    if (!out && !logitsN)
+        return;
+    k_rms(xs, w_out_norm.ptr, bxn, T, E_);
+    const weight *head = w_output.ti ? &w_output : &w_emb;
+    w_gemvN(head, bxn, bl, nv, E_, T);
+    if (logitsN) {
+        CHECK(kuMemcpyDtoH(logitsN, bl, (size_t)T * nv * 4));
+        for (int t = 0; t < T; t++)
+            post_final_softcap(logitsN + (size_t)t * nv);
+        return;
+    }
+    for (int t = 0; t < T; t++) {
+        CUdeviceptr lg = bl + (size_t)t * nv * 4;
+        CUdeviceptr og = d_greedy2 + (size_t)t * sizeof(int);
+        void *pa[3] = { &lg, &nv, &og };
+        prof_cat = P_ARG;
+        launch1d(f_argmax, 1024, 1024, pa);
+    }
+    CHECK(kuMemcpyDtoH(out, d_greedy2, (size_t)T * sizeof(int)));
+}
+
+static void step4(int tok, int pos, float *logits)
+{
+    int greedy = gpu_greedy && logits != NULL;
+    g4_forward_device(&tok, 1, pos, greedy ? &greedy_tok : NULL,
+                      greedy ? NULL : logits);
+}
+
+static void step4T(const int *toks, int T, int pos0, int *out, float *logitsN)
+{
+    g4_forward_device(toks, T, pos0, out, logitsN);
+}
+
+static void forward_batch4(const int *toks, int T, int pos0, float *logits)
+{
+    /* chunked multi-token steps share one weight read across up to 3 prompt
+     * tokens; the last token stays single so logits keeps its one-row
+     * contract and the greedy/sampling path is unchanged */
+    int t = 0;
+    while (t + 1 < T) {
+        int n = T - 1 - t < 3 ? T - 1 - t : 3;
+        step4T(toks + t, n, pos0 + t, NULL, NULL);
+        t += n;
+    }
+    step4(toks[t], pos0 + t, logits);
+}
+
 /* T tokens through one weight read.  KV lands at pos0..pos0+T-1; the device
  * argmax of each column's logits goes to out[0..T-1].  The graph follows
  * step(): each residual add rides with the norm that consumes it. */
 static void stepT(const int *toks, int T, int pos0, int *out, float *logitsN)
 {
+    if (is_g4()) {
+        step4T(toks, T, pos0, out, logitsN);
+        return;
+    }
     int E_ = cfg->n_embd, FF = cfg->n_ff;
     int QD = cfg->n_head * cfg->head_dim, KD = cfg->n_head_kv * cfg->head_dim;
     for (int t = 0; t < T; t++)
@@ -1368,6 +1788,10 @@ int llm_draft_lookup(void *user, const int *hist, int n, int *toks, int max_toks
 
 static void forward_batch(const int *toks, int T, float *logits)
 {
+    if (is_g4()) {
+        forward_batch4(toks, T, 0, logits);
+        return;
+    }
     int E_ = cfg->n_embd, FF = cfg->n_ff;
     int QD = cfg->n_head * cfg->head_dim, KD = cfg->n_head_kv * cfg->head_dim;
     for (int t = 0; t < T; t++) {
@@ -1533,19 +1957,25 @@ static void ref_emb_row(int tok, double *y)
     }
 }
 
-static void ref_rms(const double *x, weight *g, double *y, int rows, int cols)
+static void ref_rms_eps(const double *x, weight *g, double *y,
+                        int rows, int cols, double eps)
 {
     const float *gamma = (const float *)weight_host(g);
     for (int r = 0; r < rows; r++) {
         double ss = 0;
         for (int j = 0; j < cols; j++)
             ss += x[r * cols + j] * x[r * cols + j];
-        double inv = 1.0 / sqrt(ss / cols + (double)cfg->rms_eps);
+        double inv = 1.0 / sqrt(ss / cols + eps);
         for (int j = 0; j < cols; j++) {
             double gm = gamma[j] + (ad->norm_plus_one ? 1.0 : 0.0);
             y[r * cols + j] = gm * x[r * cols + j] * inv;
         }
     }
+}
+
+static void ref_rms(const double *x, weight *g, double *y, int rows, int cols)
+{
+    ref_rms_eps(x, g, y, rows, cols, cfg->rms_eps);
 }
 
 static void ref_rope(double *x, int rows, int heads, int pos0)
@@ -1606,8 +2036,194 @@ static void ref_gqa(const double *q, const double *Kc, const double *Vc,
     }
 }
 
+static void ref_rms_one(const double *x, double *y, int rows, int cols)
+{
+    for (int r = 0; r < rows; r++) {
+        double ss = 0;
+        for (int j = 0; j < cols; j++)
+            ss += x[r * cols + j] * x[r * cols + j];
+        double inv = 1.0 / sqrt(ss / cols + (double)cfg->rms_eps);
+        for (int j = 0; j < cols; j++)
+            y[r * cols + j] = x[r * cols + j] * inv;
+    }
+}
+
+static void ref_rope4(double *x, int rows, int heads, int pos0, int cols,
+                      float base, const float *ff)
+{
+    int half = cols / 2;
+    for (int r = 0; r < rows; r++) {
+        int pos = pos0 + r / heads;
+        for (int j = 0; j < half; j++) {
+            double freq = pow((double)base, -(double)(2 * j) / cols);
+            if (ff)
+                freq /= ff[j];
+            double ang = (float)pos * freq;
+            double c = cos(ang), s = sin(ang);
+            int row = r * cols;
+            int i0 = row + j, i1 = row + j + half;
+            double x0 = x[i0], x1 = x[i1];
+            x[i0] = x0 * c - x1 * s;
+            x[i1] = x0 * s + x1 * c;
+        }
+    }
+}
+
+static void ref_gqa4(const double *q, const double *Kc, const double *Vc,
+                     double *out, int plen, int heads, int kv, int hd)
+{
+    for (int h = 0; h < heads; h++) {
+        int kvh = h * kv / heads;
+        const double *qh = q + h * hd;
+        double *scores = malloc((size_t)plen * sizeof(double));
+        double m = -1e300, sum = 0.0;
+        for (int p = 0; p < plen; p++) {
+            const double *kp = Kc + ((size_t)p * kv + kvh) * hd;
+            double s = 0.0;
+            for (int d = 0; d < hd; d++)
+                s += kp[d] * qh[d];
+            scores[p] = s;
+            if (s > m)
+                m = s;
+        }
+        for (int p = 0; p < plen; p++) {
+            scores[p] = exp(scores[p] - m);
+            sum += scores[p];
+        }
+        for (int d = 0; d < hd; d++) {
+            double acc = 0.0;
+            for (int p = 0; p < plen; p++)
+                acc += scores[p] / sum * Vc[((size_t)p * kv + kvh) * hd + d];
+            out[h * hd + d] = acc;
+        }
+        free(scores);
+    }
+}
+
+static size_t g4_ref_kv_offset(int l, int T)
+{
+    size_t off = 0;
+    for (int i = 0; i < l; i++)
+        off += (size_t)T * cfg->n_head_kv * g4_layers[i].hd;
+    return off;
+}
+
+static void ref_forward4(const int *toks, int T, double *logits)
+{
+    int E_ = cfg->n_embd, FF = cfg->n_ff, L = cfg->n_layers, P = g4_ple;
+    int LP = L * P, nh = cfg->n_head, nkv = cfg->n_head_kv;
+    int maxqd = nh * cfg->head_dim, maxkd = nkv * cfg->head_dim;
+    double *rx = malloc((size_t)T * E_ * 8);
+    double *rn = malloc((size_t)T * E_ * 8);
+    double *rq = malloc((size_t)T * maxqd * 8);
+    double *ra = malloc((size_t)T * maxqd * 8);
+    double *rg = malloc((size_t)T * FF * 8);
+    double *rh = malloc((size_t)T * FF * 8);
+    double *rK = calloc((size_t)g4_producer * T * maxkd, sizeof(double));
+    double *rV = calloc((size_t)g4_producer * T * maxkd, sizeof(double));
+    double *ple = malloc((size_t)T * LP * 8);
+    double *u = malloc((size_t)T * LP * 8);
+    float *pf = malloc((size_t)LP * 4);
+    if (!rx || !rn || !rq || !ra || !rg || !rh || !rK || !rV || !ple || !u || !pf)
+        exit(1);
+    for (int t = 0; t < T; t++) {
+        ref_emb_row(toks[t], rx + (size_t)t * E_);
+        const uint8_t *bytes = weight_host(&w_ple_emb);
+        int nb = LP / 256;
+        const uint8_t *row = bytes + (size_t)toks[t] * nb * 176;
+        if (ggml_dequantize(GGML_TYPE_Q5_K, row, pf, LP) != 0)
+            exit(1);
+        for (int i = 0; i < LP; i++)
+            ple[(size_t)t * LP + i] = pf[i] * sqrt((double)g4_ple / 2.0);
+        ref_w_gemv(&w_ple_proj, rx + (size_t)t * E_, u + (size_t)t * LP, LP, E_);
+        for (int l = 0; l < L; l++) {
+            size_t off = (size_t)t * LP + l * P;
+            ref_rms_eps(u + off, &w_ple_norm, u + off, 1, P,
+                        (double)cfg->rms_eps * E_);
+            for (int j = 0; j < P; j++)
+                u[off + j] = u[off + j] * 0.7071067811865475244 + ple[off + j];
+        }
+    }
+    for (int l = 0; l < L; l++) {
+        int hd = g4_layers[l].hd, QD = nh * hd, KD = nkv * hd;
+        ref_rms(rx, &w_attn_norm[l], rn, T, E_);
+        for (int t = 0; t < T; t++) {
+            double *x = rx + (size_t)t * E_;
+            double *q = rq + (size_t)t * QD;
+            double *a = ra + (size_t)t * QD;
+            double *g = rg + (size_t)t * FF;
+            double *h = rh + (size_t)t * FF;
+            ref_w_gemv(&w_q[l], rn + (size_t)t * E_, q, QD, E_);
+            ref_rms(q, &w_q_norm[l], q, nh, hd);
+            if (l < g4_producer) {
+                double *rk = rK + g4_ref_kv_offset(l, T) + (size_t)t * KD;
+                double *rv = rV + g4_ref_kv_offset(l, T) + (size_t)t * KD;
+                ref_w_gemv(&w_k[l], rn + (size_t)t * E_, rk, KD, E_);
+                ref_w_gemv(&w_v[l], rn + (size_t)t * E_, rv, KD, E_);
+                ref_rms(rk, &w_k_norm[l], rk, nkv, hd);
+                ref_rms_one(rv, rv, nkv, hd);
+                const float *ff = g4_layers[l].swa ? NULL :
+                                  (const float *)weight_host(&w_rope_freqs);
+                ref_rope4(rk, nkv, nkv, t, hd, g4_layers[l].rope_base, ff);
+            }
+            const float *ff = g4_layers[l].swa ? NULL :
+                              (const float *)weight_host(&w_rope_freqs);
+            ref_rope4(q, nh, nh, t, hd, g4_layers[l].rope_base, ff);
+            int src = g4_layers[l].kv_source;
+            int start = g4_layers[l].swa && E.sliding_window > 0 &&
+                        t >= E.sliding_window ? t - E.sliding_window + 1 : 0;
+            const double *kc = rK + g4_ref_kv_offset(src, T) + (size_t)start * KD;
+            const double *vc = rV + g4_ref_kv_offset(src, T) + (size_t)start * KD;
+            ref_gqa4(q, kc, vc, a, t - start + 1, nh, nkv, hd);
+            ref_w_gemv(&w_o[l], a, rn + (size_t)t * E_, E_, QD);
+            ref_rms(rn + (size_t)t * E_, &w_attn_post_norm[l],
+                    rn + (size_t)t * E_, 1, E_);
+            for (int j = 0; j < E_; j++)
+                x[j] += rn[(size_t)t * E_ + j];
+            ref_rms(x, &w_ffn_norm[l], rn + (size_t)t * E_, 1, E_);
+            ref_w_gemv(&w_gate[l], rn + (size_t)t * E_, g, FF, E_);
+            ref_w_gemv(&w_up[l], rn + (size_t)t * E_, h, FF, E_);
+            for (int j = 0; j < FF; j++) {
+                double v = g[j];
+                g[j] = 0.5 * v * (1.0 + tanh(0.7978845608 * (v + 0.044715 * v * v * v))) * h[j];
+            }
+            ref_w_gemv(&w_down[l], g, rn + (size_t)t * E_, E_, FF);
+            ref_rms(rn + (size_t)t * E_, &w_ffn_post_norm[l],
+                    rn + (size_t)t * E_, 1, E_);
+            for (int j = 0; j < E_; j++)
+                x[j] += rn[(size_t)t * E_ + j];
+            ref_w_gemv(&w_inp_gate[l], x, rn + (size_t)t * E_, P, E_);
+            for (int j = 0; j < P; j++) {
+                double v = rn[(size_t)t * E_ + j];
+                rn[(size_t)t * E_ + j] = 0.5 * v *
+                    (1.0 + tanh(0.7978845608 * (v + 0.044715 * v * v * v))) *
+                    u[(size_t)t * LP + l * P + j];
+            }
+            ref_w_gemv(&w_proj[l], rn + (size_t)t * E_, g, E_, P);
+            ref_rms(g, &w_ple_post_norm[l], g, 1, E_);
+            const float *ls = (const float *)weight_host(&w_layer_scale[l]);
+            for (int j = 0; j < E_; j++)
+                x[j] = (x[j] + g[j]) * ls[0];
+        }
+    }
+    ref_rms(rx, &w_out_norm, rn, T, E_);
+    weight *head = w_output.ti ? &w_output : &w_emb;
+    ref_w_gemv(head, rn + (size_t)(T - 1) * E_, logits, cfg->n_vocab, E_);
+    if (E.final_softcap > 0) {
+        float cap = E.final_softcap;
+        for (int i = 0; i < cfg->n_vocab; i++)
+            logits[i] = cap * tanh(logits[i] / cap);
+    }
+    free(rx); free(rn); free(rq); free(ra); free(rg); free(rh);
+    free(rK); free(rV); free(ple); free(u); free(pf);
+}
+
 static void ref_forward(const int *toks, int T, double *logits)
 {
+    if (is_g4()) {
+        ref_forward4(toks, T, logits);
+        return;
+    }
     int E_ = cfg->n_embd, FF = cfg->n_ff;
     int QD = cfg->n_head * cfg->head_dim, KD = cfg->n_head_kv * cfg->head_dim;
     int L = cfg->n_layers;
@@ -1703,6 +2319,23 @@ static int kv_alloc(int with_batch, int T)
     CHECK(kuMemAlloc(&d_greedy2, 8 * sizeof(int)));
     d_ff_ones = upload_const(1.0f, cfg->head_dim / 2);
     d_escale = upload_const(sqrtf((float)E_), E_);
+    /* row-lookup scratch: the row kernels read a copied row instead of the
+     * huge embd/PLE segments, whose per-launch attach exceeds the g2d cache
+     * budget and costs milliseconds */
+    size_t rowb = 0;
+    if (!q4_packed && !q6_packed) {
+        if (w_emb.ti->type == GGML_TYPE_Q4_K)
+            rowb = (size_t)(E_ / 256) * 144;
+        else if (w_emb.ti->type == GGML_TYPE_Q6_K)
+            rowb = (size_t)(E_ / 256) * 210;
+    }
+    if (is_g4()) {
+        size_t pleb = (size_t)(cfg->n_layers * g4_ple / 256) * 176;
+        if (pleb > rowb)
+            rowb = pleb;
+    }
+    if (rowb)
+        CHECK(kuMemAlloc(&d_row_src, (rowb + 15) & ~(size_t)15));
     if (ad->rope == ROPE_PAIR && f_q4q6k_gemv3r_rope && q4_packed && q6_packed &&
         !ad->fused_qkv && !ad->qkv_bias && !ad->qk_norm) {
         int hd = cfg->head_dim, n = ctx_max * hd;
@@ -1736,6 +2369,13 @@ static int kv_alloc(int with_batch, int T)
         bl = allocf((size_t)T * cfg->n_vocab);
         bxm = allocf((size_t)T * E_);
     }
+    if (is_g4()) {
+        int LP = cfg->n_layers * g4_ple;
+        g4ple = allocf((size_t)8 * LP);
+        g4u = allocf((size_t)8 * LP);
+        d_ple_scale = upload_const(sqrtf((float)g4_ple / 2.0f), LP);
+        d_ones4 = upload_const(1.0f, cfg->n_head_kv * cfg->head_dim);
+    }
     return 1;
 }
 
@@ -1749,11 +2389,21 @@ static void dev_free(int with_batch)
         CHECK(kuMemFree(d_rope_cs));
         d_rope_cs = 0;
     }
+    if (d_row_src) {
+        CHECK(kuMemFree(d_row_src));
+        d_row_src = 0;
+    }
     if (with_batch) {
         CUdeviceptr bs[] = { bx, bxn, bq, bqkv, bao, bx2, bxn2, bg, bu,
             bgu, bh, bf, bl, bxm };
         for (size_t i = 0; i < sizeof(bs) / sizeof(bs[0]); i++)
             CHECK(kuMemFree(bs[i]));
+    }
+    if (is_g4()) {
+        CHECK(kuMemFree(g4ple));
+        CHECK(kuMemFree(g4u));
+        CHECK(kuMemFree(d_ple_scale));
+        CHECK(kuMemFree(d_ones4));
     }
 }
 
@@ -1804,7 +2454,8 @@ static int kuda_setup(const char *cubin_path)
         CHECK(kuModuleGetFunction(&f_gqa_sc, mod, "attention_decode_gqa_sc"));
     static const struct { CUfunction *f; const char *name; } opt[] = {
         { &f_add_rms, "add_rmsnorm" }, { &f_silu_mul, "silu_mul" },
-        { &f_rope_qk, "rope_qk" }, { &f_q4k_gemv3, "q4k_gemv3" },
+        { &f_rope_qk, "rope_qk" }, { &f_rope_plain, "rope_neox" },
+        { &f_q4k_gemv3, "q4k_gemv3" },
         { &f_q6k_gemv3, "q6k_gemv3" }, { &f_gqa2, "attention_decode_gqa2" },
         { &f_q4k_gemvr, "q4k_gemvr" }, { &f_q4k_gemv3r, "q4k_gemv3r" },
         { &f_q4k_rowr, "q4k_rowr" }, { &f_q6k_gemvr, "q6k_gemvr" },
@@ -1813,6 +2464,11 @@ static int kuda_setup(const char *cubin_path)
         { &f_q4q6k_gemv3r_rope, "q4q6k_gemv3r_rope" },
         { &f_q4k_gemv3r_rope, "q4k_gemv3r_rope" },
         { &f_argmax, "argmax_f32" },
+        { &f_q5k_row, "q5k_row" }, { &f_gelu, "gelu" },
+        { &f_scale, "scale_f32" },
+        { &f_gelu_mul, "gelu_mul" }, { &f_rms_add, "rms_add" },
+        { &f_rms_add_scale, "rms_add_scale" },
+        { &f_q4k_r8s1, "q4k_gemvr8s1" },
         { &f_gqa3, "attention_decode_gqa3" },
         { &f_qkv_an, "q4k_gemv3r_rope_an" },
         { &f_qkv46_an, "q4q6k_gemv3r_rope_an" },
@@ -1966,8 +2622,20 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
         return -1;
     int pos = 0;
     double t0 = now_ms();
-    for (int i = 0; i < n_ids; i++)
-        step(ids[i], pos++, i + 1 < n_ids ? NULL : logits);
+    if (is_g4()) {
+        /* batch scratch holds 8 rows; windows keep the chunked weight read
+         * without overflowing it, only the final window produces logits */
+        int i = 0;
+        while (i < n_ids) {
+            int n = n_ids - i < 8 ? n_ids - i : 8;
+            forward_batch4(ids + i, n, i, i + n < n_ids ? NULL : logits);
+            i += n;
+        }
+        pos = n_ids;
+    } else {
+        for (int i = 0; i < n_ids; i++)
+            step(ids[i], pos++, i + 1 < n_ids ? NULL : logits);
+    }
     st->prefill_ms = now_ms() - t0;
     /* speculative decode: a drafted next token is verified in the same weight
      * read as the token being emitted.  Greedy only - sampling needs the
@@ -2202,6 +2870,8 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
         return NULL;
     }
     memset(&E, 0, sizeof(E));
+    gpu_greedy = 0;
+    greedy_tok = 0;
     gguf = gguf_open(gguf_path);
     if (!gguf) {
         printf("llm: cannot parse GGUF: %s\n", gguf_path);
@@ -2222,7 +2892,7 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
     }
     E.ad = ad;
     cfg = &E.cfg;
-    if (!cfg_read() || !weights_bind()) {
+    if (!cfg_read() || !g4_config() || !weights_bind()) {
         gguf_close(gguf);
         gguf = NULL;
         return NULL;
@@ -2233,7 +2903,7 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
         ctx_max = cfg->ctx_len;
     if (ctx <= 0 && ctx_max > 2048)
         ctx_max = 2048;   /* fp32 KV default cap; explicit ctx overrides */
-    if (E.sliding_window > 0 && ctx_max > E.sliding_window)
+    if (!is_g4() && E.sliding_window > 0 && ctx_max > E.sliding_window)
         ctx_max = E.sliding_window;
     E.ctx_max = ctx_max;
     E.att_scale = att_scale;
@@ -2241,7 +2911,20 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
            "vocab %d | ctx %d\n",
            llm_name(NULL), ad->arch, cfg->n_layers, cfg->n_embd,
            cfg->n_head, cfg->n_head_kv, cfg->head_dim, cfg->n_vocab, ctx_max);
-    if (!kuda_setup(cubin_path) || !kv_alloc(1, 8) || !weights_upload()) {
+    if (!kuda_setup(cubin_path)) {
+        gguf_close(gguf);
+        gguf = NULL;
+        return NULL;
+    }
+#ifndef LLM_HOST
+    if (is_g4() && (!f_q5k_row || !f_gelu || !f_scale || !f_rope_plain)) {
+        printf("llm: gemma4 requires q5k_row, gelu, scale_f32 and rope_neox kernels\n");
+        gguf_close(gguf);
+        gguf = NULL;
+        return NULL;
+    }
+#endif
+    if (!kv_alloc(1, 8) || !weights_upload()) {
         gguf_close(gguf);
         gguf = NULL;
         return NULL;
@@ -2272,10 +2955,13 @@ void llm_free(llm_engine *e)
     FREEW(w_q_norm); FREEW(w_k_norm);
     FREEW(w_ffn_norm); FREEW(w_gate); FREEW(w_up); FREEW(w_down);
     FREEW(w_gate_up); FREEW(w_attn_post_norm); FREEW(w_ffn_post_norm);
+    FREEW(w_inp_gate); FREEW(w_proj); FREEW(w_ple_post_norm); FREEW(w_layer_scale);
 #undef FREEW
     free(w_emb.host); free(w_out_norm.host);
     free(w_output.host); free(w_rope_freqs.host);
+    free(w_ple_emb.host); free(w_ple_proj.host); free(w_ple_norm.host);
     w_emb.host = w_out_norm.host = w_output.host = w_rope_freqs.host = NULL;
+    w_ple_emb.host = w_ple_proj.host = w_ple_norm.host = NULL;
     if (E.tok)
         tok_free(E.tok);
     gguf_close(gguf);

@@ -6,14 +6,17 @@
 
 typedef struct tok tok;
 
-/* Unified tokenizer loaded from GGUF metadata.  Two families:
+/* Unified tokenizer loaded from GGUF metadata.  Three families:
  *   tokenizer.ggml.model == "gpt2": byte-level BPE (Llama-3 / Qwen2 / Qwen3),
  *     pre-tokenizer digit rule from tokenizer.ggml.pre ("llama3" groups up to
  *     three digits, everything else one digit per chunk).
  *   tokenizer.ggml.model == "llama": SentencePiece-style unigram vocab
  *     (Mistral / Gemma / Phi-3 / Llama-2), tokenized with space escaping and
  *     greedy longest-match (the same naive scheme llama.cpp uses for SPM).
- * Added tokens (control / user_defined) are matched atomically in both. */
+ *   tokenizer.ggml.model == "gemma4": raw UTF-8 ranked BPE; spaces map to
+ *     U+2581 without a forced leading marker, merges span non-newline chunks,
+ *     and unknown bytes use <0xXX> tokens.
+ * Added tokens (control / user_defined) are matched atomically in all three. */
 tok *tok_load(const gguf_context *g);
 void tok_free(tok *t);
 
@@ -43,6 +46,7 @@ enum tok_chat_style {
 	TOK_CHAT_LLAMA3,       /* Llama-3.x header format */
 	TOK_CHAT_MISTRAL,      /* [INST] ... [/INST] */
 	TOK_CHAT_GEMMA,        /* <start_of_turn>role ... (assistant -> model) */
+	TOK_CHAT_GEMMA4,       /* <|turn>role ... <turn|> (assistant -> model) */
 	TOK_CHAT_PHI3          /* <|role|> ... <|end|> */
 };
 

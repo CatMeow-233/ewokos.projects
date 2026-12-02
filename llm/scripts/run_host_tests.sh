@@ -1,7 +1,8 @@
 #!/bin/sh
 # Host tests for projects/llm: unified tokenizer vs the Llama-3 and Qwen3
-# golden fixture sets (borrowed from projects/llama and projects/qwen) plus
-# a synthetic SPM vocab test.  No EwokOS toolchain needed.
+# golden fixture sets (borrowed from projects/llama and projects/qwen), a
+# synthetic SPM vocab test, and Gemma4 raw UTF-8 BPE against its real GGUF.
+# No EwokOS toolchain needed.
 set -e
 cd "$(dirname "$0")/.."
 LLM_ROOT=$(pwd)
@@ -24,3 +25,7 @@ tests/host/test_tok_qwen
 
 $CC $CFLAGS tests/host/test_tok_spm.c $TOK_SRC -lm -o tests/host/test_tok_spm
 tests/host/test_tok_spm
+
+$CC $CFLAGS tests/host/test_tok_gemma4.c $TOK_SRC -lm -o tests/host/test_tok_gemma4
+tests/host/test_tok_gemma4 \
+    "${GEMMA4_MODEL:-/Users/tony/work/nfs-orin/gemma-4-E4B-it-Q4_K_M.gguf}"

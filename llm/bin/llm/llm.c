@@ -284,6 +284,201 @@ static int syn_write(const fam_def *fd, const char *path, int quantized)
     return 1;
 }
 
+static void k4_u(FILE *f, const char *key, uint32_t v)
+{
+    wr_str(f, key); wr_u32(f, GGUF_TYPE_UINT32); wr_u32(f, v);
+}
+static void k4_f(FILE *f, const char *key, float v)
+{
+    wr_str(f, key); wr_u32(f, GGUF_TYPE_FLOAT32); fwrite(&v, 4, 1, f);
+}
+static void k4_s(FILE *f, const char *key, const char *v)
+{
+    wr_str(f, key); wr_u32(f, GGUF_TYPE_STRING); wr_str(f, v);
+}
+
+static int syn4_write(const char *path, int quantized)
+{
+    enum { L = 8, E = 256, P = 64, LP = L * P, FF = 512,
+           NH = 2, NKV = 2, GHD = 256, SHD = 128, PROD = 4 };
+    int V = 256;
+    const char *vs = getenv("SYN4_V");
+    if (vs)
+        V = atoi(vs);
+    if (V <= 106)
+        return 0;
+    tsyn ts[4 + L * 17];
+    int nt = 0;
+    static char names[L][17][48];
+#define ADD(nm, t, ndims, a, b) do { ts[nt].name = nm; ts[nt].type = t; \
+    ts[nt].nd = ndims; ts[nt].d0 = a; ts[nt].d1 = b; nt++; } while (0)
+    ADD("token_embd.weight", quantized ? GGML_TYPE_Q4_K : GGML_TYPE_F32, 2, E, V);
+    ADD("output_norm.weight", GGML_TYPE_F32, 1, E, 0);
+    ADD("per_layer_token_embd.weight", GGML_TYPE_Q5_K, 2, LP, V);
+    ADD("per_layer_model_proj.weight", GGML_TYPE_BF16, 2, E, LP);
+    ADD("per_layer_proj_norm.weight", GGML_TYPE_F32, 1, P, 0);
+    ADD("rope_freqs.weight", GGML_TYPE_F32, 1, GHD / 2, 0);
+    for (int l = 0; l < L; l++) {
+        int global = l == 3 || l == 7;
+        int hd = global ? GHD : SHD, qd = NH * hd, kd = NKV * hd;
+        int k = 0;
+#define NM(suf) (snprintf(names[l][k], sizeof(names[l][k]), \
+                          "blk.%d.%s", l, suf), names[l][k])
+        uint32_t qt = quantized ? GGML_TYPE_Q4_K : GGML_TYPE_F32;
+        uint32_t qt2 = quantized ? GGML_TYPE_Q6_K : GGML_TYPE_F32;
+        ADD(NM("attn_norm.weight"), GGML_TYPE_F32, 1, E, 0); k++;
+        ADD(NM("attn_q.weight"), qt, 2, E, qd); k++;
+        ADD(NM("attn_q_norm.weight"), GGML_TYPE_F32, 1, hd, 0); k++;
+        ADD(NM("attn_output.weight"), qt, 2, qd, E); k++;
+        if (l < PROD) {
+            ADD(NM("attn_k.weight"), qt, 2, E, kd); k++;
+            ADD(NM("attn_k_norm.weight"), GGML_TYPE_F32, 1, hd, 0); k++;
+            ADD(NM("attn_v.weight"), qt2, 2, E, kd); k++;
+        }
+        ADD(NM("post_attention_norm.weight"), GGML_TYPE_F32, 1, E, 0); k++;
+        ADD(NM("ffn_norm.weight"), GGML_TYPE_F32, 1, E, 0); k++;
+        ADD(NM("ffn_gate.weight"), qt, 2, E, FF); k++;
+        ADD(NM("ffn_up.weight"), qt2, 2, E, FF); k++;
+        ADD(NM("ffn_down.weight"), qt, 2, FF, E); k++;
+        ADD(NM("post_ffw_norm.weight"), GGML_TYPE_F32, 1, E, 0); k++;
+        ADD(NM("inp_gate.weight"), GGML_TYPE_F32, 2, E, P); k++;
+        ADD(NM("proj.weight"), GGML_TYPE_F32, 2, P, E); k++;
+        ADD(NM("post_norm.weight"), GGML_TYPE_F32, 1, E, 0); k++;
+        ADD(NM("layer_output_scale.weight"), GGML_TYPE_F32, 1, 1, 0); k++;
+#undef NM
+    }
+#undef ADD
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return 0;
+    wr_u32(f, GGUF_MAGIC); wr_u32(f, 3);
+    wr_u64(f, (uint64_t)nt); wr_u64(f, 30);
+    k4_s(f, "general.architecture", "gemma4");
+    k4_s(f, "general.name", "synthetic gemma4");
+    k4_s(f, "tokenizer.ggml.model", "gemma4");
+    wr_str(f, "tokenizer.ggml.tokens"); wr_u32(f, GGUF_TYPE_ARRAY);
+    wr_u32(f, GGUF_TYPE_STRING); wr_u64(f, V);
+    for (int i = 0; i < V; i++) {
+        char tok[24];
+        if (i == 1) snprintf(tok, sizeof(tok), "<eos>");
+        else if (i == 2) snprintf(tok, sizeof(tok), "<bos>");
+        else if (i == 50) snprintf(tok, sizeof(tok), "<|tool_response>");
+        else if (i == 105) snprintf(tok, sizeof(tok), "<|turn>");
+        else if (i == 106) snprintf(tok, sizeof(tok), "<turn|>");
+        else snprintf(tok, sizeof(tok), "token%d", i);
+        wr_str(f, tok);
+    }
+    wr_str(f, "tokenizer.ggml.scores"); wr_u32(f, GGUF_TYPE_ARRAY);
+    wr_u32(f, GGUF_TYPE_FLOAT32); wr_u64(f, V);
+    float *scores = calloc((size_t)V, sizeof(*scores));
+    if (!scores) { fclose(f); return 0; }
+    fwrite(scores, 4, V, f);
+    free(scores);
+    wr_str(f, "tokenizer.ggml.token_type"); wr_u32(f, GGUF_TYPE_ARRAY);
+    wr_u32(f, GGUF_TYPE_INT32); wr_u64(f, V);
+    for (int i = 0; i < V; i++) {
+        int32_t t = i == 1 || i == 2 || i == 50 || i == 105 || i == 106 ? 3 : 1;
+        fwrite(&t, 4, 1, f);
+    }
+    wr_str(f, "tokenizer.ggml.merges"); wr_u32(f, GGUF_TYPE_ARRAY);
+    wr_u32(f, GGUF_TYPE_STRING); wr_u64(f, 0);
+    k4_u(f, "tokenizer.ggml.bos_token_id", 2);
+    k4_u(f, "tokenizer.ggml.eos_token_id", 106);
+    wr_str(f, "tokenizer.ggml.add_bos_token"); wr_u32(f, GGUF_TYPE_BOOL);
+    fputc(1, f);
+    k4_u(f, "gemma4.block_count", L);
+    k4_u(f, "gemma4.context_length", 8);
+    k4_u(f, "gemma4.embedding_length", E);
+    k4_u(f, "gemma4.embedding_length_per_layer_input", P);
+    k4_u(f, "gemma4.feed_forward_length", FF);
+    k4_u(f, "gemma4.attention.head_count", NH);
+    k4_u(f, "gemma4.attention.head_count_kv", NKV);
+    k4_u(f, "gemma4.attention.key_length", GHD);
+    k4_u(f, "gemma4.attention.key_length_swa", SHD);
+    k4_u(f, "gemma4.attention.value_length", GHD);
+    k4_u(f, "gemma4.attention.value_length_swa", SHD);
+    k4_u(f, "gemma4.attention.shared_kv_layers", 4);
+    k4_u(f, "gemma4.attention.sliding_window", 4);
+    wr_str(f, "gemma4.attention.sliding_window_pattern");
+    wr_u32(f, GGUF_TYPE_ARRAY); wr_u32(f, GGUF_TYPE_BOOL); wr_u64(f, L);
+    const uint8_t pattern[L] = { 1, 1, 1, 0, 1, 1, 1, 0 };
+    fwrite(pattern, 1, L, f);
+    k4_f(f, "gemma4.attention.layer_norm_rms_epsilon", 1e-5f);
+    k4_f(f, "gemma4.final_logit_softcapping", 30.0f);
+    k4_f(f, "gemma4.rope.freq_base", 1000000.0f);
+    k4_f(f, "gemma4.rope.freq_base_swa", 10000.0f);
+    k4_u(f, "gemma4.rope.dimension_count", GHD);
+    k4_u(f, "gemma4.rope.dimension_count_swa", SHD);
+    uint64_t off = 0, offs[4 + L * 17];
+    for (int i = 0; i < nt; i++) {
+        offs[i] = off;
+        uint64_t ne = ts[i].d0 * (ts[i].nd > 1 ? ts[i].d1 : 1);
+        uint64_t nb = ne / ggml_block_size(ts[i].type) * ggml_type_size(ts[i].type);
+        off += (nb + 31) & ~(uint64_t)31;
+    }
+    for (int i = 0; i < nt; i++) {
+        wr_str(f, ts[i].name); wr_u32(f, (uint32_t)ts[i].nd);
+        wr_u64(f, ts[i].d0);
+        if (ts[i].nd > 1) wr_u64(f, ts[i].d1);
+        wr_u32(f, ts[i].type); wr_u64(f, offs[i]);
+    }
+    long pos = ftell(f);
+    while (pos % 32) { fputc(0, f); pos++; }
+    for (int i = 0; i < nt; i++) {
+        uint64_t ne = ts[i].d0 * (ts[i].nd > 1 ? ts[i].d1 : 1);
+        uint32_t bs = ggml_block_size(ts[i].type), tsz = ggml_type_size(ts[i].type);
+        uint64_t nb = ne / bs * tsz;
+        uint8_t *buf = calloc(1, (size_t)nb);
+        if (!buf) { fclose(f); return 0; }
+        if (ts[i].type == GGML_TYPE_F32) {
+            float *fp = (float *)buf;
+            int is_norm = strstr(ts[i].name, "_norm.weight") != NULL;
+            int is_freqs = strstr(ts[i].name, "rope_freqs") != NULL;
+            int is_scale = strstr(ts[i].name, "layer_output_scale") != NULL;
+            for (uint64_t j = 0; j < ne; j++) {
+                if (is_freqs)
+                    fp[j] = j < GHD / 8 ? 1.0f : 1e30f;
+                else if (is_norm)
+                    fp[j] = 1.0f + frand() * 0.2f;
+                else if (is_scale)
+                    fp[j] = 0.9f + frand() * 0.2f;
+                else
+                    fp[j] = frand() * 0.1f;
+            }
+        } else if (ts[i].type == GGML_TYPE_BF16) {
+            uint16_t *bp = (uint16_t *)buf;
+            for (uint64_t j = 0; j < ne; j++) {
+                float v = frand() * 0.1f;
+                uint32_t u;
+                memcpy(&u, &v, 4);
+                bp[j] = (uint16_t)(u >> 16);
+            }
+        } else {
+            for (uint64_t b = 0; b < ne / bs; b++) {
+                uint8_t *blk = buf + b * tsz;
+                if (ts[i].type == GGML_TYPE_Q6_K) {
+                    for (int j = 0; j < 192; j++) blk[j] = (uint8_t)(lcg >> 16);
+                    for (int j = 0; j < 16; j++)
+                        blk[192 + j] = (uint8_t)(int8_t)((lcg >> 16) % 15 - 7);
+                    uint16_t d = f2h(0.001f + frand() * 0.004f);
+                    memcpy(blk + 208, &d, 2);
+                } else {
+                    uint16_t d = f2h(0.002f + frand() * 0.006f);
+                    uint16_t dm = f2h(0.001f + frand() * 0.003f);
+                    memcpy(blk, &d, 2); memcpy(blk + 2, &dm, 2);
+                    for (uint32_t j = 4; j < tsz; j++) blk[j] = (uint8_t)(lcg >> 16);
+                }
+            }
+        }
+        fwrite(buf, 1, (size_t)nb, f);
+        free(buf);
+        uint64_t pad = ((nb + 31) & ~(uint64_t)31) - nb;
+        for (uint64_t j = 0; j < pad; j++) fputc(0, f);
+    }
+    fclose(f);
+    return 1;
+}
+
 /* ---------------- check driver ---------------- */
 
 static int argmaxf(const float *x, int n)
@@ -393,6 +588,18 @@ static int run_checks(llm_engine *e, const char *label)
         }
         free(lt);
     }
+    int want = argmaxf(li + (size_t)(T_PROMPT - 1) * c->n_vocab, c->n_vocab);
+    int got = -1, ngot = 0;
+    llm_params gp = { 0 };
+    gp.max_tokens = 1;
+    gp.out_ids = &got;
+    gp.n_out_ids = &ngot;
+    gp.out_ids_cap = 1;
+    llm_stats gs;
+    int grc = llm_generate_ids(e, tokens, T_PROMPT, &gp, &gs);
+    const float *gl = li + (size_t)(T_PROMPT - 1) * c->n_vocab;
+    ocheck("greedy generate~=logits argmax", grc == 0 && ngot == 1 &&
+           got >= 0 && got < c->n_vocab && gl[got] >= gl[want] - 2e-3f);
     free(li); free(lr); free(lb);
     return 1;
 }
@@ -463,6 +670,22 @@ static int selftest(const char *cubin_arg)
             llm_free(e);
             remove(path);
         }
+    }
+    for (int q = 0; q < 2; q++) {
+        const char *path = "llm_selftest_gemma4.gguf";
+        lcg = 777;
+        if (!syn4_write(path, q)) {
+            printf("cannot write %s\n", path);
+            return 1;
+        }
+        llm_engine *e = llm_load(path, cubin, T_SEQ);
+        if (!e) {
+            printf("load failed: %s\n", path);
+            return 1;
+        }
+        run_checks(e, q ? "gemma4 quantized" : "gemma4 F32");
+        llm_free(e);
+        remove(path);
     }
     T_H = 4 * T_KV;
     T_CTX = T_LONG;
@@ -798,6 +1021,12 @@ int main(int argc, char **argv)
             int ok = syn_write(&fams[0], argv[i + 1], 1);
             printf("synth: %s E=%d L=%d FF=%d V=%d ctx=%d ok=%d\n",
                    argv[i + 1], T_E, T_L, T_FF, T_V, T_CTX, ok);
+            return ok ? 0 : 1;
+        }
+        if (!strcmp(argv[i], "--synth4") && i + 1 < argc) {
+            lcg = 777;
+            int ok = syn4_write(argv[i + 1], 1);
+            printf("synth4: %s ok=%d\n", argv[i + 1], ok);
             return ok ? 0 : 1;
         }
         if (!strcmp(argv[i], "--selftest") && i + 1 < argc) {

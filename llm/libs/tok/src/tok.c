@@ -14,6 +14,11 @@
  * segmentation is greedy longest-match over normal pieces with byte-token
  * fallback (<0xXX>), the same naive SPM scheme llama.cpp implements.
  *
+ * gemma4 family (raw UTF-8 BPE): spaces are escaped to U+2581 without a
+ * forced leading marker.  Ranked merges run over whole non-newline chunks;
+ * newline runs use a direct token when available.  Unmatched UTF-8 bytes use
+ * <0xXX> tokens rather than GPT-2's byte-to-Unicode encoding.
+ *
  * \p{L}/\p{N} use unicodedata-exact generated range tables.
  */
 #include <tok.h>
@@ -128,7 +133,8 @@ struct tok {
 	int n_vocab;
 	strtab vocab;       /* string -> id */
 	int is_spm;
-	/* gpt2 BPE */
+	int is_gemma4;
+	/* gpt2/gemma4 BPE */
 	strtab symbols;     /* interned BPE symbols */
 	char **symstr;
 	uint32_t n_sym, cap_sym;
@@ -315,7 +321,8 @@ tok *tok_load(const gguf_context *g)
 	    kt->v.arr.elem_type != GGUF_TYPE_STRING)
 		return NULL;
 	const char *model = gguf_str(g, "tokenizer.ggml.model");
-	int is_spm = model && strcmp(model, "gpt2") != 0;
+	int is_gemma4 = model && strcmp(model, "gemma4") == 0;
+	int is_spm = model && !is_gemma4 && strcmp(model, "gpt2") != 0;
 	const gguf_kv *km = gguf_kv_find(g, "tokenizer.ggml.merges");
 	if (!is_spm && (!km || km->type != GGUF_TYPE_ARRAY ||
 			km->v.arr.elem_type != GGUF_TYPE_STRING))
@@ -324,6 +331,7 @@ tok *tok_load(const gguf_context *g)
 	if (!b)
 		return NULL;
 	b->is_spm = is_spm;
+	b->is_gemma4 = is_gemma4;
 	b->unk_id = -1;
 	b->bos_id = b->eos_id = -1;
 	b->add_bos = 1;
@@ -355,13 +363,15 @@ tok *tok_load(const gguf_context *g)
 		}
 	}
 	if (!is_spm) {
-		const char *pre = gguf_str(g, "tokenizer.ggml.pre");
-		if (pre)
-			b->digits3 = strcmp(pre, "llama3") == 0 ||
-				     strcmp(pre, "llama-bpe") == 0;
-		else {
-			const char *arch = gguf_str(g, "general.architecture");
-			b->digits3 = arch && strcmp(arch, "llama") == 0;
+		if (!is_gemma4) {
+			const char *pre = gguf_str(g, "tokenizer.ggml.pre");
+			if (pre)
+				b->digits3 = strcmp(pre, "llama3") == 0 ||
+					     strcmp(pre, "llama-bpe") == 0;
+			else {
+				const char *arch = gguf_str(g, "general.architecture");
+				b->digits3 = arch && strcmp(arch, "llama") == 0;
+			}
 		}
 		uint32_t mcap = 4096;
 		while (mcap < km->v.arr.count * 2)
@@ -600,12 +610,28 @@ static int bpe_chunk(tok *b, const char *s, int len, int32_t *ids, int max, int 
 	if (!sym)
 		return -1;
 	int ns = 0;
-	for (int i = 0; i < len; i++) {
-		char u[4];
-		int ul = utf8_put(u, byte_cp[(uint8_t)s[i]]);
-		u[ul] = 0;
-		uint32_t id = sym_intern(b, u);
-		sym[ns++] = id;
+	if (b->is_gemma4) {
+		/* Raw UTF-8 codepoints, not GPT-2's byte-to-Unicode alphabet. */
+		for (int i = 0; i < len;) {
+			uint8_t c = (uint8_t)s[i];
+			int ul = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 :
+				 (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;
+			if (ul > len - i)
+				ul = len - i;
+			char u[5];
+			memcpy(u, s + i, (size_t)ul);
+			u[ul] = 0;
+			sym[ns++] = sym_intern(b, u);
+			i += ul;
+		}
+	} else {
+		for (int i = 0; i < len; i++) {
+			char u[4];
+			int ul = utf8_put(u, byte_cp[(uint8_t)s[i]]);
+			u[ul] = 0;
+			uint32_t id = sym_intern(b, u);
+			sym[ns++] = id;
+		}
 	}
 	while (ns > 1) {
 		uint32_t best = UINT32_MAX;
@@ -638,13 +664,37 @@ static int bpe_chunk(tok *b, const char *s, int len, int32_t *ids, int max, int 
 	}
 	int rc = 0;
 	for (int i = 0; i < ns; i++) {
+		const char *piece = b->symstr[sym[i]];
 		int found;
-		uint32_t slot = strtab_slot(&b->vocab, b->symstr[sym[i]], &found);
-		if (!found || *n >= max) {
+		uint32_t slot = strtab_slot(&b->vocab, piece, &found);
+		if (found) {
+			if (*n >= max) {
+				rc = -1;
+				break;
+			}
+			ids[(*n)++] = (int32_t)b->vocab.vals[slot];
+			continue;
+		}
+		if (!b->is_gemma4) {
 			rc = -1;
 			break;
 		}
-		ids[(*n)++] = (int32_t)b->vocab.vals[slot];
+		/* Raw UTF-8 BPE falls back to one <0xXX> token per source byte. */
+		static const char hex[] = "0123456789ABCDEF";
+		for (const uint8_t *p = (const uint8_t *)piece; *p; p++) {
+			char byte[6] = { '<', '0', 'x', hex[*p >> 4], hex[*p & 15], '>' };
+			char key[7];
+			memcpy(key, byte, 6);
+			key[6] = 0;
+			slot = strtab_slot(&b->vocab, key, &found);
+			if (!found || *n >= max) {
+				rc = -1;
+				break;
+			}
+			ids[(*n)++] = (int32_t)b->vocab.vals[slot];
+		}
+		if (rc)
+			break;
 	}
 	free(sym);
 	return rc;
@@ -733,11 +783,67 @@ static int spm_segment(tok *b, const char *s, int len,
 	return rc;
 }
 
+/* ---------------- Gemma4 raw UTF-8 BPE ---------------- */
+
+static int gemma4_segment(tok *b, const char *text, int len,
+			  int32_t *ids, int max, int *n)
+{
+	int p = 0;
+	while (p < len) {
+		int e = p + 1;
+		if (text[p] == '\n') {
+			while (e < len && text[e] == '\n')
+				e++;
+			/* A complete newline run may have its own vocabulary entry. */
+			char *run = malloc((size_t)(e - p) + 1);
+			if (!run)
+				return -1;
+			memcpy(run, text + p, (size_t)(e - p));
+			run[e - p] = 0;
+			int found;
+			uint32_t slot = strtab_slot(&b->vocab, run, &found);
+			free(run);
+			if (found) {
+				if (*n >= max)
+					return -1;
+				ids[(*n)++] = (int32_t)b->vocab.vals[slot];
+			} else if (bpe_chunk(b, text + p, e - p, ids, max, n)) {
+				return -1;
+			}
+		} else {
+			while (e < len && text[e] != '\n')
+				e++;
+			/* Escape spaces only: unlike legacy SPM, prepend no marker. */
+			char *escaped = malloc((size_t)(e - p) * 3 + 1);
+			if (!escaped)
+				return -1;
+			int o = 0;
+			for (int i = p; i < e; i++) {
+				if (text[i] == ' ') {
+					memcpy(escaped + o, SPM_MARK, 3);
+					o += 3;
+				} else {
+					escaped[o++] = text[i];
+				}
+			}
+			escaped[o] = 0;
+			int rc = bpe_chunk(b, escaped, o, ids, max, n);
+			free(escaped);
+			if (rc)
+				return -1;
+		}
+		p = e;
+	}
+	return 0;
+}
+
 /* ---------------- encode ---------------- */
 
 static int encode_segment(tok *b, const char *text, int len,
 			  int32_t *ids, int max, int *n)
 {
+	if (b->is_gemma4)
+		return gemma4_segment(b, text, len, ids, max, n);
 	if (b->is_spm)
 		return spm_segment(b, text, len, ids, max, n);
 	int p = 0;
@@ -812,7 +918,14 @@ int tok_decode(const tok *b, const int32_t *ids, int n, char *out, int cap)
 			return -1;
 		const char *t = b->tokens[id];
 		int tl = (int)strlen(t);
-		if (!b->is_spm) {
+		if (b->is_gemma4 && (b->ttype[id] == 3 || b->ttype[id] == 4)) {
+			if (o + tl + 1 > cap)
+				return -1;
+			memcpy(out + o, t, (size_t)tl);
+			o += tl;
+			continue;
+		}
+		if (!b->is_spm && !b->is_gemma4) {
 			if (b->ttype[id] == 3 || b->ttype[id] == 4) {
 				if (o + tl + 1 > cap)
 					return -1;
@@ -831,7 +944,7 @@ int tok_decode(const tok *b, const int32_t *ids, int n, char *out, int cap)
 			}
 			continue;
 		}
-		/* SPM */
+		/* SPM and Gemma4: raw bytes with U+2581 space unescaping. */
 		if (b->ttype[id] == 6 && tl == 6 &&
 		    memcmp(t, "<0x", 3) == 0) {
 			int h = hexval(t[3]), l = hexval(t[4]);
@@ -940,6 +1053,21 @@ int tok_chat(const tok *b, int style, const tok_msg *msgs, int n,
 		}
 		if (gen_prompt)
 			APPEND("<start_of_turn>model\n");
+		break;
+	}
+	case TOK_CHAT_GEMMA4: {
+		APPEND("<bos>");
+		for (int i = 0; i < n; i++) {
+			const char *role = strcmp(msgs[i].role, "assistant") == 0 ?
+					   "model" : msgs[i].role;
+			APPEND("<|turn>");
+			APPEND(role);
+			APPEND("\n");
+			APPEND(msgs[i].content);
+			APPEND("<turn|>\n");
+		}
+		if (gen_prompt)
+			APPEND("<|turn>model\n");
 		break;
 	}
 	case TOK_CHAT_PHI3:

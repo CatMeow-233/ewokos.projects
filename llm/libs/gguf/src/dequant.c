@@ -69,6 +69,35 @@ static void deq_q4_k(const uint8_t *b, float *y)
 	}
 }
 
+/* Q5_K: 176-byte super-block: Q4_K scales/mins, 32 high-bit bytes,
+ * then 128 low-nibble bytes. */
+static void deq_q5_k(const uint8_t *b, float *y)
+{
+	float d = f16_to_f32(rd16(b));
+	float min = f16_to_f32(rd16(b + 2));
+	const uint8_t *sc = b + 4;
+	const uint8_t *qh = b + 16;
+	const uint8_t *ql = b + 48;
+	for (int j = 0; j < 8; j++) {
+		uint32_t s, m;
+		if (j < 4) {
+			s = sc[j] & 63;
+			m = sc[j + 4] & 63;
+		} else {
+			s = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4);
+			m = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
+		}
+		float ds = d * (float)s;
+		float mm = min * (float)m;
+		for (int l = 0; l < 32; l++) {
+			uint8_t byte = ql[(j / 2) * 32 + l];
+			uint32_t v = (j & 1) ? (byte >> 4) : (byte & 0xF);
+			v |= ((qh[l] >> j) & 1) << 4;
+			y[j * 32 + l] = ds * (float)v - mm;
+		}
+	}
+}
+
 /* Q6_K: 210-byte super-block of 256 weights = 128 bytes low nibbles + 64 bytes
  * high 2-bit pairs + 16 int8 scales + f16 d. */
 static void deq_q6_k(const uint8_t *b, float *y)
@@ -145,6 +174,10 @@ int ggml_dequantize(uint32_t type, const void *src, float *dst, uint64_t n)
 	case GGML_TYPE_Q4_K:
 		for (uint64_t i = 0; i < nb; i++)
 			deq_q4_k(p + i * ts, dst + i * bs);
+		return 0;
+	case GGML_TYPE_Q5_K:
+		for (uint64_t i = 0; i < nb; i++)
+			deq_q5_k(p + i * ts, dst + i * bs);
 		return 0;
 	case GGML_TYPE_Q6_K:
 		for (uint64_t i = 0; i < nb; i++)
