@@ -665,7 +665,8 @@ static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
                   f_q4q6k_gemv3r_rope, f_q4k_gemv3r_rope, f_argmax, f_gqa3,
                   f_qkv_an, f_qkv46_an, f_ffn_an,
                   f_qkv_an_2560, f_qkv46_an_2560, f_ffn_an_2560,
-                  f_gelu_mul, f_rms_add, f_rms_add_scale, f_q4k_r8s1;
+                  f_gelu_mul, f_rms_add, f_rms_add_scale, f_q4k_r8s1,
+                  f_gqa4_rows;
 /* greedy decode on device: argmax over dlogits, 4-byte read-back */
 static int gpu_greedy, greedy_tok;
 static int gemv_warp_cap = 128;
@@ -1548,14 +1549,27 @@ static void g4_forward_device(const int *toks, int T, int pos0, int *out,
         CUdeviceptr ff = g4_layers[l].swa ? 0 : w_rope_freqs.ptr;
         k_rope4(bq, T * nh, nh, pos0, hd, g4_layers[l].rope_base, ff);
         int src = g4_layers[l].kv_source;
-        for (int t = 0; t < T; t++) {
-            int pos = pos0 + t;
-            int start = g4_layers[l].swa && E.sliding_window > 0 &&
-                        pos >= E.sliding_window ? pos - E.sliding_window + 1 : 0;
-            CUdeviceptr kc = dK + (g4_kv_offset(src) + (size_t)start * KD) * 4;
-            CUdeviceptr vc = dV + (g4_kv_offset(src) + (size_t)start * KD) * 4;
-            k_gqa4(bq + (size_t)t * QD * 4, kc, vc,
-                   bao + (size_t)t * QD * 4, hd, pos - start + 1);
+        if (f_gqa4_rows && T > 1 && pos0 + T <= 2048) {
+            /* one launch for all T rows; the kernel clips each row's KV
+             * range by the sliding window itself */
+            CUdeviceptr kc = dK + g4_kv_offset(src) * 4;
+            CUdeviceptr vc = dV + g4_kv_offset(src) * 4;
+            int win = g4_layers[l].swa ? E.sliding_window : 0;
+            float scale = 1.0f;
+            void *p[11] = { &bq, &kc, &vc, &bao, &nh, &nkv, &hd, &pos0,
+                            &ctx_max, &scale, &win };
+            prof_cat = P_GQA;
+            launch1d(f_gqa4_rows, T * nh * 64, 64, p);
+        } else {
+            for (int t = 0; t < T; t++) {
+                int pos = pos0 + t;
+                int start = g4_layers[l].swa && E.sliding_window > 0 &&
+                            pos >= E.sliding_window ? pos - E.sliding_window + 1 : 0;
+                CUdeviceptr kc = dK + (g4_kv_offset(src) + (size_t)start * KD) * 4;
+                CUdeviceptr vc = dV + (g4_kv_offset(src) + (size_t)start * KD) * 4;
+                k_gqa4(bq + (size_t)t * QD * 4, kc, vc,
+                       bao + (size_t)t * QD * 4, hd, pos - start + 1);
+            }
         }
         w_gemvN(&w_o[l], bao, bx2, E_, QD, T);
         k_rms_add(bx2, w_attn_post_norm[l].ptr, xs, bx2, T, E_);
@@ -2469,6 +2483,7 @@ static int kuda_setup(const char *cubin_path)
         { &f_gelu_mul, "gelu_mul" }, { &f_rms_add, "rms_add" },
         { &f_rms_add_scale, "rms_add_scale" },
         { &f_q4k_r8s1, "q4k_gemvr8s1" },
+        { &f_gqa4_rows, "attention_decode_gqa4_rows" },
         { &f_gqa3, "attention_decode_gqa3" },
         { &f_qkv_an, "q4k_gemv3r_rope_an" },
         { &f_qkv46_an, "q4q6k_gemv3r_rope_an" },
