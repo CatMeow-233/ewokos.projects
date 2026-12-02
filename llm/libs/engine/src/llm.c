@@ -578,23 +578,49 @@ static int weights_upload(void)
             nb *= 2;
         }
         /* LLM_Q4F=1: shrink the gemma4 F32 PLE/gate tensors to Q4_K on
-         * upload (real-model runs only; the double reference reads the
-         * original file, so selftest must keep the knob off) */
+         * upload; =2 also re-quantizes the Q6_K down/v tensors.  Real-model
+         * runs only; the double reference reads the original file, so
+         * selftest must keep the knob off. */
         const char *q4f = getenv("LLM_Q4F");
-        if (q4f && q4f[0] == '1' && is_g4() &&
+        int q4f_lvl = q4f ? atoi(q4f) : 0;
+        int shrink = 0;
+        if (q4f_lvl >= 1 && is_g4() &&
             (ti->type == GGML_TYPE_F32 || ti->type == GGML_TYPE_BF16) &&
             (strcmp(ti->name, "per_layer_model_proj.weight") == 0 ||
              strstr(ti->name, ".inp_gate.weight") != NULL ||
-             strstr(ti->name, ".proj.weight") != NULL)) {
-            int64_t nf = (int64_t)(nb / 4);
+             strstr(ti->name, ".proj.weight") != NULL))
+            shrink = 1;
+        if (q4f_lvl >= 2 && is_g4() && ti->type == GGML_TYPE_Q6_K)
+            shrink = 1;
+        if (shrink) {
+            int64_t nf;
+            const float *xf;
+            float *fbuf = NULL;
+            if (ti->type == GGML_TYPE_Q6_K) {
+                nf = (int64_t)(nb / 210) * 256;
+                fbuf = malloc((size_t)nf * 4);
+                if (!fbuf || ggml_dequantize(GGML_TYPE_Q6_K, buf, fbuf,
+                                             (uint64_t)nf)) {
+                    printf("llm: oom/dequant %s\n", ti->name);
+                    free(fbuf);
+                    free(buf);
+                    return 0;
+                }
+                xf = fbuf;
+            } else {
+                nf = (int64_t)(nb / 4);
+                xf = (const float *)buf;
+            }
             size_t qnb = (size_t)(nf / 256) * 144;
             uint8_t *q = malloc(qnb);
             if (!q) {
                 printf("llm: oom quantizing %s\n", ti->name);
+                free(fbuf);
                 free(buf);
                 return 0;
             }
-            ggml_quantize_q4_K((const float *)buf, q, nf);
+            ggml_quantize_q4_K(xf, q, nf);
+            free(fbuf);
             free(buf);
             buf = q;
             nb = qnb;
