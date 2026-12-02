@@ -56,14 +56,16 @@ static void wr_str(FILE *f, const char *s)
     fwrite(s, 1, (size_t)len, f);
 }
 
-enum { T_E = 256, T_L = 2, T_KV = 2, T_HD = 64, T_FF = 512,
-       T_V = 256, T_SEQ = 8, T_PROMPT = 3, T_LONG = 100 };
+enum { T_SEQ = 8, T_PROMPT = 3, T_LONG = 100 };
+/* synthetic model shape; --synth overrides these from the environment so a
+ * mid-size model can be generated for end-to-end runs */
+static int T_E = 256, T_L = 2, T_KV = 2, T_HD = 64, T_FF = 512, T_V = 256;
 /* query heads and context of the model being written (the long-sequence
  * check widens both) */
 static int T_H = 4, T_CTX = T_SEQ;
 #define T_QD (T_H * T_HD)
 #define T_KD (T_KV * T_HD)
-#define T_MAXNT (4 + T_L * 16)
+#define T_MAXNT (4 + 64 * 16)   /* fixed bound: up to 64 layers */
 
 typedef struct {
     const char *arch;
@@ -99,7 +101,7 @@ typedef struct {
 static int syn_tensors(const fam_def *fd, tsyn *out, int quantized)
 {
     int n = 0;
-    static char names[T_L][16][48];
+    static char names[64][16][48];   /* fixed bound: up to 64 layers */
 #define ADD(nm, t, ndims, a, b) do { out[n].name = nm; out[n].type = t; \
     out[n].nd = ndims; out[n].d0 = a; out[n].d1 = b; n++; } while (0)
     ADD("token_embd.weight", quantized ? GGML_TYPE_Q6_K : GGML_TYPE_F32,
@@ -353,6 +355,44 @@ static int run_checks(llm_engine *e, const char *label)
         }
         report(lbl, m, 1e-5);
     }
+    /* the two-token speculative step must match two incremental steps */
+    float *lp = malloc((size_t)2 * c->n_vocab * 4);
+    for (int p = 0; p + 1 < T; p++) {
+        llm_pair(e, tokens[p], tokens[p + 1], p, lp);
+        char lbl[64];
+        double m = 0;
+        for (int col = 0; col < 2; col++) {
+            snprintf(lbl, sizeof(lbl), "pair==incr pos %d col %d", p, col);
+            m = 0;
+            for (int i = 0; i < c->n_vocab; i++) {
+                double d = fabs((double)lp[(size_t)col * c->n_vocab + i] -
+                                li[(size_t)(p + col) * c->n_vocab + i]);
+                if (d > m)
+                    m = d;
+            }
+            report(lbl, m, 1e-5);
+        }
+    }
+    free(lp);
+    /* the three-token speculative step must match three incremental steps */
+    if (getenv("LLM_SPEC_K") && atoi(getenv("LLM_SPEC_K")) >= 2) {
+        float *lt = malloc((size_t)3 * c->n_vocab * 4);
+        for (int p = 0; p + 2 < T; p++) {
+            llm_triple(e, tokens[p], tokens[p + 1], tokens[p + 2], p, lt);
+            for (int col = 0; col < 3; col++) {
+                char lbl[64];
+                snprintf(lbl, sizeof(lbl), "triple==incr pos %d col %d", p, col);
+                double m = 0;
+                for (int i = 0; i < c->n_vocab; i++) {
+                    double d = fabs((double)lt[(size_t)col * c->n_vocab + i] -
+                                    li[(size_t)(p + col) * c->n_vocab + i]);
+                    if (d > m) m = d;
+                }
+                report(lbl, m, 1e-5);
+            }
+        }
+        free(lt);
+    }
     free(li); free(lr); free(lb);
     return 1;
 }
@@ -476,6 +516,250 @@ static void print_stats(const llm_stats *st)
            st->prompt_tokens, st->gen_tokens, st->prefill_ms, st->decode_ms,
            st->decode_ms > 0 ? st->decode_steps * 1000.0 / st->decode_ms : 0.0,
            fin);
+    if (st->spec_drafts)
+        printf("llm: spec draft %d, accepted %d (%.1f%%)\n", st->spec_drafts,
+               st->spec_accepted,
+               100.0 * st->spec_accepted / st->spec_drafts);
+}
+
+/* ---------------- long-context multi-turn dialogue ---------------- */
+
+static char dlg_reply[65536];
+static size_t dlg_len;
+static int dlg_capture(const char *piece, int32_t id, void *user)
+{
+    (void)id; (void)user;
+    size_t l = strlen(piece);
+    if (dlg_len + l < sizeof(dlg_reply)) {
+        memcpy(dlg_reply + dlg_len, piece, l);
+        dlg_len += l;
+        dlg_reply[dlg_len] = 0;
+    }
+    return 0;
+}
+
+/* --dialog "turn1||turn2||...": a growing conversation, each turn re-prefills
+ * the whole history (long context).  Two passes - spec off then on - must
+ * produce identical assistant text; the on pass reports the per-turn draft
+ * hit rate.  LLM_SPEC_K selects 1 (two-token) or 2 (three-token) verification. */
+static int run_dialog(llm_engine *e, const char *turns, const char *system,
+                      llm_params *p)
+{
+    char *buf = NULL;
+    if (turns[0] == '@') {
+        FILE *f = fopen(turns + 1, "rb");
+        if (!f) { printf("dialog: cannot open %s\n", turns + 1); return 1; }
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        buf = malloc((size_t)sz + 1);
+        sz = (long)fread(buf, 1, (size_t)sz, f);
+        buf[sz] = 0;
+        fclose(f);
+        while (sz > 0 && (buf[sz-1] == '\n' || buf[sz-1] == '\r')) buf[--sz] = 0;
+    } else {
+        buf = strdup(turns);
+    }
+    const char *turn[32];
+    int nt = 0;
+    for (char *q = buf; *q && nt < 32; ) {
+        turn[nt++] = q;
+        char *sep = strstr(q, "||");
+        if (!sep) break;
+        *sep = 0;
+        q = sep + 2;
+    }
+    char *ref[32] = { 0 };
+    int bad = 0;
+    long tot_draft = 0, tot_acc = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        llm_lookup look;
+        memset(&look, 0, sizeof(look));
+        p->draft = pass ? llm_draft_lookup : NULL;
+        p->draft_user = &look;
+        p->temperature = 0;
+        tok_msg msgs[64];
+        int n_msg = 0;
+        char *sysbuf = NULL;
+        const char *sys = system;
+        if (system && system[0] == '@') {
+            FILE *f = fopen(system + 1, "rb");
+            if (f) {
+                fseek(f, 0, SEEK_END);
+                long sz = ftell(f);
+                fseek(f, 0, SEEK_SET);
+                sysbuf = malloc((size_t)sz + 1);
+                sz = (long)fread(sysbuf, 1, (size_t)sz, f);
+                sysbuf[sz] = 0;
+                fclose(f);
+                while (sz > 0 && (sysbuf[sz-1] == '\n' || sysbuf[sz-1] == '\r'))
+                    sysbuf[--sz] = 0;
+                sys = sysbuf;
+            }
+        }
+        if (sys && *sys) {
+            msgs[n_msg].role = "system";
+            msgs[n_msg].content = sys;
+            n_msg++;
+        }
+        long pd = 0, pa = 0;
+        for (int t = 0; t < nt; t++) {
+            msgs[n_msg].role = "user";
+            msgs[n_msg].content = turn[t];
+            n_msg++;
+            dlg_len = 0;
+            dlg_reply[0] = 0;
+            llm_stats st;
+            if (llm_chat(e, msgs, n_msg, p, dlg_capture, NULL, &st)) {
+                free(buf);
+                return 1;
+            }
+            msgs[n_msg].role = "assistant";
+            msgs[n_msg].content = strdup(dlg_reply);
+            n_msg++;
+            double rate = st.spec_drafts ?
+                          100.0 * st.spec_accepted / st.spec_drafts : 0.0;
+            printf("dialog pass %d turn %d ctx %d decode %.0f ms %.2f tok/s "
+                   "draft %d accepted %d (%.1f%%)\n", pass, t,
+                   st.prompt_tokens, st.decode_ms,
+                   st.decode_ms > 0 ? st.decode_steps * 1000.0 / st.decode_ms : 0.0,
+                   st.spec_drafts, st.spec_accepted, rate);
+            if (pass) {
+                pd += st.spec_drafts;
+                pa += st.spec_accepted;
+                if (!ref[t] || strcmp(ref[t], dlg_reply))
+                    bad++;
+            } else {
+                ref[t] = strdup(dlg_reply);
+            }
+        }
+        if (pass) {
+            tot_draft = pd;
+            tot_acc = pa;
+        }
+        for (int i = 0; i < n_msg; i++)
+            if (msgs[i].role && !strcmp(msgs[i].role, "assistant"))
+                free((void *)msgs[i].content);
+        free(sysbuf);
+    }
+    printf("dialog: %d turns, spec draft %ld accepted %ld (%.1f%%), text %s\n",
+           nt, tot_draft, tot_acc,
+           tot_draft ? 100.0 * tot_acc / tot_draft : 0.0,
+           bad ? "DIFFER" : "same");
+    for (int t = 0; t < nt; t++)
+        free(ref[t]);
+    free(buf);
+    return bad != 0;
+}
+
+/* ---------------- speculative decode A/B ---------------- */
+
+/* test draft source: replays the ids of an earlier greedy pass, with every
+ * bad-th proposal made wrong so the reject path runs too */
+typedef struct {
+    const int *ids;
+    int n, n_prompt, bad;
+    long calls;
+} replay;
+
+static int replay_draft(void *user, const int *hist, int n, int *toks, int max_toks)
+{
+    replay *r = user;
+    (void)hist;
+    int i = n - r->n_prompt, m = 0;
+    while (m < max_toks && i + m < r->n) {
+        int d = r->ids[i + m];
+        if (m == 0 && r->bad > 0 && r->calls++ % r->bad == 0)
+            d = d > 0 ? d - 1 : 1;
+        toks[m++] = d;
+    }
+    return m;
+}
+
+/* LLM_SPEC_AB="off,0,2,lk,off": greedy passes over the one loaded model,
+ * timed side by side.  "off" is the plain decode, "lk" drafts by prompt
+ * lookup; a number N replays the first pass's ids as drafts with every Nth
+ * one wrong (0: none wrong).  A trailing 'p' profiles the pass.  The first pass must be "off" (it records the ids)
+ * and every later pass must emit the same ids.  The prompt is msgs (chat
+ * template) when n_msg > 0, else the raw ids. */
+static int spec_ab(llm_engine *e, const char *spec, const tok_msg *msgs,
+                   int n_msg, const int *ids, int n_ids, llm_params *p)
+{
+    int cap = p->max_tokens, n_ref = 0, n_out = 0, n_prompt = 0, bad_ids = 0;
+    int *ref = malloc((size_t)cap * sizeof(int));
+    int *out = malloc((size_t)cap * sizeof(int));
+    if (!ref || !out)
+        return 1;
+    p->temperature = 0;
+    p->out_ids_cap = cap;
+    const char *q = spec;
+    for (int pass = 0; *q; pass++) {
+        int off = !strncmp(q, "off", 3), lk = !strncmp(q, "lk", 2);
+        long bad = 0;
+        if (off) {
+            q += 3;
+        } else if (lk && pass) {
+            q += 2;
+            /* optional column count: lk2 = two-token, lk3 = three-token */
+            if (*q == '2') { setenv("LLM_SPEC_K", "1", 1); q++; }
+            else if (*q == '3') { setenv("LLM_SPEC_K", "2", 1); q++; }
+        } else {
+            char *end;
+            bad = strtol(q, &end, 10);
+            if (end == q || bad < 0 || pass == 0) {
+                printf("spec_ab: bad pass list '%s'\n", spec);
+                return 1;
+            }
+            q = end;
+        }
+        int prof = *q == 'p';
+        q += prof;
+        if (*q == ',')
+            q++;
+        else if (*q) {
+            printf("spec_ab: bad pass list '%s'\n", spec);
+            return 1;
+        }
+        replay r = { ref, n_ref, n_prompt, (int)bad, 0 };
+        llm_lookup look;
+        memset(&look, 0, sizeof(look));
+        p->draft = off ? NULL : lk ? llm_draft_lookup : replay_draft;
+        p->draft_user = lk ? (void *)&look : (void *)&r;
+        p->out_ids = pass ? out : ref;
+        p->n_out_ids = pass ? &n_out : &n_ref;
+        *p->n_out_ids = 0;
+        llm_set_prof(prof);
+        llm_stats st;
+        int rc = n_msg > 0 ?
+                 llm_chat(e, msgs, n_msg, p, pass ? NULL : print_cb, NULL, &st) :
+                 llm_generate_ids(e, ids, n_ids, p, &st);
+        if (rc)
+            return 1;
+        if (!pass) {
+            n_prompt = st.prompt_tokens;
+            printf("\n");
+        }
+        int same = !pass || (n_out == n_ref &&
+                             !memcmp(out, ref, (size_t)n_ref * sizeof(int)));
+        bad_ids += !same;
+        char label[32];
+        if (off)
+            snprintf(label, sizeof(label), "off");
+        else if (lk)
+            snprintf(label, sizeof(label), "lookup k%s",
+                     getenv("LLM_SPEC_K") && atoi(getenv("LLM_SPEC_K")) >= 2 ? "3" : "2");
+        else
+            snprintf(label, sizeof(label), "replay/%ld", bad);
+        printf("spec_ab %d %-10s prefill %.0f ms decode %.1f ms %.2f tok/s "
+               "draft %d accepted %d ids %s\n", pass, label, st.prefill_ms,
+               st.decode_ms,
+               st.decode_ms > 0 ? st.decode_steps * 1000.0 / st.decode_ms : 0.0,
+               st.spec_drafts, st.spec_accepted, same ? "same" : "DIFFER");
+    }
+    llm_set_prof(0);
+    free(ref);
+    free(out);
+    return bad_ids != 0;
 }
 
 int llm_server_main(int argc, char **argv);
@@ -483,6 +767,9 @@ int llm_server_main(int argc, char **argv);
 int main(int argc, char **argv)
 {
     const char *mode = NULL, *model = NULL, *cubin = "ops.cubin";
+    const char *gid_spec = NULL;
+    const char *dialog_turns = NULL;
+    int gid_max = 0;
     const char *prompt = "Give me a short introduction to large language models.";
     const char *system = NULL;
     int tokens = 64, ctx = 0, prof = 0, turn = 0, server = 0, port = 8080;
@@ -493,12 +780,41 @@ int main(int argc, char **argv)
     const char *stops[8];
     int n_stop = 0;
     for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--synth") && i + 1 < argc) {
+            const char *ev;
+            if ((ev = getenv("SYN_E"))) T_E = atoi(ev);
+            if ((ev = getenv("SYN_L"))) T_L = atoi(ev);
+            if ((ev = getenv("SYN_KV"))) T_KV = atoi(ev);
+            if ((ev = getenv("SYN_HD"))) T_HD = atoi(ev);
+            if ((ev = getenv("SYN_FF"))) T_FF = atoi(ev);
+            if ((ev = getenv("SYN_V"))) T_V = atoi(ev);
+            T_H = 4 * T_KV;
+            T_CTX = T_SEQ;
+            if ((ev = getenv("SYN_CTX"))) T_CTX = atoi(ev);
+            if (T_L > 64 || T_E <= 0 || T_V <= 0) {
+                printf("synth: bad shape\n");
+                return 1;
+            }
+            int ok = syn_write(&fams[0], argv[i + 1], 1);
+            printf("synth: %s E=%d L=%d FF=%d V=%d ctx=%d ok=%d\n",
+                   argv[i + 1], T_E, T_L, T_FF, T_V, T_CTX, ok);
+            return ok ? 0 : 1;
+        }
         if (!strcmp(argv[i], "--selftest") && i + 1 < argc) {
             mode = "selftest"; cubin = argv[++i];
         } else if (!strcmp(argv[i], "--gen") && i + 1 < argc) {
             mode = "gen"; model = argv[++i];
+        } else if (!strcmp(argv[i], "--gen-ids") && i + 3 < argc) {
+            mode = "genids";
+            model = argv[++i];
+            gid_spec = argv[++i];
+            gid_max = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--raw") && i + 1 < argc) {
             mode = "raw"; model = argv[++i];
+        } else if (!strcmp(argv[i], "--dialog") && i + 1 < argc) {
+            mode = "dialog"; model = argv[i + 1];
+            dialog_turns = argv[i + 2 < argc ? i + 2 : i + 1];
+            i += 2;
         } else if (!strcmp(argv[i], "-s"))
             server = 1;
         else if (!strcmp(argv[i], "--port") && i + 1 < argc)
@@ -548,6 +864,54 @@ int main(int argc, char **argv)
                "       llm --raw <model.gguf> --prompt text [options]\n");
         return 1;
     }
+    if (mode && !strcmp(mode, "genids")) {
+        int ids[512], nid = 0;
+        const char *q = gid_spec;
+        while (*q && nid < 512) {
+            ids[nid++] = (int)strtol(q, (char **)&q, 10);
+            if (*q == ',') q++;
+        }
+        llm_engine *e = llm_load(model, cubin, ctx);
+        if (!e) { printf("genids: load failed\n"); return 1; }
+        llm_set_ignore_eos(1);
+        p.max_tokens = gid_max;
+        const char *ab = getenv("LLM_SPEC_AB");
+        if (ab && *ab) {
+            int rc = spec_ab(e, ab, NULL, 0, ids, nid, &p);
+            llm_free(e);
+            return rc;
+        }
+        int *out = malloc((size_t)gid_max * sizeof(int));
+        int nout = 0;
+        p.out_ids = out;
+        p.n_out_ids = &nout;
+        p.out_ids_cap = gid_max;
+        llm_stats st;
+        int rc = llm_generate_ids(e, ids, nid, &p, &st);
+        printf("genids: rc=%d prompt=%d out=%d decode %.1f ms (%.2f tok/s)\n",
+               rc, nid, nout, st.decode_ms,
+               st.decode_ms > 0 ? nout * 1000.0 / st.decode_ms : 0.0);
+        printf("ids:");
+        for (int i = 0; i < nout; i++) printf(" %d", out[i]);
+        printf("\n");
+        if (st.spec_drafts)
+            printf("llm: spec draft %d, accepted %d\n", st.spec_drafts,
+                   st.spec_accepted);
+        free(out);
+        llm_free(e);
+        return rc;
+    }
+    if (mode && !strcmp(mode, "dialog")) {
+        char cp[512];
+        resolve_cubin(cubin, cp, sizeof(cp));
+        llm_set_ignore_eos(1);
+        p.max_tokens = tokens;
+        llm_engine *e = llm_load(model, cp, ctx);
+        if (!e) return 1;
+        int rc = run_dialog(e, dialog_turns, system, &p);
+        llm_free(e);
+        return rc;
+    }
     if (mode && !strcmp(mode, "selftest"))
         return selftest(cubin);
     if (server) {
@@ -574,6 +938,14 @@ int main(int argc, char **argv)
     p.max_tokens = tokens;
     p.stop = stops;
     p.n_stop = n_stop;
+    /* LLM_SPEC=1: greedy decode drafts by prompt lookup */
+    llm_lookup look;
+    memset(&look, 0, sizeof(look));
+    const char *spec = getenv("LLM_SPEC");
+    if (spec && spec[0] == '1') {
+        p.draft = llm_draft_lookup;
+        p.draft_user = &look;
+    }
     llm_engine *e = llm_load(model, cubin_path, ctx);
     if (!e)
         return 1;
@@ -596,6 +968,12 @@ int main(int argc, char **argv)
         msgs[n_msg].role = "user";
         msgs[n_msg].content = prompt;
         n_msg++;
+        const char *ab = getenv("LLM_SPEC_AB");
+        if (ab && *ab) {
+            int rc = spec_ab(e, ab, msgs, n_msg, NULL, 0, &p);
+            llm_free(e);
+            return rc;
+        }
         if (llm_chat(e, msgs, n_msg, &p, print_cb, NULL, &st))
             return 1;
         print_stats(&st);
@@ -631,6 +1009,7 @@ int main(int argc, char **argv)
         n_msg++;
         reply_len = 0;
         reply[0] = 0;
+        memset(&look, 0, sizeof(look));
         if (llm_chat(e, msgs, n_msg, &p, print_cb, NULL, &st))
             break;
         print_stats(&st);

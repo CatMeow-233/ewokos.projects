@@ -509,6 +509,10 @@ static CUcontext ctx_handle;
 static CUmodule mod_handle;
 static CUfunction f_rms, f_gemv, f_silu, f_add, f_mul, f_rope, f_gqa, f_gqa_sc,
                   f_q4k_gemv, f_q6k_gemv, f_q4k_row, f_q6k_row;
+/* two-token step kernels (two x columns / one row per workgroup); NULL with a
+ * cubin that lacks them */
+static CUfunction f_q4k_gemv2, f_q6k_gemv2, f_q4k_gemv3x2, f_add_rms_rows,
+                  f_gqa_rows, f_q4k_gemvc3, f_q4k_gemvc3s1, f_q6k_gemvc3;
 /* fused decode-step kernels; NULL with an older cubin (plain ops are used) */
 static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
                   f_gqa2, f_q4k_gemvr, f_q4k_gemv3r, f_q4k_rowr,
@@ -521,10 +525,12 @@ static int gpu_greedy, greedy_tok;
 static int gemv_warp_cap = 128;
 static CUdeviceptr dK, dV;   /* [L, ctx_max, n_head_kv, hd] each */
 static CUdeviceptr dx, dxn, dq, dqkv, dao, dao2, dx2, dxn2,
-                   dgate, dup, dgu, dhid, dff, dxa, dxb, dlogits, d_greedy;
+                   dgate, dup, dgu, dhid, dff, dxa, dxb, dlogits, d_greedy,
+                   d_greedy2;
 static CUdeviceptr d_ff_ones, d_escale, d_rope_cs;
 /* batch scratch (verification only) */
-static CUdeviceptr bx, bxn, bq, bqkv, bao, bx2, bxn2, bg, bu, bgu, bh, bf, bl;
+static CUdeviceptr bx, bxn, bq, bqkv, bao, bx2, bxn2, bg, bu, bgu, bh, bf, bl,
+                   bxm;
 
 static CUdeviceptr allocf(size_t nfloats)
 {
@@ -557,6 +563,9 @@ static long prof_cnt[P_N];
 void llm_set_prof(int on)
 {
     prof_on = on;
+    memset(prof_ms, 0, sizeof(prof_ms));
+    memset(prof_bytes, 0, sizeof(prof_bytes));
+    memset(prof_cnt, 0, sizeof(prof_cnt));
 }
 
 /* benchmarking: keep generating to max_tokens through end tokens */
@@ -1068,6 +1077,295 @@ static void step(int tok, int pos, float *logits)
 
 /* ---------------- batch recompute (verification) ---------------- */
 
+/* T x columns against one weight read: x holds T*K floats, y T*N.  Falls back
+ * to T single-column launches when the cubin lacks the T-column kernel or the
+ * weight is F32. */
+static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
+                    int T)
+{
+    CUfunction f = NULL;
+    if (T == 2)
+        f = w->ti->type == GGML_TYPE_Q4_K ? f_q4k_gemv2 :
+            w->ti->type == GGML_TYPE_Q6_K ? f_q6k_gemv2 : NULL;
+    else if (T == 3) {
+        if (w->ti->type == GGML_TYPE_Q4_K)
+            f = N >= 8192 && K <= 2560 && f_q4k_gemvc3s1 ?
+                f_q4k_gemvc3s1 : f_q4k_gemvc3;
+        else if (w->ti->type == GGML_TYPE_Q6_K)
+            f = f_q6k_gemvc3;
+    }
+    if (!f) {
+        for (int t = 0; t < T; t++)
+            w_gemv(w, x + (size_t)t * K * 4, y + (size_t)t * N * 4, N, K);
+        return;
+    }
+    CUdeviceptr wp = w->ptr;
+    prof_cat = w == &w_emb || w == &w_output ? P_HEAD :
+               w->ti->type == GGML_TYPE_Q4_K ? P_Q4K : P_Q6K;
+    if (prof_on)
+        prof_bytes[prof_cat] += (double)gguf_tensor_nbytes(w->ti);
+    int warps = (N + 15) / 16;
+    if (warps > gemv_warp_cap)
+        warps = gemv_warp_cap;
+    void *p[5] = { &wp, &x, &y, &N, &K };
+    launch1d(f, warps * 32, warps == 128 ? 512 : 256, p);
+}
+static void w_gemv2(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
+{
+    w_gemvN(w, x, y, N, K, 2);
+}
+
+/* q/k/v of two tokens: consecutive Q4_K weights share one launch (the
+ * signature of the single column gemv3; x holds 2*K floats and each y 2*N).
+ * Only these small launches gain from sharing: gate/up and Q6_K weights are
+ * faster one two-column launch each. */
+static void w_gemv2_qkv(const weight *const *w, const CUdeviceptr *y,
+                        const int *N, CUdeviceptr x, int K)
+{
+    int i = 0;
+    while (i < 3) {
+        int j = i + 1;
+        if (f_q4k_gemv3x2 && w[i]->ti->type == GGML_TYPE_Q4_K)
+            while (j < 3 && w[j]->ti->type == GGML_TYPE_Q4_K)
+                j++;
+        if (j - i < 2) {
+            w_gemv2(w[i], x, y[i], N[i], K);
+            i++;
+            continue;
+        }
+        CUdeviceptr W[3] = { 0, 0, 0 }, Y[3] = { 0, 0, 0 };
+        int NN[3] = { 0, 0, 0 }, warps = 0;
+        prof_cat = P_Q4K;
+        for (int m = i; m < j; m++) {
+            W[m - i] = w[m]->ptr;
+            Y[m - i] = y[m];
+            NN[m - i] = N[m];
+            warps += (N[m] + 15) / 16;
+            if (prof_on)
+                prof_bytes[prof_cat] += (double)gguf_tensor_nbytes(w[m]->ti);
+        }
+        void *p[11] = { &W[0], &Y[0], &NN[0], &W[1], &Y[1], &NN[1],
+                        &W[2], &Y[2], &NN[2], &x, &K };
+        launch1d(f_q4k_gemv3x2, warps * 32, 256, p);
+        i = j;
+    }
+}
+
+/* rope of the query and key rows of T consecutive positions from pos0 */
+static void k_rope_qk_rows(CUdeviceptr q, CUdeviceptr k, int T, int pos0)
+{
+    int hq = cfg->n_head, hk = cfg->n_head_kv;
+    int rq = T * hq, rk = T * hk;
+    if (!f_rope_qk) {
+        k_rope(q, rq, hq, pos0);
+        k_rope(k, rk, hk, pos0);
+        return;
+    }
+    int cols = cfg->head_dim, neox = ad->rope != ROPE_PAIR;
+    float base = cfg->rope_theta;
+    CUdeviceptr ff = E.has_rope_freqs ? w_rope_freqs.ptr : 0;
+    void *p[11] = { &q, &rq, &hq, &k, &rk, &hk, &cols, &pos0, &base, &ff,
+                    &neox };
+    prof_cat = P_ROPE;
+    launch1d(f_rope_qk, (rq + rk) * (cols / 2), 64, p);
+}
+
+/* attention of T consecutive query rows: row t sees the KV rows up to
+ * pos0 + t, all of them already in the cache */
+static void k_gqa_rows(CUdeviceptr q, CUdeviceptr Kc, CUdeviceptr Vc,
+                       CUdeviceptr out, int T, int pos0)
+{
+    int heads = cfg->n_head, kv = cfg->n_head_kv, hd = cfg->head_dim;
+    if (!f_gqa_rows || E.attn_softcap > 0 || pos0 + T > 2048) {
+        size_t QD = (size_t)heads * hd;
+        for (int t = 0; t < T; t++)
+            k_gqa(q + t * QD * 4, Kc, Vc, out + t * QD * 4, pos0 + t + 1);
+        return;
+    }
+    int plen = pos0 + 1;
+    float scale = att_scale;
+    void *p[10] = { &q, &Kc, &Vc, &out, &heads, &kv, &hd, &plen,
+                    &ctx_max, &scale };
+    prof_cat = P_GQA;
+    /* one 64-lane workgroup per (row, head) */
+    launch1d(f_gqa_rows, T * heads * 64, 64, p);
+}
+
+/* s = a + b;  y = rmsnorm(s) * g   for T rows sharing the gain row.
+ * s must not alias a or b: the fused kernel reads them again for y. */
+static void k_add_rms_rows(CUdeviceptr a, CUdeviceptr b, CUdeviceptr s_,
+                           CUdeviceptr g, CUdeviceptr y, int T, int cols)
+{
+    if (!f_add_rms_rows) {
+        k_add(a, b, s_, T * cols);
+        k_rms(s_, g, y, T, cols);
+        return;
+    }
+    float eps = cfg->rms_eps;
+    void *p[7] = { &a, &b, &s_, &g, &y, &cols, &eps };
+    prof_cat = P_RMS;
+    launch1d(f_add_rms_rows, T * 256, 256, p);
+}
+
+/* T tokens through one weight read.  KV lands at pos0..pos0+T-1; the device
+ * argmax of each column's logits goes to out[0..T-1].  The graph follows
+ * step(): each residual add rides with the norm that consumes it. */
+static void stepT(const int *toks, int T, int pos0, int *out, float *logitsN)
+{
+    int E_ = cfg->n_embd, FF = cfg->n_ff;
+    int QD = cfg->n_head * cfg->head_dim, KD = cfg->n_head_kv * cfg->head_dim;
+    for (int t = 0; t < T; t++)
+        emb_row(toks[t], bx + (size_t)t * E_ * 4);
+    if (ad->embd_scale) {
+        /* d_escale holds one row: scaling T*E_ at once would read past it */
+        for (int t = 0; t < T; t++) {
+            CUdeviceptr r = bx + (size_t)t * E_ * 4;
+            k_mul(r, d_escale, r, E_);
+        }
+    }
+    k_rms(bx, w_attn_norm[0].ptr, bxn, T, E_);
+    for (int l = 0; l < cfg->n_layers; l++) {
+        CUdeviceptr bk = dK + ((size_t)l * kv_layer_stride() +
+                               (size_t)pos0 * KD) * 4;
+        CUdeviceptr bv = dV + ((size_t)l * kv_layer_stride() +
+                               (size_t)pos0 * KD) * 4;
+        if (ad->fused_qkv) {
+            /* one packed weight: each column holds its q, k, v in a row */
+            w_gemvN(&w_qkv[l], bxn, bqkv, QD + 2 * KD, E_, T);
+            int R = QD + 2 * KD;
+            for (int t = 0; t < T; t++) {
+                CUdeviceptr src = bqkv + (size_t)t * R * 4;
+                CHECK(kuMemcpyDtoD(bq + (size_t)t * QD * 4, src,
+                                   (size_t)QD * 4));
+                CHECK(kuMemcpyDtoD(bk + (size_t)t * KD * 4,
+                                   src + (size_t)QD * 4, (size_t)KD * 4));
+                CHECK(kuMemcpyDtoD(bv + (size_t)t * KD * 4,
+                                   src + (size_t)(QD + KD) * 4,
+                                   (size_t)KD * 4));
+            }
+        } else {
+            /* k/v are produced straight into their two KV-cache slots */
+            const weight *wq[3] = { &w_q[l], &w_k[l], &w_v[l] };
+            CUdeviceptr yq[3] = { bq, bk, bv };
+            int nq[3] = { QD, KD, KD };
+            if (T == 2)
+                w_gemv2_qkv(wq, yq, nq, bxn, E_);
+            else
+                for (int t = 0; t < 3; t++)
+                    w_gemvN(wq[t], bxn, yq[t], nq[t], E_, T);
+        }
+        if (ad->qkv_bias) {
+            for (int t = 0; t < T; t++) {
+                k_add(bq + (size_t)t * QD * 4, w_qb[l].ptr,
+                      bq + (size_t)t * QD * 4, QD);
+                k_add(bk + (size_t)t * KD * 4, w_kb[l].ptr,
+                      bk + (size_t)t * KD * 4, KD);
+                k_add(bv + (size_t)t * KD * 4, w_vb[l].ptr,
+                      bv + (size_t)t * KD * 4, KD);
+            }
+        }
+        if (ad->qk_norm) {
+            k_rms(bq, w_q_norm[l].ptr, bq, T * cfg->n_head, cfg->head_dim);
+            k_rms(bk, w_k_norm[l].ptr, bk, T * cfg->n_head_kv, cfg->head_dim);
+        }
+        k_rope_qk_rows(bq, bk, T, pos0);
+        k_gqa_rows(bq, dK + (size_t)l * kv_layer_stride() * 4,
+                   dV + (size_t)l * kv_layer_stride() * 4, bao, T, pos0);
+    w_gemvN(&w_o[l], bao, bx2, E_, QD, T);
+        if (ad->post_norms)
+            k_rms(bx2, w_attn_post_norm[l].ptr, bx2, T, E_);
+        k_add_rms_rows(bx, bx2, bxm, w_ffn_norm[l].ptr, bxn2, T, E_);
+        if (ad->fused_gate_up) {
+            w_gemvN(&w_gate_up[l], bxn2, bgu, 2 * FF, E_, T);
+            for (int t = 0; t < T; t++) {
+                CUdeviceptr gx = bgu + (size_t)t * 2 * FF * 4;
+                k_silu_mul(gx, gx + (size_t)FF * 4,
+                           bh + (size_t)t * FF * 4, FF);
+            }
+        } else {
+            w_gemvN(&w_gate[l], bxn2, bg, FF, E_, T);
+            w_gemvN(&w_up[l], bxn2, bu, FF, E_, T);
+            k_silu_mul(bg, bu, bh, T * FF);
+        }
+    w_gemvN(&w_down[l], bh, bf, E_, FF, T);
+        if (ad->post_norms)
+            k_rms(bf, w_ffn_post_norm[l].ptr, bf, T, E_);
+        const weight *nn = l + 1 < cfg->n_layers ? &w_attn_norm[l + 1]
+                                                 : &w_out_norm;
+        k_add_rms_rows(bxm, bf, bx, nn->ptr, bxn, T, E_);
+    }
+    const weight *head = w_output.ti ? &w_output : &w_emb;
+    w_gemvN(head, bxn, bl, cfg->n_vocab, E_, T);
+    int nv = cfg->n_vocab;
+    if (logitsN) {
+        CHECK(kuMemcpyDtoH(logitsN, bl, (size_t)T * nv * 4));
+        for (int t = 0; t < T; t++)
+            post_final_softcap(logitsN + (size_t)t * nv);
+        return;
+    }
+    for (int t = 0; t < T; t++) {
+        CUdeviceptr lg = bl + (size_t)t * nv * 4;
+        CUdeviceptr og = d_greedy2 + (size_t)t * sizeof(int);
+        void *pa[3] = { &lg, &nv, &og };
+        prof_cat = P_ARG;
+        launch1d(f_argmax, 1024, 1024, pa);
+    }
+    CHECK(kuMemcpyDtoH(out, d_greedy2, (size_t)T * sizeof(int)));
+}
+static void step2(int tokA, int tokB, int pos0, int *out, float *logits2)
+{
+    int toks[2] = { tokA, tokB };
+    stepT(toks, 2, pos0, out, logits2);
+}
+
+/* Prompt-lookup draft: the token that followed the longest earlier copy of
+ * the current suffix.  A multi-token step costs more than a single step, so a
+ * proposal has to be right often enough to pay; the source reviews its record
+ * every 8 proposals and asks for a longer match when too few were right.
+ * The number of drafts is capped by the match length (best - 1): a weak
+ * two-token match proposes one draft (the cheaper two-token verify), a longer
+ * match proposes more.  This keeps the cost of a likely-wrong draft low. */
+int llm_draft_lookup(void *user, const int *hist, int n, int *toks, int max_toks)
+{
+    llm_lookup *s = user;
+    if (s->min_len < 2)
+        s->min_len = 2;
+    if (s->at > 0 && s->at < n) {
+        s->tries++;
+        s->hits += hist[s->at] == s->tok;
+        if (s->tries >= 8) {
+            if (s->hits * 3 < s->tries && s->min_len < LLM_LOOKUP_MAX)
+                s->min_len++;
+            s->tries = s->hits = 0;
+        }
+    }
+    s->at = 0;
+    int best = 0, at = -1;
+    for (int i = n - 2; i >= s->min_len - 1; i--) {
+        int len = 0;
+        while (len < LLM_LOOKUP_MAX && len <= i &&
+               hist[i - len] == hist[n - 1 - len])
+            len++;
+        if (len > best) {
+            best = len;
+            at = i + 1;
+            if (len == LLM_LOOKUP_MAX)
+                break;
+        }
+    }
+    if (best < s->min_len)
+        return 0;
+    int cap = best - 1;
+    if (cap > max_toks)
+        cap = max_toks;
+    int m = 0;
+    while (m < cap && at + m < n)
+        toks[m] = hist[at + m], m++;
+    s->at = n;
+    s->tok = toks[0];
+    return m;
+}
+
 static void forward_batch(const int *toks, int T, float *logits)
 {
     int E_ = cfg->n_embd, FF = cfg->n_ff;
@@ -1402,6 +1700,7 @@ static int kv_alloc(int with_batch, int T)
     dff = allocf(E_); dxa = allocf(E_); dxb = allocf(E_);
     dlogits = allocf(cfg->n_vocab);
     CHECK(kuMemAlloc(&d_greedy, sizeof(int)));
+    CHECK(kuMemAlloc(&d_greedy2, 8 * sizeof(int)));
     d_ff_ones = upload_const(1.0f, cfg->head_dim / 2);
     d_escale = upload_const(sqrtf((float)E_), E_);
     if (ad->rope == ROPE_PAIR && f_q4q6k_gemv3r_rope && q4_packed && q6_packed &&
@@ -1426,13 +1725,16 @@ static int kv_alloc(int with_batch, int T)
     }
     if (with_batch) {
         bx = allocf((size_t)T * E_); bxn = allocf((size_t)T * E_);
-        bq = allocf((size_t)T * QD); bqkv = allocf(QD + 2 * KD);
+        bq = allocf((size_t)T * QD);
+        /* two-token verification writes T packed q/k/v rows at once */
+        bqkv = allocf((size_t)T * (QD + 2 * KD));
         bao = allocf((size_t)T * QD);
         bx2 = allocf((size_t)T * E_); bxn2 = allocf((size_t)T * E_);
         bg = allocf((size_t)T * FF); bu = allocf((size_t)T * FF);
         bgu = allocf((size_t)T * 2 * FF);
         bh = allocf((size_t)T * FF); bf = allocf((size_t)T * E_);
         bl = allocf((size_t)T * cfg->n_vocab);
+        bxm = allocf((size_t)T * E_);
     }
     return 1;
 }
@@ -1449,7 +1751,7 @@ static void dev_free(int with_batch)
     }
     if (with_batch) {
         CUdeviceptr bs[] = { bx, bxn, bq, bqkv, bao, bx2, bxn2, bg, bu,
-            bgu, bh, bf, bl };
+            bgu, bh, bf, bl, bxm };
         for (size_t i = 0; i < sizeof(bs) / sizeof(bs[0]); i++)
             CHECK(kuMemFree(bs[i]));
     }
@@ -1518,6 +1820,12 @@ static int kuda_setup(const char *cubin_path)
         { &f_qkv_an_2560, "q4k_gemv3r_rope_an_2560" },
         { &f_qkv46_an_2560, "q4q6k_gemv3r_rope_an_2560" },
         { &f_ffn_an_2560, "q4k_ffn_an_2560" },
+        { &f_q4k_gemv2, "q4k_gemv2" }, { &f_q6k_gemv2, "q6k_gemv2" },
+        { &f_q4k_gemv3x2, "q4k_gemv3x2" },
+        { &f_q4k_gemvc3, "q4k_gemvc3" }, { &f_q4k_gemvc3s1, "q4k_gemvc3s1" },
+        { &f_q6k_gemvc3, "q6k_gemvc3" },
+        { &f_add_rms_rows, "add_rmsnorm_rows" },
+        { &f_gqa_rows, "attention_decode_gqa_rows" },
     };
     for (unsigned i = 0; i < sizeof(opt) / sizeof(opt[0]); i++)
         if (kuModuleGetFunction(opt[i].f, mod, opt[i].name) != KUDA_SUCCESS)
@@ -1661,6 +1969,23 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
     for (int i = 0; i < n_ids; i++)
         step(ids[i], pos++, i + 1 < n_ids ? NULL : logits);
     st->prefill_ms = now_ms() - t0;
+    /* speculative decode: a drafted next token is verified in the same weight
+     * read as the token being emitted.  Greedy only - sampling needs the
+     * logits. */
+    int spec_on = p->draft && gpu_greedy && f_q4k_gemv2 && f_q6k_gemv2;
+    /* LLM_SPEC_K drafts per step: 1 -> two-token verify, 2 -> three-token */
+    const char *sk = getenv("LLM_SPEC_K");
+    int spec_k = sk ? atoi(sk) : 1;
+    if (spec_k < 1) spec_k = 1;
+    if (spec_k > 2 || !f_q4k_gemvc3 || !f_q6k_gemvc3) spec_k = 1;
+    int *hist = malloc((size_t)(n_ids + max_new + 2) * sizeof(int));
+    int nh = 0;
+    if (hist)
+        for (int i = 0; i < n_ids; i++)
+            hist[nh++] = ids[i];
+    else
+        spec_on = 0;
+    int pend[4], npend = 0;   /* tokens already verified, not yet emitted */
 
     /* accumulated output for stop-string matching; with stop strings we
      * hold back max_stop-1 bytes so a stop spanning tokens is caught
@@ -1679,8 +2004,21 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
     double t_dec = 0;
     for (int t = 0; t < max_new; t++) {
         double ts0 = prof_on ? now_ms() : 0;
-        int tok = gpu_greedy ? greedy_tok
+        int tok;
+        if (npend > 0) {
+            tok = pend[0];
+            for (int i = 1; i < npend; i++)
+                pend[i - 1] = pend[i];
+            npend--;
+        } else {
+            tok = gpu_greedy ? greedy_tok
                              : sample_token(logits, cfg->n_vocab, p);
+        }
+        if (hist)
+            hist[nh++] = tok;
+        if (p->out_ids && p->n_out_ids &&
+            *p->n_out_ids < p->out_ids_cap)
+            p->out_ids[(*p->n_out_ids)++] = tok;
         double ts1 = prof_on ? now_ms() : 0;
         if (!ignore_eos && is_eos(tok)) {
             st->finish = LLM_FINISH_STOP;
@@ -1688,7 +2026,7 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
         }
         char piece[512];
         int32_t tid = tok;
-        int pl = tok_decode(E.tok, &tid, 1, piece, sizeof(piece));
+        int pl = E.tok ? tok_decode(E.tok, &tid, 1, piece, sizeof(piece)) : 0;
         if (pl < 0)
             pl = 0;
         /* SPM completions start with an escaped leading space */
@@ -1753,11 +2091,40 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
                 prof_cnt[P_SMP]++;
             }
             double ts = now_ms();
-            step(tok, pos++, logits);
+            if (npend > 0) {
+                /* successors already verified by an earlier multi-token step */
+                st->decode_steps++;
+                continue;
+            }
+            int d[2], toks[3], r[3];
+            int m = spec_on ? p->draft(p->draft_user, hist, nh, d, spec_k) : 0;
+            if (m > spec_k) m = spec_k;
+            if (m >= 1 && pos + m + 1 <= ctx_max) {
+                toks[0] = tok;
+                for (int i = 0; i < m; i++)
+                    toks[i + 1] = d[i];
+                st->spec_drafts += m;
+                stepT(toks, m + 1, pos, r, NULL);
+                /* accept the longest correct prefix of drafts; r[j] is the
+                 * bonus (all accepted) or the correction (first mismatch) */
+                int j = 0;
+                while (j < m && r[j] == d[j])
+                    j++;
+                st->spec_accepted += j;
+                for (int i = 0; i < j; i++)
+                    pend[npend++] = d[i];
+                pend[npend++] = r[j];
+                /* KV of columns 0..j is correct; later slots are stale and
+                 * the next step overwrites them */
+                pos += j + 1;
+            } else {
+                step(tok, pos++, logits);
+            }
             t_dec += now_ms() - ts;
             st->decode_steps++;
         }
     }
+    free(hist);
     if (st->finish != LLM_FINISH_ABORT && cb && out_len > sent)
         cb(out + sent, -1, user);
     st->decode_ms = t_dec;
@@ -1980,6 +2347,33 @@ int llm_step(llm_engine *e, int tok, int pos, float *logits)
     if (pos < 0 || pos >= ctx_max)
         return -1;
     step(tok, pos, logits);
+    return 0;
+}
+
+int llm_generate_ids(llm_engine *e, const int *ids, int n_ids,
+                     const llm_params *p, llm_stats *st)
+{
+    (void)e;
+    return generate_ids((const int32_t *)ids, n_ids, p, NULL, NULL, st);
+}
+
+int llm_pair(llm_engine *e, int tokA, int tokB, int pos0, float *logits2)
+{
+    (void)e;
+    if (pos0 < 0 || pos0 + 1 >= ctx_max)
+        return -1;
+    step2(tokA, tokB, pos0, NULL, logits2);
+    return 0;
+}
+
+int llm_triple(llm_engine *e, int tokA, int tokB, int tokC, int pos0,
+               float *logits3)
+{
+    (void)e;
+    if (pos0 < 0 || pos0 + 2 >= ctx_max)
+        return -1;
+    int toks[3] = { tokA, tokB, tokC };
+    stepT(toks, 3, pos0, NULL, logits3);
     return 0;
 }
 
