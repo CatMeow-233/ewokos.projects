@@ -128,5 +128,8 @@ uint32_t ggml_block_size(uint32_t type); /* elements per block */
 /* Dequantizes n elements (multiple of the block size) to float.
  * Supported: F32/F16/BF16/Q4_0/Q8_0/Q4_K/Q5_K/Q6_K.  Returns 0 or -1. */
 int ggml_dequantize(uint32_t type, const void *src, float *dst, uint64_t n);
+float ggml_f16_to_f32(uint16_t h);
+/* quantize n floats (n % 256 == 0) to Q4_K blocks; returns bytes written */
+size_t ggml_quantize_q4_K(const float *src, uint8_t *dst, int64_t n);
 
 #endif

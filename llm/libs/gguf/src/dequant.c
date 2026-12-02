@@ -1,7 +1,7 @@
 #include <gguf.h>
 #include <string.h>
 
-static float f16_to_f32(uint16_t h)
+float ggml_f16_to_f32(uint16_t h)
 {
 	uint32_t sign = (uint32_t)(h >> 15) & 1;
 	uint32_t exp = (h >> 10) & 0x1f;
@@ -29,7 +29,7 @@ static float f16_to_f32(uint16_t h)
 	return f;
 }
 
-static float bf16_to_f32(uint16_t b)
+static float bggml_f16_to_f32(uint16_t b)
 {
 	uint32_t bits = (uint32_t)b << 16;
 	float f;
@@ -46,8 +46,8 @@ static uint16_t rd16(const uint8_t *p)
  * 6-bit packed scales/mins + 128 bytes of 4-bit quants (8 sub-blocks of 32). */
 static void deq_q4_k(const uint8_t *b, float *y)
 {
-	float d = f16_to_f32(rd16(b));
-	float min = f16_to_f32(rd16(b + 2));
+	float d = ggml_f16_to_f32(rd16(b));
+	float min = ggml_f16_to_f32(rd16(b + 2));
 	const uint8_t *sc = b + 4;
 	const uint8_t *q = b + 16;
 	for (int j = 0; j < 8; j++) {
@@ -73,8 +73,8 @@ static void deq_q4_k(const uint8_t *b, float *y)
  * then 128 low-nibble bytes. */
 static void deq_q5_k(const uint8_t *b, float *y)
 {
-	float d = f16_to_f32(rd16(b));
-	float min = f16_to_f32(rd16(b + 2));
+	float d = ggml_f16_to_f32(rd16(b));
+	float min = ggml_f16_to_f32(rd16(b + 2));
 	const uint8_t *sc = b + 4;
 	const uint8_t *qh = b + 16;
 	const uint8_t *ql = b + 48;
@@ -105,7 +105,7 @@ static void deq_q6_k(const uint8_t *b, float *y)
 	const uint8_t *ql = b;
 	const uint8_t *qh = b + 128;
 	const int8_t *sc = (const int8_t *)(b + 192);
-	float d = f16_to_f32(rd16(b + 208));
+	float d = ggml_f16_to_f32(rd16(b + 208));
 	for (int n = 0; n < 256; n += 128) {
 		for (int l = 0; l < 32; l++) {
 			int is = l / 16;
@@ -127,7 +127,7 @@ static void deq_q6_k(const uint8_t *b, float *y)
 
 static void deq_q8_0(const uint8_t *b, float *y)
 {
-	float d = f16_to_f32(rd16(b));
+	float d = ggml_f16_to_f32(rd16(b));
 	const int8_t *q = (const int8_t *)(b + 2);
 	for (int l = 0; l < 32; l++)
 		y[l] = d * (float)q[l];
@@ -135,7 +135,7 @@ static void deq_q8_0(const uint8_t *b, float *y)
 
 static void deq_q4_0(const uint8_t *b, float *y)
 {
-	float d = f16_to_f32(rd16(b));
+	float d = ggml_f16_to_f32(rd16(b));
 	const uint8_t *q = b + 2;
 	for (int l = 0; l < 16; l++) {
 		y[l]      = d * (float)((int)(q[l] & 0xF) - 8);
@@ -157,11 +157,11 @@ int ggml_dequantize(uint32_t type, const void *src, float *dst, uint64_t n)
 		return 0;
 	case GGML_TYPE_F16:
 		for (uint64_t i = 0; i < n; i++)
-			dst[i] = f16_to_f32(rd16(p + i * 2));
+			dst[i] = ggml_f16_to_f32(rd16(p + i * 2));
 		return 0;
 	case GGML_TYPE_BF16:
 		for (uint64_t i = 0; i < n; i++)
-			dst[i] = bf16_to_f32(rd16(p + i * 2));
+			dst[i] = bggml_f16_to_f32(rd16(p + i * 2));
 		return 0;
 	case GGML_TYPE_Q4_0:
 		for (uint64_t i = 0; i < nb; i++)

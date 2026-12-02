@@ -577,6 +577,30 @@ static int weights_upload(void)
             buf = (uint8_t *)dst;
             nb *= 2;
         }
+        /* LLM_Q4F=1: shrink the gemma4 F32 PLE/gate tensors to Q4_K on
+         * upload (real-model runs only; the double reference reads the
+         * original file, so selftest must keep the knob off) */
+        const char *q4f = getenv("LLM_Q4F");
+        if (q4f && q4f[0] == '1' && is_g4() &&
+            (ti->type == GGML_TYPE_F32 || ti->type == GGML_TYPE_BF16) &&
+            (strcmp(ti->name, "per_layer_model_proj.weight") == 0 ||
+             strstr(ti->name, ".inp_gate.weight") != NULL ||
+             strstr(ti->name, ".proj.weight") != NULL)) {
+            int64_t nf = (int64_t)(nb / 4);
+            size_t qnb = (size_t)(nf / 256) * 144;
+            uint8_t *q = malloc(qnb);
+            if (!q) {
+                printf("llm: oom quantizing %s\n", ti->name);
+                free(buf);
+                return 0;
+            }
+            ggml_quantize_q4_K((const float *)buf, q, nf);
+            free(buf);
+            buf = q;
+            nb = qnb;
+            ((gguf_tensor_info *)ti)->type = GGML_TYPE_Q4_K;
+            printf("llm: q4f %s -> Q4_K (%" PRIu64 " B)\n", ti->name, nb);
+        }
         int is_q4 = q4_packed && ti->type == GGML_TYPE_Q4_K;
         int is_q6 = q6_packed && ti->type == GGML_TYPE_Q6_K;
         if (is_q4 || is_q6) {
@@ -666,7 +690,7 @@ static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
                   f_qkv_an, f_qkv46_an, f_ffn_an,
                   f_qkv_an_2560, f_qkv46_an_2560, f_ffn_an_2560,
                   f_gelu_mul, f_rms_add, f_rms_add_scale, f_q4k_r8s1,
-                  f_gqa4_rows;
+                  f_gqa4_rows, f_rms_add_scale_norm;
 /* greedy decode on device: argmax over dlogits, 4-byte read-back */
 static int gpu_greedy, greedy_tok;
 static int gemv_warp_cap = 128;
@@ -845,6 +869,23 @@ static void k_rms_add_scale(CUdeviceptr x, CUdeviceptr g, CUdeviceptr r,
     void *p[8] = { &x, &g, &r, &s, &y, &rows, &cols, &eps };
     prof_cat = P_RMS;
     launch1d(f_rms_add_scale, rows * 64, 64, p);
+}
+
+/* y = (residual + rmsnorm(x) * gain) * scale[0]; y2 = rmsnorm(y) * gain2 */
+static void k_rms_add_scale_norm(CUdeviceptr x, CUdeviceptr g, CUdeviceptr r,
+                                 CUdeviceptr s, CUdeviceptr y,
+                                 CUdeviceptr g2, CUdeviceptr y2,
+                                 int rows, int cols)
+{
+    if (!f_rms_add_scale_norm) {
+        k_rms_add_scale(x, g, r, s, y, rows, cols);
+        k_rms(y, g2, y2, rows, cols);
+        return;
+    }
+    float eps = cfg->rms_eps;
+    void *p[10] = { &x, &g, &r, &s, &y, &g2, &y2, &rows, &cols, &eps };
+    prof_cat = P_RMS;
+    launch1d(f_rms_add_scale_norm, rows * 64, 64, p);
 }
 
 static void k_scale(CUdeviceptr x, CUdeviceptr scale, int n)
@@ -1531,9 +1572,9 @@ static void g4_forward_device(const int *toks, int T, int pos0, int *out,
     }
     g4_ple_prepare(toks, bx, T);
     CUdeviceptr xs = bx;
+    k_rms(xs, w_attn_norm[0].ptr, bxn, T, E_);
     for (int l = 0; l < L; l++) {
         int hd = g4_layers[l].hd, QD = nh * hd, KD = nkv * hd;
-        k_rms(xs, w_attn_norm[l].ptr, bxn, T, E_);
         w_gemvN(&w_q[l], bxn, bq, QD, E_, T);
         k_rms(bq, w_q_norm[l].ptr, bq, T * nh, hd);
         if (l < g4_producer) {
@@ -1586,13 +1627,15 @@ static void g4_forward_device(const int *toks, int T, int pos0, int *out,
             k_gelu_mul(bg + (size_t)t * P * 4, u, bg + (size_t)t * P * 4, P);
         }
         w_gemvN(&w_proj[l], bg, bxn, E_, P, T);
-        k_rms_add_scale(bxn, w_ple_post_norm[l].ptr, xo,
-                        w_layer_scale[l].ptr, xo, T, E_);
+        /* the layer-end scale also produces the next layer's input norm
+         * (out_norm after the last layer), saving one launch per layer */
+        const weight *nn = l + 1 < L ? &w_attn_norm[l + 1] : &w_out_norm;
+        k_rms_add_scale_norm(bxn, w_ple_post_norm[l].ptr, xo,
+                             w_layer_scale[l].ptr, xo, nn->ptr, bxn, T, E_);
         xs = xo;
     }
     if (!out && !logitsN)
         return;
-    k_rms(xs, w_out_norm.ptr, bxn, T, E_);
     const weight *head = w_output.ti ? &w_output : &w_emb;
     w_gemvN(head, bxn, bl, nv, E_, T);
     if (logitsN) {
@@ -2484,6 +2527,7 @@ static int kuda_setup(const char *cubin_path)
         { &f_rms_add_scale, "rms_add_scale" },
         { &f_q4k_r8s1, "q4k_gemvr8s1" },
         { &f_gqa4_rows, "attention_decode_gqa4_rows" },
+        { &f_rms_add_scale_norm, "rms_add_scale_norm" },
         { &f_gqa3, "attention_decode_gqa3" },
         { &f_qkv_an, "q4k_gemv3r_rope_an" },
         { &f_qkv46_an, "q4q6k_gemv3r_rope_an" },
