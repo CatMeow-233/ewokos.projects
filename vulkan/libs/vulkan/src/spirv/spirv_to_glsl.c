@@ -1348,14 +1348,22 @@ static void emit_region(gctx *c, uint32_t label, uint32_t follow, int ind)
              * run unconditionally on either edge */
             if (crit_t) emit_phi_copies(c, t, label, ind);
         } else if (t == bi.merge) {
+            /* the true edge skips straight to the merge: its phi copies go
+             * in the else arm, which runs exactly on that edge */
             indent(c, ind); gf(c, "if (!(%s)) {\n", idname(c, cond));
-            if (crit_f) emit_phi_copies(c, f, label, ind + 1);
             emit_region(c, f, bi.merge, ind + 1);
+            if (crit_t) {
+                indent(c, ind); gf(c, "} else {\n");
+                emit_phi_copies(c, t, label, ind + 1);
+            }
             indent(c, ind); gf(c, "}\n");
         } else if (f == bi.merge) {
             indent(c, ind); gf(c, "if (%s) {\n", idname(c, cond));
-            if (crit_t) emit_phi_copies(c, t, label, ind + 1);
             emit_region(c, t, bi.merge, ind + 1);
+            if (crit_f) {
+                indent(c, ind); gf(c, "} else {\n");
+                emit_phi_copies(c, f, label, ind + 1);
+            }
             indent(c, ind); gf(c, "}\n");
         } else {
             indent(c, ind); gf(c, "if (%s) {\n", idname(c, cond));
