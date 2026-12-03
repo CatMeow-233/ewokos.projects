@@ -129,7 +129,7 @@ typedef struct {
 static g4_layer g4_layers[64];
 static int g4_ple, g4_producer;
 static CUdeviceptr g4ple, g4u, d_ple_scale, d_ones4;
-static CUdeviceptr d_row_src;
+static CUdeviceptr d_emb_src, d_ple_src;
 static int q4_packed, q6_packed;
 
 /* ---------------- config ---------------- */
@@ -716,7 +716,7 @@ static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
                   f_qkv_an, f_qkv46_an, f_ffn_an,
                   f_qkv_an_2560, f_qkv46_an_2560, f_ffn_an_2560,
                   f_gelu_mul, f_rms_add, f_rms_add_scale, f_q4k_r8s1,
-                  f_gqa4_rows, f_rms_add_scale_norm;
+                  f_gqa4_rows, f_rms_add_scale_norm, f_gelu_mul_rows;
 /* greedy decode on device: argmax over dlogits, 4-byte read-back */
 static int gpu_greedy, greedy_tok;
 static int gemv_warp_cap = 128;
@@ -865,6 +865,21 @@ static void k_gelu_mul(CUdeviceptr g, CUdeviceptr u, CUdeviceptr h, int n)
     void *p[4] = { &g, &u, &h, &n };
     prof_cat = P_ELT;
     launch1d(f_gelu_mul, n, 128, p);
+}
+
+/* y[t*cols+c] = gelu(a[t*cols+c]) * b[t*bstride+c], one launch for T rows */
+static void k_gelu_mul_rows(CUdeviceptr a, CUdeviceptr b, CUdeviceptr y,
+                            int rows, int cols, int bstride)
+{
+    if (!f_gelu_mul_rows) {
+        for (int t = 0; t < rows; t++)
+            k_gelu_mul(a + (size_t)t * cols * 4, b + (size_t)t * bstride * 4,
+                       y + (size_t)t * cols * 4, cols);
+        return;
+    }
+    void *p[6] = { &a, &b, &y, &rows, &cols, &bstride };
+    prof_cat = P_ELT;
+    launch1d(f_gelu_mul_rows, rows * cols, 128, p);
 }
 
 /* y = residual + rmsnorm(x) * gain, T rows sharing the gain row */
@@ -1229,12 +1244,12 @@ static void emb_row(int tok, CUdeviceptr y)
     if (w_emb.ti->type == GGML_TYPE_F32) {
         CHECK(kuMemcpyDtoD(y, w_emb.ptr + (CUdeviceptr)tok * K * 4,
                            (size_t)K * 4));
-    } else if (d_row_src && !q4_packed && !q6_packed) {
+    } else if (d_emb_src && !q4_packed && !q6_packed) {
         int rb = (K / 256) * (w_emb.ti->type == GGML_TYPE_Q4_K ? 144 : 210);
-        CHECK(kuMemcpyDtoD(d_row_src, w_emb.ptr + (size_t)tok * rb,
+        CHECK(kuMemcpyDtoD(d_emb_src, w_emb.ptr + (size_t)tok * rb,
                            (size_t)rb));
         int row = 0;
-        void *p[4] = { &d_row_src, &y, &row, &K };
+        void *p[4] = { &d_emb_src, &y, &row, &K };
         prof_cat = P_EMB;
         /* q4k_row decodes with 64 lanes per block; q6k_row is still serial */
         if (w_emb.ti->type == GGML_TYPE_Q4_K)
@@ -1557,29 +1572,48 @@ static void k_add_rms_rows(CUdeviceptr a, CUdeviceptr b, CUdeviceptr s_,
     launch1d(f_add_rms_rows, T * 256, 256, p);
 }
 
+/* T embedding rows: copy all quantized rows into contiguous scratch first
+ * (the D2D syncs then only wait on real prior work), decode in one launch */
+static void emb_rows4(const int *toks, int T, CUdeviceptr y)
+{
+    int K = cfg->n_embd;
+    int rb = (K / 256) * (w_emb.ti->type == GGML_TYPE_Q4_K ? 144 : 210);
+    for (int t = 0; t < T; t++)
+        CHECK(kuMemcpyDtoD(d_emb_src + (size_t)t * rb,
+                           w_emb.ptr + (size_t)toks[t] * rb, (size_t)rb));
+    int row = 0, nk = T * K;
+    void *p[4] = { &d_emb_src, &y, &row, &nk };
+    prof_cat = P_EMB;
+    if (w_emb.ti->type == GGML_TYPE_Q4_K)
+        launch1d(f_q4k_row, (T * K / 256) * 64, 64, p);
+    else
+        launch1d(f_q6k_row, T * K / 256, 64, p);
+    k_mul(y, d_escale, y, T * K);
+}
+
 static void g4_ple_prepare(const int *toks, CUdeviceptr x, int T)
 {
     int L = cfg->n_layers, P = g4_ple, LP = L * P, E_ = cfg->n_embd;
+#ifdef LLM_HOST
     for (int t = 0; t < T; t++) {
         CUdeviceptr dst = g4ple + (size_t)t * LP * 4;
-        int tok = toks[t];
-#ifdef LLM_HOST
         const uint8_t *src = (const uint8_t *)(uintptr_t)w_ple_emb.ptr +
-                             (size_t)tok * (LP / 256) * 176;
+                             (size_t)toks[t] * (LP / 256) * 176;
         if (ggml_dequantize(GGML_TYPE_Q5_K, src, (float *)(uintptr_t)dst, LP) != 0)
             exit(1);
-#else
-        /* copy the quantized row into the small scratch: launching against
-         * the 1.9 GiB PLE segment pays a multi-ms attach every time */
-        size_t rb = (size_t)(LP / 256) * 176;
-        CHECK(kuMemcpyDtoD(d_row_src, w_ple_emb.ptr + (size_t)tok * rb, rb));
-        int row = 0;
-        void *p[4] = { &d_row_src, &dst, &row, &LP };
-        prof_cat = P_EMB;
-        launch1d(f_q5k_row, (LP / 256) * 64, 64, p);
-#endif
         k_mul(dst, d_ple_scale, dst, LP);
     }
+#else
+    size_t rb = (size_t)(LP / 256) * 176;
+    for (int t = 0; t < T; t++)
+        CHECK(kuMemcpyDtoD(d_ple_src + (size_t)t * rb,
+                           w_ple_emb.ptr + (size_t)toks[t] * rb, rb));
+    int row = 0, nk = T * LP;
+    void *p[4] = { &d_ple_src, &g4ple, &row, &nk };
+    prof_cat = P_EMB;
+    launch1d(f_q5k_row, (T * LP / 256) * 64, 64, p);
+    k_mul(g4ple, d_ple_scale, g4ple, T * LP);
+#endif
     w_gemvN(&w_ple_proj, x, g4u, LP, E_, T);
     /* all T*L rows share the gain and eps; g4u/g4ple are [t][l][P] contiguous */
     k_rms_eps(g4u, w_ple_norm.ptr, g4u, T * L, P, cfg->rms_eps * E_);
@@ -1591,11 +1625,14 @@ static void g4_forward_device(const int *toks, int T, int pos0, int *out,
 {
     int E_ = cfg->n_embd, FF = cfg->n_ff, L = cfg->n_layers, P = g4_ple;
     int nv = cfg->n_vocab, nh = cfg->n_head, nkv = cfg->n_head_kv;
-    for (int t = 0; t < T; t++) {
-        emb_row(toks[t], bx + (size_t)t * E_ * 4);
-        CUdeviceptr r = bx + (size_t)t * E_ * 4;
-        k_mul(r, d_escale, r, E_);
-    }
+    if (d_emb_src)
+        emb_rows4(toks, T, bx);
+    else
+        for (int t = 0; t < T; t++) {
+            emb_row(toks[t], bx + (size_t)t * E_ * 4);
+            CUdeviceptr r = bx + (size_t)t * E_ * 4;
+            k_mul(r, d_escale, r, E_);
+        }
     g4_ple_prepare(toks, bx, T);
     CUdeviceptr xs = bx;
     k_rms(xs, w_attn_norm[0].ptr, bxn, T, E_);
@@ -1648,10 +1685,7 @@ static void g4_forward_device(const int *toks, int T, int pos0, int *out,
         CUdeviceptr xo = xs == bx ? bxm : bx;
         k_rms_add(bf, w_ffn_post_norm[l].ptr, bx2, xo, T, E_);
         w_gemvN(&w_inp_gate[l], xo, bg, P, E_, T);
-        for (int t = 0; t < T; t++) {
-            CUdeviceptr u = g4u + ((size_t)t * L + l) * P * 4;
-            k_gelu_mul(bg + (size_t)t * P * 4, u, bg + (size_t)t * P * 4, P);
-        }
+        k_gelu_mul_rows(bg, g4u + (size_t)l * P * 4, bg, T, P, L * P);
         w_gemvN(&w_proj[l], bg, bxn, E_, P, T);
         /* the layer-end scale also produces the next layer's input norm
          * (out_norm after the last layer), saving one launch per layer */
@@ -2401,24 +2435,24 @@ static int kv_alloc(int with_batch, int T)
     CHECK(kuMemAlloc(&d_greedy, sizeof(int)));
     CHECK(kuMemAlloc(&d_greedy2, 8 * sizeof(int)));
     d_ff_ones = upload_const(1.0f, cfg->head_dim / 2);
-    d_escale = upload_const(sqrtf((float)E_), E_);
-    /* row-lookup scratch: the row kernels read a copied row instead of the
-     * huge embd/PLE segments, whose per-launch attach exceeds the g2d cache
-     * budget and costs milliseconds */
-    size_t rowb = 0;
+    /* scale rows tiled 8x so a flat T-row mul stays in bounds */
+    d_escale = upload_const(sqrtf((float)E_), 8 * E_);
+    /* row-lookup scratch: 8 contiguous rows so a T-token step copies all
+     * rows first and decodes them in one launch; the huge embd/PLE
+     * segments would otherwise pay a multi-ms attach per launch */
     if (!q4_packed && !q6_packed) {
+        size_t rb = 0;
         if (w_emb.ti->type == GGML_TYPE_Q4_K)
-            rowb = (size_t)(E_ / 256) * 144;
+            rb = (size_t)(E_ / 256) * 144;
         else if (w_emb.ti->type == GGML_TYPE_Q6_K)
-            rowb = (size_t)(E_ / 256) * 210;
+            rb = (size_t)(E_ / 256) * 210;
+        if (rb)
+            CHECK(kuMemAlloc(&d_emb_src, (rb * 8 + 15) & ~(size_t)15));
     }
     if (is_g4()) {
         size_t pleb = (size_t)(cfg->n_layers * g4_ple / 256) * 176;
-        if (pleb > rowb)
-            rowb = pleb;
+        CHECK(kuMemAlloc(&d_ple_src, (pleb * 8 + 15) & ~(size_t)15));
     }
-    if (rowb)
-        CHECK(kuMemAlloc(&d_row_src, (rowb + 15) & ~(size_t)15));
     if (ad->rope == ROPE_PAIR && f_q4q6k_gemv3r_rope && q4_packed && q6_packed &&
         !ad->fused_qkv && !ad->qkv_bias && !ad->qk_norm) {
         int hd = cfg->head_dim, n = ctx_max * hd;
@@ -2456,7 +2490,7 @@ static int kv_alloc(int with_batch, int T)
         int LP = cfg->n_layers * g4_ple;
         g4ple = allocf((size_t)8 * LP);
         g4u = allocf((size_t)8 * LP);
-        d_ple_scale = upload_const(sqrtf((float)g4_ple / 2.0f), LP);
+        d_ple_scale = upload_const(sqrtf((float)g4_ple / 2.0f), 8 * LP);
         d_ones4 = upload_const(1.0f, cfg->n_head_kv * cfg->head_dim);
     }
     return 1;
@@ -2472,9 +2506,13 @@ static void dev_free(int with_batch)
         CHECK(kuMemFree(d_rope_cs));
         d_rope_cs = 0;
     }
-    if (d_row_src) {
-        CHECK(kuMemFree(d_row_src));
-        d_row_src = 0;
+    if (d_emb_src) {
+        CHECK(kuMemFree(d_emb_src));
+        d_emb_src = 0;
+    }
+    if (d_ple_src) {
+        CHECK(kuMemFree(d_ple_src));
+        d_ple_src = 0;
     }
     if (with_batch) {
         CUdeviceptr bs[] = { bx, bxn, bq, bqkv, bao, bx2, bxn2, bg, bu,
@@ -2554,6 +2592,7 @@ static int kuda_setup(const char *cubin_path)
         { &f_q4k_r8s1, "q4k_gemvr8s1" },
         { &f_gqa4_rows, "attention_decode_gqa4_rows" },
         { &f_rms_add_scale_norm, "rms_add_scale_norm" },
+        { &f_gelu_mul_rows, "gelu_mul_rows" },
         { &f_gqa3, "attention_decode_gqa3" },
         { &f_qkv_an, "q4k_gemv3r_rope_an" },
         { &f_qkv46_an, "q4q6k_gemv3r_rope_an" },
@@ -2708,14 +2747,15 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
     int pos = 0;
     double t0 = now_ms();
     if (is_g4()) {
-        /* batch scratch holds 8 rows; windows keep the chunked weight read
-         * without overflowing it, only the final window produces logits */
+        /* every prompt token except the last rides a multi-token step;
+         * only the final token needs the single-column logits path */
         int i = 0;
-        while (i < n_ids) {
-            int n = n_ids - i < 8 ? n_ids - i : 8;
-            forward_batch4(ids + i, n, i, i + n < n_ids ? NULL : logits);
+        while (i + 1 < n_ids) {
+            int n = n_ids - 1 - i < 3 ? n_ids - 1 - i : 3;
+            step4T(ids + i, n, i, NULL, NULL);
             i += n;
         }
+        step4(ids[i], i, logits);
         pos = n_ids;
     } else {
         for (int i = 0; i < n_ids; i++)
