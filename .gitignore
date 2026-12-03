@@ -114,3 +114,15 @@ macemu/src/uae_cpu/cputbl.h
 imgui/aarch64/.headers_staged
 vulkan/apps/vkmatrix/tests/host_render
 vulkan/apps/vkmatrix/.host
+git/build*
+git/upstream/command-list.h
+git/upstream/config-list.h
+git/upstream/git
+git/upstream/GIT-CFLAGS
+git/upstream/GIT-LDFLAGS
+git/upstream/GIT-PREFIX
+git/upstream/git-remote-http
+git/upstream/git-remote-https
+git/upstream/GIT-USER-AGENT
+git/upstream/GIT-VERSION-FILE
+git/upstream/hook-list.h

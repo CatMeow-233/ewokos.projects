@@ -12,7 +12,8 @@ DIRS = sdl2 \
 	cube \
 	oled_saver \
 	camera \
-	browser
+	browser \
+	git
 #	saver minivmac nx11 re3 
 
 # qt needs the Qt tree that projects/qt/build.sh produces; if it is missing for
@@ -66,6 +67,7 @@ re3: opengl
 # is itself ordered after imgui above) for the parallel machine build
 # (same idiom as re3).
 cube: opengl
+
 
 $(DIRS):
 	@$(MAKE) -C $@
