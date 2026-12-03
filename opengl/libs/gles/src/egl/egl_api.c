@@ -175,7 +175,7 @@ static void present_blt(graph_t* src, graph_t* dst, int32_t dx, int32_t dy,
                         int32_t dw, int32_t dh)
 {
     int n, i, band, y;
-    if (!src->shm_contig || dw != src->w || dh != src->h ||
+    if (src->shm_id <= 0 || dw != src->w || dh != src->h ||
             (uint32_t)(src->w * src->h) < PRESENT_PAR_MIN_WORDS) {
         graph_blt(src, 0, 0, src->w, src->h, dst, dx, dy, dw, dh);
         return;
@@ -514,7 +514,7 @@ static void egl_on_repaint(xwin_t *xwin, graph_t *g)
         /* The workspace now contains this frame, so a later async retry may
            safely publish ws_g if the compositor was busy. */
         xwin->direct_frame_valid = false;
-        if (src.shm_contig && !g->shm_contig && bw == g->w && bh == g->h &&
+        if (src.shm_id > 0 && g->shm_id <= 0 && bw == g->w && bh == g->h &&
                 dw == bw && dh == bh &&
                 (long long)bw * bh >= EGL_COPY_MIN_PIXELS && egl_copy_start())
             egl_copy_frame((const uint32_t *)bb, g->buffer, bw, bh);
