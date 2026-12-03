@@ -25,6 +25,9 @@ HOSTCC = cc
 HOSTCXX = c++
 HOST_DIR = host
 HOST_INCS = -I $(UAE) -I src/Unix -I src/ewok
+# Track host-side headers too: a changed sysdeps.h/readcpu.h must regenerate
+# the CPU core, not silently reuse a stale generator.
+HOST_DEFS = -MMD -MP
 
 ## Object groups
 CORE_SRCS = adb audio cdrom disk emul_op ether extfs macos_util main \
@@ -58,6 +61,16 @@ GEN_OBJS = $(ARCH)/gen/cpuemu1.o $(ARCH)/gen/cpuemu2.o $(ARCH)/gen/cpuemu3.o $(A
 TASK_OBJS = $(CORE_OBJS) $(UNIX_OBJS) $(DUMMY_OBJS) $(XPLAT_OBJS) \
 	$(EWOK_OBJS) $(UAE_OBJS) $(GEN_OBJS)
 
+## Header-dependency guard: an object without its .d sidecar carries no
+## header dependency info (e.g. it was produced by a build context without
+## -MMD, or copied in from elsewhere). make would then judge it up-to-date
+## from the .cpp timestamp alone and silently link it against a changed
+## SDK layout - exactly how a stale video_xwin.o once wrote on_event into
+## reg_next. Drop such orphans so they are rebuilt with dependency tracking.
+$(shell for o in $(TASK_OBJS); do \
+	if [ -f "$$o" ] && [ ! -f "$${o%.o}.d" ]; then rm -f "$$o"; fi; \
+done)
+
 TASK = macemu
 TASK_DIR = $(TARGET_DIR)/apps/$(TASK)
 
@@ -85,22 +98,32 @@ $(HOST_DIR):
 	mkdir -p $(HOST_DIR)
 
 $(HOST_DIR)/build68k: $(UAE)/build68k.c | $(HOST_DIR)
-	$(HOSTCC) -O2 $(HOST_INCS) -o $@ $<
+	$(HOSTCC) -O2 $(HOST_DEFS) $(HOST_INCS) -o $@ $<
 
 $(UAE)/cpudefs.cpp: $(HOST_DIR)/build68k $(UAE)/table68k
 	$(HOST_DIR)/build68k < $(UAE)/table68k > $@
 
 $(HOST_DIR)/cpudefs.o: $(UAE)/cpudefs.cpp | $(HOST_DIR)
-	$(HOSTCXX) -O2 $(HOST_INCS) -c $< -o $@
+	$(HOSTCXX) -O2 $(HOST_DEFS) $(HOST_INCS) -c $< -o $@
 
 $(HOST_DIR)/gencpu.o: $(UAE)/gencpu.c | $(HOST_DIR)
-	$(HOSTCC) -O2 $(HOST_INCS) -c $< -o $@
+	$(HOSTCC) -O2 $(HOST_DEFS) $(HOST_INCS) -c $< -o $@
 
 $(HOST_DIR)/readcpu.o: $(UAE)/readcpu.cpp | $(HOST_DIR)
-	$(HOSTCXX) -O2 $(HOST_INCS) -c $< -o $@
+	$(HOSTCXX) -O2 $(HOST_DEFS) $(HOST_INCS) -c $< -o $@
 
 $(HOST_DIR)/gencpu: $(HOST_DIR)/gencpu.o $(HOST_DIR)/readcpu.o $(HOST_DIR)/cpudefs.o
 	$(HOSTCXX) -o $@ $(HOST_DIR)/gencpu.o $(HOST_DIR)/readcpu.o $(HOST_DIR)/cpudefs.o
+
+-include $(wildcard $(HOST_DIR)/*.d)
+
+## Same orphan guard as for TASK_OBJS: host tools built before dependency
+## tracking was wired carry no .d and would never regenerate the CPU core
+## on a header change. Drop them so they rebuild with -MMD. (-MMD names the
+## sidecar after the output stem: gencpu.o -> gencpu.d, build68k -> build68k.d)
+$(shell for o in $(HOST_DIR)/build68k $(HOST_DIR)/gencpu.o $(HOST_DIR)/readcpu.o $(HOST_DIR)/cpudefs.o; do \
+	if [ -f "$$o" ] && [ ! -f "$${o%.o}.d" ]; then rm -f "$$o"; fi; \
+done)
 
 # gencpu reads "table68k" from its working directory and emits
 # cpuemu.cpp, cputbl.h and cpustbl.cpp
@@ -167,3 +190,4 @@ clean:
 	rm -rf $(HOST_DIR)
 	rm -f $(UAE)/cpudefs.cpp $(UAE)/cpuemu.cpp $(UAE)/cputbl.h \
 		$(UAE)/cpustbl.cpp $(UAE)/cpustbl_nf.cpp
+	find $(ARCH) -name '*.d' -delete 2>/dev/null || true

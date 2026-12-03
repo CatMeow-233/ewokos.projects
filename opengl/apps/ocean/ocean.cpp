@@ -18,12 +18,12 @@
  *
  * The HUD is a Dear ImGui window (same 16px TTF font, titled auto-resize panel,
  * FPS + colour-coded Renderer as waterdrop / glmatrix).  ImGui rasterizes
- * through a GPU-eligible texcol program, which cannot composite with the ocean
- * scene's fullscreen-compute dispatch in one frame, so this app calls the
- * narrower glForceCpuRasterEWOK(): that lever declines ONLY the mesh/texcol
- * raster dispatches to the CPU interpreter -- ImGui then composites into the
- * same NOCACHE fb the GPU scene wrote -- while gpu_try_fullscreen keeps the
- * ocean scene on the V3D GPU and gpu_bringup/g_gpu_ready are untouched.
+ * through a GPU-eligible texcol program whose kernel implements imgui's
+ * SRC_ALPHA-over blend and LOADs the fb the fullscreen-compute scene already
+ * wrote, so scene and HUD composite in one frame entirely on the GPU.  An
+ * earlier revision forced the HUD onto the CPU interpreter via
+ * glForceCpuRasterEWOK() on the (now obsolete) belief that the two dispatches
+ * could not share a frame; that fallback cost ~33% fps and has been removed.
  */
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
@@ -89,6 +89,10 @@ static float    iGlobalTime = 0.0f;
 static int fps = 0;
 static int frame_count = 0;
 static uint32_t last_tic = 0;
+/* Diagnostic: argv "nohud" skips the ImGui overlay entirely (no init, no
+ * per-frame build/render), so the fullscreen scene can be A/B-measured with
+ * and without the CPU-interpreter HUD on the same NOCACHE fb. */
+static int g_nohud = 0;
 static int g_fpslog = 0;   /* argv "fpslog": also print the 1s FPS roll to stdout
                               (for headless A/B tuning over ssh; silent by default) */
 static int g_check = 0;    /* argv "check": freeze iGlobalTime and print a hash of
@@ -137,6 +141,10 @@ static void check_frame(void)
     printf("ocean: check %dx%d hash=%08x row%d:%s\n", win_width, win_height,
            (unsigned)hash, j, line);
 }
+/* argv "fpsfile:<path>": write the 1s FPS roll to a file.  The ssh exec channel
+ * does not forward stdout, so on-device A/B reads the roll back from the file
+ * (same convention as apps/teapot's argv[1]). */
+static const char* g_fpsfile = NULL;
 
 static void update_fps(void)
 {
@@ -148,6 +156,10 @@ static void update_fps(void)
         frame_count = 0;
         if (g_fpslog && fps > 0)
             printf("ocean: fps=%d\n", fps);
+        if (g_fpsfile) {
+            FILE* fp = fopen(g_fpsfile, "w");
+            if (fp) { fprintf(fp, "%d\n", fps); fclose(fp); }
+        }
     }
     frame_count++;
 }
@@ -217,11 +229,10 @@ static void init_shaders(void)
 
 /* ------------------------------------------------------------------
  * Dear ImGui HUD: a display-only stats window drawn on top of the ocean
- * scene.  ImGui is C++ and renders through the GLES2 backend; the app
- * calls glForceCpuRasterEWOK() once in main so ImGui's texcol raster
- * falls back to the CPU interpreter and composites into the same fb the
- * GPU fullscreen scene wrote.  The HUD is read-only, so no xwin input
- * is forwarded and the window is marked NoInputs.
+ * scene.  ImGui is C++ and renders through the GLES2 backend; its texcol
+ * program blends on the GPU over the fb the fullscreen scene wrote.  The
+ * HUD is read-only, so no xwin input is forwarded and the window is marked
+ * NoInputs.
  * ------------------------------------------------------------------ */
 static void init_imgui(void)
 {
@@ -324,15 +335,15 @@ static void render_frame(void)
 
     /* Overlay the FPS / Renderer readout as a Dear ImGui window.  Query the
      * route while the ocean program is still bound (the engine reports the
-     * currently-bound program and ImGui binds its own next).
-     * glForceCpuRasterEWOK() (called once in main) makes ImGui's texcol raster
-     * fall back to the CPU interpreter so it composites into the same fb the
-     * GPU fullscreen scene wrote -- correctly overlaying on both virt and
-     * raspi5. */
-    int gpu = glGpuActiveEWOK();
-    process_imgui_frame(gpu);
-    ImGui::Render();
-    ImGui_ImplGLES2_RenderDrawData(ImGui::GetDrawData());
+     * currently-bound program and ImGui binds its own next).  ImGui's texcol
+     * draw blends on the GPU over the fb the fullscreen scene wrote, so the
+     * overlay composites in the same frame on every PGL_G3D target. */
+    if (!g_nohud) {
+        int gpu = glGpuActiveEWOK();
+        process_imgui_frame(gpu);
+        ImGui::Render();
+        ImGui_ImplGLES2_RenderDrawData(ImGui::GetDrawData());
+    }
 
     eglSwapBuffers(egl_dpy, egl_surf);
     update_fps();
@@ -379,6 +390,14 @@ int main(int argc, char** argv)
         }
         if (strcmp(argv[ai], "check") == 0) {
             g_check = 1;
+            continue;
+        }
+        if (strcmp(argv[ai], "nohud") == 0) {
+            g_nohud = 1;
+            continue;
+        }
+        if (strncmp(argv[ai], "fpsfile:", 8) == 0 && argv[ai][8]) {
+            g_fpsfile = argv[ai] + 8;
             continue;
         }
 #ifdef PGL_G3D
@@ -435,20 +454,23 @@ int main(int argc, char** argv)
     init_quad();
     init_shaders();
 
-    /* Force ONLY the mesh/texcol raster dispatches (Dear ImGui's HUD) onto the
-     * CPU interpreter so they composite into the same fb the GPU fullscreen
-     * ocean scene wrote; gpu_try_fullscreen keeps the scene on the V3D GPU.
-     * Must be set before the first frame is presented. */
-    glForceCpuRasterEWOK();
-    init_imgui();
+    /* The ImGui HUD composites on the GPU: its texcol program implements
+     * imgui's SRC_ALPHA-over equation and LOADs (does not clear) the fb the
+     * fullscreen-compute scene already wrote, so scene + HUD share one frame
+     * on the GPU.  The old glForceCpuRasterEWOK() CPU-interpreter fallback is
+     * gone -- it cost ~33% fps at 2560x1600 for no compositing benefit. */
+    if (!g_nohud)
+        init_imgui();
 
     start_time = kernel_tic_ms(0);
 
     xwin_set_visible(xwin, true);
     x_run(&x, xwin);
 
-    ImGui_ImplGLES2_Shutdown();
-    ImGui::DestroyContext();
+    if (!g_nohud) {
+        ImGui_ImplGLES2_Shutdown();
+        ImGui::DestroyContext();
+    }
 
     xwin_destroy(xwin);
     eglMakeCurrent(egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);

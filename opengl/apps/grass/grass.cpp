@@ -26,12 +26,11 @@
  *
  * The HUD is a Dear ImGui window (same 16px TTF font, titled auto-resize panel,
  * FPS + colour-coded Renderer as waterdrop).  ImGui rasterizes through a
- * GPU-eligible texcol program, which cannot composite with the scene's
- * fullscreen-compute dispatch in one frame, so this app calls the narrower
- * glForceCpuRasterEWOK(): that lever declines ONLY the mesh/texcol raster
- * dispatches to the CPU interpreter -- ImGui then composites into the same
- * NOCACHE fb the GPU scene wrote -- while gpu_try_fullscreen keeps the grass on
- * the V3D GPU and gpu_bringup/g_gpu_ready are untouched.
+ * GPU-eligible texcol program whose kernel implements imgui's SRC_ALPHA-over
+ * blend and LOADs the fb the fullscreen-compute scene already wrote, so scene
+ * and HUD composite in one frame entirely on the GPU.  An earlier revision
+ * forced the HUD onto the CPU interpreter via glForceCpuRasterEWOK() on the
+ * (now obsolete) belief that the two dispatches could not share a frame.
  */
 #include <EGL/egl.h>
 #include "glcommon/gltools.h"   /* GLES2/gl2.h + gl2ext.h + load_texture2D */
@@ -312,9 +311,8 @@ static void init_shaders(void)
 
 /* ------------------------------------------------------------------
  * Dear ImGui HUD (mirrors waterdrop): a display-only stats window drawn on
- * top of the grass scene.  glForceCpuRasterEWOK() (called once in main) makes
- * ImGui's texcol raster fall back to the CPU interpreter so it composites into
- * the same fb the GPU fullscreen scene wrote.  The HUD is read-only, so it is
+ * top of the grass scene.  ImGui's texcol program blends on the GPU over the
+ * fb the fullscreen scene wrote.  The HUD is read-only, so it is
  * marked NoInputs and no xwin input is forwarded to it.
  * ------------------------------------------------------------------ */
 static void init_imgui(void)
@@ -449,9 +447,8 @@ static void render_frame(void)
     uint32_t t2 = tic_us();
 
     /* Overlay the FPS / Renderer readout.  Query the route while the scene
-     * program is still bound.  glForceCpuRasterEWOK() (called once in main)
-     * makes ImGui's texcol raster fall back to the CPU interpreter so it
-     * composites into the same fb the GPU fullscreen scene wrote. */
+     * program is still bound.  ImGui's texcol draw blends on the GPU over the
+     * fb the fullscreen scene wrote, compositing in the same frame. */
     int gpu = glGpuActiveEWOK();
     process_imgui_frame(gpu);
     ImGui::Render();
@@ -595,11 +592,10 @@ int main(int argc, char** argv)
     init_textures();
     init_shaders();
 
-    /* Force ONLY the mesh/texcol raster dispatches (Dear ImGui's HUD) onto the
-     * CPU interpreter so they composite into the same fb the GPU fullscreen
-     * scene wrote; gpu_try_fullscreen keeps the grass on the V3D GPU.  Must be
-     * set before the first frame is presented. */
-    glForceCpuRasterEWOK();
+    /* The ImGui HUD composites on the GPU: its texcol kernel implements
+     * imgui's SRC_ALPHA-over blend and LOADs the fb the fullscreen scene
+     * already wrote, so scene + HUD share one frame on the GPU.  The old
+     * glForceCpuRasterEWOK() CPU-interpreter fallback is removed. */
     init_imgui();
 
     start_time = kernel_tic_ms(0);

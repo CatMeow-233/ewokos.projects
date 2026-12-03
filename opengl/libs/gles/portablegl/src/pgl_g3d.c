@@ -34,6 +34,20 @@
 #define slog(...) ((void)0)
 #endif
 
+/* TEMP diagnostic: split the compiled-mesh draw into CPU staging+uniform work
+   vs the synchronous GPU dispatch wait, to locate the flush bottleneck. */
+#include <time.h>
+#include <stdio.h>
+static unsigned long long g_split_cpu_us, g_split_gpu_us;
+static unsigned g_split_n;
+static unsigned long long split_now_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000ull +
+           (unsigned long long)ts.tv_nsec / 1000ull;
+}
+
 /* PGL_G3D_MAX_VERTS (the one-dispatch vertex cap and staging size) is defined
    in the public pgl_g3d.h so apps can split an over-cap mesh into sub-ranges. */
 /* Fixed-function GPU batching (SOLID/GOURAUD/TEX_MOD built-ins through the
@@ -1386,6 +1400,7 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 	if (!_enabled)
 		return 0;
 
+	unsigned long long _t0 = split_now_us();   /* TEMP: staging start */
 	geom = pgl_g3d_shader_is_geom(prog);
 	/* texcol takes precedence: pgl_g3d_shader.c still reports geom_tex for a
 	   colour-modulated program, so exclude texcol before testing geom_tex to
@@ -1875,7 +1890,24 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 	}
 
 	prof_t1 = prof_now();
+	unsigned long long _t1 = split_now_us();   /* TEMP: dispatch start */
 	res = g2d_pgl_draw(&req);
+	{
+		unsigned long long _t2 = split_now_us();
+		g_split_cpu_us += _t1 - _t0;
+		g_split_gpu_us += _t2 - _t1;
+		if (++g_split_n >= 60) {
+			FILE* fp = fopen("/home/root/g3d_split.txt", "a");
+			if (fp) {
+				fprintf(fp, "cpu=%.2fms gpu=%.2fms n=%u\n",
+				        (double)g_split_cpu_us / g_split_n / 1000.0,
+				        (double)g_split_gpu_us / g_split_n / 1000.0,
+				        g_split_n);
+				fclose(fp);
+			}
+			g_split_cpu_us = g_split_gpu_us = 0; g_split_n = 0;
+		}
+	}
 	if (prof_t0) {
 		_prof_total[0] += prof_t1 - prof_t0;
 		_prof_total[1] += prof_now() - prof_t1;

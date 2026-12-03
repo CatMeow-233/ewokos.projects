@@ -11,7 +11,8 @@ DIRS = sdl2 \
 	video \
 	cube \
 	oled_saver \
-	camera
+	camera \
+	browser
 #	saver minivmac nx11 re3 blender
 
 # qt needs the Qt tree that projects/qt/build.sh produces; if it is missing for

@@ -26,9 +26,10 @@
  *
  * The HUD is a Dear ImGui window (same 16px TTF font, titled auto-resize panel,
  * FPS + colour-coded Renderer as waterdrop/grass).  ImGui rasterizes through a
- * GPU-eligible texcol program, so this app calls glForceCpuRasterEWOK() to let
- * the HUD composite into the same fb the scene wrote.  The effect has no mouse
- * interaction, so like waterdrop any key or mouse press closes the window.
+ * GPU-eligible texcol program whose kernel blends (SRC_ALPHA-over) onto the fb
+ * the scene wrote, so scene + HUD composite in one frame on the GPU.  The
+ * effect has no mouse interaction, so like waterdrop any key or mouse press
+ * closes the window.
  */
 #include <EGL/egl.h>
 #include "glcommon/gltools.h"   /* GLES2/gl2.h + gl2ext.h + load_texture2D/cubemap */
@@ -238,9 +239,8 @@ static void init_shaders(void)
 
 /* ------------------------------------------------------------------
  * Dear ImGui HUD (mirrors waterdrop/grass): a display-only stats window
- * drawn on top of the scene.  glForceCpuRasterEWOK() (called once in main)
- * makes ImGui's texcol raster fall back to the CPU interpreter so it
- * composites into the same fb the scene wrote.  The HUD is read-only, so
+ * drawn on top of the scene.  ImGui's texcol program blends on the GPU over
+ * the fb the scene wrote.  The HUD is read-only, so
  * it is marked NoInputs and no xwin input is forwarded to it.
  * ------------------------------------------------------------------ */
 static void init_imgui(void)
@@ -342,9 +342,8 @@ static void render_frame(void)
     glDisableVertexAttribArray(0);
 
     /* Overlay the FPS / Renderer readout.  Query the route while the scene
-     * program is still bound.  glForceCpuRasterEWOK() (called once in main)
-     * makes ImGui's texcol raster fall back to the CPU interpreter so it
-     * composites into the same fb the scene wrote. */
+     * program is still bound.  ImGui's texcol draw blends on the GPU over the
+     * fb the scene wrote, compositing in the same frame. */
     int gpu = glGpuActiveEWOK();
     process_imgui_frame(gpu);
     ImGui::Render();
@@ -444,10 +443,10 @@ int main(int argc, char** argv)
     init_textures();
     init_shaders();
 
-    /* Force ONLY the mesh/texcol raster dispatches (Dear ImGui's HUD) onto the
-     * CPU interpreter so they composite into the same fb the scene wrote.
-     * Must be set before the first frame is presented. */
-    glForceCpuRasterEWOK();
+    /* The ImGui HUD composites on the GPU: its texcol kernel implements
+     * imgui's SRC_ALPHA-over blend and LOADs the fb the scene already wrote,
+     * so scene + HUD share one frame on the GPU.  The old
+     * glForceCpuRasterEWOK() CPU-interpreter fallback is removed. */
     init_imgui();
 
     start_time = kernel_tic_ms(0);

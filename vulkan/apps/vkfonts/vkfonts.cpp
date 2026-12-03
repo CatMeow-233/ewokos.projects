@@ -105,17 +105,11 @@ typedef struct {
 static vk_fonts T;
 static graph_t *g_cur;
 static int g_gpu = 0;
+static uint32_t pos_nverts;       /* vertices staged in T.pos */
 
-/* effect state (HUD-editable time scale) */
-static float time_scale  = 1.0f;
+/* effect state */
 static float effect_time = 0.0f;   /* accumulated iTime */
 static int   effect_frame = 0;     /* iFrame */
-
-/* Dear ImGui input state, latched by on_event */
-static int  mouse_x = 0, mouse_y = 0;
-static bool mouse_buttons[3] = { false, false, false };
-static bool key_ctrl = false, key_shift = false, key_alt = false, key_super = false;
-static ImGuiKey KeyCodeToImGuiKey(int keycode);
 
 /* present callback: blit the rendered swapchain image into the window graph. */
 static void VKAPI_CALL fonts_present(void *user, const void *pixels,
@@ -396,6 +390,47 @@ static void destroy_sc_objects(void)
     if (T.swapchain) { vkDestroySwapchainKHR(T.device, T.swapchain, NULL); T.swapchain = VK_NULL_HANDLE; }
 }
 
+/* ---- coverage mesh --------------------------------------------------------
+ * The GPU geom rasterizer runs ONE 64-lane workgroup per triangle (the
+ * cooperative textured shape), so a single fullscreen triangle serialises
+ * every pixel of a 2560x1600 panel onto 64 lanes.  Tile the viewport with
+ * ~64px cells instead: each cell's two triangles get their own workgroup,
+ * restoring GPU-wide parallelism.  The FS reads only gl_FragCoord, so the
+ * tessellation is pixel-identical; shared edges are inclusive on both sides
+ * (opaque colour, no depth), which can double-shade a boundary pixel but
+ * never leaves a seam. */
+static int build_pos(uint32_t w, uint32_t h)
+{
+    uint32_t cx, cy, cs = 64, i, j, n;
+    float *v;
+
+    hbuf_destroy(T.device, &T.pos);
+    /* ~64px cells; coarsen if the stream would exceed VKCLIENT_MAX_VERTS */
+    for (;;) {
+        cx = (w + cs - 1) / cs;
+        cy = (h + cs - 1) / cs;
+        if (cx * cy * 6 <= 20480 || cs >= 4096) break;
+        cs *= 2;
+    }
+    n = cx * cy * 6;
+    if (hbuf_create(T.device, T.phys, &T.pos, (VkDeviceSize)n * 2 * sizeof(float),
+                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) != 0)
+        return -1;
+    v = (float *)T.pos.map;
+    for (j = 0; j < cy; j++) {
+        float y0 = -1.0f + 2.0f * (float)j / (float)cy;
+        float y1 = -1.0f + 2.0f * (float)(j + 1) / (float)cy;
+        for (i = 0; i < cx; i++) {
+            float x0 = -1.0f + 2.0f * (float)i / (float)cx;
+            float x1 = -1.0f + 2.0f * (float)(i + 1) / (float)cx;
+            *v++ = x0; *v++ = y0;  *v++ = x1; *v++ = y0;  *v++ = x0; *v++ = y1;
+            *v++ = x1; *v++ = y0;  *v++ = x1; *v++ = y1;  *v++ = x0; *v++ = y1;
+        }
+    }
+    pos_nverts = n;
+    return 0;
+}
+
 static void recreate_swapchain(uint32_t w, uint32_t h)
 {
     if (!T.ready || w == 0 || h == 0) return;
@@ -405,7 +440,8 @@ static void recreate_swapchain(uint32_t w, uint32_t h)
     destroy_sc_objects();
 
     T.width = w; T.height = h;
-    if (create_swapchain() != 0 || create_swapchain_views_fbs() != 0) {
+    if (create_swapchain() != 0 || create_swapchain_views_fbs() != 0 ||
+        build_pos(w, h) != 0) {
         T.ready = 0;
         printf("vkfonts: swapchain recreate failed at %ux%u\n", w, h);
         return;
@@ -554,17 +590,10 @@ static int init_vulkan(uint32_t width, uint32_t height)
         printf("vkfonts: swapchain views/framebuffers failed\n"); return -1;
     }
 
-    /* fullscreen triangle: one oversized vec2 triangle clipped to the
-     * viewport covers every pixel exactly once (no diagonal seam). */
-    {
-        static const float tri_pos[3 * 2] = {
-            -1, -1,   3, -1,   -1, 3,
-        };
-        if (hbuf_create(T.device, T.phys, &T.pos, sizeof(tri_pos),
-                        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) != 0) {
-            printf("vkfonts: triangle buffer failed\n"); return -1;
-        }
-        memcpy(T.pos.map, tri_pos, sizeof(tri_pos));
+    /* viewport coverage: a ~64px cell grid (one raster workgroup per cell
+     * triangle on the GPU path). */
+    if (build_pos(width, height) != 0) {
+        printf("vkfonts: coverage buffer failed\n"); return -1;
     }
     if (hbuf_create(T.device, T.phys, &T.ubo, sizeof(fonts_ubo_t),
                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) != 0) {
@@ -781,7 +810,7 @@ static void render_frame(uint32_t idx, float dt)
     VkResult res;
     fonts_ubo_t *u = (fonts_ubo_t *)T.ubo.map;
 
-    effect_time += dt * time_scale;
+    effect_time += dt;
     u->resolution[0] = (float)T.width;
     u->resolution[1] = (float)T.height;
     u->time = effect_time;
@@ -822,7 +851,7 @@ static void render_frame(uint32_t idx, float dt)
     vkCmdSetScissor(T.cmd, 0, 1, &sc);
 
     vkCmdBindVertexBuffers(T.cmd, 0, 1, &T.pos.buf, &offset);
-    vkCmdDraw(T.cmd, 3, 1, 0, 0);
+    vkCmdDraw(T.cmd, pos_nverts, 1, 0, 0);
 
     ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), T.cmd);
 
@@ -847,42 +876,12 @@ static void render_frame(uint32_t idx, float dt)
 }
 
 /* ---- input --------------------------------------------------------------- */
+/* Any key press or mouse button press quits; the HUD is display-only. */
 static void on_event(xwin_t *xwin, xevent_t *ev)
 {
-    ImGuiIO& io = ImGui::GetIO();
-
-    if (ev->type == XEVT_IM) {
-        int key = ev->value.im.value;
-        int32_t state = ev->state;
-
-        key_shift = (ev->value.im.shift != 0);
-        key_ctrl  = (ev->value.im.ctrl  != 0);
-
-        if (key == 27 && state == XIM_STATE_PRESS) {
-            xwin_close(xwin);
-            return;
-        }
-        ImGuiKey ik = KeyCodeToImGuiKey(key);
-        if (ik != ImGuiKey_None)
-            io.AddKeyEvent(ik, state == XIM_STATE_PRESS);
-        if (state == XIM_STATE_PRESS && key >= 32 && key < 127)
-            io.AddInputCharacter(key);
-    }
-    else if (ev->type == XEVT_MOUSE) {
-        gpos_t pos = xwin_get_inside_pos(xwin, ev->value.mouse.x, ev->value.mouse.y);
-        int32_t state  = ev->state;
-        int32_t button = ev->value.mouse.button;
-        bool down = (state == MOUSE_STATE_DOWN || state == MOUSE_STATE_DRAG);
-
-        mouse_x = pos.x;
-        mouse_y = pos.y;
-        if (button == MOUSE_BUTTON_LEFT)
-            mouse_buttons[0] = down;
-        else if (button == MOUSE_BUTTON_RIGHT)
-            mouse_buttons[1] = down;
-        else if (button == MOUSE_BUTTON_MID)
-            mouse_buttons[2] = down;
-    }
+    if ((ev->type == XEVT_IM && ev->state == XIM_STATE_PRESS) ||
+        (ev->type == XEVT_MOUSE && ev->state == MOUSE_STATE_DOWN))
+        xwin_close(xwin);
 }
 
 /* ---- fps accounting ------------------------------------------------------ */
@@ -948,95 +947,29 @@ static void init_imgui(void)
     io.Fonts->AddFontFromFileTTF("/usr/system/fonts/system.ttf", 16.0f);
 }
 
-static ImGuiKey KeyCodeToImGuiKey(int keycode)
-{
-    switch (keycode) {
-        case 9:   return ImGuiKey_Tab;
-        case 27:  return ImGuiKey_Escape;
-        case 13:  return ImGuiKey_Enter;
-        case 8:   return ImGuiKey_Backspace;
-        case 127: return ImGuiKey_Delete;
-        case 32:  return ImGuiKey_Space;
-        case 276: return ImGuiKey_LeftArrow;
-        case 275: return ImGuiKey_RightArrow;
-        case 273: return ImGuiKey_UpArrow;
-        case 274: return ImGuiKey_DownArrow;
-        case '0': return ImGuiKey_0;
-        case '1': return ImGuiKey_1;
-        case '2': return ImGuiKey_2;
-        case '3': return ImGuiKey_3;
-        case '4': return ImGuiKey_4;
-        case '5': return ImGuiKey_5;
-        case '6': return ImGuiKey_6;
-        case '7': return ImGuiKey_7;
-        case '8': return ImGuiKey_8;
-        case '9': return ImGuiKey_9;
-        case 'a': case 'A': return ImGuiKey_A;
-        case 'b': case 'B': return ImGuiKey_B;
-        case 'c': case 'C': return ImGuiKey_C;
-        case 'd': case 'D': return ImGuiKey_D;
-        case 'e': case 'E': return ImGuiKey_E;
-        case 'f': case 'F': return ImGuiKey_F;
-        case 'g': case 'G': return ImGuiKey_G;
-        case 'h': case 'H': return ImGuiKey_H;
-        case 'i': case 'I': return ImGuiKey_I;
-        case 'j': case 'J': return ImGuiKey_J;
-        case 'k': case 'K': return ImGuiKey_K;
-        case 'l': case 'L': return ImGuiKey_L;
-        case 'm': case 'M': return ImGuiKey_M;
-        case 'n': case 'N': return ImGuiKey_N;
-        case 'o': case 'O': return ImGuiKey_O;
-        case 'p': case 'P': return ImGuiKey_P;
-        case 'q': case 'Q': return ImGuiKey_Q;
-        case 'r': case 'R': return ImGuiKey_R;
-        case 's': case 'S': return ImGuiKey_S;
-        case 't': case 'T': return ImGuiKey_T;
-        case 'u': case 'U': return ImGuiKey_U;
-        case 'v': case 'V': return ImGuiKey_V;
-        case 'w': case 'W': return ImGuiKey_W;
-        case 'x': case 'X': return ImGuiKey_X;
-        case 'y': case 'Y': return ImGuiKey_Y;
-        case 'z': case 'Z': return ImGuiKey_Z;
-        case ',': return ImGuiKey_Comma;
-        case '.': return ImGuiKey_Period;
-        case '/': return ImGuiKey_Slash;
-        case '-': return ImGuiKey_Minus;
-        case '=': return ImGuiKey_Equal;
-        default:  return ImGuiKey_None;
-    }
-}
-
 static void process_imgui_frame(void)
 {
     ImGuiIO& io = ImGui::GetIO();
 
     io.DisplaySize  = ImVec2((float)T.width, (float)T.height);
-    io.MousePos     = ImVec2((float)mouse_x, (float)mouse_y);
-    io.MouseDown[0] = mouse_buttons[0];
-    io.MouseDown[1] = mouse_buttons[1];
-    io.MouseDown[2] = mouse_buttons[2];
-    io.KeyCtrl      = key_ctrl;
-    io.KeyShift     = key_shift;
-    io.KeyAlt       = key_alt;
-    io.KeySuper     = key_super;
 
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
 
     /* The shader writes from the very top of the window, so park the HUD in
-     * the empty band between the debug lines and the numbered list, collapsed
-     * by default: the reference render stays unobstructed until expanded. */
+     * the empty band between the debug lines and the numbered list.  It is
+     * always expanded and takes no input (any click or key quits). */
     ImGui::SetNextWindowPos(ImVec2(8.0f, 112.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowCollapsed(true, ImGuiCond_Once);
     ImGui::SetNextWindowBgAlpha(0.55f);
-    ImGui::Begin("vkfonts", NULL, ImGuiWindowFlags_AlwaysAutoResize);
+    ImGui::Begin("vkfonts", NULL, ImGuiWindowFlags_AlwaysAutoResize |
+                                  ImGuiWindowFlags_NoCollapse |
+                                  ImGuiWindowFlags_NoInputs);
     ImGui::Text("FPS: %d", fps);
     ImGui::TextColored(g_gpu ? ImVec4(0.40f, 1.00f, 0.55f, 1.0f)
                              : ImVec4(1.00f, 0.70f, 0.30f, 1.0f),
                        "Renderer: %s", g_gpu ? "GPU" : "CPU");
     ImGui::Text("Resolution: %ux%u", T.width, T.height);
     ImGui::Text("iTime: %.2f  iFrame: %d", effect_time, effect_frame);
-    ImGui::SliderFloat("time scale", &time_scale, 0.0f, 3.0f, "%.2f");
     ImGui::TextUnformatted("Shadertoy 43t3WX (kishimisu)");
     ImGui::End();
 }
@@ -1117,6 +1050,7 @@ int main(int argc, char *argv[])
     }
     xwin->on_event = on_event;
     xwin->on_repaint = on_repaint;
+    xwin_fullscreen(xwin);
     xwin_set_visible(xwin, true);
 
     x_run(&x, xwin);

@@ -12,8 +12,10 @@ namespace er {
 
 enum { ANIM_STEPS = 6 };   /* ~180ms slide at 30fps */
 
-static inline int topBarH() { return X::hidpiSize(46); }
-static inline int botBarH() { return X::hidpiSize(54); }
+static inline int topBarH() { return X::hidpiSize(36); }
+static inline int botBarH() { return X::hidpiSize(28); }
+static inline int pageMargin() { return X::hidpiSize(8); }
+static inline int pageGutter() { return X::hidpiSize(10); }
 
 /* shrink a title to fit maxW, ellipsizing on a codepoint boundary */
 static string elide(font_t* font, int size, const string& s, int maxW) {
@@ -285,8 +287,8 @@ void ReaderWidget::cycleTheme() {
 void ReaderWidget::applyGeometry(const grect_t& r) {
 	int contentH = r.h - topBarH() - botBarH();
 	int contentW = r.w;
-	int margin = X::hidpiSize(20);
-	int gutter = X::hidpiSize(16);
+	int margin = pageMargin();
+	int gutter = pageGutter();
 	bool two = (contentW >= (int)(contentH * 1.15)) &&
 		contentW >= X::hidpiSize(620);
 	int ph = contentH - margin*2;
@@ -452,8 +454,8 @@ void ReaderWidget::drawSlot(graph_t* g, font_t* font, const Palette& p,
 
 void ReaderWidget::drawSpread(graph_t* g, font_t* font, const Palette& p,
 		const grect_t& content, int spread, int offsetX, uint64_t epoch) {
-	int margin = X::hidpiSize(20);
-	int gutter = X::hidpiSize(16);
+	int margin = pageMargin();
+	int gutter = pageGutter();
 	int y0 = content.y + margin;
 	int l, rr;
 	spreadPages(spread, l, rr);
@@ -482,8 +484,8 @@ void ReaderWidget::drawBars(graph_t* g, XTheme* theme, const grect_t& r,
 	/* ---- top bar ---- */
 	graph_fill_rect(g, r.x, r.y, r.w, topH, p.bar);
 	graph_fill_rect(g, r.x, r.y + topH - 1, r.w, 1, p.line);
-	int by = r.y + (topH - X::hidpiSize(30))/2;
-	int bh = X::hidpiSize(30);
+	int by = r.y + (topH - X::hidpiSize(26))/2;
+	int bh = X::hidpiSize(26);
 	grect_t back = pill(g, font, "‹ 书架", bs, r.x + X::hidpiSize(14), by, bh,
 			p.bg, p.barInk, p.line);
 	_backBtn = back; _backBtn.x -= r.x; _backBtn.y -= r.y;
@@ -571,9 +573,9 @@ void ReaderWidget::drawBars(graph_t* g, XTheme* theme, const grect_t& r,
 		graph_fill_circle(g, r.x + thumbX, r.y + _seekY, X::hidpiSize(7), p.accent);
 		graph_fill_circle(g, r.x + thumbX, r.y + _seekY, X::hidpiSize(3), p.bar);
 		_seekHit.x = _seekX0 - X::hidpiSize(10);
-		_seekHit.y = _seekY - X::hidpiSize(16);
+		_seekHit.y = _seekY - X::hidpiSize(12);
 		_seekHit.w = trackW + X::hidpiSize(20);
-		_seekHit.h = X::hidpiSize(32);
+		_seekHit.h = X::hidpiSize(24);
 	}
 	else {
 		memset(&_seekHit, 0, sizeof(grect_t));

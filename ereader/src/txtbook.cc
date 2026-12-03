@@ -137,7 +137,8 @@ int TxtBook::layoutUpTo(int idx, int w, int h) {
 		_layoutH = h;
 		resetLayout();
 	}
-	_pad = _fontSize;
+	_pad = _fontSize/2; /* half-em page padding: keep the text block wide */
+	if(_pad < 4) _pad = 4;
 	_lineH = _fontSize * _lineGap / 100;
 	if(_lineH < _fontSize + 2)
 		_lineH = _fontSize + 2;

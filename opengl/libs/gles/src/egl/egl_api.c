@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <time.h>
+#include <unistd.h>   /* TEMP diagnostic: access() file levers */
 
 #include <x/xwin.h>
 #include <graph/graph.h>
@@ -217,6 +218,10 @@ static int egl_profile_enabled(void)
     if (g_egl_profile < 0) {
         const char *v = getenv("PGL_PROFILE");
         g_egl_profile = v && atoi(v) != 0;
+        /* TEMP diagnostic: env does not propagate on this image, so a flag
+         * file enables the profiler for a board-side A/B run. */
+        if (access("/home/root/pgl_prof", F_OK) == 0)
+            g_egl_profile = 1;
     }
     return g_egl_profile;
 }
@@ -231,6 +236,9 @@ static int egl_direct_allowed(void)
          * black window.  The direct path remains available for an explicit
          * board-side A/B run with PGL_PRESENT_DIRECT=1. */
         g_egl_direct_allowed = v && atoi(v) != 0;
+        /* TEMP diagnostic: flag-file A/B lever (env does not propagate). */
+        if (access("/home/root/pgl_direct", F_OK) == 0)
+            g_egl_direct_allowed = 1;
     }
     return g_egl_direct_allowed;
 }
@@ -248,22 +256,40 @@ static int egl_native_render_size(int *w, int *h)
 static void egl_profile_report(unsigned long long now, int bw, int bh,
                                int dw, int dh, int shm)
 {
+    FILE *fp;
     if (!egl_profile_enabled())
         return;
+    /* TEMP diagnostic: stdout is reset to the console on exec, so also append
+     * the breakdown to a fixed file the host can fetch back. */
+    fp = fopen("/home/root/eglprof.txt", "a");
     if (!g_egl_epoch) {
         g_egl_epoch = now;
         printf("EGL_PROFILE present backbuffer=%dx%d window=%dx%d shm=%d direct_allowed=%d\n",
                bw, bh, dw, dh, shm, egl_direct_allowed());
         fflush(stdout);
+        if (fp) {
+            fprintf(fp, "EGL_PROFILE present backbuffer=%dx%d window=%dx%d shm=%d direct_allowed=%d\n",
+                    bw, bh, dw, dh, shm, egl_direct_allowed());
+        }
     }
     ++g_egl_frames;
-    if (now - g_egl_epoch < 5000000ull)
+    if (now - g_egl_epoch < 5000000ull) {
+        if (fp) fclose(fp);
         return;
+    }
     printf("EGL_PROFILE frames=%u swap=%.1fms flush=%.1fms repaint=%.1fms blit=%.1fms direct=%u fallback=%u par=%u\n",
            g_egl_frames, g_egl_swap_us / 1000.0, g_egl_flush_us / 1000.0,
            g_egl_repaint_us / 1000.0, g_egl_blit_us / 1000.0,
            g_egl_direct, g_egl_fallback, g_egl_par_blits);
     fflush(stdout);
+    if (fp) {
+        unsigned n = g_egl_frames ? g_egl_frames : 1;
+        fprintf(fp, "EGL_PROFILE frames=%u per-frame swap=%.2fms flush=%.2fms repaint=%.2fms blit=%.2fms direct=%u fallback=%u\n",
+                g_egl_frames, g_egl_swap_us / 1000.0 / n, g_egl_flush_us / 1000.0 / n,
+                g_egl_repaint_us / 1000.0 / n, g_egl_blit_us / 1000.0 / n,
+                g_egl_direct, g_egl_fallback);
+        fclose(fp);
+    }
     g_egl_epoch = now;
     g_egl_frames = 0;
     g_egl_swap_us = g_egl_flush_us = g_egl_repaint_us = g_egl_blit_us = 0;
@@ -451,9 +477,22 @@ static void egl_on_repaint(xwin_t *xwin, graph_t *g)
     if (dw != bw || dh != bh) {
         src.shm_id = -1;
     }
-    /* only a letterboxed frame leaves window pixels the blit does not write */
-    if (dx != 0 || dy != 0 || dw != g->w || dh != g->h)
-        graph_clear(g, 0xFF000000u);
+    /* The workspace canvas is NOCACHE shm on g2d boards, so a full-window
+       graph_clear is a whole-frame uncached CPU write every present - the
+       Vulkan teapot's present does no clear at all. When the blit covers the
+       whole window it overwrites every pixel, so skip the clear; only the
+       letterbox/pillarbox bars (scaled presents) need blackening, and those
+       go through graph_fill_rect, which offloads to g2d on shm canvases. */
+    if (dx != 0 || dy != 0 || dw != g->w || dh != g->h) {
+        if (dy > 0)
+            graph_fill_rect(g, 0, 0, g->w, dy, 0xFF000000u);
+        if (dy + dh < g->h)
+            graph_fill_rect(g, 0, dy + dh, g->w, g->h - dy - dh, 0xFF000000u);
+        if (dx > 0)
+            graph_fill_rect(g, 0, dy, dx, dh, 0xFF000000u);
+        if (dx + dw < g->w)
+            graph_fill_rect(g, dx + dw, dy, g->w - dx - dw, dh, 0xFF000000u);
+    }
     if (egl_profile_enabled())
         blit_start = egl_profile_us();
     /* fps_async normally copies ws_g to ws_g2 after this callback.  The GPU
