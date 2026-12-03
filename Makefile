@@ -13,23 +13,13 @@ DIRS = sdl2 \
 	oled_saver \
 	camera \
 	browser
-#	saver minivmac nx11 re3 blender
+#	saver minivmac nx11 re3 
 
 # qt needs the Qt tree that projects/qt/build.sh produces; if it is missing for
 # the current ARCH/HW, qt's Makefile now runs build.sh automatically and then
 # carries on, so no manual build.sh step is required.
 
 all: $(DIRS)
-
-# blender consumes the GLES/EGL headers and libEGL/libGLESv2 that opengl stages,
-# plus libimgui_gles.a and the imgui headers that the imgui project stages, into
-# the shared build_$(ARCH)/$(HW) include+lib dirs.  The DIRS below are independent
-# .PHONY targets, so under the machine build's default parallel make (-jN,
-# jobserver shared with sub-makes) blender would otherwise start compiling before
-# opengl/imgui finish staging and die with "EGL/egl.h: No such file" /
-# "imgui/imgui.h: No such file".  Order it after opengl, which is itself ordered
-# after imgui below (same idiom as opengl/Makefile's "apps: libs").
-blender: opengl
 
 # opencl's Phase-2 GPU front-end compiles kernels through the pglcompiler that
 # opengl stages into build_$(ARCH)/$(HW); the CPU-only Phase-1 build does not
