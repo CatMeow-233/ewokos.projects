@@ -3,6 +3,7 @@
 #include <Widget/Container.h>
 #include <Widget/LabelButton.h>
 #include <x++/X.h>
+#include <x/x.h>
 #include <graph/graph.h>
 #include <graph/graph_ex.h>
 #include <graph/graph_png.h>
@@ -1221,8 +1222,15 @@ protected:
                 }
             }
 
-            // Fireworks effect with colorful suit shapes at random positions
-            for(int i = 0; i < 25; i++) {
+            // Fireworks effect with colorful suit shapes at random positions.
+            // Particle counts scale with the hidpi AREA factor so the bigger
+            // physical board gets a proportionally denser celebration instead
+            // of the same fixed handful looking sparse; the per-particle sizes
+            // already ride hidpiSize below.
+            float hidpiArea = x_hidpi_ratio() * x_hidpi_ratio();
+            int fireworkCount = (int)(25 * hidpiArea + 0.5f);
+            int starCount = (int)(15 * hidpiArea + 0.5f);
+            for(int i = 0; i < fireworkCount; i++) {
                 // Pseudo-random placement based on phase and index
                 int seed = (int)(phase * 137 + i * 53) % 1000;
                 int x = r.x + (seed % r.w);
@@ -1235,7 +1243,7 @@ protected:
 
             // Blinking stars
             uint32_t starColor = (phase % 2 == 0) ? 0xFFFFFF00 : 0xFFFFFFFF;
-            for(int i = 0; i < 15; i++) {
+            for(int i = 0; i < starCount; i++) {
                 int seed = (int)(phase * 31 + i * 17) % 1000;
                 int x = r.x + (seed % r.w);
                 seed = (seed * 11 + i * 23) % 1000;
