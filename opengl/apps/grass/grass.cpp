@@ -126,6 +126,12 @@ static float g_hud_rect[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
  * yank the camera off the reference's untouched default view. */
 static int g_mdown = 0;
 
+/* Relative drag: the press point and the look position it started from, so
+ * a drag steers by its travel from wherever the view currently is instead
+ * of snapping the camera to the absolute pointer position. */
+static float g_down_x = 0.0f, g_down_y = 0.0f;
+static float g_base_mx = 0.0f, g_base_my = 0.0f;
+
 static uint32_t start_time = 0;
 static float    iGlobalTime = 0.0f;
 
@@ -486,8 +492,16 @@ static void on_event(xwin_t* xwin, xevent_t* ev)
             if (px >= g_hud_rect[0] && px <= g_hud_rect[2] &&
                 py >= g_hud_rect[1] && py <= g_hud_rect[3])
                 xwin_close(xwin);
-            if (kernel_tic_ms(0) - start_time >= 2000)
-                g_mdown = 1;
+            g_mdown = 1;
+            /* anchor the drag at the current view: an untouched look starts
+             * from the reference default, later drags continue from where
+             * the last one left the camera */
+            g_down_x = px;
+            g_down_y = (float)ev->value.mouse.y;
+            float rx = (scr_width  > 0) ? (float)win_width  / (float)scr_width  : 1.0f;
+            float ry = (scr_height > 0) ? (float)win_height / (float)scr_height : 1.0f;
+            g_base_mx = (g_mx < 0.0f) ? (win_width  * 0.5f) / rx : g_mx;
+            g_base_my = (g_my < 0.0f) ? (win_height * 0.7f) / ry : g_my;
         }
         else if (ev->state == MOUSE_STATE_UP) {
             g_mdown = 0;
@@ -495,13 +509,23 @@ static void on_event(xwin_t* xwin, xevent_t* ev)
         else if (ev->state == MOUSE_STATE_DRAG) {
             /* iMouse space: the GPU route feeds the shader the scaled compute
              * size as iResolution, so window-pixel events are divided back
-             * into that space in render_frame.  The device reports pointer y
-             * bottom-up, hence the flip: drag down pitches down, drag right
-             * yaws left, same as the reference page. */
+             * into that space in render_frame.  Steer by the travel from the
+             * press point on top of the anchored view, not by the absolute
+             * pointer position (that snapped the camera on every new drag).
+             * The device reports pointer y bottom-up, hence the flip: drag
+             * down pitches down, drag right yaws left, same as the reference
+             * page. */
             if (!g_mdown)
                 return;
-            g_mx = (float)ev->value.mouse.x;
-            g_my = (float)(scr_height - ev->value.mouse.y);
+            g_mx = g_base_mx + ((float)ev->value.mouse.x - g_down_x);
+            g_my = g_base_my + (g_down_y - (float)ev->value.mouse.y);
+            /* the accumulated look stays inside the frame like the absolute
+             * pointer used to: repeated drags must not run the camera past
+             * the reference's steering range */
+            if (g_mx < 0.0f) g_mx = 0.0f;
+            if (g_mx > (float)win_width)  g_mx = (float)win_width;
+            if (g_my < 0.0f) g_my = 0.0f;
+            if (g_my > (float)win_height) g_my = (float)win_height;
         }
     }
 }
