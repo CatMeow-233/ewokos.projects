@@ -1231,11 +1231,15 @@ protected:
             int fireworkCount = (int)(25 * hidpiArea + 0.5f);
             int starCount = (int)(15 * hidpiArea + 0.5f);
             for(int i = 0; i < fireworkCount; i++) {
-                // Pseudo-random placement based on phase and index
+                // Pseudo-random placement based on phase and index.  The seed
+                // lives in [0,1000), so map it proportionally across the rect:
+                // a plain seed % r.w caps the spread at 1000px, which on a
+                // hidpi board larger than 1000px confined the whole effect to
+                // the top-left corner.
                 int seed = (int)(phase * 137 + i * 53) % 1000;
-                int x = r.x + (seed % r.w);
+                int x = r.x + seed * r.w / 1000;
                 seed = (seed * 7 + i * 31) % 1000;
-                int y = r.y + (seed % r.h);
+                int y = r.y + seed * r.h / 1000;
                 int sz = X::hidpiSize(8) + X::hidpiSize((phase + i) % 14);
                 int suit = (phase + i) % 4;
                 drawSuit(g, x, y, sz, suit);
@@ -1245,9 +1249,9 @@ protected:
             uint32_t starColor = (phase % 2 == 0) ? 0xFFFFFF00 : 0xFFFFFFFF;
             for(int i = 0; i < starCount; i++) {
                 int seed = (int)(phase * 31 + i * 17) % 1000;
-                int x = r.x + (seed % r.w);
+                int x = r.x + seed * r.w / 1000;
                 seed = (seed * 11 + i * 23) % 1000;
-                int y = r.y + (seed % r.h);
+                int y = r.y + seed * r.h / 1000;
                 graph_fill_circle(g, x, y, X::hidpiSize(2), starColor);
             }
 
