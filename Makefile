@@ -1,5 +1,6 @@
 
 DIRS = sdl2 \
+	minivmac \
 	macemu \
 	nesemu \
 	opengl \
@@ -13,8 +14,9 @@ DIRS = sdl2 \
 	oled_saver \
 	camera \
 	browser \
-	git
-#	saver minivmac nx11 re3 
+	git \
+	re3
+#	saver nx11
 
 # qt needs the Qt tree that projects/qt/build.sh produces; if it is missing for
 # the current ARCH/HW, qt's Makefile now runs build.sh automatically and then
