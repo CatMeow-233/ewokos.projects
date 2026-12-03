@@ -404,8 +404,27 @@ private:
 
         int maxTableauHeight = layout.cardH;
         for(int i = 0; i < 7; i++) {
-            int pileHeight = getTableauPileHeight(tableau[i], layout.cardH,
-                layout.cardOffsetOpen, layout.cardOffsetClose);
+            int pileHeight;
+            if(dragging && drag.srcPile == &tableau[i] && drag.count > 0) {
+                /* Count the detached drag run as still attached so lifting
+                   cards never rescales the board. The fitted scale depends on
+                   the tallest pile; if it shrank on detach, every card cache
+                   would be invalidated and all visible cards re-rendered in one
+                   frame (a drag-start/drop hitch), and the whole board would
+                   visibly breathe. The drag cards are face-up, so rebuilding the
+                   full pile height here keeps the scale identical to pre-drag. */
+                int fullCount = tableau[i].count + drag.count;
+                pileHeight = layout.cardH;
+                for(int j = 0; j < fullCount - 1; j++) {
+                    bool up = (j < tableau[i].count) ?
+                        tableau[i].cards[j].faceUp : true;
+                    pileHeight += up ? layout.cardOffsetOpen : layout.cardOffsetClose;
+                }
+            }
+            else {
+                pileHeight = getTableauPileHeight(tableau[i], layout.cardH,
+                    layout.cardOffsetOpen, layout.cardOffsetClose);
+            }
             if(pileHeight > maxTableauHeight) {
                 maxTableauHeight = pileHeight;
             }
@@ -1891,8 +1910,7 @@ public:
         setRoot(root);
         root->setType(Container::VERTICAL);
 
-        CardsWidget* game = new CardsWidget();
-        root->add(game);
+        root->add(new CardsWidget());
 
         // Higher timer FPS keeps the same auto-finish duration but allows
         // smoother motion with more intermediate frames.
