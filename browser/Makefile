@@ -1,6 +1,3 @@
-# ewebview's make.inc switches between the EwokOS cross SDK and a local
-# host build on OS_TYPE; this tree always targets the OS (sw.extra used
-# to export this before the browser libs moved here).
 ifeq ($(OS_TYPE),)
 export OS_TYPE = ewokos
 endif
