@@ -1,5 +1,5 @@
 
-DIRS := 3ddemo Fireworks matrix teapot imgui_demo ocean grass rainwin colorglass pixar tuner macgl bricks cnn
+DIRS := 3ddemo Fireworks matrix teapot imgui_demo ocean grass rainwin colorglass pixar tuner macgl bricks cnn cube
 
 all: $(DIRS)
 

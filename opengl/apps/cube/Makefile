@@ -1,4 +1,4 @@
-PROJS_ROOT_DIR=..
+PROJS_ROOT_DIR=../../..
 include $(PROJS_ROOT_DIR)/make.inc
 
 TASK_OBJS = $(ARCH)/cube.o
@@ -6,8 +6,8 @@ TASK_OBJS = $(ARCH)/cube.o
 EXTRA_LIBS_DIR = $(EWOKOS_SYS_DIR)/build_$(ARCH)/$(HW)
 
 # <EGL/egl.h> + <GLES2/gl2.h> are installed into the shared build include dir by
-# project opengl's libs/gles, and the Dear ImGui headers land under
-# include/imgui (installed by projects/imgui).  cube is C++ (ImGui is C++):
+# libs/gles, and the Dear ImGui headers land under include/imgui (installed by
+# projects/imgui).  cube is C++ (ImGui is C++):
 # -I.../include resolves <EGL/...>, <GLES2/...> and "imgui/...", and
 # -I.../include/imgui lets the backend header find its sibling "imgui.h".
 CXXFLAGS += -I $(EXTRA_LIBS_DIR)/include -I $(EXTRA_LIBS_DIR)/include/imgui -D__ewokos__ -fno-threadsafe-statics
@@ -23,7 +23,7 @@ GLES_LIBS = $(EXTRA_LIBS_DIR)/lib/libimgui_gles.a \
 	$(EXTRA_LIBS_DIR)/lib/libGLESv2.a
 
 TASK = cube
-TASK_DIR = $(EWOKOS_SYS_DIR)/build_$(ARCH)/$(HW)/rootfs/apps/$(TASK)
+TASK_DIR = $(EWOKOS_SYS_DIR)/build_$(ARCH)/$(HW)/rootfs/apps/opengl/$(TASK)
 
 all: $(TASK)
 
