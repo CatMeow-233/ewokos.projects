@@ -1,4 +1,15 @@
 
+EWOKOS_ROOT_DIR := $(abspath ..)
+
+# Bare `make` / `make all` on a tty opens the ARCH -> HW -> projects menu
+# chain (tools/projmenu.sh) and forwards the choice to the machine's
+# `make projs <dirs>` entry so capability flags stay exported.  Explicit
+# project goals, non-tty stdin, make -n and PROJS_NOSEL=1 keep the legacy
+# build-all behavior (ARCH/HW then come from projects/make.inc defaults
+# or the caller's command line).
+PROJ_MENU_GOALS = $(filter-out all,$(MAKECMDGOALS))
+PROJ_DRYRUN = $(findstring n,$(firstword $(MAKEFLAGS)))
+
 DIRS = sdl2 \
 	minivmac \
 	macemu \
@@ -22,7 +33,20 @@ DIRS = sdl2 \
 # the current ARCH/HW, qt's Makefile now runs build.sh automatically and then
 # carries on, so no manual build.sh step is required.
 
-all: $(DIRS)
+all:
+	@if [ -z "$(PROJ_MENU_GOALS)" ] && [ -z "$(PROJS_NOSEL)" ] && [ -z "$(PROJ_DRYRUN)" ] && [ -t 0 ]; then \
+		sel=$$(bash $(EWOKOS_ROOT_DIR)/tools/projmenu.sh $(EWOKOS_ROOT_DIR) $(if $(ARCH),ARCH=$(ARCH)) $(if $(HW),HW=$(HW))); rc=$$?; \
+		if [ $$rc -eq 3 ]; then \
+			echo "make: cancelled."; exit 0; \
+		elif [ $$rc -ne 0 ]; then \
+			exit $$rc; \
+		fi; \
+		eval "$$sel"; \
+		echo "projs: ARCH=$$ARCH HW=$$HW -> $$MACHINE"; \
+		$(MAKE) -C "$$MACHINE" ARCH=$$ARCH HW=$$HW projs $$PROJS; \
+	else \
+		$(MAKE) $(DIRS); \
+	fi
 
 # opencl's Phase-2 GPU front-end compiles kernels through the pglcompiler that
 # opengl stages into build_$(ARCH)/$(HW); the CPU-only Phase-1 build does not
