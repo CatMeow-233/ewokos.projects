@@ -1,4 +1,15 @@
 SYS_DIR = ../../system
+# This Makefile includes the platform make.rule directly (not via
+# projects/make.inc), so a bare `make` here -- e.g. `make clean` from
+# projects/ with no machine env -- had ARCH empty and died at parse time
+# on '../../system/platform//make.rule'.  Default ARCH/HW exactly like
+# projects/make.inc does.
+ifeq ($(ARCH),)
+ARCH=aarch64
+endif
+ifeq ($(HW),)
+HW=virt
+endif
 include $(SYS_DIR)/platform/$(ARCH)/make.rule
 
 BUILD_DIR = $(SYS_DIR)/build_$(ARCH)/$(HW)
