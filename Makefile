@@ -74,7 +74,14 @@ cube: opengl
 $(DIRS):
 	@$(MAKE) -C $@
 
-.PHONY: all clean $(DIRS)
+# One-line canonical buildable-project list, consumed by the interactive
+# selector in system/platform/make.inc's projs recipe (tools/projsel.sh).
+# Sourced from DIRS so commented-out entries (saver, nx11) and non-project
+# dirs (usr, data, qt) never show up in the menu.
+list_dirs:
+	@echo $(DIRS)
+
+.PHONY: all clean list_dirs $(DIRS)
 
 clean:	
 	@for dir in $(DIRS); do \
