@@ -1,4 +1,4 @@
-# re3 on EwokOS
+# re3 — GTA III reverse-engineered port (EGL/GLES2)
 
 [re3](https://github.com/GTAmodding/re3) - the reverse-engineered implementation of
 GTA III - ported to EwokOS as a native X-window (libx) + EGL/GLES2 application.
