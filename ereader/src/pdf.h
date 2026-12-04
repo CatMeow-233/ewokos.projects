@@ -22,6 +22,8 @@ public:
 	bool open();
 	int  pageCount();
 	graph_t* renderPage(int idx, int w, int h, uint32_t ink);
+	/* natural page box (rotation applied), measured once at open() */
+	bool pageSize(int idx, int& w, int& h);
 	string title() { return _title; }
 	bool isTxt() { return false; }
 };

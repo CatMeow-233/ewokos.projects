@@ -57,9 +57,15 @@ ReaderWidget::ReaderWidget(Store* store, Preloader* pre) {
 	_open = false;
 	_pendingPage = 0;
 	_spread = 0;
+	_landscape = false;
 	_two = false;
+	_scroll = false;
 	_pageW = 0;
 	_pageH = 0;
+	_viewH = 0;
+	_totalH = 0;
+	_scrollY = 0;
+	_topsCount = -2;
 	_lastCount = -2;
 	_lastGen = 0;
 	_shownEpoch = 0;
@@ -81,6 +87,7 @@ ReaderWidget::ReaderWidget(Store* store, Preloader* pre) {
 	_seekDrag = false;
 	_downX = 0;
 	_downY = 0;
+	_lastY = 0;
 	_seekX0 = 0;
 	_seekX1 = 0;
 	_seekY = 0;
@@ -90,6 +97,7 @@ ReaderWidget::ReaderWidget(Store* store, Preloader* pre) {
 	memset(&_smallBtn, 0, sizeof(grect_t));
 	memset(&_bigBtn, 0, sizeof(grect_t));
 	memset(&_themeBtn, 0, sizeof(grect_t));
+	memset(&_layoutBtn, 0, sizeof(grect_t));
 	memset(&_seekHit, 0, sizeof(grect_t));
 }
 
@@ -153,6 +161,9 @@ void ReaderWidget::openBook(const string& fname) {
 	_spread = 0;
 	_pageW = 0; /* force geometry re-apply on first paint */
 	_pageH = 0;
+	_scrollY = 0;
+	_tops.clear();
+	_topsCount = -2;
 	_lastCount = -2;
 	_lastGen = 0;
 	_toolbar = true;
@@ -227,14 +238,30 @@ void ReaderWidget::startTransition(uint64_t newEpoch, int keepPage) {
 	_oldCount = _lastCount;
 	_holdEpoch = _shownEpoch;
 	uint32_t ink = palette(_store->settings.theme).ink;
-	int l, r;
-	spreadPages(_spread, l, r);
-	int pages[2] = {l, r};
+	int pages[2];
+	int hs[2];
+	if(_scroll) {
+		/* hold what the column currently shows, at its own height */
+		int f, l;
+		visiblePages(f, l);
+		pages[0] = f;
+		pages[1] = (l != f) ? l : -1;
+		hs[0] = pageHOf(f);
+		hs[1] = (pages[1] >= 0) ? pageHOf(pages[1]) : 0;
+	}
+	else {
+		int l, r;
+		spreadPages(_spread, l, r);
+		pages[0] = l;
+		pages[1] = r;
+		hs[0] = _pageH;
+		hs[1] = _pageH;
+	}
 	for(int i = 0; i < 2; i++) {
 		_holdPage[i] = pages[i];
 		_hold[i] = NULL;
 		if(pages[i] >= 0 && (_oldCount <= 0 || pages[i] < _oldCount))
-			_hold[i] = _pre->acquire(pages[i], _pageW, _pageH, ink, _holdEpoch);
+			_hold[i] = _pre->acquire(pages[i], _pageW, hs[i], ink, _holdEpoch);
 	}
 	_newEpoch = newEpoch;
 }
@@ -247,10 +274,22 @@ void ReaderWidget::abortTransition(bool commit) {
 }
 
 bool ReaderWidget::spreadReady(uint64_t epoch, int count, int spread) {
+	uint32_t ink = palette(_store->settings.theme).ink;
+	if(_scroll) {
+		/* every page the viewport touches must be rendered before swapping */
+		int first, last;
+		visiblePages(first, last);
+		for(int pg = first; pg <= last; pg++) {
+			if(pg < 0 || pg >= count)
+				continue;
+			if(!_pre->hasPage(pg, _pageW, pageHOf(pg), ink, epoch))
+				return false;
+		}
+		return true;
+	}
 	int l, r;
 	spreadPages(spread, l, r);
 	int pages[2] = {l, r};
-	uint32_t ink = palette(_store->settings.theme).ink;
 	for(int i = 0; i < 2; i++) {
 		int pg = pages[i];
 		if(pg < 0 || pg >= count)
@@ -289,25 +328,201 @@ void ReaderWidget::applyGeometry(const grect_t& r) {
 	int contentW = r.w;
 	int margin = pageMargin();
 	int gutter = pageGutter();
-	bool two = (contentW >= (int)(contentH * 1.15)) &&
+	bool landscape = (contentW >= (int)(contentH * 1.15)) &&
 		contentW >= X::hidpiSize(620);
+	/* landscape only: two-page spread, or one full-width page scrolled
+	   vertically. Portrait always turns single pages. */
+	bool two = landscape && _store->settings.twoPage;
+	bool scroll = landscape && !two;
 	int ph = contentH - margin*2;
-	int pw = two ? (contentW - margin*2 - gutter)/2 : contentW - margin*2;
+	int full = contentW - margin*2;
+	/* scrolling single page: 2/3 of the width keeps the measure readable,
+	   centred on the desk; a full-width line of text is too long to read */
+	int pw = two ? (full - gutter)/2 : (scroll ? full*2/3 : full);
 	if(ph < 64) ph = 64;
 	if(pw < 64) pw = 64;
-	if(pw == _pageW && ph == _pageH && two == _two && _pageW > 0)
+	if(pw == _pageW && ph == _pageH && two == _two && scroll == _scroll && _pageW > 0)
 		return;
+	/* keep the reading position across a mode/geometry switch */
+	int keep = (_pageW > 0) ? (_scroll ? scrollPage() : firstPage(_spread)) : _pendingPage;
 	abortTransition(true);
-	int keep = (_pageW > 0) ? firstPage(_spread) : _pendingPage;
+	_landscape = landscape;
 	_two = two;
+	_scroll = scroll;
 	_pageW = pw;
 	_pageH = ph;
+	_viewH = ph;
 	_spread = spreadOf(keep);
 	if(_lastCount > 0 && _spread > maxSpread(_lastCount))
 		_spread = maxSpread(_lastCount);
 	_pendingPage = -1;
 	_anim = false;
+	_topsCount = -2; /* page heights changed: rebuild the column */
+	buildTops();
+	if(_scroll)
+		scrollToPage(_spread);
 	requestPages();
+}
+
+/* ---- single-page scroll column ------------------------------------------- */
+/* One page per row, stacked with the spread gutter between them. Text
+   books keep the viewport height (so a scroll step lands on the next
+   page); PDF pages keep their own aspect at the column width. */
+void ReaderWidget::buildTops() {
+	if(!_scroll) {
+		_tops.clear();
+		_topsCount = -2;
+		_totalH = 0;
+		return;
+	}
+	if(_topsCount == _lastCount && !_tops.empty())
+		return;
+	bool first = _tops.empty(); /* the column did not exist yet */
+	int keep = _spread;         /* reading position to restore */
+	_topsCount = _lastCount;
+	_tops.clear();
+	_totalH = 0;
+	int n = _lastCount > 0 ? _lastCount : 0;
+	if(n <= 0)
+		return;
+	int gap = pageGutter();
+	int y = 0;
+	for(int i = 0; i < n; i++) {
+		_tops.push_back(y);
+		int h = _pageH;
+		if(_pdf) {
+			int nw = 0, nh = 0;
+			if(_pre->pageSize(i, nw, nh) && nw > 0 && nh > 0) {
+				/* fit the column width: height follows the page aspect */
+				h = (int)((double)_pageW * (double)nh / (double)nw + 0.5);
+				if(h < 64) h = 64;
+			}
+		}
+		y += h + gap;
+	}
+	_tops.push_back(y); /* sentinel: total + gap */
+	_totalH = y - gap;
+	/* the page count only became known now: honour the position the
+	   reader was waiting on instead of snapping back to the top */
+	if(first)
+		scrollToPage(keep);
+}
+
+int ReaderWidget::pageHOf(int idx) const {
+	if(idx < 0 || idx + 1 >= (int)_tops.size())
+		return _pageH;
+	return _tops[idx+1] - _tops[idx] - pageGutter();
+}
+
+void ReaderWidget::visiblePages(int& first, int& last) {
+	int n = (int)_tops.size() - 1;
+	if(n <= 0) {
+		first = last = _spread;
+		return;
+	}
+	first = 0;
+	while(first + 1 < n && _tops[first+1] <= _scrollY)
+		first++;
+	last = first;
+	while(last + 1 < n && _tops[last+1] < _scrollY + _viewH)
+		last++;
+}
+
+int ReaderWidget::scrollMax() const {
+	int m = _totalH - _viewH;
+	return m > 0 ? m : 0;
+}
+
+/* the page under the reading line (a third of the way down the view) */
+int ReaderWidget::scrollPage() {
+	int n = (int)_tops.size() - 1;
+	if(n <= 0)
+		return _spread;
+	int y = _scrollY + _viewH/3;
+	for(int i = 0; i < n; i++)
+		if(y < _tops[i+1])
+			return i;
+	return n - 1;
+}
+
+void ReaderWidget::clampScroll() {
+	if(_scrollY < 0)
+		_scrollY = 0;
+	int m = scrollMax();
+	if(_scrollY > m)
+		_scrollY = m;
+	_spread = scrollPage();
+}
+
+void ReaderWidget::scrollBy(int dy) {
+	if(!_scroll || dy == 0)
+		return;
+	int before = _scrollY;
+	_scrollY += dy;
+	clampScroll();
+	if(_scrollY == before)
+		return;
+	requestPages();
+	update();
+}
+
+void ReaderWidget::scrollToPage(int page) {
+	if(!_scroll)
+		return;
+	int n = (int)_tops.size() - 1;
+	if(n <= 0) {
+		_scrollY = 0;
+		return;
+	}
+	if(page < 0) page = 0;
+	if(page > n - 1) page = n - 1;
+	_scrollY = _tops[page];
+	clampScroll();
+}
+
+/* one screenful, leaving a sliver of the previous page for context */
+int ReaderWidget::scrollStep() const {
+	int s = _viewH - X::hidpiSize(48);
+	if(s < X::hidpiSize(40))
+		s = X::hidpiSize(40);
+	return s;
+}
+
+/* landscape layout toggle: spread <-> single full-width scrolling page */
+void ReaderWidget::toggleLayout() {
+	_store->settings.twoPage = _store->settings.twoPage ? 0 : 1;
+	_store->save();
+	_anim = false;
+	update(); /* applyGeometry picks the new mode up on the next paint */
+}
+
+void ReaderWidget::requestScrollPages(uint32_t ink, uint64_t epoch) {
+	vector<PageReq> reqs;
+	int first, last;
+	visiblePages(first, last);
+	int n = (int)_tops.size() - 1;
+	/* what the viewport shows first, then one ahead, then one behind */
+	int order[8];
+	int cnt = 0;
+	for(int pg = first; pg <= last && cnt < 6; pg++)
+		order[cnt++] = pg;
+	if(last + 1 < n && cnt < 8)
+		order[cnt++] = last + 1;
+	if(first - 1 >= 0 && cnt < 8)
+		order[cnt++] = first - 1;
+	for(int k = 0; k < cnt; k++) {
+		int pg = order[k];
+		if(pg < 0 || (n > 0 && pg >= n))
+			continue;
+		bool dup = false;
+		for(size_t i = 0; i < reqs.size(); i++)
+			if(reqs[i].page == pg) { dup = true; break; }
+		if(dup)
+			continue;
+		PageReq q = {pg, _pageW, pageHOf(pg), ink, epoch};
+		reqs.push_back(q);
+	}
+	_pre->request(reqs);
 }
 
 void ReaderWidget::requestPages() {
@@ -316,6 +531,10 @@ void ReaderWidget::requestPages() {
 	int count = _lastCount > 0 ? _lastCount : 0;
 	uint32_t ink = palette(_store->settings.theme).ink;
 	uint64_t eq = _newEpoch != 0 ? _newEpoch : _shownEpoch;
+	if(_scroll) {
+		requestScrollPages(ink, eq);
+		return;
+	}
 	vector<PageReq> reqs;
 	/* current spread first, then the one ahead, then the one behind */
 	int order[3] = {_spread, _spread + 1, _spread - 1};
@@ -376,6 +595,11 @@ void ReaderWidget::gotoSpread(int s, bool animate) {
 void ReaderWidget::turn(int dir) {
 	if(!_open)
 		return;
+	if(_scroll) {
+		/* no page turning in the column: advance by one screenful */
+		scrollBy(dir > 0 ? scrollStep() : -scrollStep());
+		return;
+	}
 	if(dir < 0 && _spread <= 0)
 		return;
 	if(dir > 0 && _lastCount > 0 && _spread >= maxSpread(_lastCount))
@@ -392,6 +616,14 @@ void ReaderWidget::seekTo(int x) {
 	int page = pct * _lastCount / 100;
 	if(page > _lastCount - 1)
 		page = _lastCount - 1;
+	if(_scroll) {
+		if(scrollPage() != page) {
+			scrollToPage(page);
+			requestPages();
+			update();
+		}
+		return;
+	}
 	int s = spreadOf(page);
 	if(s != _spread) {
 		if(_newEpoch != 0)
@@ -404,19 +636,19 @@ void ReaderWidget::seekTo(int x) {
 }
 
 /* ---- painting -------------------------------------------------------------- */
-void ReaderWidget::drawPaper(graph_t* g, const Palette& p, int x, int y) {
+void ReaderWidget::drawPaper(graph_t* g, const Palette& p, int x, int y, int w, int h) {
 	uint32_t shadow = (_store->settings.theme == THEME_NIGHT) ?
 		0x66000000 : 0x2a3a3226;
-	graphShadowRound(g, x, y, _pageW, _pageH, X::hidpiSize(3), p.page, shadow);
+	graphShadowRound(g, x, y, w, h, X::hidpiSize(3), p.page, shadow);
 }
 
 void ReaderWidget::drawSlot(graph_t* g, font_t* font, const Palette& p,
-		int page, int x, int y, uint64_t epoch) {
-	drawPaper(g, p, x, y);
+		int page, int x, int y, int w, int h, uint64_t epoch) {
+	drawPaper(g, p, x, y, w, h);
 	if(page < 0 || (_lastCount > 0 && page >= _lastCount)) {
 		/* blank leaf facing the first page: quiet bookplate */
 		int fx = x + X::hidpiSize(18), fy = y + X::hidpiSize(18);
-		graph_round(g, fx, fy, _pageW - X::hidpiSize(36), _pageH - X::hidpiSize(36),
+		graph_round(g, fx, fy, w - X::hidpiSize(36), h - X::hidpiSize(36),
 				2, 1, p.line);
 		return;
 	}
@@ -433,12 +665,12 @@ void ReaderWidget::drawSlot(graph_t* g, font_t* font, const Palette& p,
 		}
 	}
 	if(pg == NULL)
-		pg = _pre->acquire(page, _pageW, _pageH, p.ink, epoch);
+		pg = _pre->acquire(page, w, h, p.ink, epoch);
 	if(pg != NULL) {
 		if(_pdf)
-			graph_blt(pg, 0, 0, _pageW, _pageH, g, x, y, _pageW, _pageH);
+			graph_blt(pg, 0, 0, w, h, g, x, y, w, h);
 		else
-			graph_blt_alpha(pg, 0, 0, _pageW, _pageH, g, x, y, _pageW, _pageH, 255);
+			graph_blt_alpha(pg, 0, 0, w, h, g, x, y, w, h, 255);
 		if(!held)
 			_pre->release(pg);
 	}
@@ -446,7 +678,7 @@ void ReaderWidget::drawSlot(graph_t* g, font_t* font, const Palette& p,
 		if(font != NULL) {
 			const char* msg = (_lastCount < 0) ? "排版中…" : "渲染中…";
 			int fs = X::hidpiSize(12);
-			graph_draw_text_font_align(g, x, y, _pageW, _pageH,
+			graph_draw_text_font_align(g, x, y, w, h,
 					msg, font, fs, p.faint, FONT_ALIGN_CENTER);
 		}
 	}
@@ -462,16 +694,34 @@ void ReaderWidget::drawSpread(graph_t* g, font_t* font, const Palette& p,
 	if(_two) {
 		int total = _pageW*2 + gutter;
 		int x0 = content.x + (content.w - total)/2 + offsetX;
-		drawSlot(g, font, p, l, x0, y0, epoch);
-		drawSlot(g, font, p, rr, x0 + _pageW + gutter, y0, epoch);
+		drawSlot(g, font, p, l, x0, y0, _pageW, _pageH, epoch);
+		drawSlot(g, font, p, rr, x0 + _pageW + gutter, y0, _pageW, _pageH, epoch);
 		/* spine shadow between the two leaves */
 		graph_fill_rect(g, x0 + _pageW, y0, gutter, _pageH, 0x10000000);
 		graph_fill_rect(g, x0 + _pageW + gutter/2, y0, 1, _pageH, 0x22000000);
 	}
 	else {
 		int x0 = content.x + (content.w - _pageW)/2 + offsetX;
-		drawSlot(g, font, p, l, x0, y0, epoch);
+		drawSlot(g, font, p, l, x0, y0, _pageW, _pageH, epoch);
 	}
+}
+
+/* single page per row, stacked: only what the viewport touches */
+void ReaderWidget::drawColumn(graph_t* g, font_t* font, const Palette& p,
+		const grect_t& content, uint64_t epoch) {
+	int margin = pageMargin();
+	int x0 = content.x + (content.w - _pageW)/2;
+	int n = (int)_tops.size() - 1;
+	if(n <= 0) {
+		/* page count still unknown: show the page being laid out */
+		drawSlot(g, font, p, _spread, x0, content.y + margin, _pageW, _pageH, epoch);
+		return;
+	}
+	int first, last;
+	visiblePages(first, last);
+	int y0 = content.y + margin - _scrollY;
+	for(int i = first; i <= last; i++)
+		drawSlot(g, font, p, i, x0, y0 + _tops[i], _pageW, pageHOf(i), epoch);
 }
 
 void ReaderWidget::drawBars(graph_t* g, XTheme* theme, const grect_t& r,
@@ -499,6 +749,7 @@ void ReaderWidget::drawBars(graph_t* g, XTheme* theme, const grect_t& r,
 	int leftmost = th.x;
 	memset(&_smallBtn, 0, sizeof(grect_t));
 	memset(&_bigBtn, 0, sizeof(grect_t));
+	memset(&_layoutBtn, 0, sizeof(grect_t));
 	if(!_pdf) {
 		int wplus = pillW(font, "A+", bs);
 		grect_t bp = pill(g, font, "A+", bs, th.x - X::hidpiSize(8) - wplus,
@@ -509,6 +760,16 @@ void ReaderWidget::drawBars(graph_t* g, XTheme* theme, const grect_t& r,
 				by, bh, p.bg, p.barInk, p.line);
 		_smallBtn = bm; _smallBtn.x -= r.x; _smallBtn.y -= r.y;
 		leftmost = bm.x;
+	}
+	/* landscape only: spread <-> single full-width scrolling page */
+	if(_landscape) {
+		string ll = fmt("布局·%s", _two ? "双页" : "单页");
+		int lwid = pillW(font, ll.c_str(), bs);
+		grect_t lb = pill(g, font, ll.c_str(), bs,
+				leftmost - X::hidpiSize(8) - lwid, by, bh,
+				p.bg, p.barInk, p.line);
+		_layoutBtn = lb; _layoutBtn.x -= r.x; _layoutBtn.y -= r.y;
+		leftmost = lb.x;
 	}
 	int ts = X::hidpiSize(14);
 	int tx0 = back.x + back.w + X::hidpiSize(16);
@@ -539,7 +800,8 @@ void ReaderWidget::drawBars(graph_t* g, XTheme* theme, const grect_t& r,
 						firstPage(_spread) + 1, last + 1, count);
 		}
 		else {
-			left = fmt("第 %d 页 / 共 %d 页", _spread + 1, count);
+			left = fmt("第 %d 页 / 共 %d 页",
+					(_scroll ? scrollPage() : _spread) + 1, count);
 		}
 		right = fmt("%d%%", curPercent(count));
 	}
@@ -589,6 +851,7 @@ void ReaderWidget::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 		return;
 
 	applyGeometry(r);
+	buildTops(); /* picks up a page count that arrived since the last paint */
 	grect_t content = {r.x, r.y + topBarH(), r.w, r.h - topBarH() - botBarH()};
 	font_t* font = theme->getFont();
 
@@ -621,7 +884,10 @@ void ReaderWidget::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 	graph_set_clip(g, content.x, content.y, content.w, content.h);
 	/* during a font-size swap the held old pages stay on screen
 	   unchanged; the new epoch appears in one full repaint at commit */
-	if(_anim) {
+	if(_scroll) {
+		drawColumn(g, font, p, content, _shownEpoch);
+	}
+	else if(_anim) {
 		double t = (double)_animStep / (double)ANIM_STEPS;
 		double inv = 1.0 - t;
 		double e = 1.0 - inv*inv*inv; /* ease-out cubic */
@@ -676,6 +942,9 @@ void ReaderWidget::onTimer(uint32_t timerFPS, uint32_t timerSteps) {
 					releaseHolds();
 					_newEpoch = 0;
 					_anim = false;
+					buildTops();
+					if(_scroll)
+						clampScroll();
 					requestPages();
 					saveProgress();
 					changed = true;
@@ -694,6 +963,9 @@ void ReaderWidget::onTimer(uint32_t timerFPS, uint32_t timerSteps) {
 	int count = _pre->pageCount();
 	if(count != _lastCount) {
 		_lastCount = count;
+		buildTops();
+		if(_scroll)
+			clampScroll();
 		if(count > 0 && _spread > maxSpread(count))
 			_spread = maxSpread(count);
 		requestPages();
@@ -714,6 +986,7 @@ bool ReaderWidget::onMouse(xevent_t* ev) {
 		_moved = false;
 		_downX = ev->value.mouse.x;
 		_downY = ev->value.mouse.y;
+		_lastY = ev->value.mouse.y;
 		if(_toolbar && _lastCount > 0 &&
 				check_in_rect(pos.x, pos.y, &_seekHit)) {
 			_seekDrag = true;
@@ -730,8 +1003,27 @@ bool ReaderWidget::onMouse(xevent_t* ev) {
 			int dy = ev->value.mouse.y - _downY;
 			if(abs(dx) > X::hidpiSize(6) || abs(dy) > X::hidpiSize(6))
 				_moved = true;
+			if(_scroll) {
+				/* the column follows the finger 1:1 */
+				int step = ev->value.mouse.y - _lastY;
+				_lastY = ev->value.mouse.y;
+				if(step != 0)
+					scrollBy(-step);
+			}
 		}
 		return true;
+	case MOUSE_STATE_MOVE:
+		/* wheel notches carry no delta: synthesize one from the view */
+		if(_scroll && _lastCount > 0 &&
+				(ev->value.mouse.button == MOUSE_BUTTON_SCROLL_UP ||
+				 ev->value.mouse.button == MOUSE_BUTTON_SCROLL_DOWN)) {
+			int step = _viewH/5;
+			if(step < X::hidpiSize(20))
+				step = X::hidpiSize(20);
+			scrollBy(ev->value.mouse.button == MOUSE_BUTTON_SCROLL_UP ? -step : step);
+			return true;
+		}
+		return false;
 	case MOUSE_STATE_UP:
 	case MOUSE_STATE_CLICK: {
 		if(!_down)
@@ -743,6 +1035,8 @@ bool ReaderWidget::onMouse(xevent_t* ev) {
 			return true;
 		}
 		if(_moved) {
+			if(_scroll)
+				return true; /* the drag already scrolled the column */
 			/* horizontal swipe turns the page */
 			int dx = ev->value.mouse.x - _downX;
 			int dy = ev->value.mouse.y - _downY;
@@ -767,9 +1061,25 @@ bool ReaderWidget::onMouse(xevent_t* ev) {
 				changeFontSize(2);
 				return true;
 			}
+			if(_landscape && check_in_rect(pos.x, pos.y, &_layoutBtn)) {
+				toggleLayout();
+				return true;
+			}
 		}
-		/* tap zones: left third back, right third forward, middle chrome */
+		/* tap zones: left third back, right third forward, middle chrome.
+		   In the scrolling column the side zones move one screenful. */
 		int w = getRootArea().w;
+		if(_scroll) {
+			if(pos.x < w/3)
+				scrollBy(-scrollStep());
+			else if(pos.x > w*2/3)
+				scrollBy(scrollStep());
+			else {
+				_toolbar = !_toolbar;
+				update();
+			}
+			return true;
+		}
 		if(pos.x < w/3)
 			turn(-1);
 		else if(pos.x > w*2/3)
@@ -789,6 +1099,33 @@ bool ReaderWidget::onIM(xevent_t* ev) {
 	if(!_open || ev->state != XIM_STATE_PRESS)
 		return false;
 	int v = ev->value.im.value;
+	if(_scroll) {
+		/* continuous column: keys scroll, nothing turns a page */
+		int line = _viewH/5;
+		if(line < X::hidpiSize(20))
+			line = X::hidpiSize(20);
+		if(v == KEY_LEFT || v == KEY_UP || v == JOYSTICK_LEFT) {
+			scrollBy(-line);
+			return true;
+		}
+		if(v == KEY_RIGHT || v == KEY_DOWN || v == ' ' || v == JOYSTICK_RIGHT) {
+			scrollBy(scrollStep());
+			return true;
+		}
+		if(v == KEY_HOME) {
+			scrollToPage(0);
+			requestPages();
+			update();
+			return true;
+		}
+		if(v == KEY_END) {
+			int n = (int)_tops.size() - 1;
+			scrollToPage(n > 0 ? n - 1 : 0);
+			requestPages();
+			update();
+			return true;
+		}
+	}
 	if(v == KEY_LEFT || v == KEY_UP || v == JOYSTICK_LEFT) {
 		turn(-1);
 		return true;

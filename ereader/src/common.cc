@@ -72,6 +72,7 @@ Settings::Settings() {
 	fontSize = 16;
 	theme = THEME_PAPER;
 	lineGap = 150;
+	twoPage = 1;
 	shelfDir = SHELF_DEFAULT;
 }
 
@@ -89,12 +90,14 @@ void Store::load() {
 	settings.fontSize = json_get_int_def(v, "fontSize", 16);
 	settings.theme    = json_get_int_def(v, "theme", THEME_PAPER);
 	settings.lineGap  = json_get_int_def(v, "lineGap", 150);
+	settings.twoPage  = json_get_int_def(v, "twoPage", 1);
 	if(settings.fontSize < 12) settings.fontSize = 12;
 	if(settings.fontSize > 40) settings.fontSize = 40;
 	if(settings.theme < 0 || settings.theme >= THEME_COUNT)
 		settings.theme = THEME_PAPER;
 	if(settings.lineGap < 120) settings.lineGap = 120;
 	if(settings.lineGap > 220) settings.lineGap = 220;
+	settings.twoPage = settings.twoPage ? 1 : 0;
 	json_var_unref(v);
 }
 
@@ -105,6 +108,7 @@ void Store::save() {
 	json_var_add(v, "fontSize", json_var_new_int(settings.fontSize));
 	json_var_add(v, "theme", json_var_new_int(settings.theme));
 	json_var_add(v, "lineGap", json_var_new_int(settings.lineGap));
+	json_var_add(v, "twoPage", json_var_new_int(settings.twoPage ? 1 : 0));
 
 	json_var_t* prog = json_var_new_obj(NULL, NULL);
 	for(size_t i = 0; i < _progress.size(); i++) {

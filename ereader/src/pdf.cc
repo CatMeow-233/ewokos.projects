@@ -3099,6 +3099,32 @@ void Render::run(const uint8_t* data, int n) {
 }
 
 /* ============================ PdfBook ================================= */
+
+/* natural page size (CropBox/MediaBox, rotation applied) in PDF units */
+static bool pageNatural(PdfDoc& doc, int idx, double& dw, double& dh) {
+	if(idx < 0 || idx >= (int)doc.pages.size())
+		return false;
+	Obj page = doc.pages[idx];
+	const Obj* cb = page.get("CropBox");
+	const Obj* mb = page.get("MediaBox");
+	Obj box;
+	if(cb != NULL && cb->t == O_ARR && cb->a.size() >= 4) box = *cb;
+	else if(mb != NULL && mb->t == O_ARR && mb->a.size() >= 4) box = *mb;
+	else return false;
+	double bx[4];
+	for(int i = 0; i < 4; i++) bx[i] = doc.resolve(box.a[i]).num();
+	double pw = bx[2] - bx[0], ph = bx[3] - bx[1];
+	if(pw <= 1 || ph <= 1)
+		return false;
+	int rot = 0;
+	const Obj* rotO = page.get("Rotate");
+	if(rotO != NULL) rot = (int)doc.resolve(*rotO).num();
+	rot = ((rot % 360) + 360) % 360;
+	dw = (rot == 90 || rot == 270) ? ph : pw;
+	dh = (rot == 90 || rot == 270) ? pw : ph;
+	return true;
+}
+
 struct PdfBook::Impl {
 	uint8_t* data;
 	int size;
@@ -3107,6 +3133,7 @@ struct PdfBook::Impl {
 	pthread_mutex_t mtx;
 	bool ok;
 	int count;
+	vector<int> nw, nh;   /* natural page sizes, filled once by open() */
 
 	Impl() : data(NULL), size(0), ok(false), count(0) {
 		pthread_mutex_init(&mtx, NULL);
@@ -3145,11 +3172,29 @@ bool PdfBook::open() {
 		_p->data = NULL;
 	}
 	_p->count = _p->ok ? (int)_p->doc.pages.size() : 0;
+	/* measure every page up front: the reader asks for natural sizes from
+	   the UI thread and must never wait on a render in progress */
+	_p->nw.assign(_p->count, 0);
+	_p->nh.assign(_p->count, 0);
+	for(int i = 0; i < _p->count; i++) {
+		double dw = 0, dh = 0;
+		if(!pageNatural(_p->doc, i, dw, dh)) { dw = 612; dh = 792; }
+		_p->nw[i] = (int)(dw + 0.5);
+		_p->nh[i] = (int)(dh + 0.5);
+	}
 	return _p->ok;
 }
 
 int PdfBook::pageCount() {
 	return _p->count;
+}
+
+bool PdfBook::pageSize(int idx, int& w, int& h) {
+	if(!_p->ok || idx < 0 || idx >= (int)_p->nw.size())
+		return false;
+	w = _p->nw[idx];
+	h = _p->nh[idx];
+	return w > 0 && h > 0;
 }
 
 graph_t* PdfBook::renderPage(int idx, int w, int h, uint32_t ink) {

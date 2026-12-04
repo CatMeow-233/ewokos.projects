@@ -317,6 +317,14 @@ bool Preloader::hasPage(int page, int w, int h, uint32_t ink, uint64_t epoch) {
 	return _cache.has(page, w, h, ink, epoch);
 }
 
+bool Preloader::pageSize(int idx, int& w, int& h) {
+	pthread_mutex_lock(&_mtx);
+	bool r = (_pending == NULL && !_closeReq && _book != NULL && _opened && _openOk) ?
+			_book->pageSize(idx, w, h) : false;
+	pthread_mutex_unlock(&_mtx);
+	return r;
+}
+
 void Preloader::request(const vector<PageReq>& reqs) {
 	pthread_mutex_lock(&_mtx);
 	_want = reqs;

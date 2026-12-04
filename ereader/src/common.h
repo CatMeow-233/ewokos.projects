@@ -48,6 +48,7 @@ struct Settings {
 	int fontSize;   /* logical px, 12..40 (hidpi-scaled when rendering) */
 	int theme;      /* THEME_*             */
 	int lineGap;    /* line height percent */
+	int twoPage;    /* landscape: 1 = two-page spread, 0 = single-page scroll */
 	string shelfDir;
 
 	Settings();

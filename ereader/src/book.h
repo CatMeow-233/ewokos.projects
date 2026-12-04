@@ -20,6 +20,12 @@ public:
 	virtual bool isTxt() = 0;
 	virtual void setFontSize(int px) { (void)px; }
 	virtual void setLineGap(int pct) { (void)pct; }
+	/* natural (rotation applied) page size in abstract units; false when
+	   the book has no fixed page shape (text reflows to any width) */
+	virtual bool pageSize(int idx, int& w, int& h) {
+		(void)idx; (void)w; (void)h;
+		return false;
+	}
 	/* ask a long render/layout to bail out (book is being replaced) */
 	virtual void abort() { }
 	/* background pagination chunk while no page job is pending;
@@ -118,6 +124,7 @@ public:
 	int  pageCount();
 	uint64_t epoch();
 	bool hasPage(int page, int w, int h, uint32_t ink, uint64_t epoch);
+	bool pageSize(int idx, int& w, int& h);
 
 	/* replace the wanted page list (priority order); stale renders drop */
 	void request(const vector<PageReq>& reqs);
