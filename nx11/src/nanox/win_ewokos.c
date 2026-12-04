@@ -29,6 +29,12 @@
  * (the graph library's NEON scaler just replicates the pixels); a fractional
  * one goes through the same scaler's bilinear path.
  *
+ * The upscale goes through a second desktop-sized canvas instead of straight
+ * into the workspace: the scalers read and write rows at g->w, so they can only
+ * take a full-width band of a canvas, never a window-sized rectangle of it.
+ * The band is scaled into that canvas and the workspace takes its part with a
+ * plain graph_blt().
+ *
  * Geometry, stacking and focus are kept in sync in both directions.  Callbacks
  * from libx only record a request (they can be invoked from inside
  * xwin_repaint, which holds the window's painting lock, so calling back into
@@ -75,6 +81,7 @@ typedef struct nx11xwin {
 
 static x_t			_xctx;
 static graph_t *	_vfb;			/* the virtual screen*/
+static graph_t *	_scaled;		/* the virtual screen scaled to desktop pixels*/
 static NX11XWIN *	_winlist;
 static int			_xserv_pid = -1;
 static int32_t		_disp_index;
@@ -163,6 +170,26 @@ nx11x_screen_init(int *pxres, int *pyres)
 	}
 	graph_clear(_vfb, argb(0, 0, 0, 0));
 
+	/* the scalers treat a graph_t as a contiguous image (row stride ==
+	   g->w), so the upscale cannot go straight from a window's part of the
+	   virtual screen into the workspace: it lands on this desktop-sized
+	   canvas, in full-width bands, and the workspace takes its part with a
+	   plain graph_blt.  Without it there is no scaled picture at all, so
+	   fall back to 1:1 rather than show garbage.*/
+	if (_ratio > 1.0f) {
+		_scaled = graph_new(NULL, nx11x_l2p(xres), nx11x_l2p(yres));
+		if (_scaled == NULL || _scaled->buffer == NULL) {
+			slog("nx11: cannot allocate the %dx%d scaled screen, hidpi off\n",
+					nx11x_l2p(xres), nx11x_l2p(yres));
+			if (_scaled != NULL) {
+				graph_free(_scaled);
+				_scaled = NULL;
+			}
+			_ratio = 1.0f;
+		} else
+			graph_clear(_scaled, argb(0, 0, 0, 0));
+	}
+
 	*pxres = xres;
 	*pyres = yres;
 	_ready = 1;
@@ -186,6 +213,10 @@ nx11x_screen_term(void)
 	if (_vfb != NULL) {
 		graph_free(_vfb);
 		_vfb = NULL;
+	}
+	if (_scaled != NULL) {
+		graph_free(_scaled);
+		_scaled = NULL;
 	}
 	/* drop this process's event pool on the server, the way x_run() does*/
 	if (_xserv_pid >= 0)
@@ -362,7 +393,6 @@ nx11x_on_repaint(xwin_t *xwin, graph_t *g)
 	int x0, y0, x1, y1, sx0, sy0, sx1, sy1;
 	int dx0, dy0, dx1, dy1;
 	int sw, sh, dw, dh;
-	graph_t sv, dv;
 
 	if (nw == NULL || _vfb == NULL || g == NULL || g->buffer == NULL ||
 			xwin->xinfo == NULL)
@@ -442,14 +472,30 @@ nx11x_on_repaint(xwin_t *xwin, graph_t *g)
 		graph_blt(_vfb, x0, y0, sw, sh, g, dx0, dy0, dw, dh);
 		return;
 	}
+	if (_scaled == NULL)
+		return;
 
-	/* The graph scalers work on whole surfaces, so both sides go in as
-	   sub-views.  graph_init() leaves shm_id at -1 for a view, which keeps
-	   the arch/NEON path on virtual addresses instead of handing a hardware
-	   engine a physical base that is not the view's own.*/
-	graph_init(&sv, _vfb->buffer + (size_t)y0 * _vfb->w + x0, sw, sh);
-	graph_init(&dv, g->buffer + (size_t)dy0 * g->w + dx0, dw, dh);
-	graph_scale_tof_fast(&sv, &dv, _ratio);
+	/* Scale the band this present covers into the scaled canvas.  Both sides
+	   are full-width views on purpose: graph_scale_tof_fast() reads and writes
+	   rows at g->w, so a view narrower than its canvas would make it walk
+	   diagonally through the buffer instead of down the rows.*/
+	{
+		graph_t sv, dv;
+		int s_y0 = nx11x_l2p(y0);
+		int s_h = nx11x_l2p(y0 + sh) - s_y0;
+
+		if (s_h < 1)
+			return;
+		graph_init(&sv, _vfb->buffer + (size_t)y0 * _vfb->w, _vfb->w, sh);
+		graph_init(&dv, _scaled->buffer + (size_t)s_y0 * _scaled->w,
+				_scaled->w, s_h);
+		graph_scale_tof_fast(&sv, &dv, _ratio);
+	}
+
+	/* and hand the window its part: scaled-canvas pixels are desktop pixels,
+	   so the workspace offset is just the workspace origin*/
+	graph_blt(_scaled, xwin->xinfo->wsr.x + dx0, xwin->xinfo->wsr.y + dy0, dw, dh,
+			g, dx0, dy0, dw, dh);
 }
 
 static void
