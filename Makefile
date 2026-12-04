@@ -25,8 +25,8 @@ DIRS = sdl2 \
 	camera \
 	browser \
 	git \
+	nx11 \
 	re3
-#	saver nx11
 
 # qt needs the Qt tree that projects/qt/build.sh produces; if it is missing for
 # the current ARCH/HW, qt's Makefile now runs build.sh automatically and then
