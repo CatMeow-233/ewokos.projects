@@ -26,7 +26,7 @@
  * Presentation rides the EwokOS WSI path as in vkfonts/vkmatrix:
  * vkCreateEwokOSSurfaceVK + a present callback blitting into the window graph.
  * The mouse serves the terminal: drag-select, wheel scrollback, right-click
- * paste.
+ * paste; a plain tap toggles the soft keyboard (xim_vkey) as in xterm.
  */
 #include <vulkan/vulkan.h>
 #include <x/x.h>
@@ -174,7 +174,10 @@ static volatile bool _win_failed = false;
 
 /* left-drag selection tracking */
 static bool sel_pressed = false, sel_active = false;
+static bool sel_click_eaten = false;    /* this press selected: swallow its CLICK */
 static gpos_t sel_anchor = { 0, 0 };
+
+static bool xim_shown = false;          /* soft keyboard toggle (xterm precedent) */
 
 static inline void buffer_push_char(char c)
 {
@@ -1246,6 +1249,7 @@ static void on_event(xwin_t *xwin, xevent_t *ev)
             if (state == MOUSE_STATE_DOWN) {
                 sel_pressed = true;
                 sel_active = false;
+                sel_click_eaten = false;
                 sel_anchor = pos;
             }
             else if (state == MOUSE_STATE_DRAG && sel_pressed) {
@@ -1272,6 +1276,7 @@ static void on_event(xwin_t *xwin, xevent_t *ev)
                             clipboard_set_text(text);
                         free(text);
                     }
+                    sel_click_eaten = true;
                 } else {
                     gterminal_select_clear(&term);
                 }
@@ -1279,6 +1284,18 @@ static void on_event(xwin_t *xwin, xevent_t *ev)
                 pthread_mutex_unlock(&term_lock);
                 sel_pressed = false;
                 sel_active = false;
+            }
+            else if (state == MOUSE_STATE_CLICK) {
+                if (sel_click_eaten) {
+                    /* release of a short selection drag: keep the copied
+                     * selection, don't toggle the soft keyboard */
+                    sel_click_eaten = false;
+                }
+                else {
+                    /* plain tap: toggle the soft keyboard */
+                    xim_shown = !xim_shown;
+                    xwin_call_xim(xwin, xim_shown);
+                }
             }
         }
     }
