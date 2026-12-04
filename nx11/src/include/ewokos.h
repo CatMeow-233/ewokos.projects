@@ -13,7 +13,10 @@
  *
  * Each xwin is created at the frame rectangle of its Nano-X window, so virtual
  * screen coordinates are EwokOS desktop coordinates and no translation happens
- * anywhere - not for drawing and not for input.
+ * anywhere - not for drawing and not for input.  On a HiDPI display the virtual
+ * screen is the desktop divided by the server's hidpi ratio (x_hidpi_ratio()),
+ * so the bridge multiplies window geometry by it, scales the mirror up and
+ * divides input coordinates back down.
  *
  * GR_WINDOW is passed as void * so the drivers can include this header without
  * pulling in the server-private serv.h; graph_t is left out for the same reason.

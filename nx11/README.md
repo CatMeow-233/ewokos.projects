@@ -10,6 +10,15 @@ a screen-sized virtual framebuffer and mirrors dirty rectangles into each
 window workspace with `graph_blt` (g2d). See `src/nanox/win_ewokos.c` and
 `src/drivers/scr_ewokos.c`.
 
+**HiDPI**: nano-X keeps laying out in logical pixels. When the xserver
+reports a hidpi ratio (`x_hidpi_ratio()`), the virtual screen becomes the
+desktop divided by it, xwin windows are opened at the frame rectangle
+multiplied by it, the mirror scales the logical pixels up into the
+workspace (graph library NEON scaler, pixel exact for whole-number
+ratios) and input coordinates are divided back down. No app or demo
+change is needed; turning hidpi off in the xserver config restores the
+1:1 path.
+
 | Directory | Content |
 |---|---|
 | `src` | Upstream sources: engine / drivers (EwokOS screen, mouse, keyboard backends) / builtin fonts / nanox / nx11 |

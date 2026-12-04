@@ -8,7 +8,8 @@
  * memory framebuffer - the "virtual screen" - and lets the bridge in
  * nanox/win_ewokos.c mirror the dirty area into every xwin workspace it
  * intersects.  The mirror uses graph_blt on shm-backed graphs, so g2d does the
- * copy.
+ * copy; under HiDPI the virtual screen is the desktop divided by the ratio and
+ * the mirror scales it back up instead.
  *
  * PSF_DELAYUPDATE collects all Update() calls between two PreSelect() calls
  * into one aggregate rectangle, exactly like the X11 and SDL2 drivers, so a

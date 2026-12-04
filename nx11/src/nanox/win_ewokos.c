@@ -21,6 +21,14 @@
  * translated: drawing needs no offset and the absolute mouse coordinates EwokOS
  * reports can be fed straight to GsHandleMouseStatus().
  *
+ * HiDPI puts one factor between the two models: Nano-X keeps laying out in
+ * logical pixels, so the virtual screen is the desktop divided by the server's
+ * hidpi ratio, every xwin is opened at the frame rectangle multiplied by it,
+ * the mirror scales the logical pixels up into the workspace and input
+ * coordinates are divided back down.  A whole-number ratio stays pixel exact
+ * (the graph library's NEON scaler just replicates the pixels); a fractional
+ * one goes through the same scaler's bilinear path.
+ *
  * Geometry, stacking and focus are kept in sync in both directions.  Callbacks
  * from libx only record a request (they can be invoked from inside
  * xwin_repaint, which holds the window's painting lock, so calling back into
@@ -75,6 +83,33 @@ static int			_quit;
 static int			_named;
 static int			_resize_present;	/* on_resize armed a frame to publish before sleep*/
 
+/* HiDPI: EwokOS works in physical desktop pixels, Nano-X in logical ones.
+   _ratio is physical pixels per logical pixel (1.0 when hidpi is off); it is
+   read once from the theme cache x_init() refreshes. */
+static float		_ratio = 1.0f;
+
+/* logical -> physical, nearest physical pixel */
+static int
+nx11x_l2p(int v)
+{
+	return (int)((float)v * _ratio + 0.5f);
+}
+
+/* physical -> logical for geometry: the inverse of nx11x_l2p() */
+static int
+nx11x_p2l(int v)
+{
+	return (int)((float)v / _ratio + 0.5f);
+}
+
+/* physical -> logical for input positions: floor, so the first physical pixel
+   of a logical one belongs to it */
+static int
+nx11x_in2l(int v)
+{
+	return (int)((float)v / _ratio);
+}
+
 /*----------------------------------------------------------------------------*/
 /* virtual screen                                                             */
 /*----------------------------------------------------------------------------*/
@@ -83,6 +118,7 @@ int
 nx11x_screen_init(int *pxres, int *pyres)
 {
 	xscreen_info_t scr;
+	int xres, yres;
 
 	if (_ready) {
 		*pxres = _vfb->w;
@@ -106,16 +142,29 @@ nx11x_screen_init(int *pxres, int *pyres)
 		return 0;
 	}
 
+	/* x_init() above refreshed the theme cache, so this is the ratio the
+	   server is configured with (1.0 when hidpi is off)*/
+	_ratio = x_hidpi_ratio();
+	if (_ratio < 1.0f)
+		_ratio = 1.0f;
+
+	/* Nano-X lays out in logical pixels: the virtual screen is the desktop
+	   divided by the ratio, and the mirror scales it back up*/
+	xres = nx11x_p2l(scr.size.w);
+	yres = nx11x_p2l(scr.size.h);
+	if (xres < 1) xres = 1;
+	if (yres < 1) yres = 1;
+
 	/* shm-backed so graph_blt can hand the mirror copy to g2d*/
-	_vfb = graph_new_shm(scr.size.w, scr.size.h);
+	_vfb = graph_new_shm(xres, yres);
 	if (_vfb == NULL || _vfb->buffer == NULL) {
-		slog("nx11: cannot allocate %dx%d virtual screen\n", scr.size.w, scr.size.h);
+		slog("nx11: cannot allocate %dx%d virtual screen\n", xres, yres);
 		return 0;
 	}
 	graph_clear(_vfb, argb(0, 0, 0, 0));
 
-	*pxres = scr.size.w;
-	*pyres = scr.size.h;
+	*pxres = xres;
+	*pyres = yres;
 	_ready = 1;
 	return 1;
 }
@@ -210,6 +259,11 @@ nx11x_push_geom(NX11XWIN *nw)
 		return;
 
 	nx11x_frame_rect(nw->wp, &x, &y, &w, &h);
+	/* the frame rectangle is logical, the workspace physical*/
+	x = nx11x_l2p(x);
+	y = nx11x_l2p(y);
+	w = nx11x_l2p(w);
+	h = nx11x_l2p(h);
 	if (x == nw->xwin->xinfo->wsr.x && y == nw->xwin->xinfo->wsr.y &&
 			w == nw->xwin->xinfo->wsr.w && h == nw->xwin->xinfo->wsr.h)
 		return;
@@ -241,10 +295,11 @@ nx11x_pull_geom(NX11XWIN *nw)
 		return;
 
 	bs = nw->wp->bordersize;
-	x = nw->xwin->xinfo->wsr.x + bs;
-	y = nw->xwin->xinfo->wsr.y + bs;
-	w = nw->xwin->xinfo->wsr.w - bs*2;
-	h = nw->xwin->xinfo->wsr.h - bs*2;
+	/* the workspace is physical, the Nano-X window logical*/
+	x = nx11x_p2l(nw->xwin->xinfo->wsr.x) + bs;
+	y = nx11x_p2l(nw->xwin->xinfo->wsr.y) + bs;
+	w = nx11x_p2l(nw->xwin->xinfo->wsr.w) - bs*2;
+	h = nx11x_p2l(nw->xwin->xinfo->wsr.h) - bs*2;
 	if (w < 1) w = 1;
 	if (h < 1) h = 1;
 
@@ -254,8 +309,9 @@ nx11x_pull_geom(NX11XWIN *nw)
 	ow = nw->wp->width;
 	oh = nw->wp->height;
 	if ((ow != w || oh != h) && ow > 0 && oh > 0 && _vfb != NULL) {
-		sx = nw->xwin->xinfo->wsr.x;
-		sy = nw->xwin->xinfo->wsr.y;
+		/* the logical frame origin, before the geometry changes*/
+		sx = nw->wp->x - bs;
+		sy = nw->wp->y - bs;
 		buf = (uint32_t *)malloc((size_t)ow * (size_t)oh * 4);
 		if (buf != NULL) {
 			save = graph_new(buf, ow, oh);
@@ -274,7 +330,8 @@ nx11x_pull_geom(NX11XWIN *nw)
 		cw = ow < w ? ow : w;
 		ch = oh < h ? oh : h;
 		graph_blt(save, 0, 0, cw, ch, _vfb,
-				nw->xwin->xinfo->wsr.x, nw->xwin->xinfo->wsr.y, cw, ch);
+				nx11x_p2l(nw->xwin->xinfo->wsr.x),
+				nx11x_p2l(nw->xwin->xinfo->wsr.y), cw, ch);
 		graph_free(save);
 		free(buf);
 	}
@@ -292,20 +349,28 @@ nx11x_pull_geom(NX11XWIN *nw)
 /*----------------------------------------------------------------------------*/
 
 /*
- * Mirror the window's part of the virtual screen into its workspace.
- * Called by xwin_repaint() with the painting lock held, so this must only ever
- * touch pixels and never call back into Nano-X or libx.
+ * Mirror the window's part of the virtual screen into its workspace, scaling
+ * it up by the hidpi ratio.  Called by xwin_repaint() with the painting lock
+ * held, so this must only ever touch pixels and never call back into Nano-X or
+ * libx.
  */
 static void
 nx11x_on_repaint(xwin_t *xwin, graph_t *g)
 {
 	NX11XWIN *nw = (NX11XWIN *)xwin->data;
-	MWCOORD x0, y0, x1, y1, w, h;
+	int fx, fy, fw, fh;
+	int x0, y0, x1, y1, sx0, sy0, sx1, sy1;
+	int dx0, dy0, dx1, dy1;
+	int sw, sh, dw, dh;
+	graph_t sv, dv;
 
 	if (nw == NULL || _vfb == NULL || g == NULL || g->buffer == NULL ||
 			xwin->xinfo == NULL)
 		return;
 
+	/* the logical rectangle to mirror: the pending damage, or the whole
+	   window frame when nothing is pending (expose, rebuild, first present)*/
+	nx11x_frame_rect(nw->wp, &fx, &fy, &fw, &fh);
 	if (nw->dirty) {
 		x0 = nw->dx0;
 		y0 = nw->dy0;
@@ -313,26 +378,78 @@ nx11x_on_repaint(xwin_t *xwin, graph_t *g)
 		y1 = nw->dy1;
 		nw->dirty = 0;
 	} else {
-		/* no pending rectangle - expose, rebuild or first present: the
-		   whole workspace has to be refreshed*/
-		x0 = xwin->xinfo->wsr.x;
-		y0 = xwin->xinfo->wsr.y;
-		x1 = x0 + g->w - 1;
-		y1 = y0 + g->h - 1;
+		x0 = fx;
+		y0 = fy;
+		x1 = fx + fw - 1;
+		y1 = fy + fh - 1;
 	}
 
+	/* clip to the window frame and to the virtual screen: a window may hang
+	   off the desktop, and the scaled path below reads the source directly*/
+	if (x0 < fx) x0 = fx;
+	if (y0 < fy) y0 = fy;
+	if (x1 > fx + fw - 1) x1 = fx + fw - 1;
+	if (y1 > fy + fh - 1) y1 = fy + fh - 1;
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > _vfb->w - 1) x1 = _vfb->w - 1;
+	if (y1 > _vfb->h - 1) y1 = _vfb->h - 1;
+	if (x0 > x1 || y0 > y1)
+		return;
+	sx0 = x0;
+	sy0 = y0;
+	sx1 = x1;
+	sy1 = y1;
+
+	/* logical -> workspace pixels, anchored on the frame origin so a
+	   whole-number ratio stays pixel exact*/
+	dx0 = nx11x_l2p(x0 - fx);
+	dy0 = nx11x_l2p(y0 - fy);
+	dx1 = nx11x_l2p(x1 + 1 - fx) - 1;
+	dy1 = nx11x_l2p(y1 + 1 - fy) - 1;
+
 	/* clip to the workspace, which is exactly what g covers*/
-	if (x0 < xwin->xinfo->wsr.x) x0 = xwin->xinfo->wsr.x;
-	if (y0 < xwin->xinfo->wsr.y) y0 = xwin->xinfo->wsr.y;
-	if (x1 > xwin->xinfo->wsr.x + g->w - 1) x1 = xwin->xinfo->wsr.x + g->w - 1;
-	if (y1 > xwin->xinfo->wsr.y + g->h - 1) y1 = xwin->xinfo->wsr.y + g->h - 1;
-	w = x1 - x0 + 1;
-	h = y1 - y0 + 1;
-	if (w <= 0 || h <= 0)
+	if (dx0 < 0) dx0 = 0;
+	if (dy0 < 0) dy0 = 0;
+	if (dx1 > g->w - 1) dx1 = g->w - 1;
+	if (dy1 > g->h - 1) dy1 = g->h - 1;
+	if (dx0 > dx1 || dy0 > dy1)
 		return;
 
-	/* graph_blt on two shm graphs goes through g2d when it is available*/
-	graph_blt(_vfb, x0, y0, w, h, g, x0 - xwin->xinfo->wsr.x, y0 - xwin->xinfo->wsr.y, w, h);
+	/* and take the same amount off the source, so the picture is cropped
+	   instead of shifted*/
+	x0 = fx + nx11x_p2l(dx0);
+	y0 = fy + nx11x_p2l(dy0);
+	x1 = fx + nx11x_p2l(dx1 + 1) - 1;
+	y1 = fy + nx11x_p2l(dy1 + 1) - 1;
+	if (x0 < sx0) x0 = sx0;
+	if (y0 < sy0) y0 = sy0;
+	if (x1 > sx1) x1 = sx1;
+	if (y1 > sy1) y1 = sy1;
+	if (x0 > x1 || y0 > y1)
+		return;
+
+	sw = x1 - x0 + 1;
+	sh = y1 - y0 + 1;
+	dw = dx1 - dx0 + 1;
+	dh = dy1 - dy0 + 1;
+	if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0)
+		return;
+
+	if (_ratio <= 1.0f) {
+		/* 1:1 - graph_blt on two shm graphs goes through g2d when it is
+		   available*/
+		graph_blt(_vfb, x0, y0, sw, sh, g, dx0, dy0, dw, dh);
+		return;
+	}
+
+	/* The graph scalers work on whole surfaces, so both sides go in as
+	   sub-views.  graph_init() leaves shm_id at -1 for a view, which keeps
+	   the arch/NEON path on virtual addresses instead of handing a hardware
+	   engine a physical base that is not the view's own.*/
+	graph_init(&sv, _vfb->buffer + (size_t)y0 * _vfb->w + x0, sw, sh);
+	graph_init(&dv, g->buffer + (size_t)dy0 * g->w + dx0, dw, dh);
+	graph_scale_tof_fast(&sv, &dv, _ratio);
 }
 
 static void
@@ -462,7 +579,8 @@ nx11x_win_realize(void *p)
 	title = (wp->title != NULL && wp->title[0] != 0) ? wp->title : "NX11";
 
 	nw->syncing = 1;
-	nw->xwin = xwin_open(&_xctx, _disp_index, x, y, w, h, title, nx11x_style(wp));
+	nw->xwin = xwin_open(&_xctx, _disp_index, nx11x_l2p(x), nx11x_l2p(y),
+			nx11x_l2p(w), nx11x_l2p(h), title, nx11x_style(wp));
 	nw->syncing = 0;
 	if (nw->xwin == NULL) {
 		slog("nx11: xwin_open failed for window %d\n", wp->id);
@@ -483,8 +601,8 @@ nx11x_win_realize(void *p)
 	}
 
 	/* the server may have clamped the workspace to the desktop: adopt it*/
-	if (nw->xwin->xinfo->wsr.w != w || nw->xwin->xinfo->wsr.h != h ||
-			nw->xwin->xinfo->wsr.x != x || nw->xwin->xinfo->wsr.y != y)
+	if (nw->xwin->xinfo->wsr.w != nx11x_l2p(w) || nw->xwin->xinfo->wsr.h != nx11x_l2p(h) ||
+			nw->xwin->xinfo->wsr.x != nx11x_l2p(x) || nw->xwin->xinfo->wsr.y != nx11x_l2p(y))
 		nw->pending = PEND_GEOM;
 
 	/* stay hidden until the first mirrored content is ready, see nx11x_show*/
@@ -759,8 +877,10 @@ nx11x_dispatch(xevent_t *ev)
 		break;
 
 	case XEVT_MOUSE:
-		/* absolute desktop coordinates == Nano-X root coordinates*/
-		nx11x_mouse_push(ev->value.mouse.x, ev->value.mouse.y,
+		/* absolute desktop coordinates == Nano-X root coordinates, once
+		   the hidpi ratio is taken back out*/
+		nx11x_mouse_push(nx11x_in2l(ev->value.mouse.x),
+				nx11x_in2l(ev->value.mouse.y),
 				ev->value.mouse.button, ev->state);
 		break;
 
