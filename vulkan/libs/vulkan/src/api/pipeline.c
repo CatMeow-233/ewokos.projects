@@ -259,3 +259,25 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMergePipelineCaches(
     (void)device; (void)dstCache; (void)srcCacheCount; (void)pSrcCaches;
     return VK_SUCCESS;   /* software device produces no reusable cache blob */
 }
+
+/* ---- EwokOS: which route actually rendered? ------------------------------ */
+
+/* 1 when this pipeline's launches/draws really execute on the GPU back-end,
+ * 0 when they run on the CPU interpreter -- because the device has no GPU
+ * back-end, EWOK_VULKAN_CPU=1 forced the CPU one, or the transpiler declined
+ * this pipeline's shaders and the GPU back-end fell back per pipeline.
+ *
+ * This is the Vulkan twin of glGpuActiveEWOK(): an app's "Renderer: GPU/CPU"
+ * HUD must report what rendered, and VkPhysicalDeviceProperties::deviceType
+ * cannot answer that (it only says a GPU back-end exists).  The GPU state is
+ * built lazily on a pipeline's first launch, so this answers 0 until then. */
+VKAPI_ATTR int32_t VKAPI_CALL vkGetPipelineGpuActiveEWOK(
+    VkDevice device, VkPipeline pipeline)
+{
+    vk_device *dev = (vk_device *)VK_H2P(device);
+    vk_pipeline *p = (vk_pipeline *)VK_H2P(pipeline);
+
+    if (!dev || !p || !dev->backend || !dev->backend->pipeline_hw_active)
+        return 0;
+    return dev->backend->pipeline_hw_active(p) ? 1 : 0;
+}

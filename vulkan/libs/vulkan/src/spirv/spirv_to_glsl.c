@@ -66,6 +66,16 @@ typedef struct {
     uint8_t  *is_ptr;    /* id -> 1 when name[] is a pointer lvalue            */
     uint8_t  *flat_var;  /* id -> 1 when it is a flattened UBO/push block      */
 
+    /* Struct VALUE types (a Shadertoy raymarcher's Grid / March records).  Their
+     * GLSL declarations are accumulated in a side buffer and spliced in at the
+     * header marker, because a struct type must be declared before every
+     * function that mentions it while type_name() is first reached from deep
+     * inside statement emission. */
+    char     *sbuf;      /* pending "struct S<id> { ... };" declarations */
+    size_t    slen, scap;
+    uint8_t  *sdecl;     /* type id -> 1 once its declaration was emitted  */
+    uint32_t  sdepth;    /* nesting guard while emitting one declaration  */
+
     /* Flattened UBO / push-constant members (kernel mode; see spirv_glsl_flat).
      * Accumulated during declaration, consulted by the access-chain resolver,
      * then copied into the caller's spirv_geom_layout. */
@@ -137,6 +147,34 @@ static void indent(gctx *c, int ind)
     for (i = 0; i < ind; i++) gf(c, "    ");
 }
 
+/* Append to the pending struct-declaration side buffer (see gctx.sbuf). */
+static void gsf(gctx *c, const char *fmt, ...)
+{
+    va_list ap;
+    int need;
+    if (c->declined) return;
+    va_start(ap, fmt);
+    need = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (need < 0) { decl(c, "format error"); return; }
+    if (c->slen + (size_t)need + 1 > c->scap) {
+        size_t nc = c->scap ? c->scap : 512;
+        char *np;
+        while (nc < c->slen + (size_t)need + 1) nc *= 2;
+        np = (char *)realloc(c->sbuf, nc);
+        if (!np) { decl(c, "out of memory"); return; }
+        c->sbuf = np; c->scap = nc;
+    }
+    va_start(ap, fmt);
+    vsnprintf(c->sbuf + c->slen, c->scap - c->slen, fmt, ap);
+    va_end(ap);
+    c->slen += (size_t)need;
+}
+
+/* Where the pending struct declarations are spliced into the emitted GLSL.
+ * Every generator writes it once, right after the precision header. */
+#define STRUCT_MARK "/*@vkspi:structs@*/\n"
+
 /* ---- name table ---------------------------------------------------------- */
 static void set_name(gctx *c, uint32_t id, const char *s)
 {
@@ -169,9 +207,14 @@ static uint32_t struct_member_type(gctx *c, uint32_t struct_tid, uint32_t member
 }
 
 /* ---- type names ---------------------------------------------------------- */
-/* GLSL type string for a value type.  Declines pointers, structs, arrays and
- * any scalar width other than 32 bits.  Returns 0 on success. */
-static int type_name(gctx *c, uint32_t tid, char *out, size_t n)
+static int type_name(gctx *c, uint32_t tid, char *out, size_t n);
+
+/* GLSL type string for a value type, WITHOUT struct types: declines pointers,
+ * structs, runtime arrays and any scalar width other than 32 bits.  Resource
+ * declarations (SSBO / UBO / push / interface blocks) use this one, because
+ * their layout comes from SPIR-V decorations rather than from a GLSL struct.
+ * Returns 0 on success. */
+static int type_name_raw(gctx *c, uint32_t tid, char *out, size_t n)
 {
     spirv_type *t = spirv_type_find(c->m, tid);
     if (!t) return decl(c, "unknown type");
@@ -216,7 +259,9 @@ static int type_name(gctx *c, uint32_t tid, char *out, size_t n)
     case OpTypeArray: {
         /* fixed-size array of a value type: "int[40]" etc.  GLSL has no array
          * assignment, so whole-array copies are lowered separately (see the
-         * OpVariable/OpStore/OpLoad array cases in emit_stmt). */
+         * OpVariable/OpStore/OpLoad array cases in emit_stmt).  The element
+         * type goes through the struct-aware type_name(), so an array of
+         * structs names correctly too. */
         char base[32];
         if (t->count == 0) return decl(c, "runtime array outside a buffer");
         if (type_name(c, t->elem, base, sizeof base) != 0) return -1;
@@ -226,6 +271,152 @@ static int type_name(gctx *c, uint32_t tid, char *out, size_t n)
     default:
         return decl(c, "type is not a GLSL value");
     }
+}
+
+/* Emit (once) the GLSL declaration of struct value type `tid` into the side
+ * buffer.  Nested struct members are declared first, so the accumulated order
+ * is a valid dependency order.  A member may be a scalar, vector, matrix,
+ * another struct or a fixed-size array; runtime arrays and pointers decline.
+ * Returns 0 on success. */
+static int ensure_struct(gctx *c, uint32_t tid)
+{
+    spirv_type *t;
+    spirv_insn *in;
+    int32_t di;
+    uint32_t k, nm;
+
+    if (tid >= c->m->bound) return decl(c, "bad struct type");
+    if (c->sdecl && c->sdecl[tid]) return 0;
+    di = c->m->def_at[tid];
+    if (di < 0) return decl(c, "bad struct type");
+    in = &c->m->insns[di];
+    if (in->op != OpTypeStruct) return decl(c, "not a struct type");
+    t = spirv_type_find(c->m, tid);
+    nm = in->wc - 2;
+    if (!t || nm == 0) return decl(c, "empty struct type");
+    if (c->sdepth > 16) return decl(c, "struct nesting too deep");
+    c->sdepth++;
+    /* mark BEFORE the members: a type that (illegally) refers to itself must
+     * not recurse forever */
+    if (c->sdecl) c->sdecl[tid] = 1;
+    for (k = 0; k < nm; k++) {
+        spirv_type *mt = spirv_type_find(c->m, in->w[2 + k]);
+        if (mt && mt->op == OpTypeStruct && ensure_struct(c, in->w[2 + k]) != 0) {
+            c->sdepth--;
+            return -1;
+        }
+    }
+    gsf(c, "struct S%u {\n", tid);
+    for (k = 0; k < nm; k++) {
+        uint32_t mt = in->w[2 + k];
+        spirv_type *mtt = spirv_type_find(c->m, mt);
+        char tn[64];
+        if (mtt && mtt->op == OpTypeArray) {
+            char en[64];
+            if (mtt->count == 0) { c->sdepth--; return decl(c, "runtime array struct member"); }
+            if (type_name(c, mtt->elem, en, sizeof en) != 0) { c->sdepth--; return -1; }
+            gsf(c, "    %s m%u[%u];\n", en, k, mtt->count);
+            continue;
+        }
+        if (!mtt || mtt->op == OpTypeRuntimeArray || mtt->op == OpTypePointer) {
+            c->sdepth--;
+            return decl(c, "unsupported struct member type");
+        }
+        if (type_name(c, mt, tn, sizeof tn) != 0) { c->sdepth--; return -1; }
+        gsf(c, "    %s m%u;\n", tn, k);
+    }
+    gsf(c, "};\n");
+    c->sdepth--;
+    return 0;
+}
+
+/* GLSL type string for a value type INCLUDING struct types: an OpTypeStruct
+ * becomes "S<type id>" and its declaration is emitted into the side buffer on
+ * first use.  Everything else defers to type_name_raw().  Returns 0 on success. */
+static int type_name(gctx *c, uint32_t tid, char *out, size_t n)
+{
+    spirv_type *t = spirv_type_find(c->m, tid);
+    if (t && t->op == OpTypeStruct) {
+        if (ensure_struct(c, tid) != 0) return -1;
+        snprintf(out, n, "S%u", tid);
+        return 0;
+    }
+    return type_name_raw(c, tid, out, n);
+}
+
+/* GLSL zero-initialiser for a value type (OpConstantNull): a struct becomes a
+ * constructor over its members' zero values, everything else the plain zero
+ * literal.  Returns 0 on success. */
+static int zero_value(gctx *c, uint32_t tid, char *out, size_t n)
+{
+    spirv_type *t = spirv_type_find(c->m, tid);
+    char tn[64];
+    if (!t) return decl(c, "unknown type");
+    if (t->op == OpTypeArray) return decl(c, "array null constant unsupported");
+    if (t->op == OpTypeStruct) {
+        spirv_insn *in;
+        int32_t di = (tid < c->m->bound) ? c->m->def_at[tid] : -1;
+        uint32_t k, nm;
+        size_t len;
+        if (di < 0) return decl(c, "bad struct type");
+        in = &c->m->insns[di];
+        if (type_name(c, tid, tn, sizeof tn) != 0) return -1;
+        len = (size_t)snprintf(out, n, "%s(", tn);
+        if (len >= n) return decl(c, "constant literal too long");
+        nm = in->wc - 2;
+        for (k = 0; k < nm; k++) {
+            char sub[96];
+            size_t sl;
+            if (zero_value(c, in->w[2 + k], sub, sizeof sub) != 0) return -1;
+            sl = strlen(sub);
+            if (len + sl + 3 >= n) return decl(c, "constant literal too long");
+            if (k) { out[len++] = ','; out[len++] = ' '; }
+            memcpy(out + len, sub, sl + 1);
+            len += sl;
+        }
+        out[len++] = ')';
+        out[len] = '\0';
+        return 0;
+    }
+    if (type_name_raw(c, tid, tn, sizeof tn) != 0) return -1;
+    if (strncmp(tn, "vec", 3) == 0 || strncmp(tn, "ivec", 4) == 0 ||
+        strncmp(tn, "uvec", 4) == 0 || strncmp(tn, "bvec", 4) == 0 ||
+        strncmp(tn, "mat", 3) == 0)
+        snprintf(out, n, "%s(0.0)", tn);
+    else if (strcmp(tn, "uint") == 0) snprintf(out, n, "0u");
+    else if (strcmp(tn, "bool") == 0) snprintf(out, n, "false");
+    else if (strcmp(tn, "float") == 0) snprintf(out, n, "0.0");
+    else snprintf(out, n, "0");
+    return 0;
+}
+
+/* Replace the header marker with the pending struct declarations (dropping the
+ * marker when the module declared none) and hand back the final buffer.
+ * Returns NULL only on allocation failure (c->declined is then set and c->buf
+ * is left for the caller to free). */
+static char *splice_structs(gctx *c)
+{
+    char *mark, *np;
+    size_t mlen = sizeof(STRUCT_MARK) - 1;
+    size_t pre, post, total;
+
+    if (!c->buf) return NULL;
+    mark = strstr(c->buf, STRUCT_MARK);
+    if (!mark) return c->buf;   /* no marker written: nothing to splice */
+    pre = (size_t)(mark - c->buf);
+    post = c->len - pre - mlen;
+    total = pre + c->slen + post + 1;
+    np = (char *)malloc(total);
+    if (!np) { decl(c, "out of memory"); return NULL; }
+    memcpy(np, c->buf, pre);
+    if (c->slen) memcpy(np + pre, c->sbuf, c->slen);
+    memcpy(np + pre + c->slen, mark + mlen, post);
+    np[total - 1] = '\0';
+    free(c->buf);
+    c->buf = np;
+    c->len = pre + c->slen + post;
+    c->cap = total;
+    return c->buf;
 }
 
 /* ---- constant literals --------------------------------------------------- */
@@ -249,7 +440,7 @@ static const char *idname(gctx *c, uint32_t id)
 {
     int32_t di;
     spirv_insn *in;
-    char tmp[128];
+    char tmp[256];
 
     if (id >= c->m->bound) { decl(c, "id out of range"); return "?"; }
     if (c->name[id]) return c->name[id];
@@ -262,16 +453,7 @@ static const char *idname(gctx *c, uint32_t id)
     case OpConstantTrue:  set_name(c, id, "true");  return c->name[id];
     case OpConstantFalse: set_name(c, id, "false"); return c->name[id];
     case OpConstantNull: {
-        char tn[32];
-        if (type_name(c, in->w[1], tn, sizeof tn) != 0) return "?";
-        if (strncmp(tn, "vec", 3) == 0 || strncmp(tn, "ivec", 4) == 0 ||
-            strncmp(tn, "uvec", 4) == 0 || strncmp(tn, "bvec", 4) == 0 ||
-            strncmp(tn, "mat", 3) == 0)
-            snprintf(tmp, sizeof tmp, "%s(0.0)", tn);
-        else if (strcmp(tn, "uint") == 0) snprintf(tmp, sizeof tmp, "0u");
-        else if (strcmp(tn, "bool") == 0) snprintf(tmp, sizeof tmp, "false");
-        else if (strcmp(tn, "float") == 0) snprintf(tmp, sizeof tmp, "0.0");
-        else snprintf(tmp, sizeof tmp, "0");
+        if (zero_value(c, in->w[1], tmp, sizeof tmp) != 0) return "?";
         set_name(c, id, tmp);
         return c->name[id];
     }
@@ -294,7 +476,10 @@ static const char *idname(gctx *c, uint32_t id)
         uint32_t k;
         char acc[256];
         size_t len;
-        if (!t || (t->op != OpTypeVector && t->op != OpTypeMatrix))
+        /* a struct constant is a GLSL struct constructor, exactly like a
+         * vector/matrix one */
+        if (!t || (t->op != OpTypeVector && t->op != OpTypeMatrix &&
+                   t->op != OpTypeStruct))
             { decl(c, "unsupported composite constant"); return "?"; }
         if (type_name(c, in->w[1], tn, sizeof tn) != 0) return "?";
         len = (size_t)snprintf(acc, sizeof acc, "%s(", tn);
@@ -412,10 +597,10 @@ static int emit_ssbo_struct(gctx *c, uint32_t struct_tid)
         spirv_type *t = spirv_type_find(c->m, mt);
         char tn[32];
         if (t && t->op == OpTypeRuntimeArray) {
-            if (type_name(c, t->elem, tn, sizeof tn) != 0) return -1;
+            if (type_name_raw(c, t->elem, tn, sizeof tn) != 0) return -1;
             gf(c, "    %s data[];\n", tn);
         } else {
-            if (type_name(c, mt, tn, sizeof tn) != 0)
+            if (type_name_raw(c, mt, tn, sizeof tn) != 0)
                 return decl(c, "unsupported SSBO member type");
             gf(c, "    %s m%u;\n", tn, k);
         }
@@ -484,7 +669,7 @@ static int declare_global_var(gctx *c, const spirv_insn *in)
             return 0;
         }
         if (loc < 0) return decl(c, "interface variable without a location");
-        if (type_name(c, pointee, tn, sizeof tn) != 0) return -1;
+        if (type_name_raw(c, pointee, tn, sizeof tn) != 0) return -1;
         snprintf(nm, sizeof nm, "v%u", id);
         gf(c, "layout(location = %d) %s %s %s;\n", loc, is_out ? "out" : "in", tn, nm);
         set_name(c, id, nm);
@@ -545,7 +730,7 @@ static int declare_global_var(gctx *c, const spirv_insn *in)
     case SC_Workgroup:    return decl(c, "workgroup shared memory unsupported");
     case SC_Private:
         /* module-scope private: emit as a main-local below (rare). */
-        if (type_name(c, pointee, tn, sizeof tn) != 0) return -1;
+        if (type_name_raw(c, pointee, tn, sizeof tn) != 0) return -1;
         snprintf(tmp, sizeof tmp, "v%u", id);
         gf(c, "/* private */ ");
         set_name(c, id, tmp);
@@ -651,6 +836,7 @@ static int emit_extinst(gctx *c, const spirv_insn *in, int ind)
     switch (eop) {
     case G_FAbs: case G_SAbs: case G_FSign: case G_SSign:
     case G_Floor: case G_Ceil: case G_Fract: case G_Sqrt: case G_InverseSqrt:
+    case G_Round: case G_RoundEven:
     case G_Sin: case G_Cos: case G_Tan: case G_Asin: case G_Acos: case G_Atan:
     case G_Sinh: case G_Cosh: case G_Tanh: case G_Exp: case G_Exp2: case G_Log:
     case G_Log2: case G_Radians: case G_Degrees: case G_Normalize:
@@ -663,6 +849,12 @@ static int emit_extinst(gctx *c, const spirv_insn *in, int ind)
             case G_FSign: case G_SSign: fn = "sign"; break;
             case G_Floor: fn = "floor"; break;
             case G_Ceil: fn = "ceil"; break;
+            /* GLSL.std.450 Round leaves the 0.5 tie direction to the
+             * implementation -- exactly like GLSL's round(), which is what the
+             * reference Shadertoy source calls.  roundEven() is the
+             * half-to-even form. */
+            case G_Round: fn = "round"; break;
+            case G_RoundEven: fn = "roundEven"; break;
             case G_Fract: fn = "fract"; break;
             case G_Sqrt: fn = "sqrt"; break;
             case G_InverseSqrt: fn = "inversesqrt"; break;
@@ -899,6 +1091,12 @@ static int emit_stmt(gctx *c, const spirv_insn *in, int ind)
         if (!ct || (ct->op != OpTypeBool &&
                     !(ce && ce->op == OpTypeBool)))
             return decl(c, "vector select unsupported");
+        /* GLSL's ternary operator cannot select between two structs */
+        {
+            spirv_type *rt = spirv_type_find(c->m, w[1]);
+            if (rt && rt->op == OpTypeStruct)
+                return decl(c, "struct select unsupported");
+        }
         if (assign_start(c, in, ind) != 0) return -1;
         if (ct->op == OpTypeBool)
             gf(c, "(%s ? %s : %s);\n", idname(c, w[3]), idname(c, w[4]), idname(c, w[5]));
@@ -1511,11 +1709,13 @@ char *spirv_to_glsl(spirv_module *m, const spirv_entry *e,
 
     c.name = (char **)calloc(m->bound ? m->bound : 1, sizeof(char *));
     c.is_ptr = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
-    if (!c.name || !c.is_ptr) { decl(&c, "out of memory"); goto done; }
+    c.sdecl = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
+    if (!c.name || !c.is_ptr || !c.sdecl) { decl(&c, "out of memory"); goto done; }
 
     /* ---- header ---- */
     gf(&c, "#version 310 es\n");
     gf(&c, "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\n\n");
+    gf(&c, STRUCT_MARK);
     if (e->exec_model == SPIRV_EXEC_GLCOMPUTE) {
         uint32_t lx = e->local_size[0] ? e->local_size[0] : 1;
         uint32_t ly = e->local_size[1] ? e->local_size[1] : 1;
@@ -1548,7 +1748,8 @@ done:
         free(c.buf);
         out = NULL;
     } else {
-        out = c.buf;   /* hand ownership to the caller */
+        out = splice_structs(&c);   /* hand ownership to the caller */
+        if (!out) free(c.buf);
     }
     if (c.name) {
         uint32_t k;
@@ -1556,6 +1757,8 @@ done:
         free(c.name);
     }
     free(c.is_ptr);
+    free(c.sbuf);
+    free(c.sdecl);
     return out;
 }
 
@@ -1638,7 +1841,7 @@ static int flatten_block(gctx *c, uint32_t id, uint32_t struct_tid,
         } else {
             return decl(c, "nested struct / array UBO/push member unsupported");
         }
-        if (type_name(c, mt, tn, sizeof tn) != 0) return -1;
+        if (type_name_raw(c, mt, tn, sizeof tn) != 0) return -1;
 
         off = (uint32_t)spirv_deco_int(c->m, struct_tid, k, DecoOffset, 0);
         if (is_push) snprintf(un, sizeof un, "pc%u_m%u", off, k);
@@ -1694,7 +1897,7 @@ static int declare_iface_block(gctx *c, uint32_t id, uint32_t struct_tid,
         uint32_t mt = struct_member_type(c, struct_tid, mj);
         uint32_t mc = 0;
         if (iface_float_comps(c, mt, &mc) != 0) return -1;
-        if (type_name(c, mt, ki->mtn[mj], sizeof ki->mtn[mj]) != 0) return -1;
+        if (type_name_raw(c, mt, ki->mtn[mj], sizeof ki->mtn[mj]) != 0) return -1;
         ki->mcomps[mj] = mc;
         ki->mloc[mj] = l;
         l += 1;   /* a float scalar/vector member consumes exactly one location */
@@ -1762,7 +1965,7 @@ static int declare_pervertex_block(gctx *c, uint32_t id, uint32_t struct_tid)
             gf(c, "    float m%u[%u];\n", mj, mtt->count);
             continue;
         }
-        if (type_name(c, mt, tn, sizeof tn) != 0) return -1;
+        if (type_name_raw(c, mt, tn, sizeof tn) != 0) return -1;
         gf(c, "    %s m%u;\n", tn, mj);
     }
     gf(c, "};\n");
@@ -1836,7 +2039,7 @@ static int declare_global_var_kernel(gctx *c, const spirv_insn *in)
                 return declare_iface_block(c, id, pointee, loc, is_out);
         }
         if (iface_float_comps(c, pointee, &comps) != 0) return -1;
-        if (type_name(c, pointee, tn, sizeof tn) != 0) return -1;
+        if (type_name_raw(c, pointee, tn, sizeof tn) != 0) return -1;
         if (is_out && c->mode == GM_RASTER) {
             /* the single fragment colour attachment */
             if (c->has_color) return decl(c, "multiple fragment outputs unsupported");
@@ -1913,7 +2116,8 @@ static int kern_init(gctx *c, spirv_module *m, const spirv_entry *e, int mode,
     c->name = (char **)calloc(m->bound ? m->bound : 1, sizeof(char *));
     c->is_ptr = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
     c->flat_var = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
-    if (!c->name || !c->is_ptr || !c->flat_var) { decl(c, "out of memory"); return -1; }
+    c->sdecl = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
+    if (!c->name || !c->is_ptr || !c->flat_var || !c->sdecl) { decl(c, "out of memory"); return -1; }
     return 0;
 }
 
@@ -1926,6 +2130,8 @@ static void kern_free(gctx *c)
     }
     free(c->is_ptr);
     free(c->flat_var);
+    free(c->sbuf);
+    free(c->sdecl);
 }
 
 /* Scan the module-scope OpVariables before the first function body. */
@@ -1962,6 +2168,7 @@ static char *gen_xform_kernel(spirv_module *m, const spirv_entry *e,
      * backends without a TMU port (a plain comment elsewhere). */
     gf(&c, "// pglc_tex_base:2\n");
     gf(&c, "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\n\n");
+    gf(&c, STRUCT_MARK);
     gf(&c, "layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;\n\n");
 
     if (kern_scan_globals(&c) != 0) goto done;
@@ -2136,7 +2343,8 @@ done:
         free(c.buf);
         out = NULL;
     } else {
-        out = c.buf;
+        out = splice_structs(&c);
+        if (!out) free(c.buf);
     }
     kern_free(&c);
     return out;
@@ -2224,6 +2432,7 @@ static char *gen_raster_kernel(spirv_module *m, const spirv_entry *e,
      * on backends without a TMU port (a plain comment elsewhere). */
     gf(&c, "// pglc_tex_base:3\n");
     gf(&c, "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\n\n");
+    gf(&c, STRUCT_MARK);
     /* The local_size line is emitted AFTER the FS scan below, once c.nsampler
      * tells us which raster shape to build (see the comment there). */
 
@@ -2516,7 +2725,8 @@ done:
         free(c.buf);
         out = NULL;
     } else {
-        out = c.buf;
+        out = splice_structs(&c);
+        if (!out) free(c.buf);
     }
     kern_free(&c);   /* name/is_ptr are NULL on the no-FS path: a safe no-op */
     return out;

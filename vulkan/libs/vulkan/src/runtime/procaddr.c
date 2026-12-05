@@ -31,6 +31,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateEwokOSSurfaceVK(VkInstance, uint32_t, uin
                                                        VkFormat, void *, void *, VkSurfaceKHR *);
 /* EwokOS-specific buffer shm-key query (implemented in memory.c). */
 VKAPI_ATTR int32_t VKAPI_CALL vkGetBufferMemoryShmEWOK(VkDevice, VkBuffer);
+/* EwokOS-specific route query (implemented in pipeline.c). */
+VKAPI_ATTR int32_t VKAPI_CALL vkGetPipelineGpuActiveEWOK(VkDevice, VkPipeline);
 
 typedef struct {
     const char          *name;
@@ -83,6 +85,8 @@ static const vk_proc g_ext_procs[] = {
     VK__ENTRY(vkCreateEwokOSSurfaceVK)
     /* EwokOS buffer shm-key query for zero-copy compute presentation. */
     VK__ENTRY(vkGetBufferMemoryShmEWOK)
+    /* EwokOS per-pipeline route query: did this pipeline really run on the GPU? */
+    VK__ENTRY(vkGetPipelineGpuActiveEWOK)
 };
 
 static PFN_vkVoidFunction lookup(const char *name)

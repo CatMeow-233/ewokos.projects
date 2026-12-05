@@ -1247,10 +1247,29 @@ static void gpu_pipeline_free(vk_pipeline *p)
     p->backend_data = NULL;
 }
 
+/* ---- backend: did this pipeline really run on the GPU? ------------------- */
+
+/* gpu_prepare()/gpu_prepare_gfx() run lazily on a pipeline's first launch, so
+ * this answers 0 until then; afterwards it reports whether the transpiler
+ * accepted the pipeline (cpu_fallback clear) or declined it to the CPU
+ * interpreter.  vkGetPipelineGpuActiveEWOK() exposes it to apps, which need a
+ * truthful renderer label: VkPhysicalDeviceProperties::deviceType only says a
+ * GPU back-end exists, not that this pipeline's shaders were accepted. */
+static int gpu_pipeline_hw_active(vk_pipeline *p)
+{
+    gpu_pipeline *gp;
+
+    if (!p)
+        return 0;
+    gp = (gpu_pipeline *)p->backend_data;
+    return gp && gp->prepared && !gp->cpu_fallback;
+}
+
 /* ---- the vtable ---------------------------------------------------------- */
 const vk_device_backend vk_backend_gpu = {
     "gpu",
     gpu_dispatch,
     gpu_draw,
-    gpu_pipeline_free
+    gpu_pipeline_free,
+    gpu_pipeline_hw_active
 };

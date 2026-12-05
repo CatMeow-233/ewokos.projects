@@ -124,19 +124,25 @@ static void describe(spirv_module *m, uint32_t tid, sval *v)
     }
 }
 
-static double comp_f(const sval *v, int i)
+/* Every 32-bit float op is evaluated in 32-bit float, as SPIR-V requires and
+ * as any real GPU does.  Evaluating in double and rounding once per instruction
+ * is not conformant: it drifts from the OpenGL twin (whose GLES interpreter is
+ * float throughout), so the two routes could not produce identical frames, and
+ * it made this CPU device pay double-precision arithmetic the GPU route never
+ * pays -- which would rig a Vulkan-vs-OpenGL benchmark against Vulkan. */
+static float comp_f(const sval *v, int i)
 {
     uint32_t b;
     if (i < 0) i = 0;
     if (i >= v->n) i = v->n - 1;
-    if (i < 0) return 0.0;
+    if (i < 0) return 0.0f;
     b = v->u[i];
     switch (v->skind) {
-    case SV_FLOAT: { float f; memcpy(&f, &b, 4); return (double)f; }
-    case SV_INT:   return (double)(int32_t)b;
-    case SV_UINT:  return (double)b;
-    case SV_BOOL:  return b ? 1.0 : 0.0;
-    default:       return 0.0;
+    case SV_FLOAT: { float f; memcpy(&f, &b, 4); return f; }
+    case SV_INT:   return (float)(int32_t)b;
+    case SV_UINT:  return (float)b;
+    case SV_BOOL:  return b ? 1.0f : 0.0f;
+    default:       return 0.0f;
     }
 }
 
@@ -158,10 +164,9 @@ static uint32_t comp_u(const sval *v, int i)
     return v->u[i];
 }
 
-static void set_f(sval *v, int i, double d)
+static void set_f(sval *v, int i, float d)
 {
-    float f = (float)d;
-    if (i >= 0 && i < SV_MAX_COMP) { memcpy(&v->u[i], &f, 4); }
+    if (i >= 0 && i < SV_MAX_COMP) { memcpy(&v->u[i], &d, 4); }
 }
 static void set_i(sval *v, int i, int64_t x)
 {
@@ -745,10 +750,14 @@ static void arith_binary(sval *r, const sval *a, const sval *b, uint32_t op)
         case OpFMul: set_f(r, i, comp_f(a, ai) * comp_f(b, bi)); break;
         case OpSDiv: { int64_t d = comp_i(b, bi); set_i(r, i, d ? comp_i(a, ai) / d : 0); break; }
         case OpUDiv: { uint32_t d = comp_u(b, bi); set_u(r, i, d ? comp_u(a, ai) / d : 0u); break; }
-        case OpFDiv: { double d = comp_f(b, bi); set_f(r, i, d != 0.0 ? comp_f(a, ai) / d : 0.0); break; }
+        case OpFDiv: { float fa = comp_f(a, ai), fb = comp_f(b, bi);
+            set_f(r, i, fb != 0.0f ? fa / fb
+                                   : (fa > 0.0f ? INFINITY : (fa < 0.0f ? -INFINITY : 0.0f)));
+            break; }
         case OpSRem: case OpSMod: { int64_t d = comp_i(b, bi); set_i(r, i, d ? comp_i(a, ai) % d : 0); break; }
         case OpUMod: { uint32_t d = comp_u(b, bi); set_u(r, i, d ? comp_u(a, ai) % d : 0u); break; }
-        case OpFRem: case OpFMod: { double d = comp_f(b, bi); set_f(r, i, d != 0.0 ? fmod(comp_f(a, ai), d) : 0.0); break; }
+        case OpFRem: case OpFMod: { float d = comp_f(b, bi);
+            set_f(r, i, d != 0.0f ? fmodf(comp_f(a, ai), d) : 0.0f); break; }
         case OpBitwiseOr:  set_u(r, i, comp_u(a, ai) | comp_u(b, bi)); break;
         case OpBitwiseXor: set_u(r, i, comp_u(a, ai) ^ comp_u(b, bi)); break;
         case OpBitwiseAnd: set_u(r, i, comp_u(a, ai) & comp_u(b, bi)); break;
@@ -765,7 +774,7 @@ static void cmp_binary(sval *r, const sval *a, const sval *b, uint32_t op)
     int i;
     for (i = 0; i < r->n; i++) {
         int ai, bi, res = 0;
-        double fa, fb;
+        float fa, fb;
         bin_index(a, i, r->n, &ai);
         bin_index(b, i, r->n, &bi);
         fa = comp_f(a, ai); fb = comp_f(b, bi);
@@ -809,8 +818,8 @@ static void unary_op(sval *r, const sval *a, uint32_t op)
         case OpLogicalNot: r->u[i] = (comp_u(a, ai) == 0) ? 1u : 0u; break;
         case OpConvertFToU: set_u(r, i, (uint32_t)comp_f(a, ai)); break;
         case OpConvertFToS: set_i(r, i, (int32_t)comp_f(a, ai)); break;
-        case OpConvertSToF: set_f(r, i, (double)comp_i(a, ai)); break;
-        case OpConvertUToF: set_f(r, i, (double)comp_u(a, ai)); break;
+        case OpConvertSToF: set_f(r, i, (float)comp_i(a, ai)); break;
+        case OpConvertUToF: set_f(r, i, (float)comp_u(a, ai)); break;
         case OpUConvert: set_u(r, i, comp_u(a, ai)); break;
         case OpSConvert: set_i(r, i, comp_i(a, ai)); break;
         case OpFConvert: set_f(r, i, comp_f(a, ai)); break;
@@ -825,25 +834,25 @@ static void vec_math(sval *r, const sval *a, const sval *b, uint32_t op, int *er
     int i;
     switch (op) {
     case OpDot: {
-        double s = 0.0;
+        float s = 0.0f;
         for (i = 0; i < a->n; i++) s += comp_f(a, i) * comp_f(b, i);
         r->n = 1; set_f(r, 0, s);
         break;
     }
     case OpVectorTimesScalar: {
-        double s = comp_f(b, 0);
+        float s = comp_f(b, 0);
         for (i = 0; i < r->n; i++) set_f(r, i, comp_f(a, i) * s);
         break;
     }
     case OpMatrixTimesScalar: {
-        double s = comp_f(b, 0);
+        float s = comp_f(b, 0);
         for (i = 0; i < r->n; i++) set_f(r, i, comp_f(a, i) * s);
         break;
     }
     case OpMatrixTimesVector: {   /* M(cols x rows) * v(cols) -> rows */
         int cols = a->cols, rows = a->rows, c, rr;
         for (rr = 0; rr < rows; rr++) {
-            double s = 0.0;
+            float s = 0.0f;
             for (c = 0; c < cols; c++) s += comp_f(a, c * rows + rr) * comp_f(b, c);
             set_f(r, rr, s);
         }
@@ -853,7 +862,7 @@ static void vec_math(sval *r, const sval *a, const sval *b, uint32_t op, int *er
     case OpVectorTimesMatrix: {   /* v(rows) * M(cols x rows) -> cols */
         int cols = b->cols, rows = b->rows, c, rr;
         for (c = 0; c < cols; c++) {
-            double s = 0.0;
+            float s = 0.0f;
             for (rr = 0; rr < rows; rr++) s += comp_f(a, rr) * comp_f(b, c * rows + rr);
             set_f(r, c, s);
         }
@@ -865,7 +874,7 @@ static void vec_math(sval *r, const sval *a, const sval *b, uint32_t op, int *er
         r->cols = (uint8_t)cb; r->rows = (uint8_t)ra; r->n = (uint8_t)(cb * ra);
         for (c = 0; c < cb; c++)
             for (rr = 0; rr < ra; rr++) {
-                double s = 0.0;
+                float s = 0.0f;
                 for (k = 0; k < ca; k++)
                     s += comp_f(a, k * ra + rr) * comp_f(b, c * ca + k);
                 set_f(r, c * ra + rr, s);
@@ -1092,7 +1101,7 @@ static int do_extinst(interp *st, sval *r, uint32_t setid, uint32_t op,
         r->skind = a0->skind; return 0;
     case G_FSign:
         for (i = 0; i < r->n; i++) { int ai; bin_index(a0, i, r->n, &ai);
-            { double x = comp_f(a0, ai); set_f(r, i, (x > 0) ? 1 : ((x < 0) ? -1 : 0)); } }
+            { float x = comp_f(a0, ai); set_f(r, i, (x > 0) ? 1 : ((x < 0) ? -1 : 0)); } }
         r->skind = SV_FLOAT; return 0;
     case G_SSign:
         for (i = 0; i < r->n; i++) { int ai; bin_index(a0, i, r->n, &ai);
@@ -1120,78 +1129,85 @@ static int do_extinst(interp *st, sval *r, uint32_t setid, uint32_t op,
             set_i(r, i, x); }
         r->skind = a0->skind; return 0;
     case G_Length: {
-        double s = 0; for (i = 0; i < a0->n; i++) { double v = comp_f(a0, i); s += v * v; }
-        r->n = 1; set_f(r, 0, sqrt(s)); return 0;
+        float s = 0; for (i = 0; i < a0->n; i++) { float v = comp_f(a0, i); s += v * v; }
+        r->n = 1; set_f(r, 0, sqrtf(s)); return 0;
     }
     case G_Distance: {
-        double s = 0; for (i = 0; i < a0->n; i++) { double d = comp_f(a0, i) - comp_f(a1, i); s += d * d; }
-        r->n = 1; set_f(r, 0, sqrt(s)); return 0;
+        float s = 0; for (i = 0; i < a0->n; i++) { float d = comp_f(a0, i) - comp_f(a1, i); s += d * d; }
+        r->n = 1; set_f(r, 0, sqrtf(s)); return 0;
     }
     case G_Normalize: {
-        double s = 0; for (i = 0; i < a0->n; i++) { double v = comp_f(a0, i); s += v * v; }
-        s = sqrt(s); if (s == 0) s = 1;
-        for (i = 0; i < r->n; i++) set_f(r, i, comp_f(a0, i) / s);
+        float s = 0; for (i = 0; i < a0->n; i++) { float v = comp_f(a0, i); s += v * v; }
+        s = sqrtf(s);
+        for (i = 0; i < r->n; i++) set_f(r, i, s > 0 ? comp_f(a0, i) / s : 0.0f);
         return 0;
     }
     case G_Cross: {
-        double x = comp_f(a0, 1) * comp_f(a1, 2) - comp_f(a0, 2) * comp_f(a1, 1);
-        double y = comp_f(a0, 2) * comp_f(a1, 0) - comp_f(a0, 0) * comp_f(a1, 2);
-        double z = comp_f(a0, 0) * comp_f(a1, 1) - comp_f(a0, 1) * comp_f(a1, 0);
+        float x = comp_f(a0, 1) * comp_f(a1, 2) - comp_f(a0, 2) * comp_f(a1, 1);
+        float y = comp_f(a0, 2) * comp_f(a1, 0) - comp_f(a0, 0) * comp_f(a1, 2);
+        float z = comp_f(a0, 0) * comp_f(a1, 1) - comp_f(a0, 1) * comp_f(a1, 0);
         r->n = 3; set_f(r, 0, x); set_f(r, 1, y); set_f(r, 2, z); return 0;
     }
     case G_Reflect: {
-        double d = 0; for (i = 0; i < a0->n; i++) d += comp_f(a1, i) * comp_f(a0, i);
-        for (i = 0; i < r->n; i++) set_f(r, i, comp_f(a0, i) - 2.0 * d * comp_f(a1, i));
+        float d = 0; for (i = 0; i < a0->n; i++) d += comp_f(a1, i) * comp_f(a0, i);
+        for (i = 0; i < r->n; i++) set_f(r, i, comp_f(a0, i) - 2.0f * d * comp_f(a1, i));
         return 0;
     }
     default: break;
     }
 
     for (i = 0; i < r->n; i++) {
-        int ai; double v0, v1 = 0, v2 = 0, t = 0;
+        int ai; float v0, v1 = 0, v2 = 0, t = 0;
         bin_index(a0, i, r->n, &ai);
         v0 = comp_f(a0, ai);
         if (a1) v1 = comp_f(a1, (a1->n == 1) ? 0 : i);
         if (a2) v2 = comp_f(a2, (a2->n == 1) ? 0 : i);
         switch (op) {
-        case G_FAbs: t = fabs(v0); break;
-        case G_Floor: t = floor(v0); break;
-        case G_Ceil: t = ceil(v0); break;
-        case G_Trunc: t = (v0 < 0) ? ceil(v0) : floor(v0); break;
-        case G_Round: t = floor(v0 + 0.5); break;
-        case G_RoundEven: { double f = floor(v0); double d = v0 - f;
-            t = (d > 0.5) ? f + 1 : (d < 0.5) ? f : (((int)f & 1) ? f + 1 : f); break; }
-        case G_Fract: t = v0 - floor(v0); break;
-        case G_Sin: t = sin(v0); break;
-        case G_Cos: t = cos(v0); break;
-        case G_Tan: t = tan(v0); break;
-        case G_Asin: t = asin(v0); break;
-        case G_Acos: t = acos(v0); break;
-        case G_Atan: t = atan(v0); break;
-        case G_Sinh: t = sinh(v0); break;
-        case G_Cosh: t = cosh(v0); break;
-        case G_Tanh: t = tanh(v0); break;
-        case G_Exp: t = exp(v0); break;
-        case G_Exp2: t = pow(2.0, v0); break;
-        case G_Log: t = log(v0); break;
-        case G_Log2: t = log(v0) / log(2.0); break;
-        case G_Sqrt: t = sqrt(v0); break;
-        case G_InverseSqrt: t = 1.0 / sqrt(v0); break;
-        case G_Radians: t = v0 * (3.14159265358979323846 / 180.0); break;
-        case G_Degrees: t = v0 * (180.0 / 3.14159265358979323846); break;
-        case G_Atan2: t = atan2(v0, v1); break;
-        case G_Pow: t = pow(v0, v1); break;
+        case G_FAbs: t = fabsf(v0); break;
+        case G_Floor: t = floorf(v0); break;
+        case G_Ceil: t = ceilf(v0); break;
+        case G_Trunc: t = truncf(v0); break;
+        /* GLSL.std.450 Round leaves the 0.5 tie direction to the implementation.
+         * Use C round() (ties away from zero) so this route agrees with the
+         * GLES interpreter's roundf() and therefore with the OpenGL twin of
+         * the same shader; floor(x + 0.5) would round negative ties up. */
+        case G_Round: t = roundf(v0); break;
+        case G_RoundEven: { float f = floorf(v0), d = v0 - f;
+            t = (d > 0.5f) ? f + 1 : (d < 0.5f) ? f : (((int)f & 1) ? f + 1 : f); break; }
+        case G_Fract: t = v0 - floorf(v0); break;
+        case G_Sin: t = sinf(v0); break;
+        case G_Cos: t = cosf(v0); break;
+        case G_Tan: t = tanf(v0); break;
+        case G_Asin: t = asinf(v0); break;
+        case G_Acos: t = acosf(v0); break;
+        case G_Atan: t = atanf(v0); break;
+        case G_Sinh: t = sinhf(v0); break;
+        case G_Cosh: t = coshf(v0); break;
+        case G_Tanh: t = tanhf(v0); break;
+        case G_Exp: t = expf(v0); break;
+        case G_Exp2: t = exp2f(v0); break;
+        case G_Log: t = logf(v0); break;
+        case G_Log2: t = log2f(v0); break;
+        /* pow / sqrt / inversesqrt of a negative operand are undefined in GLSL.
+         * The GLES interpreter returns 0 there, so return 0 here too: the two
+         * routes then agree instead of one producing NaN. */
+        case G_Sqrt: t = (v0 >= 0) ? sqrtf(v0) : 0; break;
+        case G_InverseSqrt: t = (v0 > 0) ? 1.0f / sqrtf(v0) : 0; break;
+        case G_Radians: t = v0 * 0.017453292519943295f; break;
+        case G_Degrees: t = v0 * 57.29577951308232f; break;
+        case G_Atan2: t = atan2f(v0, v1); break;
+        case G_Pow: t = (v0 >= 0) ? powf(v0, v1) : 0; break;
         case G_FMin: case G_NMin: t = (v0 < v1) ? v0 : v1; break;
         case G_FMax: case G_NMax: t = (v0 > v1) ? v0 : v1; break;
         case G_FClamp: case G_NClamp: t = (v0 < v1) ? v1 : ((v0 > v2) ? v2 : v0); break;
-        case G_FMix: t = v0 + (v1 - v0) * v2; break;
+        case G_FMix: t = v0 * (1.0f - v2) + v1 * v2; break;
         case G_Fma: t = v0 * v1 + v2; break;
-        case G_Step: t = (v1 < v0) ? 0.0 : 1.0; break;
+        case G_Step: t = (v1 < v0) ? 0.0f : 1.0f; break;
         case G_SmoothStep: {
-            double d = v1 - v0, tt = (d == 0) ? 0.0 : (v2 - v0) / d;
-            if (tt < 0) tt = 0;
-            if (tt > 1) tt = 1;
-            t = tt * tt * (3.0 - 2.0 * tt); break;
+            float e = (v1 == v0) ? 0.0f : (v2 - v0) / (v1 - v0);
+            if (e < 0) e = 0;
+            if (e > 1) e = 1;
+            t = e * e * (3.0f - 2.0f * e); break;
         }
         default: st->error = 1; return -1;
         }
@@ -1628,8 +1644,8 @@ static int exec_insn(interp *st, const spirv_insn *in)
         bb = img_binding(st, img);
         describe(m, w[1], &r);
         if (bb) {
-            x = (int)(comp_f(coord, 0) * (double)bb->width);
-            y = (int)(comp_f(coord, 1) * (double)bb->height);
+            x = (int)(comp_f(coord, 0) * (float)bb->width);
+            y = (int)(comp_f(coord, 1) * (float)bb->height);
         }
         img_get(bb, x, y, px);
         for (i = 0; i < r.n && i < 4; i++) set_f(&r, i, px[i]);

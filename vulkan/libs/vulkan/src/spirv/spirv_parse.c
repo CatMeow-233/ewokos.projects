@@ -84,10 +84,53 @@ spirv_func *spirv_func_find(spirv_module *m, uint32_t id)
     return NULL;
 }
 
+/* Member type id of an OpTypeStruct: spirv_type does not keep the member list,
+ * so read it straight off the type instruction. */
+static uint32_t struct_member_tid(spirv_module *m, uint32_t struct_tid,
+                                  uint32_t member)
+{
+    spirv_insn *in;
+    int32_t di;
+    if (struct_tid >= m->bound) return 0;
+    di = m->def_at[struct_tid];
+    if (di < 0) return 0;
+    in = &m->insns[di];
+    if (in->op != OpTypeStruct || 2 + member >= in->wc) return 0;
+    return in->w[2 + member];
+}
+
+static uint32_t type_size_depth(spirv_module *m, uint32_t type_id,
+                                uint32_t *stride, int depth);
+
+/* Byte offset of a struct member.  A struct used in a uniform/storage block
+ * carries Offset decorations and those win.  A Function/Private-storage struct
+ * (the Grid / March records of a raymarcher) has none, so members are packed
+ * sequentially by natural size -- the same rule spirv_interp.c's member_offset()
+ * applies, which keeps access chains and whole-aggregate copies in agreement. */
+static uint32_t struct_member_off(spirv_module *m, uint32_t struct_tid,
+                                  uint32_t member, int depth)
+{
+    int off = spirv_deco_int(m, struct_tid, member, DecoOffset, -1);
+    uint32_t i, acc = 0;
+    if (off >= 0) return (uint32_t)off;
+    for (i = 0; i < member; i++) {
+        uint32_t ms = type_size_depth(m, struct_member_tid(m, struct_tid, i),
+                                      NULL, depth);
+        acc += ms ? ms : 16u;
+    }
+    return acc;
+}
+
 /* Byte size of a type; *stride (optional) receives the natural element stride
  * used for array/matrix indexing.  Returns 0 for runtime arrays / images /
  * samplers / void (sizes the interpreter never needs). */
 uint32_t spirv_type_size(spirv_module *m, uint32_t type_id, uint32_t *stride)
+{
+    return type_size_depth(m, type_id, stride, 0);
+}
+
+static uint32_t type_size_depth(spirv_module *m, uint32_t type_id,
+                                uint32_t *stride, int depth)
 {
     spirv_type *t = spirv_type_find(m, type_id);
     if (stride) *stride = 0;
@@ -99,34 +142,38 @@ uint32_t spirv_type_size(spirv_module *m, uint32_t type_id, uint32_t *stride)
     case OpTypeFloat:
         return t->width / 8u;
     case OpTypeVector: {
-        uint32_t es = spirv_type_size(m, t->elem, NULL);
+        uint32_t es = type_size_depth(m, t->elem, NULL, depth);
         return es * t->comps;
     }
     case OpTypeMatrix: {
-        uint32_t cs = spirv_type_size(m, t->elem, NULL);
+        uint32_t cs = type_size_depth(m, t->elem, NULL, depth);
         uint32_t ms = spirv_deco_int(m, type_id, 0xffffffff, DecoMatrixStride, 0);
         if (stride) *stride = ms ? ms : cs;
         return (ms ? ms : cs) * t->comps;
     }
     case OpTypeArray: {
-        uint32_t es = spirv_type_size(m, t->elem, NULL);
+        uint32_t es = type_size_depth(m, t->elem, NULL, depth);
         uint32_t as = spirv_deco_int(m, type_id, 0xffffffff, DecoArrayStride, 0);
         if (!as) as = es;
         if (stride) *stride = as;
         return as * t->count;
     }
     case OpTypeStruct: {
+        /* Structs MUST report a real size: the interpreter sizes Function
+         * locals with it (var_bytes) and memcpy's whole-aggregate loads and
+         * stores with it, so returning 0 silently under-allocates a struct
+         * local and turns `March m = domarch(...)` into an all-zero record.
+         * The extent is max(member offset + member size) over the members. */
         uint32_t i, end = 0;
+        if (depth > 16) return 0;   /* guard against a self-referential type */
         for (i = 0; i < t->nmembers; i++) {
-            /* member type ids are not stored in spirv_type; fall back to the
-             * Offset decoration of the following member, or accumulate below. */
-            (void)i;
-            break;
+            uint32_t mt = struct_member_tid(m, type_id, i);
+            uint32_t ms = type_size_depth(m, mt, NULL, depth + 1);
+            uint32_t mo = struct_member_off(m, type_id, i, depth + 1);
+            if (!ms) ms = 16u;
+            if (mo + ms > end) end = mo + ms;
         }
-        /* struct size is computed by the interpreter from member offsets when
-         * needed; return 0 here (structs are handled by member decorations). */
-        (void)end;
-        return 0;
+        return end;
     }
     default:
         return 0;

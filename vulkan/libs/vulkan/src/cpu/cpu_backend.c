@@ -210,5 +210,6 @@ const vk_device_backend vk_backend_cpu = {
     "cpu",
     cpu_dispatch,
     cpu_draw,
-    cpu_pipeline_free
+    cpu_pipeline_free,
+    NULL   /* pipeline_hw_active: the CPU interpreter is never the hardware path */
 };

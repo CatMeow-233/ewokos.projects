@@ -139,6 +139,11 @@ typedef struct vk_device_backend {
 
     /* Release any backend-private state hung off a pipeline. */
     void (*pipeline_free)(struct vk_pipeline *p);
+
+    /* Non-zero when this pipeline's launches/draws really execute on the
+     * back-end's hardware path.  NULL on back-ends with no such distinction
+     * (the CPU interpreter), which then always answers 0. */
+    int (*pipeline_hw_active)(struct vk_pipeline *p);
 } vk_device_backend;
 
 extern const vk_device_backend vk_backend_cpu;

@@ -186,8 +186,13 @@ static glsl_val eval_shifted(env *E, const glsl_expr *e, int axis)
         replay_err = 1;
     *E = saved;
     if (replay_err) {
-        E->err = 1;
-        return make_scalar_f(E, 0);
+        /* The shifted invocation either never reached `e` -- control flow
+         * diverged between this fragment and its neighbour, e.g. a texture
+         * lookup that sits inside a material branch -- or errored on the way
+         * there.  Aborting the fragment would black out the whole pixel over a
+         * derivative we can do without, so fall back to the unshifted value:
+         * the derivative comes out as zero and the caller samples at LOD 0. */
+        return eval(E, e);
     }
     return copy_val(E, result.type, result.st_id, result.data, result.n,
                     result.array_len, result.elem_cells);
