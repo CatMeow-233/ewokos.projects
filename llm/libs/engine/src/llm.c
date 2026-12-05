@@ -32,6 +32,25 @@
 #include <inttypes.h>
 #include <time.h>
 
+/*
+ * Host build switches.
+ *   LLM_HOST             POSIX host environment (macOS/Linux) instead of EwokOS.
+ *   LLM_HOST_UNIFIED_PTR device pointers are plain host pointers (the KUDA CPU
+ *                        simulator), so a few paths may dereference them.
+ *   LLM_REAL_CUDA        host build against a real discrete GPU: device memory
+ *                        is NOT host memory, every access goes through
+ *                        explicit device copies and kernels.
+ * LLM_HOST alone keeps its historical meaning (simulator, unified pointers), so
+ * existing -DKUDA_SIM -DLLM_HOST builds are unchanged.  A real-GPU host build
+ * passes -DLLM_HOST -DLLM_REAL_CUDA.
+ */
+#if defined(LLM_HOST) && !defined(LLM_REAL_CUDA) && !defined(LLM_HOST_UNIFIED_PTR)
+#define LLM_HOST_UNIFIED_PTR 1
+#endif
+#if defined(LLM_REAL_CUDA) && defined(LLM_HOST_UNIFIED_PTR)
+#error "LLM_REAL_CUDA and LLM_HOST_UNIFIED_PTR are mutually exclusive"
+#endif
+
 #define CHECK(call) do { \
     CUresult _r = (call); \
     if (_r != KUDA_SUCCESS) { \
@@ -931,7 +950,7 @@ static void k_rms_add_scale_norm(CUdeviceptr x, CUdeviceptr g, CUdeviceptr r,
 
 static void k_scale(CUdeviceptr x, CUdeviceptr scale, int n)
 {
-#ifdef LLM_HOST
+#ifdef LLM_HOST_UNIFIED_PTR
     float *xp = (float *)(uintptr_t)x;
     float s = *(const float *)(uintptr_t)scale;
     for (int i = 0; i < n; i++)
@@ -1594,7 +1613,7 @@ static void emb_rows4(const int *toks, int T, CUdeviceptr y)
 static void g4_ple_prepare(const int *toks, CUdeviceptr x, int T)
 {
     int L = cfg->n_layers, P = g4_ple, LP = L * P, E_ = cfg->n_embd;
-#ifdef LLM_HOST
+#ifdef LLM_HOST_UNIFIED_PTR
     for (int t = 0; t < T; t++) {
         CUdeviceptr dst = g4ple + (size_t)t * LP * 4;
         const uint8_t *src = (const uint8_t *)(uintptr_t)w_ple_emb.ptr +
@@ -3041,7 +3060,7 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
         gguf = NULL;
         return NULL;
     }
-#ifndef LLM_HOST
+#ifndef LLM_HOST_UNIFIED_PTR
     if (is_g4() && (!f_q5k_row || !f_gelu || !f_scale || !f_rope_plain)) {
         printf("llm: gemma4 requires q5k_row, gelu, scale_f32 and rope_neox kernels\n");
         gguf_close(gguf);

@@ -1,0 +1,410 @@
+/*
+ * test_kuda_cuda.c - 轉接層的單元測試（對假驅動 mock_cuda.c 執行）。
+ *
+ * 只透過 kuda.h 的公開介面呼叫轉接層，和 llm 的用法相同；
+ * 另外用 mock_ctl.h 讀假驅動的計數器，確認轉接層有沒有守住兩個關鍵行為：
+ *   - 跨執行緒時自動綁定 context；
+ *   - 發射與同步複製排在同一條 stream 上，讀回一定看得到前面發射的結果。
+ *
+ * 用法：test_kuda_cuda <一個存在的檔案路徑>
+ *       （路徑只是拿來當成「模組檔」交給假驅動，內容不會被解析）
+ * 結束碼：0 表示全部通過，1 表示有檢查失敗。
+ */
+#include <kuda.h>
+
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "mock_cuda/mock_ctl.h"
+
+static int checks, failures;
+
+/* 檢查一個條件；失敗時印出位置與說明，但繼續跑完其他檢查。 */
+#define CHECK(cond, what) do { \
+    checks++; \
+    if (!(cond)) { \
+        failures++; \
+        printf("  失敗 %s:%d  %s\n", __FILE__, __LINE__, what); \
+    } \
+} while (0)
+
+#define CHECK_OK(call, what) do { \
+    CUresult r_ = (call); \
+    checks++; \
+    if (r_ != KUDA_SUCCESS) { \
+        failures++; \
+        printf("  失敗 %s:%d  %s（回傳 %d）\n", __FILE__, __LINE__, what, (int)r_); \
+    } \
+} while (0)
+
+static const char *module_path;
+
+/* 讀回一個 32 位元整數；失敗回傳 0xFFFFFFFF。 */
+static uint32_t read_u32(CUdeviceptr p)
+{
+    uint32_t v = 0xFFFFFFFFu;
+
+    if (kuMemcpyDtoH(&v, p, sizeof(v)) != KUDA_SUCCESS)
+        return 0xFFFFFFFFu;
+    return v;
+}
+
+/* ------------------------------------------------------------------ */
+
+static void test_device_and_errors_without_context(void)
+{
+    int count = -1, warp = -1;
+    CUdevice dev = -1;
+    CUdeviceptr p = 0;
+    CUstream s = NULL;
+    char name[64] = "";
+    const char *str = NULL;
+
+    printf("[1] 裝置查詢，以及沒有 context 時的錯誤\n");
+    mock_reset();
+    CHECK_OK(kuInit(0), "kuInit");
+    CHECK_OK(kuDeviceGetCount(&count), "kuDeviceGetCount");
+    CHECK(count == 1, "裝置數應為 1");
+    CHECK_OK(kuDeviceGet(&dev, 0), "kuDeviceGet");
+    CHECK_OK(kuDeviceGetName(name, sizeof(name), dev), "kuDeviceGetName");
+    CHECK(strcmp(name, "Mock CUDA Device") == 0, "裝置名稱應原樣傳回");
+    CHECK_OK(kuDeviceGetAttribute(&warp, KU_DEVICE_ATTRIBUTE_WARP_SIZE, dev), "kuDeviceGetAttribute");
+    CHECK(warp == 32, "WARP_SIZE 的編號應與官方一致（讀到 32）");
+
+    /* 還沒建立 context：轉接層要自己擋下來，不可以把呼叫送進驅動。 */
+    CHECK(kuMemAlloc(&p, 16) == KUDA_ERROR_INVALID_CONTEXT, "沒有 context 時配置記憶體應回 INVALID_CONTEXT");
+    CHECK(kuStreamCreate(&s, KU_STREAM_DEFAULT) == KUDA_ERROR_INVALID_CONTEXT, "沒有 context 時建立 stream 應回 INVALID_CONTEXT");
+    CHECK(mock_no_context_errors() == 0, "沒有 context 的呼叫不應該到達驅動");
+
+    /* 錯誤字串交給驅動轉換。 */
+    CHECK_OK(kuGetErrorString(KUDA_ERROR_NOT_FOUND, &str), "kuGetErrorString");
+    CHECK(str != NULL && strlen(str) > 0, "已知錯誤碼應有文字");
+    str = "x";
+    CHECK(kuGetErrorString((CUresult)12345, &str) != KUDA_SUCCESS && str == NULL, "不認得的錯誤碼應回錯誤並給 NULL");
+
+    /* 參數檢查。 */
+    CHECK(kuDeviceGetCount(NULL) == KUDA_ERROR_INVALID_VALUE, "NULL 參數應回 INVALID_VALUE");
+}
+
+static void test_single_thread_flow(void)
+{
+    CUdevice dev = 0;
+    CUcontext ctx = NULL, ctx2 = NULL;
+    CUstream stream = NULL;
+    CUmodule mod = NULL;
+    CUfunction f_inc = NULL, f_add = NULL, f_missing = (CUfunction)(uintptr_t)0x1234;
+    CUdeviceptr a = 0, b = 0;
+    uint32_t host[4] = { 10, 20, 30, 40 }, back[4] = { 0, 0, 0, 0 };
+    unsigned int add = 7;
+    void *p_inc[1], *p_add[2];
+    int i, set_before;
+
+    printf("[2] 單一執行緒：建立、上傳、發射、讀回的順序\n");
+    mock_reset();
+    CHECK_OK(kuInit(0), "kuInit");
+    CHECK_OK(kuDeviceGet(&dev, 0), "kuDeviceGet");
+    CHECK_OK(kuCtxCreate(&ctx, 0, dev), "kuCtxCreate");
+    CHECK(ctx != NULL, "應拿到 context 把手");
+    CHECK(mock_primary_refcount() == 1, "primary context 引用計數應為 1");
+    CHECK(kuCtxCreate(&ctx2, 0, dev) == KUDA_ERROR_NOT_SUPPORTED, "第二個 context 應被拒絕");
+    CHECK(mock_primary_refcount() == 1, "被拒絕的建立不應多拿引用");
+
+    CHECK_OK(kuStreamCreate(&stream, KU_STREAM_DEFAULT), "kuStreamCreate");
+    CHECK(stream != NULL, "應拿到 stream 把手");
+
+    /* 模組與核心函式。 */
+    CHECK(kuModuleLoad(&mod, "/沒有/這個/檔案.cubin") == KUDA_ERROR_FILE_NOT_FOUND, "檔案不存在應回 FILE_NOT_FOUND");
+    CHECK_OK(kuModuleLoad(&mod, module_path), "kuModuleLoad");
+    CHECK_OK(kuModuleGetFunction(&f_inc, mod, "inc_u32"), "取得 inc_u32");
+    CHECK_OK(kuModuleGetFunction(&f_add, mod, "add_u32"), "取得 add_u32");
+    CHECK(kuModuleGetFunction(&f_missing, mod, "不存在的核心") == KUDA_ERROR_NOT_FOUND, "核心不存在應回 NOT_FOUND");
+    CHECK(f_missing == (CUfunction)(uintptr_t)0x1234, "找不到核心時不應改動輸出參數");
+
+    /* 上傳與讀回。 */
+    CHECK_OK(kuMemAlloc(&a, sizeof(host)), "kuMemAlloc a");
+    CHECK_OK(kuMemAlloc(&b, sizeof(host)), "kuMemAlloc b");
+    CHECK_OK(kuMemcpyHtoD(a, host, sizeof(host)), "kuMemcpyHtoD");
+    CHECK_OK(kuMemcpyDtoH(back, a, sizeof(back)), "kuMemcpyDtoH");
+    CHECK(memcmp(host, back, sizeof(host)) == 0, "上傳後讀回應相同");
+    CHECK_OK(kuMemsetD32(b, 0, 4), "kuMemsetD32");
+    CHECK(read_u32(b) == 0, "清零後應為 0");
+
+    /* 關鍵：連續發射後「不呼叫同步」直接讀回，必須看得到全部結果。 */
+    p_inc[0] = &b;
+    for (i = 0; i < 5; i++)
+        CHECK_OK(kuLaunchKernel(f_inc, 1, 1, 1, 1, 1, 1, 0, stream, p_inc, NULL), "kuLaunchKernel inc");
+    CHECK(read_u32(b) == 5, "發射 5 次後直接讀回應為 5（讀回要等前面的發射做完）");
+
+    /* 參數是「指向參數的指標」陣列，要原樣轉交。 */
+    p_add[0] = &b;
+    p_add[1] = &add;
+    CHECK_OK(kuLaunchKernel(f_add, 1, 1, 1, 1, 1, 1, 0, stream, p_add, NULL), "kuLaunchKernel add");
+    /* 發射後馬上做裝置內複製：複製也要排在發射之後。 */
+    CHECK_OK(kuMemcpyDtoD(a, b, sizeof(uint32_t)), "kuMemcpyDtoD");
+    CHECK(read_u32(a) == 12, "發射後的裝置內複製應拿到新值 12");
+
+    /* 用 NULL（預設 stream）發射也可以。 */
+    CHECK_OK(kuLaunchKernel(f_inc, 1, 1, 1, 1, 1, 1, 0, NULL, p_inc, NULL), "用預設 stream 發射");
+    CHECK(read_u32(b) == 13, "預設 stream 發射後讀回應為 13");
+
+    CHECK(mock_launches_default() == 7, "7 次發射都應排在預設 stream");
+    CHECK(mock_launches_other() == 0, "不應有發射排到別條 stream");
+    CHECK(mock_stale_reads() == 0, "不應有讀到舊資料的情況");
+
+    /* 同步：對應到等整個 context 做完。 */
+    set_before = mock_ctx_synchronize_calls();
+    CHECK_OK(kuStreamSynchronize(stream), "kuStreamSynchronize");
+    CHECK(mock_ctx_synchronize_calls() == set_before + 1, "kuStreamSynchronize 應等整個 context");
+
+    /* 把手檢查。 */
+    CHECK(kuLaunchKernel(f_inc, 1, 1, 1, 1, 1, 1, 0, (CUstream)(uintptr_t)0xBAD0, p_inc, NULL) == KUDA_ERROR_INVALID_HANDLE, "不認得的 stream 把手應回 INVALID_HANDLE");
+    CHECK(kuLaunchKernel(NULL, 1, 1, 1, 1, 1, 1, 0, stream, p_inc, NULL) == KUDA_ERROR_INVALID_HANDLE, "NULL 核心應回 INVALID_HANDLE");
+    CHECK(kuStreamDestroy((CUstream)(uintptr_t)0xBAD0) == KUDA_ERROR_INVALID_HANDLE, "銷毀不認得的 stream 應回 INVALID_HANDLE");
+
+    /* 同一條執行緒從頭到尾只需要綁定一次（建立時那一次）。 */
+    CHECK(mock_set_current_calls() == 1, "單一執行緒應只綁定一次 context");
+    CHECK(mock_no_context_errors() == 0, "驅動不應收到沒有 context 的呼叫");
+
+    /* 釋放。 */
+    CHECK_OK(kuMemFree(a), "kuMemFree a");
+    CHECK_OK(kuMemFree(b), "kuMemFree b");
+    CHECK_OK(kuStreamDestroy(stream), "kuStreamDestroy");
+    CHECK_OK(kuModuleUnload(mod), "kuModuleUnload");
+    CHECK_OK(kuCtxDestroy(ctx), "kuCtxDestroy");
+    CHECK(mock_live_allocs() == 0, "裝置記憶體應全部釋放");
+    CHECK(mock_live_modules() == 0, "模組應全部卸載");
+    CHECK(mock_primary_refcount() == 0, "primary context 引用計數應歸零");
+    CHECK(kuCtxDestroy(ctx) == KUDA_ERROR_INVALID_CONTEXT, "重複銷毀應回 INVALID_CONTEXT");
+    CHECK(kuMemAlloc(&a, 16) == KUDA_ERROR_INVALID_CONTEXT, "銷毀後配置記憶體應回 INVALID_CONTEXT");
+}
+
+/* ------------------------------------------------------------------ */
+/* 跨執行緒：模擬 llm_server「主執行緒載入、連線執行緒推論」              */
+/* ------------------------------------------------------------------ */
+
+struct worker_args {
+    CUfunction f_inc;
+    CUstream stream;
+    CUdeviceptr buf;
+    int rounds;
+    int ok;                 /* 全部呼叫都成功 */
+    uint32_t last;          /* 最後讀回的值 */
+    int binds_after_first;  /* 第一個呼叫之後，驅動多收到幾次綁定 */
+    int binds_after_all;    /* 全部做完之後，累計多收到幾次綁定 */
+};
+
+static void *worker_once(void *arg)
+{
+    struct worker_args *w = (struct worker_args *)arg;
+    void *p[1];
+    int before = mock_set_current_calls(), i;
+
+    p[0] = &w->buf;
+    w->ok = 1;
+    /* 這條執行緒從沒呼叫過任何 ku* 函式，第一個呼叫就是發射。 */
+    if (kuLaunchKernel(w->f_inc, 1, 1, 1, 1, 1, 1, 0, w->stream, p, NULL) != KUDA_SUCCESS)
+        w->ok = 0;
+    w->binds_after_first = mock_set_current_calls() - before;
+    for (i = 1; i < w->rounds; i++)
+        if (kuLaunchKernel(w->f_inc, 1, 1, 1, 1, 1, 1, 0, w->stream, p, NULL) != KUDA_SUCCESS)
+            w->ok = 0;
+    w->last = read_u32(w->buf);
+    w->binds_after_all = mock_set_current_calls() - before;
+    return NULL;
+}
+
+static void test_cross_thread_binding(void)
+{
+    CUdevice dev = 0;
+    CUcontext ctx = NULL;
+    CUstream stream = NULL;
+    CUmodule mod = NULL;
+    CUfunction f_inc = NULL;
+    CUdeviceptr buf = 0;
+    struct worker_args w1, w2;
+    pthread_t t1, t2;
+
+    printf("[3] 跨執行緒：主執行緒載入，兩條新執行緒先後推論\n");
+    mock_reset();
+    CHECK_OK(kuInit(0), "kuInit");
+    CHECK_OK(kuDeviceGet(&dev, 0), "kuDeviceGet");
+    CHECK_OK(kuCtxCreate(&ctx, 0, dev), "kuCtxCreate");
+    CHECK_OK(kuStreamCreate(&stream, KU_STREAM_DEFAULT), "kuStreamCreate");
+    CHECK_OK(kuModuleLoad(&mod, module_path), "kuModuleLoad");
+    CHECK_OK(kuModuleGetFunction(&f_inc, mod, "inc_u32"), "取得 inc_u32");
+    CHECK_OK(kuMemAlloc(&buf, sizeof(uint32_t)), "kuMemAlloc");
+    CHECK_OK(kuMemsetD32(buf, 0, 1), "kuMemsetD32");
+
+    memset(&w1, 0, sizeof(w1));
+    w1.f_inc = f_inc; w1.stream = stream; w1.buf = buf; w1.rounds = 4;
+    w2 = w1;
+    w2.rounds = 3;
+
+    /* 兩條執行緒輪流（不同時）使用，和 llm_server 用全域鎖序列化推論的情況一樣。 */
+    CHECK(pthread_create(&t1, NULL, worker_once, &w1) == 0, "建立執行緒 1");
+    pthread_join(t1, NULL);
+    CHECK(pthread_create(&t2, NULL, worker_once, &w2) == 0, "建立執行緒 2");
+    pthread_join(t2, NULL);
+
+    CHECK(w1.ok, "執行緒 1 的呼叫應全部成功");
+    CHECK(w1.binds_after_first == 1, "執行緒 1 的第一個呼叫應自動綁定 context（剛好一次）");
+    CHECK(w1.binds_after_all == 1, "執行緒 1 之後的呼叫不應重複綁定");
+    CHECK(w1.last == 4, "執行緒 1 讀回應為 4");
+    CHECK(w2.ok, "執行緒 2 的呼叫應全部成功");
+    CHECK(w2.binds_after_first == 1, "執行緒 2 的第一個呼叫應自動綁定 context（剛好一次）");
+    CHECK(w2.last == 7, "執行緒 2 讀回應為 7（接續執行緒 1 的結果）");
+    CHECK(mock_no_context_errors() == 0, "驅動不應收到沒有 context 的呼叫");
+    CHECK(mock_stale_reads() == 0, "不應有讀到舊資料的情況");
+
+    /* 主執行緒回來繼續用，不需要重新綁定。 */
+    CHECK(read_u32(buf) == 7, "主執行緒讀回應為 7");
+    CHECK(mock_set_current_calls() == 3, "總共應綁定 3 次：主執行緒 1 次、兩條工作執行緒各 1 次");
+
+    CHECK_OK(kuMemFree(buf), "kuMemFree");
+    CHECK_OK(kuModuleUnload(mod), "kuModuleUnload");
+    CHECK_OK(kuStreamDestroy(stream), "kuStreamDestroy");
+    CHECK_OK(kuCtxDestroy(ctx), "kuCtxDestroy");
+}
+
+/* ------------------------------------------------------------------ */
+/* 重建 context：一條活著的工作執行緒橫跨「銷毀再建立」                    */
+/* ------------------------------------------------------------------ */
+
+struct stepper {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int step;               /* 主執行緒要求工作執行緒做第幾步；-1 表示結束 */
+    int done;               /* 工作執行緒做完第幾步 */
+    CUdeviceptr buf;
+    CUresult result;        /* 這一步的回傳值 */
+    uint32_t value;         /* 這一步讀到的值 */
+    int binds;              /* 這一步讓驅動多收到幾次綁定 */
+};
+
+static void *worker_stepper(void *arg)
+{
+    struct stepper *s = (struct stepper *)arg;
+    int my = 0;
+
+    pthread_mutex_lock(&s->mu);
+    for (;;) {
+        while (s->step == my)
+            pthread_cond_wait(&s->cv, &s->mu);
+        if (s->step < 0)
+            break;
+        my = s->step;
+        pthread_mutex_unlock(&s->mu);
+        {
+            int before = mock_set_current_calls();
+            uint32_t v = 0xFFFFFFFFu;
+            CUresult r = kuMemcpyDtoH(&v, s->buf, sizeof(v));
+            pthread_mutex_lock(&s->mu);
+            s->result = r;
+            s->value = v;
+            s->binds = mock_set_current_calls() - before;
+        }
+        s->done = my;
+        pthread_cond_broadcast(&s->cv);
+    }
+    pthread_mutex_unlock(&s->mu);
+    return NULL;
+}
+
+/* 要求工作執行緒做下一步，並等它做完。 */
+static void run_step(struct stepper *s, CUdeviceptr buf)
+{
+    pthread_mutex_lock(&s->mu);
+    s->buf = buf;
+    s->step++;
+    pthread_cond_broadcast(&s->cv);
+    while (s->done != s->step)
+        pthread_cond_wait(&s->cv, &s->mu);
+    pthread_mutex_unlock(&s->mu);
+}
+
+static void test_recreate_context(void)
+{
+    CUdevice dev = 0;
+    CUcontext ctx = NULL;
+    CUdeviceptr buf = 0, stale;
+    uint32_t v = 111;
+    struct stepper s;
+    pthread_t t;
+
+    printf("[4] 重建 context：活著的執行緒要自動改綁到新的 context\n");
+    mock_reset();
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_cond_init(&s.cv, NULL);
+
+    CHECK_OK(kuInit(0), "kuInit");
+    CHECK_OK(kuDeviceGet(&dev, 0), "kuDeviceGet");
+    CHECK_OK(kuCtxCreate(&ctx, 0, dev), "第一次 kuCtxCreate");
+    CHECK_OK(kuMemAlloc(&buf, sizeof(v)), "kuMemAlloc");
+    CHECK_OK(kuMemcpyHtoD(buf, &v, sizeof(v)), "kuMemcpyHtoD");
+    CHECK(pthread_create(&t, NULL, worker_stepper, &s) == 0, "建立工作執行緒");
+
+    /* 第 1 步：工作執行緒在第一個 context 上讀。 */
+    run_step(&s, buf);
+    CHECK(s.result == KUDA_SUCCESS && s.value == 111, "第一個 context：工作執行緒讀回應為 111");
+    CHECK(s.binds == 1, "第一個 context：工作執行緒應綁定一次");
+
+    /* 銷毀。工作執行緒還握著舊的綁定。 */
+    stale = buf;
+    CHECK_OK(kuMemFree(buf), "kuMemFree");
+    CHECK_OK(kuCtxDestroy(ctx), "kuCtxDestroy");
+
+    /* 第 2 步：沒有 context 的期間，工作執行緒的呼叫要被轉接層擋下。 */
+    run_step(&s, stale);
+    CHECK(s.result == KUDA_ERROR_INVALID_CONTEXT, "沒有 context 的期間：應回 INVALID_CONTEXT");
+    CHECK(s.binds == 0, "沒有 context 的期間：不應嘗試綁定");
+    CHECK(mock_no_context_errors() == 0, "沒有 context 的期間：呼叫不應到達驅動");
+
+    /* 重建。 */
+    v = 222;
+    CHECK_OK(kuCtxCreate(&ctx, 0, dev), "第二次 kuCtxCreate");
+    CHECK(mock_contexts_created() == 2, "驅動應建立過兩個 context");
+    CHECK_OK(kuMemAlloc(&buf, sizeof(v)), "kuMemAlloc");
+    CHECK_OK(kuMemcpyHtoD(buf, &v, sizeof(v)), "kuMemcpyHtoD");
+
+    /* 第 3 步：同一條工作執行緒在新的 context 上讀，必須自動改綁。 */
+    run_step(&s, buf);
+    CHECK(s.result == KUDA_SUCCESS && s.value == 222, "第二個 context：工作執行緒讀回應為 222");
+    CHECK(s.binds == 1, "第二個 context：工作執行緒應重新綁定一次");
+
+    /* 第 4 步：再讀一次，不需要再綁。 */
+    run_step(&s, buf);
+    CHECK(s.result == KUDA_SUCCESS && s.binds == 0, "第二個 context：之後的呼叫不應重複綁定");
+    CHECK(mock_no_context_errors() == 0, "整個過程驅動都不應收到沒有 context 的呼叫");
+
+    pthread_mutex_lock(&s.mu);
+    s.step = -1;
+    pthread_cond_broadcast(&s.cv);
+    pthread_mutex_unlock(&s.mu);
+    pthread_join(t, NULL);
+
+    CHECK_OK(kuMemFree(buf), "kuMemFree");
+    CHECK_OK(kuCtxDestroy(ctx), "kuCtxDestroy");
+    CHECK(mock_primary_refcount() == 0, "primary context 引用計數應歸零");
+    pthread_mutex_destroy(&s.mu);
+    pthread_cond_destroy(&s.cv);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("用法：%s <一個存在的檔案路徑>\n", argv[0]);
+        return 2;
+    }
+    module_path = argv[1];
+
+    test_device_and_errors_without_context();
+    test_single_thread_flow();
+    test_cross_thread_binding();
+    test_recreate_context();
+
+    printf("共 %d 項檢查，失敗 %d 項\n", checks, failures);
+    return failures ? 1 : 0;
+}

@@ -1,0 +1,504 @@
+/*
+ * mock_cuda.c - 假的 CUDA 驅動，只給本機自檢用。
+ *
+ * 它不做任何真正的運算，但刻意在兩件事上比「什麼都放行」嚴格，
+ * 因為這兩件事正是轉接層要守住的行為：
+ *
+ *   一、目前 context 是每個執行緒各一份。
+ *       需要 context 的呼叫，如果呼叫的執行緒沒有綁定、或綁的 context 已經失效，
+ *       一律回傳錯誤並記一筆。這樣轉接層如果漏了跨執行緒綁定，測試就會失敗。
+ *
+ *   二、發射不會立刻執行，而是排進「它那條 stream」的佇列。
+ *       同步的複製只會先清空預設 stream 的佇列。
+ *       如果讀回時別條 stream 上還有沒執行的發射，就記一筆「讀到舊資料」。
+ *       這樣轉接層如果把發射排到別條 stream，測試就會讀到錯的值而失敗。
+ *
+ * 假驅動認得兩個核心名稱：
+ *   inc_u32(dptr)          把 dptr 指到的 32 位元無號整數加一
+ *   add_u32(dptr, value)   把 dptr 指到的 32 位元無號整數加上 value
+ * 參數的傳法和真的驅動一樣：kernelParams[i] 是「指向第 i 個參數的指標」，
+ * 參數值在發射當下就被複製走。
+ */
+#include "cuda.h"
+#include "mock_ctl.h"
+
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- 內部物件 ---- */
+
+struct CUctx_st { int id; int alive; };
+struct CUmod_st { int alive; };
+struct CUfunc_st { int kind; };          /* 1 = inc_u32，2 = add_u32 */
+
+static struct CUfunc_st fn_inc = { 1 };
+static struct CUfunc_st fn_add = { 2 };
+
+#define MAX_PENDING 256
+struct pending {
+    int kind;
+    CUdeviceptr dptr;
+    unsigned int value;
+};
+struct queue {
+    struct pending items[MAX_PENDING];
+    int count;
+};
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static int inited;
+static struct CUctx_st *primary;         /* 目前有效的 primary context */
+static int primary_refs;
+static int next_ctx_id = 1;
+static struct queue q_default, q_other;
+
+static int n_set_current, n_no_ctx, n_stale, n_launch_default, n_launch_other;
+static int n_allocs, n_modules, n_ctx_sync, n_ctx_created;
+
+/* 每個執行緒各自的「目前 context」。 */
+static __thread struct CUctx_st *tls_current;
+
+/* ---- 測試控制介面 ---- */
+
+void mock_reset(void)
+{
+    pthread_mutex_lock(&lock);
+    inited = 0;
+    primary = NULL;
+    primary_refs = 0;
+    q_default.count = q_other.count = 0;
+    n_set_current = n_no_ctx = n_stale = n_launch_default = n_launch_other = 0;
+    n_allocs = n_modules = n_ctx_sync = n_ctx_created = 0;
+    pthread_mutex_unlock(&lock);
+    tls_current = NULL;
+}
+
+#define GETTER(name, var) int name(void) { int v; pthread_mutex_lock(&lock); v = var; pthread_mutex_unlock(&lock); return v; }
+GETTER(mock_set_current_calls, n_set_current)
+GETTER(mock_no_context_errors, n_no_ctx)
+GETTER(mock_stale_reads, n_stale)
+GETTER(mock_launches_default, n_launch_default)
+GETTER(mock_launches_other, n_launch_other)
+GETTER(mock_live_allocs, n_allocs)
+GETTER(mock_live_modules, n_modules)
+GETTER(mock_primary_refcount, primary_refs)
+GETTER(mock_ctx_synchronize_calls, n_ctx_sync)
+GETTER(mock_contexts_created, n_ctx_created)
+
+/* ---- 內部工具（呼叫時必須已持有 lock） ---- */
+
+/* 檢查呼叫的執行緒有沒有有效的目前 context。 */
+static CUresult need_ctx_locked(void)
+{
+    if (!inited)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (!tls_current) {
+        n_no_ctx++;
+        return CUDA_ERROR_INVALID_CONTEXT;
+    }
+    if (!tls_current->alive) {
+        n_no_ctx++;
+        return CUDA_ERROR_CONTEXT_IS_DESTROYED;
+    }
+    return CUDA_SUCCESS;
+}
+
+/* 依序執行一條佇列裡的發射，然後清空。 */
+static void flush_locked(struct queue *q)
+{
+    int i;
+
+    for (i = 0; i < q->count; i++) {
+        uint32_t *p = (uint32_t *)(uintptr_t)q->items[i].dptr;
+        if (q->items[i].kind == 1)
+            *p += 1;
+        else
+            *p += q->items[i].value;
+    }
+    q->count = 0;
+}
+
+/* 同步的複製開始前：只清空預設 stream。別條 stream 還有東西就記為「讀到舊資料」。 */
+static void before_sync_copy_locked(int is_read)
+{
+    flush_locked(&q_default);
+    if (is_read && q_other.count > 0)
+        n_stale++;
+}
+
+/* ---- 初始化與裝置 ---- */
+
+CUresult cuInit(unsigned int Flags)
+{
+    if (Flags != 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    pthread_mutex_lock(&lock);
+    inited = 1;
+    pthread_mutex_unlock(&lock);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuDeviceGetCount(int *count)
+{
+    if (!inited)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    *count = 1;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuDeviceGet(CUdevice *device, int ordinal)
+{
+    if (!inited)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (ordinal != 0)
+        return CUDA_ERROR_INVALID_DEVICE;
+    *device = 0;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuDeviceGetName(char *name, int len, CUdevice dev)
+{
+    if (dev != 0)
+        return CUDA_ERROR_INVALID_DEVICE;
+    snprintf(name, (size_t)len, "Mock CUDA Device");
+    return CUDA_SUCCESS;
+}
+
+CUresult cuDeviceGetAttribute(int *pi, CUdevice_attribute attrib, CUdevice dev)
+{
+    if (dev != 0)
+        return CUDA_ERROR_INVALID_DEVICE;
+    switch (attrib) {
+    case CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK:    *pi = 1024; break;
+    case CU_DEVICE_ATTRIBUTE_WARP_SIZE:                *pi = 32;   break;
+    case CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT:     *pi = 4;    break;
+    case CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: *pi = 12;   break;
+    case CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: *pi = 0;    break;
+    default: return CUDA_ERROR_INVALID_VALUE;
+    }
+    return CUDA_SUCCESS;
+}
+
+/* ---- context ---- */
+
+CUresult cuDevicePrimaryCtxSetFlags(CUdevice dev, unsigned int flags)
+{
+    CUresult r = CUDA_SUCCESS;
+
+    (void)flags;
+    if (dev != 0)
+        return CUDA_ERROR_INVALID_DEVICE;
+    pthread_mutex_lock(&lock);
+    if (primary_refs > 0)
+        r = CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE;   /* 已啟用時不能改旗標，和真的驅動一樣 */
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+
+CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev)
+{
+    if (!inited)
+        return CUDA_ERROR_NOT_INITIALIZED;
+    if (dev != 0)
+        return CUDA_ERROR_INVALID_DEVICE;
+    pthread_mutex_lock(&lock);
+    if (primary_refs == 0) {
+        /* 每次從零開始都是一個新的 context 物件（舊的把手從此失效）。 */
+        primary = (struct CUctx_st *)malloc(sizeof(*primary));
+        primary->id = next_ctx_id++;
+        primary->alive = 1;
+        n_ctx_created++;
+    }
+    primary_refs++;
+    *pctx = primary;
+    pthread_mutex_unlock(&lock);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuDevicePrimaryCtxRelease(CUdevice dev)
+{
+    CUresult r = CUDA_SUCCESS;
+
+    if (dev != 0)
+        return CUDA_ERROR_INVALID_DEVICE;
+    pthread_mutex_lock(&lock);
+    if (primary_refs <= 0) {
+        r = CUDA_ERROR_INVALID_CONTEXT;
+    } else if (--primary_refs == 0) {
+        /* 刻意不 free：讓還握著舊把手的執行緒能被測出「context 已失效」。 */
+        primary->alive = 0;
+        primary = NULL;
+        q_default.count = q_other.count = 0;
+    }
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+
+CUresult cuCtxSetCurrent(CUcontext ctx)
+{
+    CUresult r = CUDA_SUCCESS;
+
+    pthread_mutex_lock(&lock);
+    if (!ctx) {
+        tls_current = NULL;
+    } else if (!ctx->alive) {
+        r = CUDA_ERROR_INVALID_CONTEXT;
+    } else {
+        tls_current = ctx;
+        n_set_current++;
+    }
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+
+CUresult cuCtxSynchronize(void)
+{
+    CUresult r;
+
+    pthread_mutex_lock(&lock);
+    r = need_ctx_locked();
+    if (r == CUDA_SUCCESS) {
+        n_ctx_sync++;
+        flush_locked(&q_default);
+        flush_locked(&q_other);
+    }
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+
+/* ---- 模組 ---- */
+
+CUresult cuModuleLoad(CUmodule *module, const char *fname)
+{
+    CUresult r;
+    FILE *f;
+
+    pthread_mutex_lock(&lock);
+    r = need_ctx_locked();
+    pthread_mutex_unlock(&lock);
+    if (r != CUDA_SUCCESS)
+        return r;
+    f = fopen(fname, "rb");
+    if (!f)
+        return CUDA_ERROR_FILE_NOT_FOUND;
+    fclose(f);
+    *module = (struct CUmod_st *)malloc(sizeof(struct CUmod_st));
+    (*module)->alive = 1;
+    pthread_mutex_lock(&lock);
+    n_modules++;
+    pthread_mutex_unlock(&lock);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuModuleUnload(CUmodule hmod)
+{
+    CUresult r;
+
+    pthread_mutex_lock(&lock);
+    r = need_ctx_locked();
+    if (r == CUDA_SUCCESS) {
+        if (!hmod || !hmod->alive) {
+            r = CUDA_ERROR_INVALID_HANDLE;
+        } else {
+            hmod->alive = 0;
+            n_modules--;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+
+CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name)
+{
+    CUresult r;
+
+    pthread_mutex_lock(&lock);
+    r = need_ctx_locked();
+    pthread_mutex_unlock(&lock);
+    if (r != CUDA_SUCCESS)
+        return r;
+    if (!hmod || !hmod->alive)
+        return CUDA_ERROR_INVALID_HANDLE;
+    if (strcmp(name, "inc_u32") == 0)
+        *hfunc = &fn_inc;
+    else if (strcmp(name, "add_u32") == 0)
+        *hfunc = &fn_add;
+    else
+        return CUDA_ERROR_NOT_FOUND;
+    return CUDA_SUCCESS;
+}
+
+/* ---- 裝置記憶體（用主機的 malloc 假裝） ---- */
+
+CUresult cuMemAlloc(CUdeviceptr *dptr, size_t bytesize)
+{
+    CUresult r;
+    void *p;
+
+    pthread_mutex_lock(&lock);
+    r = need_ctx_locked();
+    pthread_mutex_unlock(&lock);
+    if (r != CUDA_SUCCESS)
+        return r;
+    p = calloc(1, bytesize);
+    if (!p)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    *dptr = (CUdeviceptr)(uintptr_t)p;
+    pthread_mutex_lock(&lock);
+    n_allocs++;
+    pthread_mutex_unlock(&lock);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemFree(CUdeviceptr dptr)
+{
+    CUresult r;
+
+    pthread_mutex_lock(&lock);
+    r = need_ctx_locked();
+    if (r == CUDA_SUCCESS) {
+        if (!dptr) {
+            r = CUDA_ERROR_INVALID_VALUE;
+        } else {
+            int i, kept = 0;
+
+            before_sync_copy_locked(0);
+            /* 別條 stream 上還排著、目標是這塊記憶體的發射直接丟掉，免得之後寫到已釋放的位址。 */
+            for (i = 0; i < q_other.count; i++)
+                if (q_other.items[i].dptr != dptr)
+                    q_other.items[kept++] = q_other.items[i];
+            q_other.count = kept;
+            n_allocs--;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    if (r == CUDA_SUCCESS)
+        free((void *)(uintptr_t)dptr);
+    return r;
+}
+
+CUresult cuMemsetD32(CUdeviceptr dstDevice, unsigned int ui, size_t N)
+{
+    CUresult r;
+    size_t i;
+
+    pthread_mutex_lock(&lock);
+    r = need_ctx_locked();
+    if (r == CUDA_SUCCESS) {
+        before_sync_copy_locked(0);
+        for (i = 0; i < N; i++)
+            ((uint32_t *)(uintptr_t)dstDevice)[i] = ui;
+    }
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+
+CUresult cuMemcpyHtoD(CUdeviceptr dstDevice, const void *srcHost, size_t ByteCount)
+{
+    CUresult r;
+
+    pthread_mutex_lock(&lock);
+    r = need_ctx_locked();
+    if (r == CUDA_SUCCESS) {
+        before_sync_copy_locked(0);
+        memcpy((void *)(uintptr_t)dstDevice, srcHost, ByteCount);
+    }
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+
+CUresult cuMemcpyDtoH(void *dstHost, CUdeviceptr srcDevice, size_t ByteCount)
+{
+    CUresult r;
+
+    pthread_mutex_lock(&lock);
+    r = need_ctx_locked();
+    if (r == CUDA_SUCCESS) {
+        before_sync_copy_locked(1);
+        memcpy(dstHost, (const void *)(uintptr_t)srcDevice, ByteCount);
+    }
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+
+CUresult cuMemcpyDtoD(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteCount)
+{
+    CUresult r;
+
+    pthread_mutex_lock(&lock);
+    r = need_ctx_locked();
+    if (r == CUDA_SUCCESS) {
+        before_sync_copy_locked(1);
+        memmove((void *)(uintptr_t)dstDevice, (const void *)(uintptr_t)srcDevice, ByteCount);
+    }
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+
+/* ---- 發射 ---- */
+
+CUresult cuLaunchKernel(CUfunction f,
+                        unsigned int gridDimX, unsigned int gridDimY, unsigned int gridDimZ,
+                        unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ,
+                        unsigned int sharedMemBytes, CUstream hStream,
+                        void **kernelParams, void **extra)
+{
+    CUresult r;
+    struct queue *q;
+    struct pending item;
+
+    (void)gridDimX; (void)gridDimY; (void)gridDimZ;
+    (void)blockDimX; (void)blockDimY; (void)blockDimZ;
+    (void)sharedMemBytes; (void)extra;
+
+    if (f != &fn_inc && f != &fn_add)
+        return CUDA_ERROR_INVALID_HANDLE;
+    if (!kernelParams)
+        return CUDA_ERROR_INVALID_VALUE;
+
+    /* 和真的驅動一樣：參數值在發射當下複製走。 */
+    item.kind = f->kind;
+    item.dptr = *(CUdeviceptr *)kernelParams[0];
+    item.value = (f->kind == 2) ? *(unsigned int *)kernelParams[1] : 0;
+
+    pthread_mutex_lock(&lock);
+    r = need_ctx_locked();
+    if (r == CUDA_SUCCESS) {
+        q = hStream ? &q_other : &q_default;
+        if (q->count >= MAX_PENDING) {
+            r = CUDA_ERROR_OUT_OF_MEMORY;
+        } else {
+            q->items[q->count++] = item;
+            if (hStream)
+                n_launch_other++;
+            else
+                n_launch_default++;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+
+/* ---- 錯誤字串 ---- */
+
+CUresult cuGetErrorString(CUresult error, const char **pStr)
+{
+    switch (error) {
+    case CUDA_SUCCESS:                      *pStr = "no error"; break;
+    case CUDA_ERROR_INVALID_VALUE:          *pStr = "invalid argument"; break;
+    case CUDA_ERROR_OUT_OF_MEMORY:          *pStr = "out of memory"; break;
+    case CUDA_ERROR_NOT_INITIALIZED:        *pStr = "initialization error"; break;
+    case CUDA_ERROR_INVALID_CONTEXT:        *pStr = "invalid device context"; break;
+    case CUDA_ERROR_FILE_NOT_FOUND:         *pStr = "file not found"; break;
+    case CUDA_ERROR_INVALID_HANDLE:         *pStr = "invalid resource handle"; break;
+    case CUDA_ERROR_NOT_FOUND:              *pStr = "named symbol not found"; break;
+    case CUDA_ERROR_CONTEXT_IS_DESTROYED:   *pStr = "context is destroyed"; break;
+    default:
+        *pStr = NULL;
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    return CUDA_SUCCESS;
+}
