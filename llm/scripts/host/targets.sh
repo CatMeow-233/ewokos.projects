@@ -74,6 +74,17 @@
 #           SRC_X_ENGINE llm/experimental/engine/llm_ext_unit.c (replaces SRC_ENGINE)
 #           SRC_X_SPEED  llm/experimental/speed/src/*.c
 #           SRC_X_CLI    llm/experimental/bin/llm_x/llm_x.c
+#           SRC_X_MODS   llm/experimental/<mod>/src/*.c of every OTHER module
+#                        directory (any <mod> except speed, engine, bin,
+#                        include, tests).  A new experimental algorithm is a
+#                        new <mod> directory: it is found here by convention,
+#                        no list has to be edited.
+#           X_MOD_NAMES  the <mod> names behind SRC_X_MODS and X_MOD_TESTS
+#           X_MOD_TESTS  llm/experimental/<mod>/tests/test_*.c of every module
+#                        directory (speed included).  Each is one test program
+#                        whose last line must read '<name>: N passed, M failed'.
+#           INC_X also gains -I llm/experimental/<mod>/include for every
+#           module directory that has one.
 #           The experimental lists are computed with globs at source time and
 #           are simply empty when the files do not exist.
 #
@@ -215,8 +226,30 @@ SRC_X_KERNELS_SIM=$(host_list "$HOST_KUDA"/experimental/ops/x_*.cu "$HOST_KUDA/e
 SRC_X_ENGINE=$(host_list "$HOST_LLM/experimental/engine/llm_ext_unit.c")
 SRC_X_SPEED=$(host_list "$HOST_LLM"/experimental/speed/src/*.c)
 SRC_X_CLI=$(host_list "$HOST_LLM/experimental/bin/llm_x/llm_x.c")
+# Further experimental modules, found by convention (see SRC_X_MODS above).
+SRC_X_MODS=
+X_MOD_NAMES=
+X_MOD_TESTS=
+for _host_f in "$HOST_LLM"/experimental/*/; do
+    [ -d "$_host_f" ] || continue
+    _host_m=${_host_f%/}
+    _host_m=${_host_m##*/}
+    case $_host_m in engine|bin|include|tests) continue ;; esac
+    _host_t=$(host_list "$HOST_LLM/experimental/$_host_m"/tests/test_*.c)
+    [ -z "$_host_t" ] || X_MOD_TESTS="$X_MOD_TESTS $_host_t"
+    [ "$_host_m" != speed ] || continue
+    _host_s=$(host_list "$HOST_LLM/experimental/$_host_m"/src/*.c)
+    [ -n "$_host_s$_host_t" ] || continue
+    X_MOD_NAMES="$X_MOD_NAMES $_host_m"
+    [ -z "$_host_s" ] || SRC_X_MODS="$SRC_X_MODS $_host_s"
+    [ ! -d "$HOST_LLM/experimental/$_host_m/include" ] ||
+        INC_X="$INC_X -I$HOST_LLM/experimental/$_host_m/include"
+done
+SRC_X_MODS=${SRC_X_MODS# }
+X_MOD_NAMES=${X_MOD_NAMES# }
+X_MOD_TESTS=${X_MOD_TESTS# }
 
-unset _host_core _host_image _host_f
+unset _host_core _host_image _host_f _host_m _host_s _host_t
 
 # ---- functions ------------------------------------------------------------
 host_have_sys() {
