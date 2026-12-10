@@ -1,0 +1,274 @@
+# targets.sh - the ONE list of host (macOS/Linux) build inputs for kuda + llm.
+#
+# Sourced, never executed:   PROJS=/path/to/projects; . "$PROJS/llm/scripts/host/targets.sh"
+# POSIX sh.  Paths must not contain spaces (lists are plain space-separated
+# words).  Sourcing has no side effects besides setting the variables and
+# functions below: it does not cd, compile or write anything.
+#
+# ---------------------------------------------------------------------------
+# INPUT variables (read at source time)
+#   PROJS        required: absolute path of the projects checkout (the dir
+#                holding kuda/ and llm/).  Sourcing fails (return 1) without it.
+#   EWOKOS_SYS   optional: the main repo's system/ dir (tinyjson, mstr).
+#                Default: $(dirname "$PROJS")/system.
+#   CC           C compiler (default cc).
+#   HOST_OPT     optimisation flag (default -O2).
+#   CFLAGS_EXTRA extra compiler flags, appended last (default empty).
+#   EXTRA_SRCS   extra sources linked into both binaries by build.sh (the B1
+#                selfcheck links the mock driver this way).
+#   CUDA_HOME    CUDA Toolkit dir (default /usr/local/cuda).
+#   CUDA_INC     dir holding cuda.h (default $CUDA_HOME/include).
+#   CUDA_LINK    link arguments for libcuda.  "-" default semantics: UNSET
+#                means "-L$CUDA_HOME/lib64/stubs -L$CUDA_HOME/lib64 -lcuda",
+#                SET TO EMPTY means "link nothing" (mock driver builds).
+#   CUDA_MOCK    optional: 1 = build the cuda flavour offline against the
+#                mock driver of the B1 tests: CUDA_INC defaults to the mock
+#                dir, CUDA_LINK defaults to empty, and mock_cuda.c is added to
+#                the backend sources.  Equivalent to the explicit form used by
+#                kuda/backends/cuda_driver_b1/tests/run_selfcheck.sh [6]:
+#                  CUDA_INC=$B1/tests/mock_cuda CUDA_LINK= EXTRA_SRCS=$B1/tests/mock_cuda/mock_cuda.c
+#
+# ---------------------------------------------------------------------------
+# OUTPUT variables
+#   Paths:  HOST_PROJS HOST_LLM HOST_KUDA HOST_B1 HOST_SYS HOST_MOCK_DIR
+#           HOST_ORIN_BSP (dir of the upstream machine BSP, may not exist)
+#   Flags:  HOST_CFLAGS  = -std=gnu99 $HOST_OPT -Wall -Wextra
+#           DEFS_SIM     = -DKUDA_SIM -DLLM_HOST   (llm.c derives
+#                          LLM_HOST_UNIFIED_PTR: device pointers are host pointers)
+#           DEFS_CUDA    = -DLLM_HOST -DLLM_REAL_CUDA
+#           HOST_LDLIBS  = -lm -lpthread
+#   Include flags (order matters, keep it):
+#           INC_LLM      llm/tests/host/shim, llm/include
+#           INC_KUDA_SIM kuda/include, kuda/libs/kuda/src, kuda/libs/kuda/ops
+#                        (+ the machine BSP include dir when it is used)
+#           INC_KUDA_CUDA kuda/include, kuda/libs/kuda/ops, the B1 shim dir
+#           INC_SYS      tinyjson and ewoksys include dirs of the system dir
+#           INC_CUDA     -I$CUDA_INC
+#           INC_X        llm/experimental/include, llm/experimental/speed/include,
+#                        kuda/experimental/ops
+#   Source lists (absolute paths; .cu files are C twins, compile them with
+#   '-x c' and -DKUDA_SIM - host_compile_objs does that by extension):
+#           SRC_ENGINE   llm/libs/engine/src/llm.c
+#           SRC_TOK      llm/libs/tok/src/tok.c
+#           SRC_GGUF     gguf.c dequant.c quant.c
+#           SRC_CLI      llm/bin/llm/llm.c (references llm_server_main, so the
+#                        CLI also needs SRC_SERVER and SRC_SYSDEPS)
+#           SRC_SERVER   llm/bin/llm_server/llm_server.c (needs SRC_SYSDEPS;
+#                        -DLLM_SERVER_STANDALONE for the stand-alone server)
+#           SRC_SYSDEPS  tinyjson.c mstr.c (system dir) + llm/tests/host/vfs_shim.c
+#           SRC_KUDA_SIM libkuda core (src/*.c minus the pending Orin files
+#                        backend_ga10b.c backend_orin.c ga10b.c, whichever exist)
+#                        + ops/*.cu + sim_kernels.c + sim_perf.c + the image
+#                        parser: the machine BSP's image.c (+ ga10b_model.c)
+#                        when $HOST_ORIN_BSP/src/image.c exists, otherwise the
+#                        host glue kuda/backends/sim_host/sim_image_host.c.
+#                        Never both.
+#           SRC_KUDA_CUDA kuda/backends/cuda_driver_b1/{kuda_cuda.c,cuda_bridge.c}
+#                        (+ mock_cuda.c when CUDA_MOCK=1)
+#           SRC_X_KERNELS_SIM kuda/experimental/ops/x_*.cu + sim_xkernels.c
+#           SRC_X_ENGINE llm/experimental/engine/llm_ext_unit.c (replaces SRC_ENGINE)
+#           SRC_X_SPEED  llm/experimental/speed/src/*.c
+#           SRC_X_CLI    llm/experimental/bin/llm_x/llm_x.c
+#           The experimental lists are computed with globs at source time and
+#           are simply empty when the files do not exist.
+#
+# ---------------------------------------------------------------------------
+# FUNCTIONS
+#   host_have_sys            0 iff the system dir sources (tinyjson.c, mstr.c)
+#                            exist.  Needed by SRC_SYSDEPS, i.e. by llm and
+#                            llm_server; NOT needed by the engine/tok/gguf/
+#                            kuda/experimental components.
+#   host_require_sys         like host_have_sys, but prints the reason to stderr.
+#   host_select <sim|cuda>   sets, for one flavour:
+#                              HOST_FLAVOUR
+#                              HOST_FLAGS   = $HOST_CFLAGS <defs> $CFLAGS_EXTRA
+#                              HOST_INCS    = all include flags of the flavour
+#                              HOST_BACKEND = SRC_KUDA_SIM or SRC_KUDA_CUDA
+#                              HOST_LINK    = libs for the final link
+#                                             (cuda: $CUDA_LINK -lm -lpthread)
+#                            returns 1 on an unknown flavour.
+#   host_obj_name <src>      prints the object file name used for <src>
+#                            (path relative to PROJS / system dir, '/' -> '_',
+#                            extension kept: unique per source).
+#   host_compile_objs <outdir> "<flags>" <src>...
+#                            compiles each source to <outdir>/<obj name>
+#                            ($CC -c <flags> <src>; '.cu' adds '-x c' and
+#                            -DKUDA_SIM if <flags> lack it) and sets HOST_OBJS
+#                            to the object list.  Stops at the first failing
+#                            compile and returns its status.
+# ---------------------------------------------------------------------------
+
+if [ -z "${PROJS:-}" ] || [ ! -d "$PROJS/llm" ] || [ ! -d "$PROJS/kuda" ]; then
+    echo "targets.sh：PROJS 沒有設定，或不是 projects 目錄（要含 kuda/ 與 llm/）：${PROJS:-（未設定）}" >&2
+    return 1 2>/dev/null || exit 1
+fi
+
+HOST_PROJS=$PROJS
+HOST_LLM=$PROJS/llm
+HOST_KUDA=$PROJS/kuda
+HOST_B1=$HOST_KUDA/backends/cuda_driver_b1
+HOST_MOCK_DIR=$HOST_B1/tests/mock_cuda
+HOST_SYS=${EWOKOS_SYS:-$(dirname "$PROJS")/system}
+HOST_ORIN_BSP=$(dirname "$PROJS")/hardwares/nvidia/orin.nano/system/libs/kuda
+
+CC=${CC:-cc}
+HOST_OPT=${HOST_OPT:--O2}
+CFLAGS_EXTRA=${CFLAGS_EXTRA:-}
+EXTRA_SRCS=${EXTRA_SRCS:-}
+CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
+if [ "${CUDA_MOCK:-}" = 1 ]; then
+    CUDA_INC=${CUDA_INC:-$HOST_MOCK_DIR}
+    CUDA_LINK=${CUDA_LINK-}
+else
+    CUDA_INC=${CUDA_INC:-$CUDA_HOME/include}
+    # "-" rather than ":-": an EMPTY CUDA_LINK is legal (mock driver link).
+    CUDA_LINK=${CUDA_LINK--L$CUDA_HOME/lib64/stubs -L$CUDA_HOME/lib64 -lcuda}
+fi
+
+HOST_CFLAGS="-std=gnu99 $HOST_OPT -Wall -Wextra"
+DEFS_SIM="-DKUDA_SIM -DLLM_HOST"
+DEFS_CUDA="-DLLM_HOST -DLLM_REAL_CUDA"
+HOST_LDLIBS="-lm -lpthread"
+
+# Prints the existing files among the arguments (unmatched globs drop out).
+host_existing() {
+    for _he_f in "$@"; do
+        [ -f "$_he_f" ] && printf '%s\n' "$_he_f"
+    done
+    return 0
+}
+
+# Space-joined list of the existing files among the arguments.
+host_list() {
+    host_existing "$@" | tr '\n' ' ' | sed 's/ $//'
+}
+
+# ---- include flags --------------------------------------------------------
+INC_LLM="-I$HOST_LLM/tests/host/shim -I$HOST_LLM/include"
+INC_KUDA_SIM="-I$HOST_KUDA/include -I$HOST_KUDA/libs/kuda/src -I$HOST_KUDA/libs/kuda/ops"
+INC_KUDA_CUDA="-I$HOST_KUDA/include -I$HOST_KUDA/libs/kuda/ops -I$HOST_B1"
+INC_SYS="-I$HOST_SYS/basic/libs/tinyjson/include -I$HOST_SYS/basic/libc/libewoksys/ewoksys/include"
+INC_CUDA="-I$CUDA_INC"
+INC_X="-I$HOST_LLM/experimental/include -I$HOST_LLM/experimental/speed/include -I$HOST_KUDA/experimental/ops"
+
+# ---- stable components ----------------------------------------------------
+SRC_ENGINE="$HOST_LLM/libs/engine/src/llm.c"
+SRC_TOK="$HOST_LLM/libs/tok/src/tok.c"
+SRC_GGUF="$HOST_LLM/libs/gguf/src/gguf.c $HOST_LLM/libs/gguf/src/dequant.c $HOST_LLM/libs/gguf/src/quant.c"
+SRC_CLI="$HOST_LLM/bin/llm/llm.c"
+SRC_SERVER="$HOST_LLM/bin/llm_server/llm_server.c"
+SRC_SYSDEPS="$HOST_SYS/basic/libs/tinyjson/src/tinyjson.c $HOST_SYS/basic/libc/libewoksys/ewoksys/src/mstr.c $HOST_LLM/tests/host/vfs_shim.c"
+
+# libkuda core: every src/*.c except the pre-split Orin backend files that
+# libs/kuda/Makefile keeps out (ORIN_PENDING); they do not compile on a host.
+_host_core=
+for _host_f in "$HOST_KUDA"/libs/kuda/src/*.c; do
+    [ -f "$_host_f" ] || continue
+    case ${_host_f##*/} in
+        backend_ga10b.c|backend_orin.c|ga10b.c) ;;
+        *) _host_core="$_host_core $_host_f" ;;
+    esac
+done
+# Binary image parser for the sim: the machine BSP when checked out,
+# otherwise the host glue (both define kuda_sim_module_load_image).
+if [ -f "$HOST_ORIN_BSP/src/image.c" ]; then
+    _host_image=$(host_list "$HOST_ORIN_BSP/src/image.c" "$HOST_ORIN_BSP/src/ga10b_model.c")
+    INC_KUDA_SIM="$INC_KUDA_SIM -I$HOST_ORIN_BSP/include"
+else
+    _host_image="$HOST_KUDA/backends/sim_host/sim_image_host.c"
+fi
+SRC_KUDA_SIM="${_host_core# } $(host_list "$HOST_KUDA"/libs/kuda/ops/*.cu) \
+$HOST_KUDA/libs/kuda/ops/sim_kernels.c $HOST_KUDA/libs/kuda/ops/sim_perf.c $_host_image"
+SRC_KUDA_SIM=$(echo $SRC_KUDA_SIM)
+
+SRC_KUDA_CUDA="$HOST_B1/kuda_cuda.c $HOST_B1/cuda_bridge.c"
+if [ "${CUDA_MOCK:-}" = 1 ]; then
+    SRC_KUDA_CUDA="$SRC_KUDA_CUDA $HOST_MOCK_DIR/mock_cuda.c"
+fi
+
+# ---- experimental components (empty when absent) --------------------------
+SRC_X_KERNELS_SIM=$(host_list "$HOST_KUDA"/experimental/ops/x_*.cu "$HOST_KUDA/experimental/ops/sim_xkernels.c")
+SRC_X_ENGINE=$(host_list "$HOST_LLM/experimental/engine/llm_ext_unit.c")
+SRC_X_SPEED=$(host_list "$HOST_LLM"/experimental/speed/src/*.c)
+SRC_X_CLI=$(host_list "$HOST_LLM/experimental/bin/llm_x/llm_x.c")
+
+unset _host_core _host_image _host_f
+
+# ---- functions ------------------------------------------------------------
+host_have_sys() {
+    [ -f "$HOST_SYS/basic/libs/tinyjson/src/tinyjson.c" ] &&
+        [ -f "$HOST_SYS/basic/libc/libewoksys/ewoksys/src/mstr.c" ]
+}
+
+host_require_sys() {
+    for _hr_f in "$HOST_SYS/basic/libs/tinyjson/src/tinyjson.c" \
+                 "$HOST_SYS/basic/libc/libewoksys/ewoksys/src/mstr.c"; do
+        if [ ! -f "$_hr_f" ]; then
+            echo "找不到 $_hr_f" >&2
+            echo "這需要完整的 ewokos 檢出（主倉庫加上 projects 子模組），只有 projects 不夠；或用 EWOKOS_SYS 指定 system 目錄。" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
+host_select() {
+    case ${1:-} in
+        sim)
+            HOST_FLAVOUR=sim
+            HOST_FLAGS="$HOST_CFLAGS $DEFS_SIM $CFLAGS_EXTRA"
+            HOST_INCS="$INC_LLM $INC_KUDA_SIM $INC_SYS"
+            HOST_BACKEND=$SRC_KUDA_SIM
+            HOST_LINK=$HOST_LDLIBS
+            ;;
+        cuda)
+            HOST_FLAVOUR=cuda
+            HOST_FLAGS="$HOST_CFLAGS $DEFS_CUDA $CFLAGS_EXTRA"
+            HOST_INCS="$INC_LLM $INC_KUDA_CUDA $INC_SYS $INC_CUDA"
+            HOST_BACKEND=$SRC_KUDA_CUDA
+            HOST_LINK="$CUDA_LINK $HOST_LDLIBS"
+            ;;
+        *)
+            echo "host_select：不認得的建置種類「${1:-}」（只有 sim 或 cuda）" >&2
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+host_obj_name() {
+    _ho_rel=$1
+    case $_ho_rel in
+        "$HOST_PROJS"/*) _ho_rel=${_ho_rel#"$HOST_PROJS"/} ;;
+        "$HOST_SYS"/*) _ho_rel=sys/${_ho_rel#"$HOST_SYS"/} ;;
+        /*) _ho_rel=${_ho_rel#/} ;;
+    esac
+    printf '%s.o\n' "$(printf '%s' "$_ho_rel" | tr '/' '_')"
+}
+
+host_compile_objs() {
+    _hc_out=$1
+    _hc_flags=$2
+    shift 2
+    HOST_OBJS=
+    mkdir -p "$_hc_out" || return 1
+    for _hc_src in "$@"; do
+        _hc_obj=$_hc_out/$(host_obj_name "$_hc_src")
+        case $_hc_src in
+            *.cu)
+                case " $_hc_flags " in
+                    *" -DKUDA_SIM "*) _hc_x= ;;
+                    *) _hc_x=-DKUDA_SIM ;;
+                esac
+                # shellcheck disable=SC2086
+                $CC -x c $_hc_flags $_hc_x -c "$_hc_src" -o "$_hc_obj" || return $?
+                ;;
+            *)
+                # shellcheck disable=SC2086
+                $CC $_hc_flags -c "$_hc_src" -o "$_hc_obj" || return $?
+                ;;
+        esac
+        HOST_OBJS="${HOST_OBJS:+$HOST_OBJS }$_hc_obj"
+    done
+    return 0
+}

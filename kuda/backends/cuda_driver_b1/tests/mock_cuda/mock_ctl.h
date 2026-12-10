@@ -30,4 +30,8 @@ int mock_primary_refcount(void);
 int mock_ctx_synchronize_calls(void);
 int mock_contexts_created(void);
 
+/* Launches of the permissive-mode no-op kernel (MOCK_CUDA_ANY_KERNEL=1).
+ * Cumulative for the whole process: mock_reset does not clear it. */
+int mock_noop_launches(void);
+
 #endif /* MOCK_CTL_H */

@@ -18,6 +18,14 @@
  *   add_u32(dptr, value)   把 dptr 指到的 32 位元無號整數加上 value
  * 參數的傳法和真的驅動一樣：kernelParams[i] 是「指向第 i 個參數的指標」，
  * 參數值在發射當下就被複製走。
+ *
+ * Permissive mode (engine load smoke test only): when the environment
+ * variable MOCK_CUDA_ANY_KERNEL is exactly "1" at the time of the call,
+ * cuModuleGetFunction resolves every OTHER kernel name to a static no-op
+ * function.  A launch of the no-op still goes through the per-thread context
+ * check, but is never queued: the engine issues several hundred launches
+ * between two syncs, more than the queue holds.  Any other value, or no
+ * variable at all, keeps the strict default (unknown name -> NOT_FOUND).
  */
 #include "cuda.h"
 #include "mock_ctl.h"
@@ -32,10 +40,11 @@
 
 struct CUctx_st { int id; int alive; };
 struct CUmod_st { int alive; };
-struct CUfunc_st { int kind; };          /* 1 = inc_u32，2 = add_u32 */
+struct CUfunc_st { int kind; };          /* 1 = inc_u32，2 = add_u32，3 = no-op */
 
 static struct CUfunc_st fn_inc = { 1 };
 static struct CUfunc_st fn_add = { 2 };
+static struct CUfunc_st fn_nop = { 3 };  /* permissive mode only */
 
 #define MAX_PENDING 256
 struct pending {
@@ -57,6 +66,11 @@ static struct queue q_default, q_other;
 
 static int n_set_current, n_no_ctx, n_stale, n_launch_default, n_launch_other;
 static int n_allocs, n_modules, n_ctx_sync, n_ctx_created;
+/* No-op launches (permissive mode): total, current and largest run between
+ * two points where the queues are flushed.  Not cleared by mock_reset so the
+ * exit report covers the whole process. */
+static long n_nop_launch;
+static int n_nop_burst, n_nop_max_burst;
 
 /* 每個執行緒各自的「目前 context」。 */
 static __thread struct CUctx_st *tls_current;
@@ -87,6 +101,25 @@ GETTER(mock_live_modules, n_modules)
 GETTER(mock_primary_refcount, primary_refs)
 GETTER(mock_ctx_synchronize_calls, n_ctx_sync)
 GETTER(mock_contexts_created, n_ctx_created)
+GETTER(mock_noop_launches, (int)n_nop_launch)
+
+/* Permissive mode is read on every lookup, so a test can switch it. */
+static int any_kernel_mode(void)
+{
+    const char *v = getenv("MOCK_CUDA_ANY_KERNEL");
+
+    return v != NULL && strcmp(v, "1") == 0;
+}
+
+/* Exit report for smoke runs: printed only when the no-op was launched and
+ * permissive mode is still on at exit (the unit test switches it off again,
+ * so its own output stays unchanged). */
+__attribute__((destructor)) static void mock_noop_report(void)
+{
+    if (n_nop_launch > 0 && any_kernel_mode())
+        fprintf(stderr, "mock: %ld no-op launches, max %d between syncs\n",
+                n_nop_launch, n_nop_max_burst);
+}
 
 /* ---- 內部工具（呼叫時必須已持有 lock） ---- */
 
@@ -111,6 +144,7 @@ static void flush_locked(struct queue *q)
 {
     int i;
 
+    n_nop_burst = 0;   /* a flush point also ends a run of no-op launches */
     for (i = 0; i < q->count; i++) {
         uint32_t *p = (uint32_t *)(uintptr_t)q->items[i].dptr;
         if (q->items[i].kind == 1)
@@ -326,6 +360,8 @@ CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name)
         *hfunc = &fn_inc;
     else if (strcmp(name, "add_u32") == 0)
         *hfunc = &fn_add;
+    else if (any_kernel_mode())
+        *hfunc = &fn_nop;
     else
         return CUDA_ERROR_NOT_FOUND;
     return CUDA_SUCCESS;
@@ -454,6 +490,19 @@ CUresult cuLaunchKernel(CUfunction f,
     (void)blockDimX; (void)blockDimY; (void)blockDimZ;
     (void)sharedMemBytes; (void)extra;
 
+    if (f == &fn_nop) {
+        /* Same per-thread context check as any launch, but nothing to run
+         * and nothing queued (see the permissive mode note at the top). */
+        pthread_mutex_lock(&lock);
+        r = need_ctx_locked();
+        if (r == CUDA_SUCCESS) {
+            n_nop_launch++;
+            if (++n_nop_burst > n_nop_max_burst)
+                n_nop_max_burst = n_nop_burst;
+        }
+        pthread_mutex_unlock(&lock);
+        return r;
+    }
     if (f != &fn_inc && f != &fn_add)
         return CUDA_ERROR_INVALID_HANDLE;
     if (!kernelParams)

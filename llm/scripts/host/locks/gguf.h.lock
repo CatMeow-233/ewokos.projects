@@ -1,0 +1,89 @@
+# gguf.h 的 API 鎖定清單（llm/include/gguf.h）
+# 由 llm/scripts/host/api_lock.sh --update 產生，請不要手動修改。
+# 每一行都必須在標頭裡找得到（允許新增）。格式見 api_lock.sh 開頭的說明。
+decl const char *ggml_type_name(uint32_t)
+decl const char *gguf_str(const gguf_context *, const char *)
+decl const gguf_kv *gguf_kv_find(const gguf_context *, const char *)
+decl const gguf_tensor_info *gguf_tensor_find(const gguf_context *, const char *)
+decl enum ggml_type
+decl enum gguf_type
+decl float ggml_f16_to_f32(uint16_t)
+decl gguf_context *gguf_open(const char *)
+decl int ggml_dequantize(uint32_t, const void *, float *, uint64_t)
+decl int gguf_f32(const gguf_context *, const char *, float *)
+decl int gguf_tensor_read(const gguf_context *, const gguf_tensor_info *, uint64_t, void *, uint64_t)
+decl int gguf_u64(const gguf_context *, const char *, uint64_t *)
+decl size_t ggml_quantize_q4_K(const float *, uint8_t *, int64_t)
+decl typedef struct {} gguf_context
+decl typedef struct {} gguf_kv
+decl typedef struct {} gguf_tensor_info
+decl uint32_t ggml_block_size(uint32_t)
+decl uint32_t ggml_type_size(uint32_t)
+decl uint64_t gguf_n_elements(const gguf_tensor_info *)
+decl uint64_t gguf_tensor_nbytes(const gguf_tensor_info *)
+decl void gguf_close(gguf_context *)
+define GGUF_MAGIC 1179993927
+enum GGML_TYPE_BF16 = 30
+enum GGML_TYPE_F16 = 1
+enum GGML_TYPE_F32 = 0
+enum GGML_TYPE_F64 = 28
+enum GGML_TYPE_I16 = 25
+enum GGML_TYPE_I32 = 26
+enum GGML_TYPE_I64 = 27
+enum GGML_TYPE_I8 = 24
+enum GGML_TYPE_IQ1_M = 29
+enum GGML_TYPE_IQ1_S = 19
+enum GGML_TYPE_IQ2_S = 22
+enum GGML_TYPE_IQ2_XS = 17
+enum GGML_TYPE_IQ2_XXS = 16
+enum GGML_TYPE_IQ3_S = 21
+enum GGML_TYPE_IQ3_XXS = 18
+enum GGML_TYPE_IQ4_NL = 20
+enum GGML_TYPE_IQ4_XS = 23
+enum GGML_TYPE_MXFP4 = 39
+enum GGML_TYPE_Q2_K = 10
+enum GGML_TYPE_Q3_K = 11
+enum GGML_TYPE_Q4_0 = 2
+enum GGML_TYPE_Q4_1 = 3
+enum GGML_TYPE_Q4_K = 12
+enum GGML_TYPE_Q5_0 = 6
+enum GGML_TYPE_Q5_1 = 7
+enum GGML_TYPE_Q5_K = 13
+enum GGML_TYPE_Q6_K = 14
+enum GGML_TYPE_Q8_0 = 8
+enum GGML_TYPE_Q8_1 = 9
+enum GGML_TYPE_Q8_K = 15
+enum GGML_TYPE_TABLE_SIZE = 40
+enum GGML_TYPE_TQ1_0 = 34
+enum GGML_TYPE_TQ2_0 = 35
+enum GGUF_TYPE_ARRAY = 9
+enum GGUF_TYPE_BOOL = 7
+enum GGUF_TYPE_COUNT = 13
+enum GGUF_TYPE_FLOAT32 = 6
+enum GGUF_TYPE_FLOAT64 = 12
+enum GGUF_TYPE_INT16 = 3
+enum GGUF_TYPE_INT32 = 5
+enum GGUF_TYPE_INT64 = 11
+enum GGUF_TYPE_INT8 = 1
+enum GGUF_TYPE_STRING = 8
+enum GGUF_TYPE_UINT16 = 2
+enum GGUF_TYPE_UINT32 = 4
+enum GGUF_TYPE_UINT64 = 10
+enum GGUF_TYPE_UINT8 = 0
+struct gguf_context #001 uint32_t version
+struct gguf_context #002 uint64_t n_tensors
+struct gguf_context #003 uint64_t n_kv
+struct gguf_context #004 gguf_kv *kv
+struct gguf_context #005 gguf_tensor_info *tensors
+struct gguf_context #006 uint32_t alignment
+struct gguf_context #007 uint64_t data_offset
+struct gguf_context #008 uint64_t file_size
+struct gguf_context #009 FILE *fp
+struct gguf_kv #001 char *key
+struct gguf_kv #002 uint32_t type
+struct gguf_kv #003 union { uint8_t u8; int8_t i8; uint16_t u16; int16_t i16; uint32_t u32; int32_t i32; float f32; uint8_t boolean; uint64_t u64; int64_t i64; double f64; char *str; struct { uint32_t elem_type; uint64_t count; void *data; } arr; } v
+struct gguf_tensor_info #001 char *name
+struct gguf_tensor_info #002 uint32_t n_dims
+struct gguf_tensor_info #003 uint64_t dims[4]
+struct gguf_tensor_info #004 uint32_t type
+struct gguf_tensor_info #005 uint64_t offset

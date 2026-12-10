@@ -8,15 +8,20 @@
 #
 # 檢查項目：
 #   1. 轉接層兩個檔在 -Wall -Wextra -Werror 下編譯無警告
-#   2. 轉接層剛好提供 21 個 ku* 符號，而且涵蓋 projects/llm 用到的每一個
+#   2. 符號：使用端（llm、llm_server 與實驗元件，以真顯卡設定編譯）用到的 ku* 符號
+#      都由轉接層提供，而轉接層提供的每個 ku* 都是 kuda.h 宣告的函式（不寫死個數）
 #   3. 單元測試（含跨執行緒自動綁定 context、重建 context、讀回順序）
 #   4. 反向驗證：故意拿掉綁定、故意把發射排到別條 stream，測試必須失敗
 #   5. llm.c 的開關：模擬建置不變；真顯卡建置走 GPU 分支
 #   6. 用真的建置腳本 build_linux_5090.sh 對假驅動連結出 llm 與 llm_server
 #   7. build_cubins_sm120.sh 在各種情況下的摘要與結束碼（用假的 nvcc）
+#   8. 真顯卡建置的引擎載入煙霧測試：假驅動的寬鬆模式（MOCK_CUDA_ANY_KERNEL=1）下
+#      跑 llm --selftest，不能因訊號結束（例如記憶體區段錯誤），而且要印出摘要行
 #
 # 所有產物都寫到暫存目錄，不會寫進這個程式碼庫。
 # 用法：sh run_selfcheck.sh        （可用 CC、OUT_DIR 覆寫編譯器與暫存目錄）
+# 需要主倉庫 system 目錄的項目（[2] 的 llm_server、[6]、[8]）預設找 projects 旁邊的
+# system/；可用 EWOKOS_SYS 指定。找不到時那些項目會略過並說明，不算失敗。
 
 set -u
 
@@ -25,8 +30,10 @@ B1=$(dirname "$TESTS")
 KUDA=$(cd "$B1/../.." && pwd)
 PROJS=$(dirname "$KUDA")
 LLM="$PROJS/llm"
-SYS="$(dirname "$PROJS")/system"
+SYS=${EWOKOS_SYS:-$(dirname "$PROJS")/system}
 MOCK="$TESTS/mock_cuda"
+# The mock's permissive mode is switched on for [8] only; all else runs strict.
+unset MOCK_CUDA_ANY_KERNEL
 
 CC=${CC:-cc}
 OUT=${OUT_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/kuda_b1_selfcheck.XXXXXX")}
@@ -56,23 +63,143 @@ check "mock_cuda.c"                        $CC $STRICT -I"$MOCK" -c "$MOCK/mock_
 check "test_kuda_cuda.c"                   $CC $STRICT -I"$KUDA/include" -I"$TESTS" -c "$TESTS/test_kuda_cuda.c" -o "$OUT/test.o"
 
 echo
-echo "[2] 符號：轉接層提供的 ku* 與 llm 用到的 ku*"
-# 轉接層實際定義的全域符號（macOS 的 nm 會在前面多一個底線，先拿掉）。
-nm -g "$OUT/kuda_cuda.o" 2>/dev/null | awk '$2 == "T" { sub(/^_/, "", $3); print $3 }' | grep '^ku' | sort > "$OUT/defined.txt"
-# llm 原始碼裡出現的 ku* 名稱，再依 kuda.h 的巨集換成實際的符號名（例如 kuMemAlloc 對到 kuMemAlloc_v2）。
-grep -rhoE '\bku[A-Z][A-Za-z0-9]+\b' "$LLM/libs" "$LLM/bin" --include='*.c' --include='*.h' | sort -u > "$OUT/used_names.txt"
-awk '/^#define ku[A-Za-z0-9_]+ +ku[A-Za-z0-9_]+/ { print $2, $3 }' "$KUDA/include/kuda.h" > "$OUT/alias.txt"
-while read -r name; do
-    real=$(awk -v n="$name" '$1 == n { print $2 }' "$OUT/alias.txt")
-    echo "${real:-$name}"
-done < "$OUT/used_names.txt" | sort -u > "$OUT/used.txt"
-NDEF=$(wc -l < "$OUT/defined.txt" | tr -d ' ')
-NUSE=$(wc -l < "$OUT/used.txt" | tr -d ' ')
-MISSING=$(comm -13 "$OUT/defined.txt" "$OUT/used.txt" | tr '\n' ' ')
-EXTRA=$(comm -23 "$OUT/defined.txt" "$OUT/used.txt" | tr '\n' ' ')
-if [ "$NDEF" -eq 21 ]; then ok "轉接層定義了 21 個 ku* 符號"; else bad "轉接層定義了 $NDEF 個 ku* 符號（應為 21）"; fi
-if [ -z "$MISSING" ]; then ok "llm 用到的 $NUSE 個 ku* 符號全部都有定義"; else bad "llm 用到但轉接層沒有的符號：$MISSING"; fi
-if [ -z "$EXTRA" ]; then ok "沒有多餘的符號"; else bad "轉接層多出 llm 沒用到的符號：$EXTRA"; fi
+echo "[2] 符號：轉接層提供的 ku* 與使用端用到的 ku*"
+# Consumers = the targets.sh components that link against the shim, compiled
+# in the real-CUDA configuration (-DLLM_HOST -DLLM_REAL_CUDA, mock cuda.h);
+# "used" = their undefined ku* symbols (nm -u).  Only calls that really link
+# count: comments, strings and #ifdef KUDA_SIM code drop out, and kuda.h's
+# _v2 aliases are already applied.  An absent experimental component (empty
+# list) is skipped; one that exists but does not compile is a failure.
+NM="$OUT/nm"
+mkdir -p "$NM"
+# ku* symbols of object files (macOS nm adds a leading underscore: strip it).
+syms_defined() { nm -g "$@" 2>/dev/null | awk '$2 == "T" { s = $3; sub(/^_/, "", s); print s }' | grep '^ku' | sort -u; }
+syms_undefined() { nm -u "$@" 2>/dev/null | awk 'NF { s = $NF; sub(/^_/, "", s); print s }' | grep '^ku' | sort -u; }
+# Functions kuda.h declares: ku* names followed by "(" in the preprocessed
+# header (the #define aliases are resolved to the real _v2 names there).
+$CC -x c -std=gnu99 -E -P "$KUDA/include/kuda.h" 2> "$NM/declared.err" \
+    | grep -oE '(^|[^A-Za-z0-9_])ku[A-Za-z0-9_]+[[:space:]]*\(' \
+    | sed 's/^[^k]*//; s/[[:space:]]*($//' | sort -u > "$NM/declared.txt"
+# sym_check <used.txt> <defined.txt>: passes iff used is a subset of defined and
+# defined is a subset of declared; otherwise prints the offending names, returns 1.
+sym_check() {
+    sc_missing=$(comm -13 "$2" "$1" | tr '\n' ' ')
+    sc_undecl=$(comm -23 "$2" "$NM/declared.txt" | tr '\n' ' ')
+    [ -n "$sc_missing" ] && echo "使用端用到、轉接層沒有提供：$sc_missing"
+    [ -n "$sc_undecl" ] && echo "轉接層提供、但 kuda.h 沒有宣告：$sc_undecl"
+    [ -z "$sc_missing" ] && [ -z "$sc_undecl" ]
+}
+
+syms_defined "$OUT/kuda_cuda.o" "$OUT/cuda_bridge.o" > "$NM/defined.txt"
+NDECL=$(wc -l < "$NM/declared.txt" | tr -d ' ')
+NDEF=$(wc -l < "$NM/defined.txt" | tr -d ' ')
+
+TARGETS="$LLM/scripts/host/targets.sh"
+if [ ! -f "$TARGETS" ]; then
+    bad "找不到 $TARGETS（使用端的原始檔清單）"
+else
+    # Source targets.sh in a subshell so its variables do not leak into the
+    # later sections.  One line per component in components.txt:
+    #   <component> <ok|absent|nosys|fail> <number of sources>
+    (
+        CUDA_INC=$MOCK
+        CUDA_LINK=
+        CUDA_MOCK=
+        EXTRA_SRCS=
+        EWOKOS_SYS=$SYS
+        # shellcheck disable=SC1090
+        . "$TARGETS" || exit 1
+        host_select cuda || exit 1
+        : > "$NM/components.txt"
+        for comp in ENGINE TOK GGUF CLI SERVER X_ENGINE X_SPEED X_CLI; do
+            eval "srcs=\$SRC_$comp"
+            nsrc=$(echo $srcs | wc -w | tr -d ' ')
+            if [ -z "$srcs" ]; then
+                echo "$comp absent 0" >> "$NM/components.txt"
+                continue
+            fi
+            # llm_server.c includes tinyjson.h from the system dir.
+            if [ "$comp" = SERVER ] && ! host_have_sys; then
+                echo "$comp nosys $nsrc" >> "$NM/components.txt"
+                continue
+            fi
+            # shellcheck disable=SC2086
+            if host_compile_objs "$NM/obj_$comp" "$HOST_FLAGS $HOST_INCS $INC_X" $srcs > "$NM/$comp.log" 2>&1; then
+                echo "$HOST_OBJS" > "$NM/$comp.objs"
+                echo "$comp ok $nsrc" >> "$NM/components.txt"
+            else
+                echo "$comp fail $nsrc" >> "$NM/components.txt"
+            fi
+        done
+    ) > "$NM/targets.log" 2>&1
+    if [ ! -s "$NM/components.txt" ]; then
+        bad "載入 targets.sh 失敗"; sed 's/^/        /' "$NM/targets.log" | tail -6
+    else
+        COMP_OK=""
+        COMP_FAIL=""
+        : > "$NM/consumer_objs.txt"
+        while read -r comp st nsrc; do
+            case $st in
+                ok)     COMP_OK="$COMP_OK $comp"; cat "$NM/$comp.objs" >> "$NM/consumer_objs.txt" ;;
+                absent) echo "  略過  元件 $comp：還沒有原始檔" ;;
+                nosys)  echo "  略過  元件 $comp：找不到 ${SYS}（llm_server 需要 system 目錄的 tinyjson）" ;;
+                *)      COMP_FAIL="$COMP_FAIL $comp"
+                        bad "元件 $comp（$nsrc 個原始檔）以真顯卡設定編譯失敗，無法檢查它用到的符號"
+                        grep -i 'error' "$NM/$comp.log" | head -6 | sed 's/^/        /' ;;
+            esac
+        done < "$NM/components.txt"
+        # shellcheck disable=SC2046
+        syms_undefined $(cat "$NM/consumer_objs.txt") > "$NM/used.txt"
+        NUSE=$(wc -l < "$NM/used.txt" | tr -d ' ')
+        if [ "$NDECL" -gt 0 ] && [ "$NDEF" -gt 0 ] && [ "$NUSE" -gt 0 ] \
+                && sym_check "$NM/used.txt" "$NM/defined.txt" > "$NM/check.log"; then
+            ok "轉接層定義 $NDEF 個 ku* 符號，都是 kuda.h 宣告的函式（共 $NDECL 個）；使用端（${COMP_OK# }）用到的 $NUSE 個都有提供"
+            UNUSED=$(comm -23 "$NM/defined.txt" "$NM/used.txt" | tr '\n' ' ')
+            [ -n "$UNUSED" ] && echo "        註：轉接層有、但使用端沒用到的：$UNUSED"
+        else
+            bad "符號檢查不通過（轉接層 $NDEF 個、kuda.h 宣告 $NDECL 個、使用端用到 $NUSE 個）"
+            sed 's/^/        /' "$NM/check.log"
+            [ "$NDECL" -gt 0 ] || sed 's/^/        /' "$NM/declared.err" | tail -4
+        fi
+
+        # Negative controls: the check itself must catch both kinds of problem.
+        printf '%s\n' '#include <kuda.h>' \
+            'int neg_consumer(CUdeviceptr p);' \
+            'int neg_consumer(CUdeviceptr p) { kuMemsetD8(p, 0, 4); return (int)kuCtxSynchronize(); }' > "$NM/neg_consumer.c"
+        printf '%s\n' '#include <kuda.h>' \
+            'CUresult kuNotInKudaH(void);' \
+            'CUresult kuNotInKudaH(void) { return KUDA_SUCCESS; }' > "$NM/neg_shim.c"
+        printf '%s\n' '#include <kuda.h>' \
+            'CUresult kuMemGetInfo(size_t *free_b, size_t *total_b) { *free_b = *total_b = 0; return KUDA_SUCCESS; }' > "$NM/pos_shim.c"
+        if $CC -std=gnu99 -I"$KUDA/include" -c "$NM/neg_consumer.c" -o "$NM/neg_consumer.o" > "$NM/neg.log" 2>&1 \
+                && $CC -std=gnu99 -I"$KUDA/include" -c "$NM/neg_shim.c" -o "$NM/neg_shim.o" >> "$NM/neg.log" 2>&1 \
+                && $CC -std=gnu99 -I"$KUDA/include" -c "$NM/pos_shim.c" -o "$NM/pos_shim.o" >> "$NM/neg.log" 2>&1; then
+            # Each control starts from a set that passes (used = defined) and
+            # differs only in the point under test.
+            { cat "$NM/defined.txt"; syms_undefined "$NM/neg_consumer.o"; } | sort -u > "$NM/used_neg.txt"
+            if ! sym_check "$NM/used_neg.txt" "$NM/defined.txt" > "$NM/neg_a.log" \
+                    && grep -q 'kuMemsetD8_v2' "$NM/neg_a.log" && grep -q 'kuCtxSynchronize' "$NM/neg_a.log"; then
+                ok "反向驗證：使用端呼叫轉接層沒有的 kuMemsetD8、kuCtxSynchronize 時，檢查會失敗"
+            else
+                bad "反向驗證：使用端呼叫轉接層沒有的函式，檢查卻沒有失敗"
+            fi
+            { cat "$NM/defined.txt"; syms_defined "$NM/neg_shim.o"; } | sort -u > "$NM/defined_neg.txt"
+            if ! sym_check "$NM/defined.txt" "$NM/defined_neg.txt" > "$NM/neg_b.log" && grep -q 'kuNotInKudaH' "$NM/neg_b.log"; then
+                ok "反向驗證：轉接層多定義 kuda.h 沒有宣告的 ku* 符號時，檢查會失敗"
+            else
+                bad "反向驗證：轉接層定義了 kuda.h 沒有的符號，檢查卻沒有失敗"
+            fi
+            { cat "$NM/defined.txt"; syms_defined "$NM/pos_shim.o"; } | sort -u > "$NM/defined_pos.txt"
+            if sym_check "$NM/defined.txt" "$NM/defined_pos.txt" > "$NM/pos.log"; then
+                ok "轉接層新增 kuda.h 有宣告的函式（例如 kuMemGetInfo）不會讓檢查失敗"
+            else
+                bad "轉接層新增 kuda.h 有宣告的函式，檢查卻失敗了"; sed 's/^/        /' "$NM/pos.log"
+            fi
+        else
+            bad "反向驗證的暫存檔編譯失敗"; sed 's/^/        /' "$NM/neg.log" | tail -6
+        fi
+    fi
+fi
 
 echo
 echo "[3] 單元測試"
@@ -153,7 +280,7 @@ check "llm.c 在真顯卡模式下 -Wall -Wextra -Werror 編譯無警告" \
 echo
 echo "[6] 用 build_linux_5090.sh 對假驅動連結"
 if [ -f "$SYS/basic/libs/tinyjson/src/tinyjson.c" ]; then
-    if CC="$CC" CUDA_INC="$MOCK" CUDA_LINK="" EXTRA_SRCS="$MOCK/mock_cuda.c" OUT_DIR="$OUT/build" \
+    if CC="$CC" CUDA_INC="$MOCK" CUDA_LINK="" EXTRA_SRCS="$MOCK/mock_cuda.c" OUT_DIR="$OUT/build" EWOKOS_SYS="$SYS" \
             sh "$LLM/scripts/build_linux_5090.sh" > "$OUT/build.log" 2>&1 \
             && [ -x "$OUT/build/llm" ] && [ -x "$OUT/build/llm_server" ]; then
         ok "llm 與 llm_server 都連結成功（沒有缺少的符號）"
@@ -170,14 +297,33 @@ echo
 echo "[7] build_cubins_sm120.sh 的流程（用假的 nvcc）"
 CUB="$KUDA/scripts/build_cubins_sm120.sh"
 FAKE="sh $TESTS/fake_nvcc.sh"
-run_cub() { dir=$1; shift; env "$@" NVCC="$FAKE" OUT_DIR="$OUT/$dir" sh "$CUB" > "$OUT/$dir.log" 2>&1; echo $?; }
+MANIFEST="$KUDA/scripts/kernels.manifest"
+XOPS="$KUDA/experimental/ops"
+# The experimental module also goes to the scratch dir (X_OUT_DIR), never llm/build/.
+run_cub() { dir=$1; shift; env "$@" NVCC="$FAKE" OUT_DIR="$OUT/$dir" X_OUT_DIR="$OUT/$dir.x" sh "$CUB" > "$OUT/$dir.log" 2>&1; echo $?; }
+# Expected aggregate size: files included by ops_all.cu, minus ops/gpu/ and
+# minus the manifest's gpu group.
+GPU_LISTED=$(sed 's/#.*//' "$MANIFEST" 2>/dev/null | awk '$1 == "gpu" { print $2 }')
+NAGG=$(sed -n 's|^[[:space:]]*#include[[:space:]]*"\.\./libs/kuda/ops/\([^"]*\)".*|\1|p' "$KUDA/scripts/ops_all.cu" \
+    | grep -v '^gpu/' | grep -cvxF "${GPU_LISTED:-/}")
+# Manifest entries depending on q4k_gemv.cu (reported as dependency failures
+# when q4k_gemv fails).
+Q4K_DEPENDENTS=$(sed 's/#.*//' "$MANIFEST" 2>/dev/null | awk '{ for (i = 3; i <= NF; i++) if ($i == "q4k_gemv.cu") print $2 }')
+# First kernel file of the experimental module (used to inject a failure).
+XK=$(sed 's/#.*//' "$XOPS/manifest" 2>/dev/null | awk 'NF >= 2 { sub(/\.cu$/, "", $2); print $2; exit }')
 
 rc=$(run_cub cub_ok FAKE_NVCC_FAIL=)
 if [ "$rc" = 0 ] && [ -f "$OUT/cub_ok/ops.cubin" ] && [ -f "$OUT/cub_ok/ops_full.cubin" ]; then ok "全部編得過：結束碼 0，產生 ops.cubin 與 ops_full.cubin"; else bad "全部編得過的情況不對（結束碼 ${rc}）"; fi
-if [ -f "$OUT/cub_ok/ops_llm.cu" ] && ! grep '^#include' "$OUT/cub_ok/ops_llm.cu" | grep -q '/gpu/' && [ "$(grep -c '^#include' "$OUT/cub_ok/ops_llm.cu")" -eq 25 ]; then
-    ok "彙總檔含 25 個核心檔，不含 ops/gpu/"
+if [ -f "$OUT/cub_ok/ops_llm.cu" ] && ! grep '^#include' "$OUT/cub_ok/ops_llm.cu" | grep -q '/gpu/' \
+        && [ "$NAGG" -gt 0 ] && [ "$(grep -c '^#include' "$OUT/cub_ok/ops_llm.cu")" -eq "$NAGG" ]; then
+    ok "彙總檔含 $NAGG 個核心檔（依 ops_all.cu 與清單算出），不含 ops/gpu/"
 else
-    bad "彙總檔內容不對"
+    bad "彙總檔內容不對（預期 $NAGG 個核心檔）"
+fi
+if grep -q '未分類' "$OUT/cub_ok.log"; then
+    bad "kernels.manifest 沒有涵蓋全部核心檔：$(grep -m1 '未分類的核心檔' "$OUT/cub_ok.log")"
+else
+    ok "kernels.manifest 涵蓋全部核心檔（沒有未分類的檔）"
 fi
 
 if [ -f "$OUT/cub_ok/.gitignore" ] && grep -q '^ops_llm.cu$' "$OUT/cub_ok/.gitignore" && grep -q '^trial/$' "$OUT/cub_ok/.gitignore"; then
@@ -186,26 +332,116 @@ else
     bad "輸出目錄沒有產生 .gitignore"
 fi
 
+if [ -z "$XK" ]; then
+    echo "  略過  沒有實驗模組（$XOPS/manifest），不檢查 ops_x.cubin"
+else
+    if [ "$rc" = 0 ] && [ -f "$OUT/cub_ok.x/ops_x.cubin" ] && [ ! -f "$OUT/cub_ok/ops_x.cubin" ] \
+            && grep -qx 'ops_x.cubin' "$OUT/cub_ok.x/.gitignore"; then
+        ok "實驗模組：產生在 X_OUT_DIR 的 ops_x.cubin（不在 ops.cubin 的目錄）"
+    else
+        bad "實驗模組沒有照預期產生 ops_x.cubin"
+    fi
+    rc=$(run_cub cub_x FAKE_NVCC_FAIL="$XK")
+    if [ "$rc" = 0 ] && [ -f "$OUT/cub_x/ops.cubin" ] && [ ! -f "$OUT/cub_x.x/ops_x.cubin" ] \
+            && grep -q '實驗模組 ops_x（不影響結束碼）：失敗' "$OUT/cub_x.log" && grep -q "$XK.cu" "$OUT/cub_x.log"; then
+        ok "實驗核心 $XK 編不過：結束碼仍為 0，照樣產生 ops.cubin，沒有 ops_x.cubin，另外回報"
+    else
+        bad "實驗核心編不過的情況不對（結束碼 ${rc}）"
+    fi
+fi
+
 rc=$(run_cub cub_req FAKE_NVCC_FAIL=q4k_gemv)
 if [ "$rc" = 1 ] && [ ! -f "$OUT/cub_req/ops.cubin" ] && grep -q "q4k_gemv.cu" "$OUT/cub_req.log"; then ok "必備核心編不過：結束碼 1，指出是哪個檔"; else bad "必備核心編不過的情況不對（結束碼 ${rc}）"; fi
+DEP_BAD=""
+for f in $Q4K_DEPENDENTS; do
+    grep -qF "失敗（相依 q4k_gemv.cu 失敗）  [加速] $f" "$OUT/cub_req.log" || \
+        grep -qF "失敗（相依 q4k_gemv.cu 失敗）  [必備] $f" "$OUT/cub_req.log" || \
+        grep -qF "失敗（相依 q4k_gemv.cu 失敗）  [其他] $f" "$OUT/cub_req.log" || DEP_BAD="$DEP_BAD $f"
+done
+if [ -n "$Q4K_DEPENDENTS" ] && [ -z "$DEP_BAD" ]; then
+    ok "相依 q4k_gemv 的檔（$(echo $Q4K_DEPENDENTS)）回報成「失敗（相依 q4k_gemv.cu 失敗）」，不是各自編不過"
+else
+    bad "相依失敗的回報不對：${DEP_BAD:-清單裡沒有相依 q4k_gemv.cu 的檔}"
+fi
 
 rc=$(run_cub cub_gpu FAKE_NVCC_FAIL=wmma_gemm)
 if [ "$rc" = 0 ] && [ -f "$OUT/cub_gpu/ops.cubin" ] && [ ! -f "$OUT/cub_gpu/ops_full.cubin" ]; then ok "只有純 GPU 核心編不過：結束碼仍為 0，照樣產生 ops.cubin"; else bad "純 GPU 核心編不過的情況不對（結束碼 ${rc}）"; fi
 
 rc=$(run_cub cub_opt FAKE_NVCC_FAIL=gemv_an)
 if [ "$rc" = 0 ] && [ -f "$OUT/cub_opt/ops.cubin" ] && ! grep -q 'gemv_an' "$OUT/cub_opt/ops_llm.cu" \
-        && [ "$(grep -c '^#include' "$OUT/cub_opt/ops_llm.cu")" -eq 24 ] && grep -q "不含這些編不過的非必備核心" "$OUT/cub_opt.log"; then
+        && [ "$(grep -c '^#include' "$OUT/cub_opt/ops_llm.cu")" -eq $((NAGG - 1)) ] && grep -q "不含這些編不過的非必備核心" "$OUT/cub_opt.log"; then
     ok "加速核心編不過：拿掉它重新合併，結束碼 0，並提醒速度會受影響"
 else
     bad "加速核心編不過的情況不對（結束碼 ${rc}）"
 fi
 
+rc=$(run_cub cub_nomf KERNELS_MANIFEST="$OUT/沒有這個清單")
+if [ "$rc" = 0 ] && grep -q '找不到核心分組清單' "$OUT/cub_nomf.log" && [ -f "$OUT/cub_ok/logs/result.txt" ] \
+        && cmp -s "$OUT/cub_ok/logs/result.txt" "$OUT/cub_nomf/logs/result.txt" && cmp -s "$OUT/cub_ok/ops_llm.cu" "$OUT/cub_nomf/ops_llm.cu"; then
+    ok "找不到 kernels.manifest：說明後改用內建分組，結果和清單完全相同"
+else
+    bad "找不到 kernels.manifest 的情況不對（結束碼 ${rc}）"
+fi
+
+# Simulate an upstream merge that adds a kernel: scratch copies of ops/ and
+# ops_all.cu plus a file the manifest does not list.
+rm -rf "$OUT/uncl_src"
+mkdir -p "$OUT/uncl_src"
+if cp -R "$KUDA/libs/kuda/ops" "$OUT/uncl_src/ops" 2> "$OUT/last.log"; then
+    printf '%s\n' 'extern "C" __global__ void selfcheck_new_kernel(float *p) { p[0] = 1.0f; }' > "$OUT/uncl_src/ops/selfcheck_new.cu"
+    # ops_all.cu has no newline after its last line: add one first.
+    { cat "$KUDA/scripts/ops_all.cu"; echo; echo '#include "../libs/kuda/ops/selfcheck_new.cu"'; } > "$OUT/uncl_src/ops_all.cu"
+    rc=$(run_cub cub_new OPS_DIR="$OUT/uncl_src/ops" OPS_ALL="$OUT/uncl_src/ops_all.cu")
+    if [ "$rc" = 0 ] && grep -q '未分類.*selfcheck_new.cu' "$OUT/cub_new.log" && grep -q '通過  \[加速\] selfcheck_new.cu' "$OUT/cub_new.log" \
+            && [ "$(grep -c '^#include' "$OUT/cub_new/ops_llm.cu")" -eq $((NAGG + 1)) ]; then
+        ok "清單沒有列到的新核心檔：當成加速核心試編並合併，標成未分類，結束碼 0"
+    else
+        bad "未分類核心檔的情況不對（結束碼 ${rc}）"
+    fi
+else
+    bad "無法複製 ops 目錄來模擬新核心檔"
+fi
+
 rc=$(run_cub cub_arch CUDA_ARCH=sm_999)
 if [ "$rc" = 2 ] && grep -q "工具鏈" "$OUT/cub_arch.log"; then ok "工具鏈不認得架構：結束碼 2，訊息說明是工具鏈的問題"; else bad "架構不被支援的情況不對（結束碼 ${rc}）"; fi
 
-rc=$(env NVCC=/不存在/nvcc OUT_DIR="$OUT/cub_none" sh "$CUB" > "$OUT/cub_none.log" 2>&1; echo $?)
+rc=$(env NVCC=/不存在/nvcc OUT_DIR="$OUT/cub_none" X_OUT_DIR="$OUT/cub_none.x" sh "$CUB" > "$OUT/cub_none.log" 2>&1; echo $?)
 if [ "$rc" = 2 ]; then ok "找不到 nvcc：結束碼 2"; else bad "找不到 nvcc 的情況不對（結束碼 ${rc}）"; fi
 
+echo
+echo "[8] 真顯卡建置的引擎載入煙霧測試（假驅動的寬鬆模式）"
+# The llm from [6] is linked against the mock driver.  With
+# MOCK_CUDA_ANY_KERNEL=1 every kernel name resolves to a no-op, so the engine
+# gets through loading and --selftest; the numbers mean nothing, the check is
+# only "not killed by a signal" and "summary line printed".  This is the
+# regression test for the missing ALLOCs in weights_bind() (SIGSEGV at load).
+# --selftest writes temporary .gguf files into the cwd: run in the scratch dir.
+SMOKE_CUBIN="$KUDA/cubin/ops.cubin"
+if [ ! -f "$SYS/basic/libs/tinyjson/src/tinyjson.c" ]; then
+    echo "  略過  找不到 ${SYS}（需要 [6] 連結出的 llm）"
+elif [ ! -x "$OUT/build/llm" ]; then
+    bad "沒有 [6] 連結出的 $OUT/build/llm，無法做煙霧測試"
+elif [ ! -f "$SMOKE_CUBIN" ]; then
+    bad "找不到 $SMOKE_CUBIN"
+else
+    rm -rf "$OUT/smoke" "$OUT/smoke_neg"
+    mkdir -p "$OUT/smoke" "$OUT/smoke_neg"
+    rc=$(cd "$OUT/smoke" && MOCK_CUDA_ANY_KERNEL=1 "$OUT/build/llm" --selftest "$SMOKE_CUBIN" > "$OUT/smoke.log" 2>&1; echo $?)
+    summary=$(grep -E '^selftest: [0-9]+ passed' "$OUT/smoke.log" | tail -1)
+    if [ "$rc" -lt 128 ] && [ -n "$summary" ]; then
+        ok "寬鬆模式下 llm --selftest 跑完（結束碼 ${rc}，「${summary}」；$(grep -o 'mock: [0-9]* no-op launches, max [0-9]* between syncs' "$OUT/smoke.log" | head -1)）"
+    else
+        bad "寬鬆模式下 llm --selftest 沒有跑完（結束碼 ${rc}$( [ "$rc" -ge 128 ] && echo "，被訊號 $((rc - 128)) 結束")）"
+        tail -4 "$OUT/smoke.log" | sed 's/^/        /'
+    fi
+    rc=$(cd "$OUT/smoke_neg" && "$OUT/build/llm" --selftest "$SMOKE_CUBIN" > "$OUT/smoke_neg.log" 2>&1; echo $?)
+    if [ "$rc" != 0 ] && [ "$rc" -lt 128 ] && grep -q 'named symbol not found' "$OUT/smoke_neg.log"; then
+        ok "對照組：不開寬鬆模式時，假驅動照樣回報 named symbol not found（結束碼 ${rc}）"
+    else
+        bad "對照組不對：不開寬鬆模式時應該因 named symbol not found 結束（結束碼 ${rc}）"
+        tail -4 "$OUT/smoke_neg.log" | sed 's/^/        /'
+    fi
+fi
 echo
 echo "共 $((PASS + FAIL)) 項：通過 ${PASS}、失敗 $FAIL"
 [ "$FAIL" -eq 0 ]

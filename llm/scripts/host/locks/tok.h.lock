@@ -1,0 +1,23 @@
+# tok.h 的 API 鎖定清單（llm/include/tok.h）
+# 由 llm/scripts/host/api_lock.sh --update 產生，請不要手動修改。
+# 每一行都必須在標頭裡找得到（允許新增）。格式見 api_lock.sh 開頭的說明。
+decl enum tok_chat_style
+decl int tok_bos(const tok *)
+decl int tok_chat(const tok *, int, const tok_msg *, int, int, char *, int)
+decl int tok_decode(const tok *, const int32_t *, int, char *, int)
+decl int tok_encode(const tok *, const char *, int32_t *, int)
+decl int tok_eos(const tok *)
+decl int tok_is_spm(const tok *)
+decl int tok_n_vocab(const tok *)
+decl tok *tok_load(const gguf_context *)
+decl typedef struct tok tok
+decl typedef struct {} tok_msg
+decl void tok_free(tok *)
+enum TOK_CHAT_CHATML = 0
+enum TOK_CHAT_GEMMA = 3
+enum TOK_CHAT_GEMMA4 = 4
+enum TOK_CHAT_LLAMA3 = 1
+enum TOK_CHAT_MISTRAL = 2
+enum TOK_CHAT_PHI3 = 5
+struct tok_msg #001 const char *role
+struct tok_msg #002 const char *content

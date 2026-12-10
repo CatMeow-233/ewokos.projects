@@ -15,6 +15,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "mock_cuda/mock_ctl.h"
@@ -392,6 +393,80 @@ static void test_recreate_context(void)
     pthread_cond_destroy(&s.cv);
 }
 
+/* ------------------------------------------------------------------ */
+/* Mock driver modes: strict by default, permissive only for "1"        */
+/* ------------------------------------------------------------------ */
+
+/* Looks up an unknown kernel name; returns 1 iff the strict answer came
+ * back (NOT_FOUND and the output parameter untouched). */
+static int lookup_is_strict(CUmodule mod)
+{
+    CUfunction f = (CUfunction)(uintptr_t)0x1234;
+
+    return kuModuleGetFunction(&f, mod, "rmsnorm") == KUDA_ERROR_NOT_FOUND
+        && f == (CUfunction)(uintptr_t)0x1234;
+}
+
+static void test_strict_vs_permissive(void)
+{
+    CUdevice dev = 0;
+    CUcontext ctx = NULL;
+    CUstream stream = NULL;
+    CUmodule mod = NULL;
+    CUfunction f_nop = NULL, f_inc = NULL;
+    CUdeviceptr buf = 0;
+    void *p[1];
+    int i, all_ok = 1, nop_before, queued_before;
+
+    printf("[5] 假驅動的寬鬆模式：只有 MOCK_CUDA_ANY_KERNEL=1 才開啟\n");
+    mock_reset();
+    unsetenv("MOCK_CUDA_ANY_KERNEL");
+    CHECK_OK(kuInit(0), "kuInit");
+    CHECK_OK(kuDeviceGet(&dev, 0), "kuDeviceGet");
+    CHECK_OK(kuCtxCreate(&ctx, 0, dev), "kuCtxCreate");
+    CHECK_OK(kuStreamCreate(&stream, KU_STREAM_DEFAULT), "kuStreamCreate");
+    CHECK_OK(kuModuleLoad(&mod, module_path), "kuModuleLoad");
+    CHECK_OK(kuMemAlloc(&buf, sizeof(uint32_t)), "kuMemAlloc");
+    CHECK_OK(kuMemsetD32(buf, 0, 1), "kuMemsetD32");
+
+    CHECK(lookup_is_strict(mod), "沒有設定環境變數：不認得的核心應回 NOT_FOUND（嚴格模式）");
+    setenv("MOCK_CUDA_ANY_KERNEL", "0", 1);
+    CHECK(lookup_is_strict(mod), "值為 0：仍是嚴格模式");
+    setenv("MOCK_CUDA_ANY_KERNEL", "11", 1);
+    CHECK(lookup_is_strict(mod), "值為 11：仍是嚴格模式");
+    setenv("MOCK_CUDA_ANY_KERNEL", "", 1);
+    CHECK(lookup_is_strict(mod), "值為空字串：仍是嚴格模式");
+
+    setenv("MOCK_CUDA_ANY_KERNEL", "1", 1);
+    CHECK_OK(kuModuleGetFunction(&f_nop, mod, "rmsnorm"), "寬鬆模式：不認得的核心也能取得");
+    CHECK(f_nop != NULL, "寬鬆模式：應拿到空核心的把手");
+    CHECK_OK(kuModuleGetFunction(&f_inc, mod, "inc_u32"), "寬鬆模式：認得的核心照舊取得");
+
+    /* More launches than the mock queue holds (256): no-ops must not queue. */
+    nop_before = mock_noop_launches();
+    queued_before = mock_launches_default() + mock_launches_other();
+    p[0] = &buf;
+    for (i = 0; i < 300; i++)
+        if (kuLaunchKernel(f_nop, 1, 1, 1, 256, 1, 1, 0, stream, p, NULL) != KUDA_SUCCESS)
+            all_ok = 0;
+    CHECK(all_ok, "寬鬆模式：連續 300 次空核心發射都成功（不受佇列 256 的上限影響）");
+    CHECK(mock_noop_launches() == nop_before + 300, "寬鬆模式：300 次都算在空核心上");
+    CHECK(mock_launches_default() + mock_launches_other() == queued_before, "寬鬆模式：空核心不排進佇列");
+    CHECK(read_u32(buf) == 0, "寬鬆模式：空核心不改動記憶體");
+    p[0] = &buf;
+    CHECK_OK(kuLaunchKernel(f_inc, 1, 1, 1, 1, 1, 1, 0, stream, p, NULL), "寬鬆模式：認得的核心照舊發射");
+    CHECK(read_u32(buf) == 1, "寬鬆模式：認得的核心照舊執行（讀回 1）");
+
+    unsetenv("MOCK_CUDA_ANY_KERNEL");
+    CHECK(lookup_is_strict(mod), "拿掉環境變數後：回到嚴格模式");
+    CHECK(mock_no_context_errors() == 0, "驅動不應收到沒有 context 的呼叫");
+
+    CHECK_OK(kuMemFree(buf), "kuMemFree");
+    CHECK_OK(kuModuleUnload(mod), "kuModuleUnload");
+    CHECK_OK(kuStreamDestroy(stream), "kuStreamDestroy");
+    CHECK_OK(kuCtxDestroy(ctx), "kuCtxDestroy");
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -399,11 +474,14 @@ int main(int argc, char **argv)
         return 2;
     }
     module_path = argv[1];
+    /* The strict checks below must not depend on the caller's environment. */
+    unsetenv("MOCK_CUDA_ANY_KERNEL");
 
     test_device_and_errors_without_context();
     test_single_thread_flow();
     test_cross_thread_binding();
     test_recreate_context();
+    test_strict_vs_permissive();
 
     printf("共 %d 項檢查，失敗 %d 項\n", checks, failures);
     return failures ? 1 : 0;

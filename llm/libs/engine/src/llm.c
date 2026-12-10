@@ -321,6 +321,9 @@ static int weights_bind(void)
     ALLOC(w_q_norm); ALLOC(w_k_norm);
     ALLOC(w_ffn_norm); ALLOC(w_gate); ALLOC(w_up); ALLOC(w_down);
     ALLOC(w_gate_up); ALLOC(w_attn_post_norm); ALLOC(w_ffn_post_norm);
+    /* gemma4-only slots stay unbound (ti NULL) on other architectures, but
+     * weights_upload walks every slot: allocate so the walk stays valid. */
+    ALLOC(w_inp_gate); ALLOC(w_proj); ALLOC(w_ple_post_norm); ALLOC(w_layer_scale);
 #undef ALLOC
     for (int l = 0; l < L; l++) {
 #define BIND(arr, suf, opt) do { \
@@ -2843,7 +2846,7 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
             pl = 0;
         /* SPM completions start with an escaped leading space */
         char *emit = piece;
-        if (first_piece && tok_is_spm(E.tok) && pl > 0 && piece[0] == ' ') {
+        if (first_piece && E.tok && tok_is_spm(E.tok) && pl > 0 && piece[0] == ' ') {
             emit++;
             pl--;
         }

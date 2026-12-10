@@ -22,13 +22,18 @@
 # 產出：$OUT_DIR/llm 與 $OUT_DIR/llm_server
 #
 # 需要完整的 ewokos 檢出：會編譯主倉庫 system/ 底下的 tinyjson 與 mstr。
+#   system/ 的位置可用 EWOKOS_SYS 指定（預設是 projects 旁邊的 system/）。
 # 執行前要先有 sm_120 的核心檔：projects/kuda/scripts/build_cubins_sm120.sh
+#
+# 實際的原始檔清單與編譯參數在 scripts/host/targets.sh（主機建置唯一的清單），
+# 編譯由 scripts/host/build.sh cuda 執行；這支腳本只保留原本的檢查、預設值與訊息，
+# 然後轉呼叫它（-DLLM_HOST -DLLM_REAL_CUDA 等參數的說明也在 targets.sh）。
 
 set -e
 cd "$(dirname "$0")/.."
 LLM_ROOT=$(pwd)
 PROJS=$(dirname "$LLM_ROOT")
-SYS=$(dirname "$PROJS")/system
+SYS=${EWOKOS_SYS:-$(dirname "$PROJS")/system}
 KUDA="$PROJS/kuda"
 B1="$KUDA/backends/cuda_driver_b1"
 
@@ -63,39 +68,11 @@ for f in "$SYS/basic/libs/tinyjson/src/tinyjson.c" "$SYS/basic/libc/libewoksys/e
     fi
 done
 
-mkdir -p "$OUT_DIR"
-
-# -DLLM_HOST      ：POSIX 主機環境（socket、signal 的寫法）
-# -DLLM_REAL_CUDA ：真的顯卡。llm.c 因此不會把裝置指標當成主機指標直接讀寫。
-CFLAGS="-std=gnu99 -O2 -Wall -Wextra -DLLM_HOST -DLLM_REAL_CUDA $CFLAGS_EXTRA"
-INCS="-Itests/host/shim -Iinclude -I$KUDA/include -I$KUDA/libs/kuda/ops -I$B1 \
--I$SYS/basic/libs/tinyjson/include -I$SYS/basic/libc/libewoksys/ewoksys/include -I$CUDA_INC"
-
-# 引擎、分詞器、GGUF（含 quant.c）、轉接層，以及伺服器需要的 tinyjson 與小型墊片。
-COMMON="libs/engine/src/llm.c libs/tok/src/tok.c \
-libs/gguf/src/gguf.c libs/gguf/src/dequant.c libs/gguf/src/quant.c \
-$B1/kuda_cuda.c $B1/cuda_bridge.c \
-$SYS/basic/libs/tinyjson/src/tinyjson.c \
-$SYS/basic/libc/libewoksys/ewoksys/src/mstr.c \
-tests/host/vfs_shim.c $EXTRA_SRCS"
-
-echo "== 建置 llm（命令列，含 -s 伺服器模式）=="
-# shellcheck disable=SC2086
-$CC $CFLAGS $INCS \
-    bin/llm/llm.c bin/llm_server/llm_server.c $COMMON \
-    $CUDA_LINK -lm -lpthread -o "$OUT_DIR/llm"
-
-echo "== 建置 llm_server（獨立的 OpenAI 相容服務）=="
-# shellcheck disable=SC2086
-$CC $CFLAGS -DLLM_SERVER_STANDALONE $INCS \
-    bin/llm_server/llm_server.c $COMMON \
-    $CUDA_LINK -lm -lpthread -o "$OUT_DIR/llm_server"
-
-echo
-echo "完成："
-echo "  $OUT_DIR/llm"
-echo "  $OUT_DIR/llm_server"
-echo
-echo "下一步（核心檔用 build_cubins_sm120.sh 產生的那一份）："
-echo "  $OUT_DIR/llm --gen <模型.gguf> --cubin $KUDA/cubin/sm_120/ops.cubin --prompt \"你好\""
-echo "  $OUT_DIR/llm_server <模型.gguf> $KUDA/cubin/sm_120/ops.cubin --port 8080"
+# 交給 scripts/host/build.sh：目前目錄（projects/llm）、OUT_DIR 預設值，以及
+# CUDA_LINK「沒設定」和「設成空字串」的差別都原樣傳過去。
+# build.sh 另有的開關（HOST_OPT、CUDA_MOCK）不屬於這支腳本的介面，清掉以免改變行為。
+unset HOST_OPT CUDA_MOCK
+export CC CUDA_HOME CUDA_INC CUDA_LINK OUT_DIR CFLAGS_EXTRA EXTRA_SRCS
+EWOKOS_SYS=$SYS
+export EWOKOS_SYS
+exec sh "$LLM_ROOT/scripts/host/build.sh" cuda

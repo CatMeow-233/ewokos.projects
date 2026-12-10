@@ -1,0 +1,64 @@
+# kernels.manifest - classification of the kernel files in kuda/libs/kuda/ops/
+# for build_cubins_sm120.sh (one line per file).
+#
+# Format:   <group> <file> [deps...]
+#   group  required  llm.c fetches a kernel of this file with
+#                    CHECK(kuModuleGetFunction(...)): the engine cannot start
+#                    without it.
+#          optional  llm.c's optional kernel table: when missing, the slot is
+#                    NULL and the engine falls back to a slower path.
+#          other     in scripts/ops_all.cu but not used by llm.
+#          gpu       GPU-only performance kernels (ops/gpu/); never part of
+#                    ops.cubin, only of ops_full.cubin.
+#   file   path relative to kuda/libs/kuda/ops/, with the .cu suffix.
+#   deps   files (same spelling) that must be compiled BEFORE this one in
+#          the same translation unit because it uses their device helpers
+#          or macros.  The per-file trial compile #includes them first;
+#          dependencies of dependencies are followed automatically.
+# '#' starts a comment; blank lines are ignored.
+#
+# A kernel file that exists in ops/ (or is included by scripts/ops_all.cu)
+# but is not listed here is treated as 'optional' (files under ops/gpu/ as
+# 'gpu') and reported as unclassified, so an upstream merge that adds kernels
+# never breaks the script; classify it here afterwards.  The order of the
+# aggregate ops.cubin always follows scripts/ops_all.cu, not this file.
+
+# ---- required -----------------------------------------------------------
+required rmsnorm.cu
+required gemv.cu
+required silu.cu
+required vec_add.cu
+required vec_mul.cu
+required rope_scaled.cu
+required rope_neox_scaled.cu
+required rope_neox.cu
+required attention_decode_gqa.cu
+required q4k_gemv.cu
+required q6k_gemv.cu
+required q4k_row.cu
+required q6k_row.cu
+
+# ---- optional -----------------------------------------------------------
+optional add_rmsnorm.cu
+optional silu_mul.cu
+optional rope_qk.cu
+# q46k_gemv.cu: t4_run (q4k_gemv.cu), t6_run_at (q6k_gemv.cu), q4kr_row_dot,
+# q6kr_row_dot.
+optional q46k_gemv.cu q4k_gemv.cu q6k_gemv.cu
+# gemv_an.cu: t4_run, t4_min, T4_LIM, T4_PAIR (q4k_gemv.cu), t6_run_at
+# (q6k_gemv.cu).
+optional gemv_an.cu q4k_gemv.cu q6k_gemv.cu
+optional argmax_f32.cu
+optional gelu.cu
+
+# ---- other --------------------------------------------------------------
+other gemm.cu
+other layernorm.cu
+other softmax.cu
+other rope.cu
+other attention_decode.cu
+
+# ---- gpu ----------------------------------------------------------------
+gpu gpu/tiled_gemm.cu
+gpu gpu/wmma_gemm.cu
+gpu gpu/tf32rate_gemm.cu

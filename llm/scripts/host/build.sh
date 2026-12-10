@@ -1,0 +1,130 @@
+#!/bin/sh
+# build.sh - 在 macOS／Linux 主機上建置 llm 與 llm_server。
+#
+# 用法：sh llm/scripts/host/build.sh <sim|cuda> [llm|llm_server|all]
+#   sim   用 KUDA 的 CPU 模擬後端（不需要顯卡），核心檔用 kuda/cubin/ops.cubin 或 ops.fatbin；
+#   cuda  路線 B1：ku* 轉接到 NVIDIA 官方 CUDA Driver API（例如 RTX 5090），連結官方的 libcuda。
+#   第二個參數只建其中一個執行檔（預設兩個都建）。
+#
+# 產出：$OUT_DIR/llm 與 $OUT_DIR/llm_server
+#   OUT_DIR 預設 projects/llm/build/host_<sim|cuda>（git 不追蹤的目錄）。
+#
+# 可以用環境變數調整（細節見同目錄的 targets.sh 開頭）：
+#   CC CFLAGS_EXTRA EXTRA_SRCS OUT_DIR HOST_OPT EWOKOS_SYS
+#   cuda 專用：CUDA_HOME CUDA_INC CUDA_LINK（設成空字串＝不連結 libcuda）、
+#              CUDA_MOCK=1（沒有 CUDA Toolkit 時改用 B1 測試的假驅動，只用來檢查編譯與連結）
+#
+# 相對路徑的 OUT_DIR、EXTRA_SRCS、CUDA_INC 以「執行這支腳本時的目前目錄」為準
+# （build_linux_5090.sh 會先切到 projects/llm 再轉呼叫這支腳本，行為和以前一樣）。
+#
+# 需要完整的 ewokos 檢出：會編譯主倉庫 system/ 底下的 tinyjson 與 mstr
+# （位置可用 EWOKOS_SYS 指定）。
+
+set -e
+HOST_DIR=$(cd "$(dirname "$0")" && pwd)
+PROJS=$(cd "$HOST_DIR/../../.." && pwd)
+. "$HOST_DIR/targets.sh"
+
+FLAVOUR=${1:-}
+WHAT=${2:-all}
+case $WHAT in
+    llm|llm_server|all) ;;
+    *)
+        echo "用法：sh $0 <sim|cuda> [llm|llm_server|all]" >&2
+        exit 2
+        ;;
+esac
+case $FLAVOUR in
+    sim|cuda) ;;
+    *)
+        echo "用法：sh $0 <sim|cuda> [llm|llm_server|all]" >&2
+        exit 2
+        ;;
+esac
+host_select "$FLAVOUR"
+OUT_DIR=${OUT_DIR:-$HOST_LLM/build/host_$FLAVOUR}
+
+# ---- 事前檢查 ---------------------------------------------------------------
+if [ "$FLAVOUR" = cuda ]; then
+    if [ ! -f "$CUDA_INC/cuda.h" ]; then
+        echo "找不到 $CUDA_INC/cuda.h。" >&2
+        echo "請安裝 CUDA Toolkit，或用 CUDA_HOME／CUDA_INC 指定位置。" >&2
+        exit 1
+    fi
+fi
+for f in $HOST_BACKEND $SRC_ENGINE $SRC_TOK $SRC_GGUF $SRC_CLI $SRC_SERVER; do
+    if [ ! -f "$f" ]; then
+        echo "缺少原始檔：$f" >&2
+        exit 1
+    fi
+done
+# 伺服器用到 EwokOS 系統庫裡的 tinyjson 與 mstr，它們在主倉庫的 system/ 底下，不在 projects 子模組裡。
+host_require_sys || exit 1
+
+mkdir -p "$OUT_DIR"
+
+# 引擎、分詞器、GGUF（含 quant.c）、後端，以及伺服器需要的 tinyjson 與小型墊片。
+# 順序和以前的 build_linux_5090.sh 一樣：引擎、後端、系統庫、EXTRA_SRCS。
+COMMON="$SRC_ENGINE $SRC_TOK $SRC_GGUF $HOST_BACKEND $SRC_SYSDEPS $EXTRA_SRCS"
+# sim compiles with '-x c' (see XC below); let EXTRA_SRCS go by file extension
+# again so an object file or library given there still links.
+if [ "$FLAVOUR" = sim ] && [ -n "$EXTRA_SRCS" ]; then
+    COMMON="$SRC_ENGINE $SRC_TOK $SRC_GGUF $HOST_BACKEND $SRC_SYSDEPS -x none $EXTRA_SRCS"
+fi
+# Run from projects/llm (what build_linux_5090.sh does): spell the llm/ paths
+# relative, exactly as the pre-targets.sh script did, so the compile commands
+# (and __FILE__ in the engine's error messages) stay byte-identical.
+shorten() {
+    _out=
+    for _w in "$@"; do
+        case $_w in
+            "$HOST_LLM"/*) _w=${_w#"$HOST_LLM"/} ;;
+            -I"$HOST_LLM"/*) _w=-I${_w#-I"$HOST_LLM"/} ;;
+        esac
+        _out="${_out:+$_out }$_w"
+    done
+    printf '%s\n' "$_out"
+}
+if [ "$(pwd)" = "$HOST_LLM" ]; then
+    # shellcheck disable=SC2086
+    HOST_INCS=$(shorten $HOST_INCS)
+    # shellcheck disable=SC2086
+    COMMON=$(shorten $COMMON)
+    SRC_CLI=$(shorten "$SRC_CLI")
+    SRC_SERVER=$(shorten "$SRC_SERVER")
+fi
+
+# 模擬後端的核心檔是 .cu（其實是 C 的對應版本），要用 -x c 當成 C 編譯。
+XC=
+if [ "$FLAVOUR" = sim ]; then XC="-x c"; fi
+
+if [ "$WHAT" != llm_server ]; then
+    echo "== 建置 llm（命令列，含 -s 伺服器模式）=="
+    # shellcheck disable=SC2086
+    $CC $XC $HOST_FLAGS $HOST_INCS \
+        $SRC_CLI $SRC_SERVER $COMMON \
+        $HOST_LINK -o "$OUT_DIR/llm"
+fi
+
+if [ "$WHAT" != llm ]; then
+    echo "== 建置 llm_server（獨立的 OpenAI 相容服務）=="
+    # shellcheck disable=SC2086
+    $CC $XC $HOST_FLAGS -DLLM_SERVER_STANDALONE $HOST_INCS \
+        $SRC_SERVER $COMMON \
+        $HOST_LINK -o "$OUT_DIR/llm_server"
+fi
+
+echo
+echo "完成："
+if [ "$WHAT" != llm_server ]; then echo "  $OUT_DIR/llm"; fi
+if [ "$WHAT" != llm ]; then echo "  $OUT_DIR/llm_server"; fi
+echo
+if [ "$FLAVOUR" = cuda ]; then
+    echo "下一步（核心檔用 build_cubins_sm120.sh 產生的那一份）："
+    echo "  $OUT_DIR/llm --gen <模型.gguf> --cubin $HOST_KUDA/cubin/sm_120/ops.cubin --prompt \"你好\""
+    echo "  $OUT_DIR/llm_server <模型.gguf> $HOST_KUDA/cubin/sm_120/ops.cubin --port 8080"
+else
+    echo "下一步（CPU 模擬，核心檔用 sm_87 的 ops.cubin 或 ops.fatbin）："
+    echo "  $OUT_DIR/llm --gen <模型.gguf> --cubin $HOST_KUDA/cubin/ops.cubin --prompt \"你好\""
+    echo "  sh $HOST_LLM/scripts/host/selftest_sim.sh    （自我測試，和基準比對）"
+fi

@@ -1,0 +1,67 @@
+# llm.h 的 API 鎖定清單（llm/include/llm.h）
+# 由 llm/scripts/host/api_lock.sh --update 產生，請不要手動修改。
+# 每一行都必須在標頭裡找得到（允許新增）。格式見 api_lock.sh 開頭的說明。
+decl const char *llm_arch(const llm_engine *)
+decl const char *llm_name(const llm_engine *)
+decl const llm_cfg *llm_config(const llm_engine *)
+decl int llm_batch(llm_engine *, const int *, int, float *)
+decl int llm_chat(llm_engine *, const tok_msg *, int, const llm_params *, llm_token_cb, void *, llm_stats *)
+decl int llm_chat_style(const llm_engine *)
+decl int llm_complete(llm_engine *, const char *, int, const llm_params *, llm_token_cb, void *, llm_stats *)
+decl int llm_ctx(const llm_engine *)
+decl int llm_draft_lookup(void *, const int *, int, int *, int)
+decl int llm_generate_ids(llm_engine *, const int *, int, const llm_params *, llm_stats *)
+decl int llm_pair(llm_engine *, int, int, int, float *)
+decl int llm_ref_forward(llm_engine *, const int *, int, double *)
+decl int llm_step(llm_engine *, int, int, float *)
+decl int llm_triple(llm_engine *, int, int, int, int, float *)
+decl llm_engine *llm_load(const char *, const char *, int)
+decl tok *llm_tokenizer(llm_engine *)
+decl typedef int (*llm_token_cb)(const char *, int32_t, void *)
+decl typedef struct llm_engine llm_engine
+decl typedef struct {} llm_cfg
+decl typedef struct {} llm_lookup
+decl typedef struct {} llm_params
+decl typedef struct {} llm_stats
+decl void llm_free(llm_engine *)
+decl void llm_set_ignore_eos(int)
+decl void llm_set_prof(int)
+define LLM_LOOKUP_MAX 8
+enum LLM_FINISH_ABORT = 2
+enum LLM_FINISH_LENGTH = 0
+enum LLM_FINISH_STOP = 1
+struct llm_cfg #001 int n_layers
+struct llm_cfg #002 int n_embd
+struct llm_cfg #003 int n_ff
+struct llm_cfg #004 int n_head
+struct llm_cfg #005 int n_head_kv
+struct llm_cfg #006 int head_dim
+struct llm_cfg #007 int n_vocab
+struct llm_cfg #008 int ctx_len
+struct llm_cfg #009 float rope_theta
+struct llm_cfg #010 float rms_eps
+struct llm_lookup #001 int min_len
+struct llm_lookup #002 int at
+struct llm_lookup #003 int tok
+struct llm_lookup #004 int tries
+struct llm_lookup #005 int hits
+struct llm_params #001 float temperature
+struct llm_params #002 float top_p
+struct llm_params #003 int top_k
+struct llm_params #004 uint64_t seed
+struct llm_params #005 int max_tokens
+struct llm_params #006 const char *const *stop
+struct llm_params #007 int n_stop
+struct llm_params #008 int *out_ids
+struct llm_params #009 int *n_out_ids
+struct llm_params #010 int out_ids_cap
+struct llm_params #011 int (*draft)(void *, const int *, int, int *, int)
+struct llm_params #012 void *draft_user
+struct llm_stats #001 int prompt_tokens
+struct llm_stats #002 int gen_tokens
+struct llm_stats #003 int decode_steps
+struct llm_stats #004 double prefill_ms
+struct llm_stats #005 double decode_ms
+struct llm_stats #006 int finish
+struct llm_stats #007 int spec_drafts
+struct llm_stats #008 int spec_accepted

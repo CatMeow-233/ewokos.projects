@@ -1,0 +1,18 @@
+# kuda/experimental/ops/manifest - kernel files of the EXPERIMENTAL module ops_x.
+#
+# Format (same as kuda/scripts/kernels.manifest, DESIGN 1.6):
+#   <group> <file> [deps...]
+# group: required | optional | other | gpu.  Paths are relative to this
+# directory; '#' starts a comment, blank lines are ignored.  Every ops_x
+# kernel is 'optional': a failed ops_x build never fails the stable build.
+# One kernel per file; x_common.h is a header included by every file, not a
+# kernel file, so it is not listed.  tests/abi_check.sh fails when an x_*.cu
+# in this directory is missing here.
+optional x_gemm_nt.cu
+optional x_gemm_nn_acc.cu
+optional x_gemm_tn.cu
+optional x_lse_acc.cu
+optional x_gather.cu
+optional x_softmax_scale.cu
+optional x_scatter_add.cu
+optional x_scatter_set.cu

@@ -1,0 +1,1149 @@
+/*
+ * test_xkernels.c - CPU-sim test of the EXPERIMENTAL kernel module ops_x
+ * (kuda/experimental/ops/x_*.cu through the descriptor sim_xkernels.c).
+ *
+ * The program owns its context and stream (kuCtxCreate / kuCtxDestroy; never
+ * run it inside a process that also loads an engine).  It checks:
+ *   - the stable module image kuda/cubin/ops.cubin (path from argv[1]) and
+ *     the descriptor module ops_x coexist in ONE context, interleaved
+ *     launches work, kernel names do not leak between the modules, ops_x can
+ *     be unloaded (stale handles refused, stable module unaffected) and
+ *     reloaded;
+ *   - descriptor sanity: the kernel set, nparams and param_size[] of DESIGN
+ *     3.4, every size in {4,8}, kuda limits (<= 64 kernels, <= 32 params);
+ *   - every x_ kernel against a straightforward double-precision host
+ *     reference with fp32 error bounds, on shapes that are not multiples of
+ *     256, size-1 dimensions, k = 1 and k > 1, off != 0 with ids below /
+ *     inside / above the chunk window, -inf entries, all -inf rows, multi-
+ *     chunk LSE == single-shot LSE, no-op launches (zero dims) and guard
+ *     zones behind every output (threads past the end must not write).
+ *
+ * Only ku* calls of DESIGN C6 are used, plus kuModuleLoadData (sim only) and
+ * kuCtxCreate / kuCtxDestroy.  Output: one line per check ("ok" / "FAIL")
+ * and a final "xkernels: N passed, M failed"; exit status 1 on any failure,
+ * 2 on usage errors.
+ *
+ * Build and run (POSIX sh; scratch output dir; the image-loading glue is
+ * kuda/backends/sim_host/sim_image_host.c, DESIGN 1.2):
+ *
+ *   P=/path/to/ewokos/projects; K=$P/kuda; X=$K/experimental/ops
+ *   OUT=$P/llm/build/x_test; mkdir -p "$OUT"
+ *   KSRC=$(ls "$K"/libs/kuda/src/[a-z]*.c |
+ *          grep -v -e '/backend_ga10b\.c$' -e '/backend_orin\.c$' -e '/ga10b\.c$')
+ *   cc -std=gnu99 -Wall -Wextra -O2 -DKUDA_SIM \
+ *      -I"$K/include" -I"$K/libs/kuda/src" -I"$K/libs/kuda/ops" -I"$X" \
+ *      -x c "$K"/libs/kuda/ops/[a-z]*.cu "$X"/x_*.cu -x none \
+ *      $KSRC "$K"/libs/kuda/ops/sim_kernels.c "$K"/libs/kuda/ops/sim_perf.c \
+ *      "$K"/backends/sim_host/sim_image_host.c "$X"/sim_xkernels.c \
+ *      "$X"/tests/test_xkernels.c \
+ *      -lm -lpthread -o "$OUT/test_xkernels"
+ *   "$OUT/test_xkernels" "$K/cubin/ops.cubin"
+ *
+ * The test needs the host glue only for the stable image module; ops_x
+ * itself is always a descriptor module on the sim.  Add
+ * -fsanitize=address,undefined -fno-omit-frame-pointer -g (gcc) to check
+ * memory / UB / leaks: the test frees everything it allocates.
+ */
+#include <kuda.h>
+#include <kuda_sim.h>
+#include <float.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "xkernels.h"
+
+#define NAN_BITS  0x7fc00000u  /* quiet NaN sentinel */
+#define NINF_BITS 0xff800000u  /* -inf */
+#define GUARD     67           /* sentinel floats behind every output */
+#define EPS32     ((double)FLT_EPSILON)
+
+static int g_pass, g_fail;
+static CUstream g_st;
+static CUmodule g_mx;      /* ops_x descriptor module */
+
+/* ------------------------------------------------------------------ util */
+
+static void report(int ok, const char *fmt, ...)
+{
+    va_list ap;
+    printf(ok ? "ok    " : "FAIL  ");
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    putchar('\n');
+    if (ok)
+        g_pass++;
+    else
+        g_fail++;
+}
+
+static void summary_exit(void)
+{
+    printf("xkernels: %d passed, %d failed\n", g_pass, g_fail);
+    exit(g_fail ? 1 : 0);
+}
+
+static void ck(CUresult r, const char *what, int line)
+{
+    if (r == KUDA_SUCCESS)
+        return;
+    const char *s = NULL;
+    if (kuGetErrorString(r, &s) != KUDA_SUCCESS || !s)
+        s = "?";
+    printf("FAIL  %s -> %d (%s) at line %d\n", what, (int)r, s, line);
+    g_fail++;
+    summary_exit();
+}
+#define CK(call) ck((call), #call, __LINE__)
+
+static void *xmalloc(size_t n)
+{
+    void *p = malloc(n ? n : 1);
+    if (!p) {
+        printf("FAIL  out of host memory (%zu bytes)\n", n);
+        g_fail++;
+        summary_exit();
+    }
+    return p;
+}
+
+/* xorshift64*: deterministic data independent of libc rand() */
+static uint64_t g_rs = 0x9e3779b97f4a7c15ull;
+static double urand(void)
+{
+    g_rs ^= g_rs >> 12;
+    g_rs ^= g_rs << 25;
+    g_rs ^= g_rs >> 27;
+    return (double)((g_rs * 2685821657736338717ull) >> 11) * (1.0 / 9007199254740992.0);
+}
+static float frand(float lo, float hi) { return lo + (float)urand() * (hi - lo); }
+static int irand(int n) { return (int)(urand() * n); }
+
+static uint32_t fbits(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return u;
+}
+
+static float bitsf(uint32_t u)
+{
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+/* -------------------------------------------------------- device helpers */
+
+#define MAX_BUFS 64
+static CUdeviceptr g_bufs[MAX_BUFS];
+static int g_nbufs;
+
+static CUdeviceptr dalloc(size_t bytes)
+{
+    CUdeviceptr d;
+    if (g_nbufs == MAX_BUFS) {
+        printf("FAIL  test bug: too many device buffers\n");
+        g_fail++;
+        summary_exit();
+    }
+    CK(kuMemAlloc(&d, bytes ? bytes : 4));
+    g_bufs[g_nbufs++] = d;
+    return d;
+}
+
+static void dfree_all(void)
+{
+    CK(kuStreamSynchronize(g_st));
+    while (g_nbufs > 0)
+        CK(kuMemFree(g_bufs[--g_nbufs]));
+}
+
+static CUdeviceptr dup_h(const void *h, size_t bytes)
+{
+    CUdeviceptr d = dalloc(bytes);
+    if (bytes)
+        CK(kuMemcpyHtoD(d, h, bytes));
+    return d;
+}
+
+/* n floats of data followed by GUARD NaN sentinels */
+static CUdeviceptr dup_guarded(const float *h, size_t n)
+{
+    CUdeviceptr d = dalloc((n + GUARD) * 4);
+    CK(kuMemsetD32(d, NAN_BITS, n + GUARD));
+    if (n)
+        CK(kuMemcpyHtoD(d, h, n * 4));
+    return d;
+}
+
+static void down(void *h, CUdeviceptr d, size_t bytes)
+{
+    CK(kuStreamSynchronize(g_st));
+    CK(kuMemcpyDtoH(h, d, bytes));
+}
+
+/* read n floats + guard; returns 1 when every guard float is still NaN_BITS */
+static int down_guarded(float *h, CUdeviceptr d, size_t n)
+{
+    float *t = (float *)xmalloc((n + GUARD) * 4);
+    down(t, d, (n + GUARD) * 4);
+    memcpy(h, t, n * 4);
+    int ok = 1;
+    for (size_t i = 0; i < GUARD; i++)
+        ok &= fbits(t[n + i]) == NAN_BITS;
+    free(t);
+    return ok;
+}
+
+static CUfunction xfn(const char *name)
+{
+    CUfunction f;
+    CK(kuModuleGetFunction(&f, g_mx, name));
+    return f;
+}
+
+/* 1-D launch, block 256; threads computed in 64 bits; a launch with no work
+ * still runs one block so the kernels' own bounds checks are exercised. */
+static CUresult launch(CUfunction f, long long threads, void **params)
+{
+    long long blocks = threads > 0 ? (threads + 255) / 256 : 1;
+    if (blocks > 0x7fffffffLL)
+        return KUDA_ERROR_INVALID_VALUE;
+    return kuLaunchKernel(f, (unsigned)blocks, 1, 1, 256, 1, 1, 0, g_st,
+                          params, NULL);
+}
+
+static long long count2(int a, int b)
+{
+    return (a > 0 && b > 0) ? (long long)a * b : 0;
+}
+
+/* Typed launch wrappers: every params[] element points at an object of
+ * exactly the parameter's type (CUdeviceptr for pointers, int for int). */
+static void k_gemm(const char *name, CUdeviceptr A, CUdeviceptr B,
+                   CUdeviceptr C, int M, int N, int K)
+{
+    void *p[] = { &A, &B, &C, &M, &N, &K };
+    CK(launch(xfn(name), count2(M, N), p));
+}
+
+static void k_lse(CUdeviceptr Z, int rows, int cols, CUdeviceptr mx,
+                  CUdeviceptr s)
+{
+    void *p[] = { &Z, &rows, &cols, &mx, &s };
+    CK(launch(xfn("x_lse_acc"), count2(rows, 1), p));
+}
+
+static void k_gather(CUdeviceptr Z, int rows, int cols, CUdeviceptr idx,
+                     int k, int off, CUdeviceptr out)
+{
+    void *p[] = { &Z, &rows, &cols, &idx, &k, &off, &out };
+    CK(launch(xfn("x_gather"), count2(rows, k), p));
+}
+
+static void k_softmax(CUdeviceptr Z, int rows, int cols, CUdeviceptr lse,
+                      CUdeviceptr coef)
+{
+    void *p[] = { &Z, &rows, &cols, &lse, &coef };
+    CK(launch(xfn("x_softmax_scale"), count2(rows, cols), p));
+}
+
+static void k_scatter(const char *name, CUdeviceptr Z, int rows, int cols,
+                      CUdeviceptr idx, int k, int off, CUdeviceptr val)
+{
+    void *p[] = { &Z, &rows, &cols, &idx, &k, &off, &val };
+    CK(launch(xfn(name), count2(rows, 1), p));
+}
+
+/* --------------------------------------------------- descriptor sanity */
+
+struct expect_kernel {
+    const char *name;
+    unsigned nparams;
+    unsigned short size[8];
+};
+
+static const struct expect_kernel g_expect[] = {   /* DESIGN 3.4 */
+    { "x_gemm_nt",       6, { 8, 8, 8, 4, 4, 4 } },
+    { "x_gemm_nn_acc",   6, { 8, 8, 8, 4, 4, 4 } },
+    { "x_gemm_tn",       6, { 8, 8, 8, 4, 4, 4 } },
+    { "x_lse_acc",       5, { 8, 4, 4, 8, 8 } },
+    { "x_gather",        7, { 8, 4, 4, 8, 4, 4, 8 } },
+    { "x_softmax_scale", 5, { 8, 4, 4, 8, 8 } },
+    { "x_scatter_add",   7, { 8, 4, 4, 8, 4, 4, 8 } },
+    { "x_scatter_set",   7, { 8, 4, 4, 8, 4, 4, 8 } },
+};
+#define NEXPECT ((int)(sizeof(g_expect) / sizeof(g_expect[0])))
+
+static void test_descriptor(void)
+{
+    const struct kuda_sim_module *m = &kuda_sim_module_ops_x;
+    report(m->magic == KUDA_SIM_MODULE_MAGIC, "descriptor: magic");
+    report((int)m->nkernels == NEXPECT && m->nkernels <= 64,
+           "descriptor: %u kernels (expected %d, kuda limit 64)",
+           m->nkernels, NEXPECT);
+    for (unsigned i = 0; i < m->nkernels; i++) {
+        const struct kuda_sim_kernel *k = &m->kernels[i];
+        int sizes_ok = k->nparams <= KUDA_SIM_MAX_PARAMS && k->invoke;
+        for (unsigned p = 0; p < k->nparams && p < KUDA_SIM_MAX_PARAMS; p++)
+            sizes_ok &= k->param_size[p] == 4 || k->param_size[p] == 8;
+        for (unsigned p = k->nparams; p < KUDA_SIM_MAX_PARAMS; p++)
+            sizes_ok &= k->param_size[p] == 0;
+        report(sizes_ok, "descriptor: %s param sizes in {4,8}, nparams %u <= 32",
+               k->name, k->nparams);
+    }
+    for (int e = 0; e < NEXPECT; e++) {
+        const struct kuda_sim_kernel *k = NULL;
+        for (unsigned i = 0; i < m->nkernels; i++)
+            if (strcmp(m->kernels[i].name, g_expect[e].name) == 0)
+                k = &m->kernels[i];
+        int ok = k && k->nparams == g_expect[e].nparams && k->flags == 0;
+        for (unsigned p = 0; ok && p < g_expect[e].nparams; p++)
+            ok &= k->param_size[p] == g_expect[e].size[p];
+        report(ok, "descriptor: %s matches DESIGN 3.4 (%u params)",
+               g_expect[e].name, g_expect[e].nparams);
+    }
+    /* no x_ name collides with the stable descriptor (names must not leak) */
+    int clash = 0;
+    for (unsigned i = 0; i < m->nkernels; i++)
+        for (unsigned j = 0; j < kuda_sim_module_ops.nkernels; j++)
+            clash |= strcmp(m->kernels[i].name,
+                            kuda_sim_module_ops.kernels[j].name) == 0;
+    report(!clash, "descriptor: no ops_x name exists in the stable module");
+}
+
+/* ------------------------------------------------------------- gemms */
+
+/* rigorous bound for a K-term fp32 dot product (+ one accumulation) */
+static double dot_tol(int K, double absdot)
+{
+    return (K + 2) * EPS32 * absdot + 1e-30;
+}
+
+enum gemm_kind { G_NT, G_NN_ACC, G_TN };
+
+static void test_gemm_shape(enum gemm_kind kind, int M, int N, int K)
+{
+    static const char *names[] = { "x_gemm_nt", "x_gemm_nn_acc", "x_gemm_tn" };
+    const char *name = names[kind];
+    size_t nA = (size_t)(M > 0 ? M : 0) * (size_t)(K > 0 ? K : 0);
+    size_t nB = (size_t)(N > 0 ? N : 0) * (size_t)(K > 0 ? K : 0);
+    size_t nC = (size_t)count2(M, N);
+    float *A = (float *)xmalloc(nA * 4), *B = (float *)xmalloc(nB * 4);
+    float *C0 = (float *)xmalloc(nC * 4), *C = (float *)xmalloc(nC * 4);
+    for (size_t i = 0; i < nA; i++)
+        A[i] = frand(-1, 1);
+    for (size_t i = 0; i < nB; i++)
+        B[i] = frand(-1, 1);
+    for (size_t i = 0; i < nC; i++)
+        C0[i] = kind == G_NN_ACC ? frand(-2, 2) : bitsf(NAN_BITS);
+    CUdeviceptr dA = dup_h(A, nA * 4), dB = dup_h(B, nB * 4);
+    CUdeviceptr dC = dup_guarded(C0, nC);
+
+    int reps = kind == G_NN_ACC ? 2 : 1;  /* nn_acc: accumulate twice */
+    for (int r = 0; r < reps; r++)
+        k_gemm(name, dA, dB, dC, M, N, K);
+    int guard_ok = down_guarded(C, dC, nC);
+
+    double maxerr = 0, worst = 0;
+    int ok = guard_ok;
+    for (int m = 0; m < M; m++)
+        for (int n = 0; n < N; n++) {
+            double s = 0, sa = 0;
+            for (int k = 0; k < K; k++) {
+                double a, b;
+                if (kind == G_NT) {
+                    a = A[(size_t)m * K + k];
+                    b = B[(size_t)n * K + k];
+                } else if (kind == G_NN_ACC) {
+                    a = A[(size_t)m * K + k];
+                    b = B[(size_t)k * N + n];
+                } else {
+                    a = A[(size_t)k * M + m];
+                    b = B[(size_t)k * N + n];
+                }
+                s += a * b;
+                sa += fabs(a * b);
+            }
+            size_t i = (size_t)m * N + n;
+            double want = s, tol;
+            if (kind == G_NN_ACC) {
+                want = (double)C0[i] + reps * s;
+                tol = dot_tol(K, reps * sa + fabs((double)C0[i])) * reps;
+            } else {
+                tol = dot_tol(K, sa);
+            }
+            double err = fabs((double)C[i] - want);
+            if (!(err <= tol))
+                ok = 0;
+            if (err > maxerr)
+                maxerr = err;
+            if (tol > 0 && err / tol > worst)
+                worst = err / tol;
+        }
+    report(ok, "%s M=%d N=%d K=%d%s: max|err| %.2e (%.2f of fp32 bound), guard %s",
+           name, M, N, K, kind == G_NN_ACC ? " (accumulated twice)" : "",
+           maxerr, worst, guard_ok ? "intact" : "OVERWRITTEN");
+    free(A);
+    free(B);
+    free(C0);
+    free(C);
+    dfree_all();
+}
+
+/* M or N <= 0: nothing may be written (C stays sentinel) */
+static void test_gemm_noop(enum gemm_kind kind)
+{
+    static const char *names[] = { "x_gemm_nt", "x_gemm_nn_acc", "x_gemm_tn" };
+    float A[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    CUdeviceptr dA = dup_h(A, sizeof A), dB = dup_h(A, sizeof A);
+    CUdeviceptr dC = dup_guarded(NULL, 0);
+    float dummy;
+    k_gemm(names[kind], dA, dB, dC, 0, 4, 2);
+    k_gemm(names[kind], dA, dB, dC, 4, 0, 2);
+    k_gemm(names[kind], dA, dB, dC, -2, -3, 2); /* product would be +6 */
+    int ok = down_guarded(&dummy, dC, 0);
+    report(ok, "%s M=0 / N=0 / M=N<0: no element written", names[kind]);
+    dfree_all();
+}
+
+/* K = 0: nt/tn write zeros, nn_acc leaves C unchanged */
+static void test_gemm_k0(enum gemm_kind kind)
+{
+    static const char *names[] = { "x_gemm_nt", "x_gemm_nn_acc", "x_gemm_tn" };
+    int M = 3, N = 5;
+    float C0[15], C[15];
+    for (int i = 0; i < 15; i++)
+        C0[i] = (float)(i + 1);
+    CUdeviceptr dA = dalloc(4), dB = dalloc(4), dC = dup_guarded(C0, 15);
+    k_gemm(names[kind], dA, dB, dC, M, N, 0);
+    int ok = down_guarded(C, dC, 15);
+    for (int i = 0; i < 15; i++)
+        ok &= C[i] == (kind == G_NN_ACC ? C0[i] : 0.0f);
+    report(ok, "%s K=0: %s", names[kind],
+           kind == G_NN_ACC ? "C unchanged" : "C = 0");
+    dfree_all();
+}
+
+static void test_gemms(void)
+{
+    static const int shapes[][3] = {
+        { 37, 301, 19 }, { 1, 1, 1 }, { 1, 257, 1 }, { 300, 1, 7 },
+        { 3, 85, 64 }, { 13, 20, 1 }, { 2, 129, 300 },
+    };
+    for (int kind = G_NT; kind <= G_TN; kind++) {
+        for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++)
+            test_gemm_shape((enum gemm_kind)kind, shapes[s][0], shapes[s][1],
+                            shapes[s][2]);
+        test_gemm_noop((enum gemm_kind)kind);
+        test_gemm_k0((enum gemm_kind)kind);
+    }
+}
+
+/* ------------------------------------------------------------ x_lse_acc */
+
+/* double LSE of n floats, -inf entries skipped; -inf for an empty row */
+static double ref_lse(const float *z, int n)
+{
+    double m = -INFINITY, s = 0;
+    for (int i = 0; i < n; i++)
+        if (z[i] > m)
+            m = z[i];
+    if (m == -INFINITY)
+        return -INFINITY;
+    for (int i = 0; i < n; i++)
+        s += exp((double)z[i] - m);
+    return m + log(s);
+}
+
+static double state_lse(float m, float s)
+{
+    return s > 0 ? (double)m + log((double)s) : -INFINITY;
+}
+
+/* Run x_lse_acc over Z (rows x V) in chunks of 'ch' columns; returns the
+ * final (mx, s) in hm/hs. */
+static void lse_chunked(const float *Z, int rows, int V, int ch,
+                        float *hm, float *hs)
+{
+    CUdeviceptr dmx = dalloc((size_t)rows * 4), ds = dalloc((size_t)rows * 4);
+    CUdeviceptr dZ = dalloc((size_t)rows * ch * 4);
+    float *Zc = (float *)xmalloc((size_t)rows * ch * 4);
+    CK(kuMemsetD32(dmx, NINF_BITS, (size_t)rows));
+    CK(kuMemsetD32(ds, 0, (size_t)rows));
+    for (int v0 = 0; v0 < V; v0 += ch) {
+        int cols = V - v0 < ch ? V - v0 : ch;
+        for (int r = 0; r < rows; r++)
+            memcpy(Zc + (size_t)r * cols, Z + (size_t)r * V + v0,
+                   (size_t)cols * 4);
+        CK(kuStreamSynchronize(g_st)); /* Zc / dZ reused across chunks */
+        CK(kuMemcpyHtoD(dZ, Zc, (size_t)rows * cols * 4));
+        k_lse(dZ, rows, cols, dmx, ds);
+    }
+    down(hm, dmx, (size_t)rows * 4);
+    down(hs, ds, (size_t)rows * 4);
+    free(Zc);
+    dfree_all();
+}
+
+static void test_lse(void)
+{
+    const int rows = 261, V = 700;
+    float *Z = (float *)xmalloc((size_t)rows * V * 4);
+    for (int r = 0; r < rows; r++)
+        for (int c = 0; c < V; c++) {
+            float *z = &Z[(size_t)r * V + c];
+            switch (r % 6) {
+            case 0: *z = frand(-8, 8); break;                       /* plain */
+            case 1: *z = irand(4) == 0 ? -INFINITY : frand(-8, 8); break;
+            case 2: *z = -INFINITY; break;                     /* all masked */
+            case 3: *z = c < 300 ? -INFINITY : frand(-3, 3); break; /* masked head */
+            case 4: *z = frand(85, 95); break;      /* exp would overflow fp32 */
+            default: *z = c == V - 1 ? 40.0f : frand(-60, -50); break; /* max last */
+            }
+        }
+    static const int chunks[] = { 700, 256, 1, 333, 699, 1000 };
+    float *hm1 = (float *)xmalloc(rows * 4), *hs1 = (float *)xmalloc(rows * 4);
+    float *hm = (float *)xmalloc(rows * 4), *hs = (float *)xmalloc(rows * 4);
+    lse_chunked(Z, rows, V, V, hm1, hs1); /* single shot */
+    for (size_t t = 0; t < sizeof(chunks) / sizeof(chunks[0]); t++) {
+        int ch = chunks[t];
+        lse_chunked(Z, rows, V, ch, hm, hs);
+        double maxerr = 0, maxdiff = 0;
+        int ok = 1, masked_ok = 1;
+        for (int r = 0; r < rows; r++) {
+            double want = ref_lse(Z + (size_t)r * V, V);
+            double got = state_lse(hm[r], hs[r]);
+            if (want == -INFINITY) {
+                /* all -inf row: state stays exactly (-inf, 0), never NaN */
+                masked_ok &= fbits(hm[r]) == NINF_BITS && fbits(hs[r]) == 0;
+                continue;
+            }
+            double err = fabs(got - want);
+            double diff = fabs(got - state_lse(hm1[r], hs1[r]));
+            ok &= err <= 1e-5 * fmax(1.0, fabs(want));
+            ok &= diff <= 1e-5 * fmax(1.0, fabs(want));
+            maxerr = fmax(maxerr, err);
+            maxdiff = fmax(maxdiff, diff);
+            ok &= !isnan(hm[r]) && !isnan(hs[r]) && hs[r] >= 1.0f;
+        }
+        report(ok, "x_lse_acc rows=%d V=%d chunk=%d: max|LSE err| %.2e, "
+               "max|chunked - single-shot| %.2e", rows, V, ch, maxerr, maxdiff);
+        report(masked_ok, "x_lse_acc chunk=%d: all -inf rows stay (-inf, 0), no NaN",
+               ch);
+    }
+    free(hm1);
+    free(hs1);
+    free(hm);
+    free(hs);
+    free(Z);
+}
+
+/* state init, empty chunk (cols = 0), rows = 0 and an all -inf chunk on a
+ * live state leave the state bit-identical; rows = 1 / cols = 1 works */
+static void test_lse_edges(void)
+{
+    const int rows = 3;
+    float m0[3], s0[3], m1[3], s1[3];
+    CUdeviceptr dmx = dalloc(rows * 4 + GUARD * 4), ds = dalloc(rows * 4 + GUARD * 4);
+    CK(kuMemsetD32(dmx, NAN_BITS, rows + GUARD));
+    CK(kuMemsetD32(ds, NAN_BITS, rows + GUARD));
+    CK(kuMemsetD32(dmx, NINF_BITS, rows));
+    CK(kuMemsetD32(ds, 0, rows));
+    down(m0, dmx, sizeof m0);
+    down(s0, ds, sizeof s0);
+    int ok = 1;
+    for (int r = 0; r < rows; r++)
+        ok &= m0[r] == -INFINITY && s0[r] == 0.0f;
+    report(ok, "x_lse_acc state init via kuMemsetD32: (m, s) = (-inf, 0)");
+
+    /* first a real chunk, so the state is live */
+    float z1[3 * 2] = { 1.0f, 2.0f, -INFINITY, 0.5f, -3.0f, -4.0f };
+    CUdeviceptr dz1 = dup_h(z1, sizeof z1);
+    k_lse(dz1, rows, 2, dmx, ds);
+    down(m0, dmx, sizeof m0);
+    down(s0, ds, sizeof s0);
+    ok = 1;
+    for (int r = 0; r < rows; r++)
+        ok &= fabs(state_lse(m0[r], s0[r]) - ref_lse(z1 + 2 * r, 2)) <= 1e-6;
+    report(ok, "x_lse_acc rows=3 cols=2 incl. one -inf entry");
+
+    float zm[3 * 4];
+    for (int i = 0; i < 12; i++)
+        zm[i] = -INFINITY;
+    zm[4 + 2] = 7.0f; /* row 1 gets a value, rows 0 and 2 fully masked */
+    CUdeviceptr dzm = dup_h(zm, sizeof zm);
+    k_lse(dzm, rows, 4, dmx, ds);
+    k_lse(dzm, rows, 0, dmx, ds);   /* empty chunk */
+    k_lse(dzm, 0, 4, dmx, ds);      /* no rows */
+    down(m1, dmx, sizeof m1);
+    down(s1, ds, sizeof s1);
+    ok = fbits(m1[0]) == fbits(m0[0]) && fbits(s1[0]) == fbits(s0[0]) &&
+         fbits(m1[2]) == fbits(m0[2]) && fbits(s1[2]) == fbits(s0[2]);
+    report(ok, "x_lse_acc all -inf chunk / cols=0 / rows=0: state bit-identical");
+    double want1 = log(exp((double)state_lse(m0[1], s0[1])) + exp(7.0));
+    ok = fabs(state_lse(m1[1], s1[1]) - want1) <= 1e-6 * fmax(1, fabs(want1));
+    report(ok, "x_lse_acc mixed rows: unmasked row updated (%.7f vs %.7f)",
+           state_lse(m1[1], s1[1]), want1);
+    float g[GUARD];
+    down(g, dmx + rows * 4, sizeof g);
+    ok = 1;
+    for (int i = 0; i < GUARD; i++)
+        ok &= fbits(g[i]) == NAN_BITS;
+    down(g, ds + rows * 4, sizeof g);
+    for (int i = 0; i < GUARD; i++)
+        ok &= fbits(g[i]) == NAN_BITS;
+    report(ok, "x_lse_acc guard behind mx / s intact");
+
+    /* rows = 1, cols = 1 */
+    float one = -2.5f, hm, hs;
+    CUdeviceptr d1 = dup_h(&one, 4), dm1 = dalloc(4), ds1 = dalloc(4);
+    CK(kuMemsetD32(dm1, NINF_BITS, 1));
+    CK(kuMemsetD32(ds1, 0, 1));
+    k_lse(d1, 1, 1, dm1, ds1);
+    down(&hm, dm1, 4);
+    down(&hs, ds1, 4);
+    report(hm == -2.5f && hs == 1.0f, "x_lse_acc rows=1 cols=1: (m, s) = (%g, %g)",
+           hm, hs);
+    dfree_all();
+}
+
+/* ------------------------------------------------------------- x_gather */
+
+static void test_gather_case(int rows, int cols, int k, int off)
+{
+    size_t nZ = (size_t)rows * cols, nI = (size_t)rows * k;
+    float *Z = (float *)xmalloc(nZ * 4), *out = (float *)xmalloc(nI * 4);
+    int *idx = (int *)xmalloc(nI * 4);
+    for (size_t i = 0; i < nZ; i++)
+        Z[i] = frand(-5, 5);
+    int nin = 0, nbelow = 0, nabove = 0;
+    for (size_t i = 0; i < nI; i++) {
+        switch (irand(8)) {
+        case 0: idx[i] = off - 1 - irand(5); break;          /* just below */
+        case 1: idx[i] = off + cols + irand(5); break;       /* just above */
+        case 2: idx[i] = irand(2) ? INT32_MIN : INT32_MAX; break;
+        case 3: idx[i] = off; break;                         /* first column */
+        case 4: idx[i] = off + cols - 1; break;              /* last column */
+        default: idx[i] = off + irand(cols); break;
+        }
+        long long c = (long long)idx[i] - off;
+        if (c >= 0 && c < cols)
+            nin++;
+        else if (c < 0)
+            nbelow++;
+        else
+            nabove++;
+    }
+    CUdeviceptr dZ = dup_h(Z, nZ * 4), dI = dup_h(idx, nI * 4);
+    CUdeviceptr dO = dalloc((nI + GUARD) * 4);
+    CK(kuMemsetD32(dO, NAN_BITS, nI + GUARD));  /* NaN sentinel everywhere */
+    k_gather(dZ, rows, cols, dI, k, off, dO);
+    int ok = down_guarded(out, dO, nI);
+    int guard_ok = ok;
+    for (size_t i = 0; i < nI; i++) {
+        long long c = (long long)idx[i] - off;
+        size_t r = i / (size_t)k;
+        if (c >= 0 && c < cols)
+            ok &= fbits(out[i]) == fbits(Z[r * cols + (size_t)c]);
+        else
+            ok &= fbits(out[i]) == NAN_BITS;     /* untouched slot */
+    }
+    report(ok, "x_gather rows=%d cols=%d k=%d off=%d: %d in window exact, "
+           "%d below / %d above untouched (NaN survives), guard %s",
+           rows, cols, k, off, nin, nbelow, nabove, guard_ok ? "intact" : "OVERWRITTEN");
+    free(Z);
+    free(out);
+    free(idx);
+    dfree_all();
+}
+
+/* gather over all chunks of a V-wide row fills every slot exactly once */
+static void test_gather_chunks(void)
+{
+    const int rows = 5, V = 700, ch = 256, k = 3;
+    float *Z = (float *)xmalloc((size_t)rows * V * 4), Zc[5 * 256], out[15];
+    int idx[15];
+    for (int i = 0; i < rows * V; i++)
+        Z[i] = frand(-1, 1);
+    for (int i = 0; i < rows * k; i++)
+        idx[i] = irand(V);
+    idx[0] = 0;
+    idx[1] = V - 1;
+    idx[2] = 255;
+    idx[3] = 256;
+    CUdeviceptr dZ = dalloc(sizeof Zc), dI = dup_h(idx, sizeof idx);
+    CUdeviceptr dO = dalloc(sizeof out);
+    CK(kuMemsetD32(dO, NAN_BITS, rows * k));
+    for (int v0 = 0; v0 < V; v0 += ch) {
+        int cols = V - v0 < ch ? V - v0 : ch;
+        for (int r = 0; r < rows; r++)
+            memcpy(Zc + r * cols, Z + r * V + v0, (size_t)cols * 4);
+        CK(kuStreamSynchronize(g_st));
+        CK(kuMemcpyHtoD(dZ, Zc, (size_t)rows * cols * 4));
+        k_gather(dZ, rows, cols, dI, k, v0, dO);
+    }
+    down(out, dO, sizeof out);
+    int ok = 1;
+    for (int i = 0; i < rows * k; i++)
+        ok &= fbits(out[i]) == fbits(Z[(i / k) * V + idx[i]]);
+    report(ok, "x_gather over 3 chunks (V=%d, chunk %d, off=v0): every slot filled, no NaN left",
+           V, ch);
+    free(Z);
+    dfree_all();
+}
+
+/* idx - off must be formed in 64 bits: in 32 bits INT32_MIN - (INT32_MAX-1)
+ * wraps to 2 and would land inside the window */
+static void test_gather_extreme(void)
+{
+    float Z[4] = { 10, 11, 12, 13 }, out[3];
+    int idx[3] = { INT32_MIN, INT32_MIN + 1, INT32_MAX };
+    CUdeviceptr dZ = dup_h(Z, sizeof Z), dI = dup_h(idx, sizeof idx);
+    CUdeviceptr dO = dalloc(sizeof out);
+    CK(kuMemsetD32(dO, NAN_BITS, 3));
+    k_gather(dZ, 1, 4, dI, 3, INT32_MAX - 1, dO);
+    down(out, dO, sizeof out);
+    report(fbits(out[0]) == NAN_BITS && fbits(out[1]) == NAN_BITS && out[2] == 11.0f,
+           "x_gather off=INT32_MAX-1, ids INT32_MIN.. : no 32-bit wrap into the window");
+    dfree_all();
+}
+
+static void test_gather(void)
+{
+    test_gather_extreme();
+    test_gather_case(300, 257, 3, 1000);
+    test_gather_case(7, 300, 1, 0);
+    test_gather_case(1, 1, 1, 5);
+    test_gather_case(1, 1, 4, -3);
+    test_gather_case(33, 19, 11, -7);
+    test_gather_chunks();
+    /* rows = 0 / k = 0: no-op */
+    float z = 1.0f;
+    int id = 0;
+    CUdeviceptr dZ = dup_h(&z, 4), dI = dup_h(&id, 4), dO = dalloc(4 * (1 + GUARD));
+    CK(kuMemsetD32(dO, NAN_BITS, 1 + GUARD));
+    k_gather(dZ, 0, 1, dI, 1, 0, dO);
+    k_gather(dZ, 1, 1, dI, 0, 0, dO);
+    float o;
+    report(down_guarded(&o, dO, 1) && fbits(o) == NAN_BITS,
+           "x_gather rows=0 / k=0: nothing written");
+    dfree_all();
+}
+
+/* ----------------------------------------------------- x_softmax_scale */
+
+static void test_softmax_case(int rows, int cols)
+{
+    size_t n = (size_t)rows * cols;
+    float *Z = (float *)xmalloc(n * 4), *out = (float *)xmalloc(n * 4);
+    float *lse = (float *)xmalloc((size_t)rows * 4), *coef = (float *)xmalloc((size_t)rows * 4);
+    for (size_t i = 0; i < n; i++)
+        Z[i] = irand(10) == 0 ? -INFINITY : frand(-5, 5);
+    for (int r = 0; r < rows; r++) {
+        Z[(size_t)r * cols] = frand(-5, 5);    /* every row has a finite entry */
+        lse[r] = (float)ref_lse(Z + (size_t)r * cols, cols);
+        switch (r % 4) {
+        case 0: coef[r] = 1.0f; break;
+        case 1: coef[r] = 1.0f / 37.0f; break;
+        case 2: coef[r] = -frand(0.1f, 3.0f); break;
+        default: coef[r] = 0.0f; break;
+        }
+    }
+    CUdeviceptr dZ = dup_guarded(Z, n), dL = dup_h(lse, (size_t)rows * 4);
+    CUdeviceptr dC = dup_h(coef, (size_t)rows * 4);
+    k_softmax(dZ, rows, cols, dL, dC);
+    int guard_ok = down_guarded(out, dZ, n);
+    int ok = guard_ok, sum_ok = 1;
+    double maxrel = 0;
+    for (int r = 0; r < rows; r++) {
+        double sum = 0;
+        for (int c = 0; c < cols; c++) {
+            size_t i = (size_t)r * cols + c;
+            double want = exp((double)Z[i] - lse[r]) * coef[r];
+            double got = out[i];
+            if (Z[i] == -INFINITY || coef[r] == 0.0f) {
+                ok &= got == 0.0;
+                continue;
+            }
+            /* expf ulp + rounding of (z - lse) in fp32 */
+            double tol = (4 + fabs((double)Z[i] - lse[r])) * EPS32 * fabs(want) + 1e-37;
+            double err = fabs(got - want);
+            ok &= err <= tol;
+            if (want != 0)
+                maxrel = fmax(maxrel, err / fabs(want));
+            sum += got;
+        }
+        if (coef[r] == 1.0f)
+            sum_ok &= fabs(sum - 1.0) <= 1e-5;
+    }
+    report(ok, "x_softmax_scale rows=%d cols=%d (-inf entries, coef 1, 1/37, <0, 0): "
+           "max rel err %.2e, guard %s", rows, cols, maxrel, guard_ok ? "intact" : "OVERWRITTEN");
+    report(sum_ok, "x_softmax_scale rows=%d cols=%d: coef=1 rows sum to 1 (1e-5)",
+           rows, cols);
+    free(Z);
+    free(out);
+    free(lse);
+    free(coef);
+    dfree_all();
+}
+
+static void test_softmax(void)
+{
+    test_softmax_case(300, 257);
+    test_softmax_case(1, 1);
+    test_softmax_case(5, 1);
+    test_softmax_case(1, 700);
+    /* rows = 0 / cols = 0: no-op */
+    float z = 3.0f, l = 0.0f, c = 1.0f, o;
+    CUdeviceptr dZ = dup_guarded(&z, 1), dL = dup_h(&l, 4), dC = dup_h(&c, 4);
+    k_softmax(dZ, 0, 1, dL, dC);
+    k_softmax(dZ, 1, 0, dL, dC);
+    report(down_guarded(&o, dZ, 1) && o == 3.0f,
+           "x_softmax_scale rows=0 / cols=0: nothing written");
+    dfree_all();
+}
+
+/* ---------------------------------------------- x_scatter_add / _set */
+
+static void test_scatter_case(int set, int rows, int cols, int k, int off)
+{
+    const char *name = set ? "x_scatter_set" : "x_scatter_add";
+    size_t nZ = (size_t)rows * cols, nI = (size_t)rows * k;
+    float *Z = (float *)xmalloc(nZ * 4), *want = (float *)xmalloc(nZ * 4);
+    float *got = (float *)xmalloc(nZ * 4), *got2 = (float *)xmalloc(nZ * 4);
+    float *val = (float *)xmalloc(nI * 4);
+    int *idx = (int *)xmalloc(nI * 4);
+    double *wd = (double *)xmalloc(nZ * 8);
+    int ndup = 0;
+    for (size_t i = 0; i < nZ; i++)
+        Z[i] = frand(-1, 1);
+    for (int r = 0; r < rows; r++)
+        for (int i = 0; i < k; i++) {
+            size_t e = (size_t)r * k + i;
+            switch (irand(6)) {
+            case 0: idx[e] = off - 1 - irand(3); break;
+            case 1: idx[e] = off + cols + irand(3); break;
+            case 2:
+                if (i > 0) {  /* duplicate of an earlier id in this row */
+                    idx[e] = idx[e - 1 - irand(i)];
+                    ndup++;
+                    break;
+                }
+                /* fall through */
+            default: idx[e] = off + irand(cols); break;
+            }
+            val[e] = frand(-1, 1) * 0.001f + (float)(i + 1);
+        }
+    if (k >= 3 && rows > 0) {   /* guarantee a triple duplicate in row 0 */
+        idx[0] = idx[1] = idx[2] = off + cols / 2;
+        ndup += 2;
+    }
+    /* host expectation in the kernel's documented order (serial over i) */
+    memcpy(want, Z, nZ * 4);
+    for (size_t i = 0; i < nZ; i++)
+        wd[i] = Z[i];
+    for (int r = 0; r < rows; r++)
+        for (int i = 0; i < k; i++) {
+            size_t e = (size_t)r * k + i;
+            long long c = (long long)idx[e] - off;
+            if (c < 0 || c >= cols)
+                continue;
+            size_t z = (size_t)r * cols + (size_t)c;
+            if (set) {
+                want[z] = val[e];
+                wd[z] = val[e];
+            } else {
+                want[z] += val[e];
+                wd[z] += val[e];
+            }
+        }
+    CUdeviceptr dZ = dup_guarded(Z, nZ), dI = dup_h(idx, nI * 4);
+    CUdeviceptr dV = dup_h(val, nI * 4);
+    k_scatter(name, dZ, rows, cols, dI, k, off, dV);
+    int guard_ok = down_guarded(got, dZ, nZ);
+    /* second run on fresh data: must be bit-identical (deterministic) */
+    CK(kuMemcpyHtoD(dZ, Z, nZ * 4));
+    k_scatter(name, dZ, rows, cols, dI, k, off, dV);
+    guard_ok &= down_guarded(got2, dZ, nZ);
+    int exact = 1, det = memcmp(got, got2, nZ * 4) == 0, near = 1;
+    for (size_t i = 0; i < nZ; i++) {
+        exact &= fbits(got[i]) == fbits(want[i]);
+        near &= fabs((double)got[i] - wd[i]) <= 4 * (k + 1) * EPS32 * (fabs(wd[i]) + k + 1);
+    }
+    report(exact && near && guard_ok,
+           "%s rows=%d cols=%d k=%d off=%d (%d duplicate ids): equals serial host "
+           "order bit-exactly, double ref within fp32 bound, guard %s",
+           name, rows, cols, k, off, ndup, guard_ok ? "intact" : "OVERWRITTEN");
+    report(det, "%s rows=%d cols=%d k=%d: two runs bit-identical", name, rows, cols, k);
+    free(Z);
+    free(want);
+    free(got);
+    free(got2);
+    free(val);
+    free(idx);
+    free(wd);
+    dfree_all();
+}
+
+/* CE use: val = -1/N at the target column, one id per row (k = 1), with the
+ * target outside this chunk for some rows */
+static void test_scatter_ce(void)
+{
+    const int rows = 300, cols = 257, off = 4096, N = 300;
+    float *Z = (float *)xmalloc((size_t)rows * cols * 4), *got = (float *)xmalloc((size_t)rows * cols * 4);
+    int y[300];
+    float val[300];
+    for (int i = 0; i < rows * cols; i++)
+        Z[i] = frand(0, 1);
+    for (int r = 0; r < rows; r++) {
+        y[r] = r % 3 == 0 ? off - 1 - r : off + irand(cols);
+        val[r] = -1.0f / N;
+    }
+    CUdeviceptr dZ = dup_guarded(Z, (size_t)rows * cols), dY = dup_h(y, sizeof y);
+    CUdeviceptr dV = dup_h(val, sizeof val);
+    k_scatter("x_scatter_add", dZ, rows, cols, dY, 1, off, dV);
+    int ok = down_guarded(got, dZ, (size_t)rows * cols);
+    for (int r = 0; r < rows; r++)
+        for (int c = 0; c < cols; c++) {
+            float w = Z[r * cols + c];
+            if (y[r] - off == c)
+                w += val[r];
+            ok &= fbits(got[r * cols + c]) == fbits(w);
+        }
+    report(ok, "x_scatter_add k=1 off=%d val=-1/N (one-hot subtract, 1/3 of targets "
+           "in other chunks)", off);
+    free(Z);
+    free(got);
+    dfree_all();
+}
+
+/* KL-tail use: mask top-K ids with -inf, then x_lse_acc = LSE over v not in S */
+static void test_scatter_set_mask_lse(void)
+{
+    const int rows = 9, cols = 300, k = 5, off = 0;
+    float *Z = (float *)xmalloc((size_t)rows * cols * 4), ninf[45], hm[9], hs[9];
+    int idx[45];
+    for (int i = 0; i < rows * cols; i++)
+        Z[i] = frand(-4, 4);
+    for (int r = 0; r < rows; r++)
+        for (int i = 0; i < k; i++) {
+            idx[r * k + i] = (r * 37 + i * 11) % cols;
+            ninf[r * k + i] = -INFINITY;
+        }
+    for (int i = 0; i < k; i++)   /* row 0: the same id k times */
+        idx[i] = idx[0];
+    CUdeviceptr dZ = dup_h(Z, (size_t)rows * cols * 4), dI = dup_h(idx, sizeof idx);
+    CUdeviceptr dV = dup_h(ninf, sizeof ninf);
+    CUdeviceptr dmx = dalloc(rows * 4), ds = dalloc(rows * 4);
+    CK(kuMemsetD32(dmx, NINF_BITS, rows));
+    CK(kuMemsetD32(ds, 0, rows));
+    k_scatter("x_scatter_set", dZ, rows, cols, dI, k, off, dV);
+    k_lse(dZ, rows, cols, dmx, ds);
+    down(hm, dmx, sizeof hm);
+    down(hs, ds, sizeof hs);
+    int ok = 1;
+    double maxerr = 0;
+    for (int r = 0; r < rows; r++) {
+        double m = -INFINITY, s = 0;
+        for (int c = 0; c < cols; c++) {
+            int in = 0;
+            for (int i = 0; i < k; i++)
+                in |= idx[r * k + i] == c;
+            if (!in && Z[r * cols + c] > m)
+                m = Z[r * cols + c];
+        }
+        for (int c = 0; c < cols; c++) {
+            int in = 0;
+            for (int i = 0; i < k; i++)
+                in |= idx[r * k + i] == c;
+            if (!in)
+                s += exp((double)Z[r * cols + c] - m);
+        }
+        double err = fabs(state_lse(hm[r], hs[r]) - (m + log(s)));
+        maxerr = fmax(maxerr, err);
+        ok &= err <= 1e-5 * fmax(1, fabs(m + log(s)));
+    }
+    report(ok, "x_scatter_set(-inf) + x_lse_acc = masked tail LSE: max|err| %.2e", maxerr);
+    free(Z);
+    dfree_all();
+}
+
+/* 64-bit idx - off in the scatters (see test_gather_extreme) */
+static void test_scatter_extreme(int set)
+{
+    const char *name = set ? "x_scatter_set" : "x_scatter_add";
+    float Z[4] = { 10, 11, 12, 13 }, got[4], val[3] = { 100, 200, 300 };
+    int idx[3] = { INT32_MIN, INT32_MIN + 1, INT32_MAX };
+    CUdeviceptr dZ = dup_h(Z, sizeof Z), dI = dup_h(idx, sizeof idx);
+    CUdeviceptr dV = dup_h(val, sizeof val);
+    k_scatter(name, dZ, 1, 4, dI, 3, INT32_MAX - 1, dV);
+    down(got, dZ, sizeof got);
+    float w1 = set ? 300.0f : 311.0f;
+    report(got[0] == 10.0f && got[1] == w1 && got[2] == 12.0f && got[3] == 13.0f,
+           "%s off=INT32_MAX-1, ids INT32_MIN.. : no 32-bit wrap into the window", name);
+    dfree_all();
+}
+
+static void test_scatter(void)
+{
+    test_scatter_extreme(0);
+    test_scatter_extreme(1);
+    for (int set = 0; set <= 1; set++) {
+        test_scatter_case(set, 300, 257, 4, 500);
+        test_scatter_case(set, 7, 33, 1, 0);
+        test_scatter_case(set, 1, 1, 1, 0);
+        test_scatter_case(set, 1, 1, 6, -2);
+        test_scatter_case(set, 261, 3, 9, 77);
+        /* rows = 0 / k = 0: no-op */
+        float z = 2.0f, v = 9.0f, o;
+        int id = 0;
+        const char *name = set ? "x_scatter_set" : "x_scatter_add";
+        CUdeviceptr dZ = dup_guarded(&z, 1), dI = dup_h(&id, 4), dV = dup_h(&v, 4);
+        k_scatter(name, dZ, 0, 1, dI, 1, 0, dV);
+        k_scatter(name, dZ, 1, 1, dI, 0, 0, dV);
+        report(down_guarded(&o, dZ, 1) && o == 2.0f, "%s rows=0 / k=0: nothing written",
+               name);
+        dfree_all();
+    }
+    test_scatter_ce();
+    test_scatter_set_mask_lse();
+}
+
+/* ------------------------------------------------------ two modules */
+
+static CUmodule g_core;
+static CUfunction g_vadd;
+
+static int run_vec_add(int n)
+{
+    float *a = (float *)xmalloc((size_t)n * 4), *b = (float *)xmalloc((size_t)n * 4);
+    float *c = (float *)xmalloc((size_t)n * 4);
+    for (int i = 0; i < n; i++) {
+        a[i] = (float)i;
+        b[i] = 0.5f * (float)i;
+    }
+    CUdeviceptr da = dup_h(a, (size_t)n * 4), db = dup_h(b, (size_t)n * 4);
+    CUdeviceptr dc = dalloc((size_t)n * 4);
+    void *p[] = { &da, &db, &dc, &n };
+    CUresult r = launch(g_vadd, n, p);
+    int ok = r == KUDA_SUCCESS;
+    if (ok) {
+        down(c, dc, (size_t)n * 4);
+        for (int i = 0; i < n; i++)
+            ok &= c[i] == 1.5f * (float)i;
+    }
+    free(a);
+    free(b);
+    free(c);
+    dfree_all();
+    return ok;
+}
+
+/* a small x_gemm_nt check used between other operations */
+static int run_x_small(void)
+{
+    float A[6] = { 1, 2, 3, 4, 5, 6 }, B[6] = { 1, 0, -1, 2, 1, 0 }, C[4];
+    CUdeviceptr dA = dup_h(A, sizeof A), dB = dup_h(B, sizeof B), dC = dalloc(sizeof C);
+    k_gemm("x_gemm_nt", dA, dB, dC, 2, 2, 3);
+    down(C, dC, sizeof C);
+    dfree_all();
+    /* [1 2 3; 4 5 6] * [1 0 -1; 2 1 0]^T = [-2 4; -2 13] */
+    return C[0] == -2.0f && C[1] == 4.0f && C[2] == -2.0f && C[3] == 13.0f;
+}
+
+static void test_modules_before(const char *cubin)
+{
+    CUresult r = kuModuleLoad(&g_core, cubin);
+    report(r == KUDA_SUCCESS, "stable module image %s loaded (kuModuleLoad -> %d)",
+           cubin, (int)r);
+    if (r != KUDA_SUCCESS) {
+        printf("      (the image path needs the host glue sim_image_host.c)\n");
+        summary_exit();
+    }
+    CK(kuModuleGetFunction(&g_vadd, g_core, "vec_add"));
+    CK(kuModuleLoadData(&g_mx, &kuda_sim_module_ops_x));
+    report(1, "ops_x descriptor module loaded into the same context");
+
+    CUfunction f;
+    int leak = 0;
+    for (int e = 0; e < NEXPECT; e++) {
+        r = kuModuleGetFunction(&f, g_core, g_expect[e].name);
+        leak |= r != KUDA_ERROR_NOT_FOUND;
+        r = kuModuleGetFunction(&f, g_mx, g_expect[e].name);
+        report(r == KUDA_SUCCESS, "ops_x: kuModuleGetFunction(%s) -> %d",
+               g_expect[e].name, (int)r);
+    }
+    report(!leak, "no ops_x kernel is visible through the stable module");
+    static const char *stable[] = { "vec_add", "gemm", "softmax", "rmsnorm" };
+    leak = 0;
+    for (size_t i = 0; i < sizeof(stable) / sizeof(stable[0]); i++) {
+        r = kuModuleGetFunction(&f, g_mx, stable[i]);
+        leak |= r != KUDA_ERROR_NOT_FOUND;
+    }
+    report(!leak, "no stable kernel (vec_add, gemm, softmax, rmsnorm) is visible through ops_x");
+
+    int ok = run_vec_add(1000);
+    ok &= run_x_small();
+    ok &= run_vec_add(257);
+    ok &= run_x_small();
+    report(ok, "interleaved launches: vec_add (stable) / x_gemm_nt (ops_x) / vec_add / x_gemm_nt");
+}
+
+static void test_modules_after(void)
+{
+    CUfunction fx = xfn("x_gemm_nt");
+    CK(kuStreamSynchronize(g_st));
+    CK(kuModuleUnload(g_mx));
+    float dummy = 0;
+    CUdeviceptr d = dup_h(&dummy, 4);
+    int one = 1;
+    void *p[] = { &d, &d, &d, &one, &one, &one };
+    CUresult r = launch(fx, 1, p);
+    report(r == KUDA_ERROR_INVALID_HANDLE,
+           "after kuModuleUnload(ops_x): stale x_gemm_nt handle refused (%d)", (int)r);
+    CUfunction f;
+    r = kuModuleGetFunction(&f, g_mx, "x_gemm_nt");
+    report(r != KUDA_SUCCESS, "after kuModuleUnload(ops_x): lookup on the dead module refused (%d)",
+           (int)r);
+    dfree_all();
+    report(run_vec_add(300), "stable vec_add still works after ops_x unload");
+    CK(kuModuleLoadData(&g_mx, &kuda_sim_module_ops_x));
+    report(run_x_small() && run_vec_add(31), "ops_x reloaded: x_gemm_nt and vec_add work");
+    CK(kuStreamSynchronize(g_st));
+    CK(kuModuleUnload(g_mx));
+    CK(kuModuleUnload(g_core));
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 2) {
+        fprintf(stderr, "usage: %s <path/to/kuda/cubin/ops.cubin>\n", argv[0]);
+        return 2;
+    }
+    CUdevice dev;
+    CUcontext ctx;
+    CK(kuInit(0));
+    CK(kuDeviceGet(&dev, 0));
+    CK(kuCtxCreate(&ctx, 0, dev));
+    CK(kuStreamCreate(&g_st, 0));
+
+    test_descriptor();
+    test_modules_before(argv[1]);
+    test_gemms();
+    test_lse();
+    test_lse_edges();
+    test_gather();
+    test_softmax();
+    test_scatter();
+    test_modules_after();
+
+    CK(kuStreamDestroy(g_st));
+    CK(kuCtxDestroy(ctx));
+    summary_exit();
+    return 0;
+}

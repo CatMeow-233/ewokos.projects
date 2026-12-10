@@ -1,0 +1,152 @@
+# kuda.h 的 API 鎖定清單（kuda/include/kuda.h）
+# 由 llm/scripts/host/api_lock.sh --update 產生，請不要手動修改。
+# 每一行都必須在標頭裡找得到（允許新增）。格式見 api_lock.sh 開頭的說明。
+decl CUresult kuCtxCreate_v2(CUcontext *, unsigned int, CUdevice)
+decl CUresult kuCtxDestroy_v2(CUcontext)
+decl CUresult kuCtxGetCurrent(CUcontext *)
+decl CUresult kuCtxGetDevice(CUdevice *)
+decl CUresult kuCtxSetCurrent(CUcontext)
+decl CUresult kuCtxSynchronize(void)
+decl CUresult kuDeviceComputeCapability(int *, int *, CUdevice)
+decl CUresult kuDeviceGet(CUdevice *, int)
+decl CUresult kuDeviceGetAttribute(int *, CUdevice_attribute, CUdevice)
+decl CUresult kuDeviceGetCount(int *)
+decl CUresult kuDeviceGetName(char *, int, CUdevice)
+decl CUresult kuDeviceTotalMem_v2(size_t *, CUdevice)
+decl CUresult kuDriverGetVersion(int *)
+decl CUresult kuEventCreate(CUevent *, unsigned int)
+decl CUresult kuEventDestroy_v2(CUevent)
+decl CUresult kuEventElapsedTime(float *, CUevent, CUevent)
+decl CUresult kuEventQuery(CUevent)
+decl CUresult kuEventRecord(CUevent, CUstream)
+decl CUresult kuEventSynchronize(CUevent)
+decl CUresult kuFuncGetAttribute(int *, CUfunction_attribute, CUfunction)
+decl CUresult kuFuncSetAttribute(CUfunction, CUfunction_attribute, int)
+decl CUresult kuGetErrorName(CUresult, const char **)
+decl CUresult kuGetErrorString(CUresult, const char **)
+decl CUresult kuInit(unsigned int)
+decl CUresult kuLaunchKernel(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void **, void **)
+decl CUresult kuMemAlloc_v2(CUdeviceptr *, size_t)
+decl CUresult kuMemFree_v2(CUdeviceptr)
+decl CUresult kuMemGetInfo_v2(size_t *, size_t *)
+decl CUresult kuMemcpyDtoD_v2(CUdeviceptr, CUdeviceptr, size_t)
+decl CUresult kuMemcpyDtoH_v2(void *, CUdeviceptr, size_t)
+decl CUresult kuMemcpyHtoD_v2(CUdeviceptr, const void *, size_t)
+decl CUresult kuMemsetD32_v2(CUdeviceptr, unsigned int, size_t)
+decl CUresult kuMemsetD8_v2(CUdeviceptr, unsigned char, size_t)
+decl CUresult kuModuleGetFunction(CUfunction *, CUmodule, const char *)
+decl CUresult kuModuleLoad(CUmodule *, const char *)
+decl CUresult kuModuleLoadData(CUmodule *, const void *)
+decl CUresult kuModuleUnload(CUmodule)
+decl CUresult kuOccupancyMaxActiveBlocksPerMultiprocessor(int *, CUfunction, int, size_t)
+decl CUresult kuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int *, CUfunction, int, size_t, unsigned int)
+decl CUresult kuOccupancyMaxPotentialBlockSize(int *, int *, CUfunction, CUoccupancyB2DSize, size_t, int)
+decl CUresult kuOccupancyMaxPotentialBlockSizeWithFlags(int *, int *, CUfunction, CUoccupancyB2DSize, size_t, int, unsigned int)
+decl CUresult kuStreamCreate(CUstream *, unsigned int)
+decl CUresult kuStreamDestroy_v2(CUstream)
+decl CUresult kuStreamQuery(CUstream)
+decl CUresult kuStreamSynchronize(CUstream)
+decl CUresult kuStreamWaitEvent(CUstream, CUevent, unsigned int)
+decl typedef enum CUdevice_attribute_enum CUdevice_attribute
+decl typedef enum CUfunction_attribute_enum CUfunction_attribute
+decl typedef enum CUoccupancy_flags_enum CUoccupancy_flags
+decl typedef enum kudaError_enum CUresult
+decl typedef int CUdevice
+decl typedef size_t (*CUoccupancyB2DSize)(int)
+decl typedef struct CUctx_st *CUcontext
+decl typedef struct CUevent_st *CUevent
+decl typedef struct CUfunc_st *CUfunction
+decl typedef struct CUmod_st *CUmodule
+decl typedef struct CUstream_st *CUstream
+decl typedef unsigned long long CUdeviceptr
+define KUDA_VERSION 12000
+define KU_CTX_LMEM_RESIZE_TO_MAX 16
+define KU_CTX_MAP_HOST 8
+define KU_CTX_SCHED_AUTO 0
+define KU_CTX_SCHED_BLOCKING_SYNC 4
+define KU_CTX_SCHED_SPIN 1
+define KU_CTX_SCHED_YIELD 2
+define KU_EVENT_BLOCKING_SYNC 1
+define KU_EVENT_DEFAULT 0
+define KU_EVENT_DISABLE_TIMING 2
+define KU_EVENT_INTERPROCESS 4
+define KU_LAUNCH_PARAM_BUFFER_POINTER ((void *)1)
+define KU_LAUNCH_PARAM_BUFFER_SIZE ((void *)2)
+define KU_LAUNCH_PARAM_END ((void *)0)
+define KU_STREAM_DEFAULT 0
+define KU_STREAM_NON_BLOCKING 1
+define kuCtxCreate kuCtxCreate_v2
+define kuCtxDestroy kuCtxDestroy_v2
+define kuDeviceTotalMem kuDeviceTotalMem_v2
+define kuEventDestroy kuEventDestroy_v2
+define kuMemAlloc kuMemAlloc_v2
+define kuMemFree kuMemFree_v2
+define kuMemGetInfo kuMemGetInfo_v2
+define kuMemcpyDtoD kuMemcpyDtoD_v2
+define kuMemcpyDtoH kuMemcpyDtoH_v2
+define kuMemcpyHtoD kuMemcpyHtoD_v2
+define kuMemsetD32 kuMemsetD32_v2
+define kuMemsetD8 kuMemsetD8_v2
+define kuStreamDestroy kuStreamDestroy_v2
+enum KUDA_ERROR_CONTEXT_IS_DESTROYED = 709
+enum KUDA_ERROR_DEINITIALIZED = 4
+enum KUDA_ERROR_FILE_NOT_FOUND = 301
+enum KUDA_ERROR_INVALID_CONTEXT = 201
+enum KUDA_ERROR_INVALID_DEVICE = 101
+enum KUDA_ERROR_INVALID_HANDLE = 400
+enum KUDA_ERROR_INVALID_IMAGE = 200
+enum KUDA_ERROR_INVALID_PTX = 218
+enum KUDA_ERROR_INVALID_SOURCE = 300
+enum KUDA_ERROR_INVALID_VALUE = 1
+enum KUDA_ERROR_LAUNCH_FAILED = 719
+enum KUDA_ERROR_LAUNCH_OUT_OF_RESOURCES = 701
+enum KUDA_ERROR_NOT_FOUND = 500
+enum KUDA_ERROR_NOT_INITIALIZED = 3
+enum KUDA_ERROR_NOT_READY = 600
+enum KUDA_ERROR_NOT_SUPPORTED = 801
+enum KUDA_ERROR_NO_BINARY_FOR_GPU = 209
+enum KUDA_ERROR_NO_DEVICE = 100
+enum KUDA_ERROR_OUT_OF_MEMORY = 2
+enum KUDA_ERROR_UNKNOWN = 999
+enum KUDA_SUCCESS = 0
+enum KU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT = 40
+enum KU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY = 19
+enum KU_DEVICE_ATTRIBUTE_CLOCK_RATE = 13
+enum KU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75
+enum KU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76
+enum KU_DEVICE_ATTRIBUTE_CONCURRENT_KERNELS = 31
+enum KU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH = 95
+enum KU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH = 37
+enum KU_DEVICE_ATTRIBUTE_INTEGRATED = 18
+enum KU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE = 38
+enum KU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR = 106
+enum KU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X = 2
+enum KU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y = 3
+enum KU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Z = 4
+enum KU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X = 5
+enum KU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y = 6
+enum KU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z = 7
+enum KU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK = 12
+enum KU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR = 82
+enum KU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK = 8
+enum KU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN = 97
+enum KU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR = 81
+enum KU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK = 1
+enum KU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR = 39
+enum KU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE = 36
+enum KU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16
+enum KU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK = 111
+enum KU_DEVICE_ATTRIBUTE_TOTAL_CONSTANT_MEMORY = 9
+enum KU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING = 41
+enum KU_DEVICE_ATTRIBUTE_WARP_SIZE = 10
+enum KU_FUNC_ATTRIBUTE_BINARY_VERSION = 6
+enum KU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES = 2
+enum KU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES = 3
+enum KU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8
+enum KU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK = 0
+enum KU_FUNC_ATTRIBUTE_NUM_REGS = 4
+enum KU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT = 9
+enum KU_FUNC_ATTRIBUTE_PTX_VERSION = 5
+enum KU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES = 1
+enum KU_OCCUPANCY_DEFAULT = 0
+enum KU_OCCUPANCY_DISABLE_CACHING_OVERRIDE = 1

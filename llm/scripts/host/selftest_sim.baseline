@@ -1,0 +1,14 @@
+# selftest_sim.baseline - CPU 模擬自我測試（llm --selftest）的基準。
+# 由 llm/scripts/host/selftest_sim.sh --update 產生，請不要手動修改。
+# 格式：
+#   passed <N>   通過項數：之後的執行不得少於這個數
+#   failed <M>   失敗項數（僅供參考）
+#   fail <鍵>    已知的失敗項目，鍵是「<區段標題> :: <檢查名稱>」，數字換成 #；
+#                之後的失敗項目必須是這些的子集。依字典序排列。
+# 產生時的核心檔：kuda/cubin
+passed 569
+failed 25
+fail gemma4 F32: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=# :: logits pos # vs double ref
+fail gemma4 F32: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=# :: token pos # vs ref argmax
+fail gemma4 quantized: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=# :: logits pos # vs double ref
+fail gemma4 quantized: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=# :: token pos # vs ref argmax
