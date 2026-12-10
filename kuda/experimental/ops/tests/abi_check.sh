@@ -27,6 +27,8 @@
 #   3. PTX：每個 x_<名稱>.cu 剛好定義一個入口，名稱就是 x_<名稱>（extern "C"，沒有
 #      C++ 名稱修飾）；入口的參數寬度和表格完全一樣；表格裡有、PTX 沒有（或反過來）
 #      都算失敗。
+#   4. 合併：像 build_cubins_sm120.sh 建 ops_x.cubin 那樣，在另一個目錄用絕對路徑
+#      把全部核心檔引入同一個編譯單元，要編得過，入口和逐檔編的一樣。
 #
 # 結束碼：0 全部通過，或沒有可用的 clang／clang 不能產生 NVPTX（印「略過」）；
 #         1 有檢查失敗；2 用法錯誤（目錄不對、少了 sim_xkernels.c 或 manifest）。
@@ -258,6 +260,42 @@ cat "$WORK/table.txt" "$WORK/ptx.txt" | awk '
         exit bad ? 1 : 0
     }
 ' || FAIL=1
+
+# ---- 4. the nvcc aggregate --------------------------------------------------
+# build_cubins_sm120.sh builds ops_x.cubin from ONE generated file in another
+# directory that #includes every kernel file by absolute path (nvcc -cubin
+# takes a single input).  Compile the same shape here: it catches helpers
+# that clash once all files share a translation unit (duplicate definitions,
+# a missing include guard) and include paths that only resolve per file.
+# Order: manifest order, then unlisted files (as the build script does).
+mkdir -p "$WORK/agg"
+{
+    echo "/* abi_check: aggregate in the shape of build_cubins_sm120.sh's ops_x_all.cu */"
+    for f in $(sed -n 's/^FILE //p' "$WORK/manifest.txt"); do
+        if [ -f "$OPS/$f" ]; then echo "#include \"$OPS/$f\""; fi
+    done
+    for src in "$OPS"/x_*.cu; do
+        [ -f "$src" ] || continue
+        grep -qx "FILE $(basename "$src")" "$WORK/manifest.txt" || echo "#include \"$src\""
+    done
+} > "$WORK/agg/ops_x_all.cu"
+NAGG=$(grep -c '^#include' "$WORK/agg/ops_x_all.cu")
+if ! ptx_compile "$WORK/agg/ops_x_all.cu" "$WORK/agg/ops_x_all.ptx" "$WORK/agg/ops_x_all.log"; then
+    echo "失敗  $NAGG 個核心檔合在同一個編譯單元（nvcc 建 ops_x.cubin 的方式）時編譯失敗："
+    sed -n '1,15p' "$WORK/agg/ops_x_all.log" | sed 's/^/    /'
+    FAIL=1
+else
+    # Same entry set as the per-file PTX (nothing lost or renamed by the merge).
+    sed -n 's/^P [^ ]* \([^ ]*\) .*/\1/p' "$WORK/ptx.txt" | grep -v '^-$' | sort > "$WORK/agg/want.txt"
+    sed -n 's/.*\.entry[[:blank:]]*\([A-Za-z_0-9]*\).*/\1/p' "$WORK/agg/ops_x_all.ptx" | sort > "$WORK/agg/got.txt"
+    if cmp -s "$WORK/agg/want.txt" "$WORK/agg/got.txt"; then
+        echo "通過  $NAGG 個核心檔合在同一個編譯單元也編得過，入口一樣（$(wc -l < "$WORK/agg/got.txt" | tr -d ' ') 個）"
+    else
+        echo "失敗  合在同一個編譯單元後的入口和逐檔的不一樣（< 逐檔、> 合併）："
+        diff "$WORK/agg/want.txt" "$WORK/agg/got.txt" | grep '^[<>]' | sed 's/^/    /'
+        FAIL=1
+    fi
+fi
 
 if [ "$FAIL" -ne 0 ]; then
     echo "abi_check：失敗（$NCU 個核心檔）"

@@ -20,7 +20,9 @@
 #   最後印出總表。全部通過時結束碼 0，有失敗時 1，用法錯誤 2。
 #   缺少前置條件（例如 kuda/cubin/ops.cubin）的項目列為「略過」，不算失敗。
 #
-# 實驗層的程式都不需要主倉庫的 system/ 目錄。
+# 主倉庫的 system/ 目錄：只有用到穩定版 CLI 合成模型的項目（test_ext、test_e2e、mksyn，
+# 以及要用 mksyn 的煙霧測試與假驅動版 ce 檢查）在上游較新的 CLI 下需要它的標頭；
+# 這時沒有 system/ 就列為「略過」（附原因），其他項目照常執行。fork 目前的 CLI 不需要。
 # 環境變數：CC、HOST_OPT、CFLAGS_EXTRA、EWOKOS_SYS（傳給建置腳本），
 #           OUT_DIR（建置與執行的目錄，預設 projects/llm/build/x_tests_run）。
 # 所有產出都在 OUT_DIR（git 不追蹤的 llm/build/ 底下），不會寫進程式碼庫。
@@ -133,41 +135,73 @@ run_test() {
 }
 
 # ---- 1. 建置（sim + 測試程式）-----------------------------------------------
+# build.sh builds every test binary on its own and records each one in
+# $B/targets.status ("<name>|ok|", "<name>|fail|<why>", "<name>|skip|<why>");
+# llm_x itself is built first and stops the build when it fails.
 T0=$(date +%s)
-if OUT_DIR=$B sh "$BUILD_SH" sim --tests > "$W/logs/build_sim.log" 2>&1; then
-    BUILT=1
-    row build_sim 通過 1 0 $(($(date +%s) - T0))
+OUT_DIR=$B sh "$BUILD_SH" sim --tests > "$W/logs/build_sim.log" 2>&1
+BRC=$?
+BUILT=0
+[ -x "$B/llm_x" ] && BUILT=1
+TST=$B/targets.status
+[ -f "$TST" ] || : > "$TST"
+NBSKIP=$(grep -c '|skip|' "$TST")
+if [ "$BRC" -eq 0 ] && [ "$BUILT" = 1 ]; then
+    row build_sim 通過 1 0 $(($(date +%s) - T0)) "$( [ "$NBSKIP" -eq 0 ] || echo "$NBSKIP 個測試程式略過（見下面）" )"
 else
-    BUILT=0
     row build_sim 失敗 0 1 $(($(date +%s) - T0)) "記錄：$W/logs/build_sim.log"
+    grep -E '^  (失敗|略過)  ' "$W/logs/build_sim.log" | sed 's/^/    /'
     tail -20 "$W/logs/build_sim.log" | sed 's/^/      /'
 fi
+
+# tstate <name>: ok | skip | fail for one test binary of build.sh
+tstate() {
+    if [ "$BUILT" != 1 ]; then echo fail; return; fi
+    _ts=$(awk -F'|' -v n="$1" '$1 == n { s = $2 } END { print s }' "$TST")
+    case $_ts in
+        ok) [ -x "$B/$1" ] && echo ok || echo fail ;;
+        skip) echo skip ;;
+        *) echo fail ;;
+    esac
+}
+# twhy <name>: the reason build.sh recorded
+twhy() {
+    _tw=$(awk -F'|' -v n="$1" '$1 == n { r = $3 } END { print r }' "$TST")
+    [ -n "$_tw" ] || _tw="沒有執行（建置失敗）"
+    echo "$_tw"
+}
+# trun <name> <needs cubin 0/1> <summary prefix> <cmd...>
+trun() {
+    _rn=$1
+    _rc=$2
+    shift 2
+    case $(tstate "$_rn") in
+        skip) row "$_rn" 略過 - - 0 "$(twhy "$_rn")" ;;
+        fail) row "$_rn" 失敗 - - 0 "$(twhy "$_rn")" ;;
+        *)
+            if [ "$_rc" = 1 ] && [ "$HAVE_CUBIN" != 1 ]; then
+                row "$_rn" 略過 - - 0 "找不到 $CUBIN"
+            else
+                run_test "$_rn" "$@"
+            fi
+            ;;
+    esac
+}
 
 HAVE_CUBIN=0
 [ -f "$CUBIN" ] && HAVE_CUBIN=1
 
 # ---- 2. 測試程式 --------------------------------------------------------------
+trun test_xkernels 1 xkernels "$B/test_xkernels" "$CUBIN"
+trun test_ref 0 ref "$B/test_ref"
+trun test_fold 0 fold "$B/test_fold" .
+trun test_dev 0 dev "$B/test_dev" -q
+trun test_ext 1 ext "$B/test_ext" "$CUBIN_DIR"
+trun test_e2e 1 e2e "$B/test_e2e" "$CUBIN_DIR"
 if [ "$BUILT" = 1 ]; then
-    if [ "$HAVE_CUBIN" = 1 ]; then
-        run_test test_xkernels xkernels "$B/test_xkernels" "$CUBIN"
-    else
-        row test_xkernels 略過 - - 0 "找不到 $CUBIN"
-    fi
-    run_test test_ref ref "$B/test_ref"
-    run_test test_fold fold "$B/test_fold" .
-    run_test test_dev dev "$B/test_dev" -q
-    if [ "$HAVE_CUBIN" = 1 ]; then
-        run_test test_ext ext "$B/test_ext" "$CUBIN_DIR"
-        run_test test_e2e e2e "$B/test_e2e" "$CUBIN_DIR"
-    else
-        row test_ext 略過 - - 0 "找不到 $CUBIN"
-        row test_e2e 略過 - - 0 "找不到 $CUBIN"
-    fi
     run_test llm_x_selftest "llm_x selftest" "$B/llm_x" selftest
 else
-    for t in test_xkernels test_ref test_fold test_dev test_ext test_e2e llm_x_selftest; do
-        row "$t" 失敗 - - 0 "沒有執行（建置失敗）"
-    done
+    row llm_x_selftest 失敗 - - 0 "沒有執行（建置失敗）"
 fi
 
 # ---- 3. llm_x 煙霧測試 ------------------------------------------------------------
@@ -209,7 +243,12 @@ same_ce() { # <a> <b>: |a-b| <= 1e-5*max(1,|a|)
 }
 
 T0=$(date +%s)
-if [ "$BUILT" = 1 ] && [ "$HAVE_CUBIN" = 1 ]; then
+MKSYN=$(tstate mksyn)
+if [ "$BUILT" = 1 ] && [ "$MKSYN" = skip ]; then
+    row smoke 略過 - - 0 "需要 mksyn：$(twhy mksyn)"
+elif [ "$BUILT" = 1 ] && [ "$MKSYN" = fail ]; then
+    row smoke 失敗 - - 0 "需要 mksyn：$(twhy mksyn)"
+elif [ "$BUILT" = 1 ] && [ "$HAVE_CUBIN" = 1 ]; then
     SD=$W/run/smoke
     mkdir -p "$SD"
     X=$B/llm_x
@@ -266,9 +305,16 @@ fi
 # ---- 4. 真顯卡版（假驅動）連結與執行檢查 ----------------------------------------
 CP=0
 CF=0
+CS=0
 CLOG=$W/logs/cuda_mock.log
 : > "$CLOG"
 ck() {
+    if [ "$1" = skip ]; then
+        CS=$((CS + 1))
+        echo "略過  $2" >> "$CLOG"
+        echo "      略過  $2"
+        return
+    fi
     if [ "$1" = 1 ]; then
         CP=$((CP + 1))
         echo "通過  $2" >> "$CLOG"
@@ -310,7 +356,9 @@ else
             cat "$MD/o.txt" >> "$CLOG"
             [ "$rc" -lt 128 ] && grep -q '^mock: ' "$MD/o.txt"
             ck $((1 - $?)) "寬鬆模式：bench 跑完、沒有當掉（$(rc_note "$rc")）"
-            if [ "$BUILT" = 1 ] && (cd "$MD" && "$B/mksyn" llama f32 m.gguf 16) >> "$CLOG" 2>&1; then
+            if [ "$MKSYN" = skip ]; then
+                ck skip "寬鬆模式：ce（需要 mksyn 寫的合成模型：$(twhy mksyn)）"
+            elif [ "$MKSYN" = ok ] && (cd "$MD" && "$B/mksyn" llama f32 m.gguf 16) >> "$CLOG" 2>&1; then
                 (cd "$MD" && MOCK_CUDA_ANY_KERNEL=1 "$M/llm_x" ce m.gguf --cubin "$MOD" \
                     --ids 1,2,3,4,5 --check --module "$MOD") > "$MD/o.txt" 2>&1
                 rc=$?
@@ -327,8 +375,11 @@ else
         ck 0 "CUDA_MOCK=1 build.sh cuda：編譯與連結"
         tail -20 "$CLOG" | sed 's/^/      /'
     fi
+    CNOTE=
+    [ "$CS" -eq 0 ] || CNOTE="其中 $CS 小項略過（需要 mksyn）"
+    [ "$CF" -eq 0 ] || CNOTE="${CNOTE:+$CNOTE；}記錄：$CLOG"
     row cuda_mock "$( [ "$CF" -eq 0 ] && echo 通過 || echo 失敗 )" "$CP" "$CF" \
-        $(($(date +%s) - T0)) "$( [ "$CF" -eq 0 ] || echo "記錄：$CLOG" )"
+        $(($(date +%s) - T0)) "$CNOTE"
 fi
 
 # ---- 總表 --------------------------------------------------------------------------

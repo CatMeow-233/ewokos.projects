@@ -10,9 +10,11 @@
  * llm_server_main stub, so the server sources are not needed; linking
  * llm_server.c overrides it.  The CLI also needs the engine, tok and gguf
  * objects.  Upstream's newer CLI additionally includes <ewoksys/vfsc.h>
- * (compile cli_unit.c with INC_LLM before INC_SYS of
+ * from the system dir (compile cli_unit.c with INC_LLM before INC_SYS of
  * llm/scripts/host/targets.sh) and references vfs_get_poll_events (link
- * llm/tests/host/vfs_shim.c).
+ * SRC_HOST_SHIM, llm/tests/host/vfs_shim.c).  llm/experimental/build.sh
+ * always links SRC_HOST_SHIM and reports these tests as skipped when the
+ * CLI cannot compile for lack of the system dir.
  *
  * The models are tiny (n_embd 256, 2 layers, n_vocab 256) and deterministic:
  * every write restarts the CLI's generator from the selftest seed, so the

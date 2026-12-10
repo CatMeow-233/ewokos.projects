@@ -5,6 +5,7 @@
 #   --only <清單>   只跑這些項目（逗號分隔，例如 --only api,x）
 #   --skip <清單>   跳過這些項目
 #   --cc <編譯器>   指定 C 編譯器（等同 CC=<編譯器>；預設 cc）
+#   --image-strict  模擬自我測試用嚴格模式（核心檔缺少的核心不補齊；傳給 selftest_sim.sh）
 #   --list          列出項目後結束
 #   -h, --help      顯示這段說明
 #
@@ -15,21 +16,28 @@
 #   x         實驗層全部測試          llm/experimental/tests/run.sh
 #   abi       實驗核心的參數版面檢查  kuda/experimental/ops/tests/abi_check.sh
 #
-# 每一項的完整輸出存在 projects/llm/build/check_host/<項目>.log（git 不追蹤），
-# 最後印出總表。全部通過（略過不算失敗）時結束碼 0，有失敗時 1，用法錯誤 2。
+# 每一項的完整輸出存在 <輸出目錄>/<項目>.log，建置與執行的暫存目錄也都在 <輸出目錄> 底下
+# （<項目>_work），最後印出總表。全部通過（略過不算失敗）時結束碼 0，有失敗時 1，用法錯誤 2。
 # 缺少前置條件的項目列為「略過」：例如沒有主倉庫的 system/ 目錄時，模擬自我測試略過，
 # B1 自檢裡需要它的小項也會各自略過；clang 不支援 CUDA 時 ABI 檢查略過。
 #
 # system/ 目錄（tinyjson、mstr）的位置：EWOKOS_SYS，預設是 projects 旁邊的 system/
 # （projects 是主倉庫子模組時就是 ../system）。
+#
+# 輸出目錄：CHECK_HOST_OUT，預設 projects/llm/build/check_host（git 不追蹤）。所有記錄與
+# 建置、執行用的目錄都在它底下（各項的暫存檔另外只用 mktemp 產生的目錄），所以同一份
+# 檢出可以同時跑兩次，只要給不同的 CHECK_HOST_OUT，例如：
+#   CHECK_HOST_OUT=<目錄 A> sh llm/scripts/check_host.sh &
+#   CHECK_HOST_OUT=<目錄 B> sh llm/scripts/check_host.sh --cc clang
 
 SCRIPTS=$(cd "$(dirname "$0")" && pwd)
 PROJS=$(cd "$SCRIPTS/../.." && pwd)
 LLM=$PROJS/llm
 KUDA=$PROJS/kuda
 SYS=${EWOKOS_SYS:-$(dirname "$PROJS")/system}
-CH=$LLM/build/check_host
+CH=${CHECK_HOST_OUT:-$LLM/build/check_host}
 ALL_STEPS="b1 selftest api x abi"
+SELFTEST_OPTS=
 
 usage_err() {
     echo "$1（說明：sh $0 --help）" >&2
@@ -74,6 +82,7 @@ while [ $# -gt 0 ]; do
             CC=${1#--cc=}
             [ -n "$CC" ] || usage_err "--cc 後面要接編譯器名稱"
             ;;
+        --image-strict) SELFTEST_OPTS=--image-strict ;;
         --list)
             echo "$ALL_STEPS"
             exit 0
@@ -111,6 +120,7 @@ if [ -z "$SELECTED" ]; then
 fi
 
 mkdir -p "$CH" || { echo "無法建立 $CH" >&2; exit 1; }
+CH=$(cd "$CH" && pwd)
 TABLE=$CH/table.txt
 : > "$TABLE"
 N_FAIL=0
@@ -184,9 +194,12 @@ step_selftest() {
     log=$CH/selftest.log
     : > "$log"
     rm -rf "$CH/selftest_work"
-    OUT_DIR=$CH/selftest_work run_log "$log" sh "$LLM/scripts/host/selftest_sim.sh"
+    # shellcheck disable=SC2086
+    OUT_DIR=$CH/selftest_work run_log "$log" sh "$LLM/scripts/host/selftest_sim.sh" $SELFTEST_OPTS
     rc=$?
     cnt=$(grep '這次：' "$log" | tail -1 | sed 's/^ *//')
+    fill=$(grep '已用 C 對應版本補上' "$log" | tail -1 | sed 's/^.*：//')
+    [ -z "$fill" ] || cnt="$cnt；核心檔缺少、已補上的核心：$fill"
     run_log "$log" sh "$LLM/scripts/host/selftest_sim.sh" --selftest
     rc2=$?
     st=$(grep '^自我測試：' "$log" | tail -1)
@@ -197,7 +210,10 @@ step_selftest() {
         rm -rf "$CH/selftest_work"
     else
         row selftest 失敗 "$(elapsed)" "自我測試 $(rc_note "$rc")（$cnt），比對邏輯 $(rc_note "$rc2")；記錄：$log"
-        grep -E '^結果|退步|新的失敗' "$log" | head -8 | sed 's/^/      /'
+        grep -E '^  (失敗|注意)  |^        (原因：|[A-Za-z0-9_]+：)|^          [^ ]' "$log" | head -14 | sed 's/^/      /'
+        if grep -q '^== 怎麼處理新的失敗項目' "$log"; then
+            echo "      分辨上游差異與 fork 退步的步驟、以及用 --update 記錄新基準的方法：見 $log"
+        fi
     fi
 }
 
@@ -238,7 +254,7 @@ step_x() {
 step_abi() {
     log=$CH/abi.log
     : > "$log"
-    run_log "$log" sh "$KUDA/experimental/ops/tests/abi_check.sh"
+    ABI_WORK_DIR=$CH/abi_work run_log "$log" sh "$KUDA/experimental/ops/tests/abi_check.sh"
     rc=$?
     last=$(tail -1 "$log")
     if [ "$rc" -eq 0 ] && grep -q '^略過' "$log"; then

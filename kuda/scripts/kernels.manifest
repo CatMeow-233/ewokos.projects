@@ -6,7 +6,13 @@
 #                    CHECK(kuModuleGetFunction(...)): the engine cannot start
 #                    without it.
 #          optional  llm.c's optional kernel table: when missing, the slot is
-#                    NULL and the engine falls back to a slower path.
+#                    NULL and the engine falls back to a slower path.  Also
+#                    kernels that only SOME architectures need at load time
+#                    (llm.c refuses to load e.g. gemma4 or qwen35 without
+#                    them): name the architecture in a comment.  A failed
+#                    compile drops the file from ops.cubin (exit code 0), so
+#                    only those architectures stop loading.
+#                    Only 'required' failures stop the sm_120 build (exit 1).
 #          other     in scripts/ops_all.cu but not used by llm.
 #          gpu       GPU-only performance kernels (ops/gpu/); never part of
 #                    ops.cubin, only of ops_full.cubin.
@@ -49,6 +55,7 @@ optional q46k_gemv.cu q4k_gemv.cu q6k_gemv.cu
 # (q6k_gemv.cu).
 optional gemv_an.cu q4k_gemv.cu q6k_gemv.cu
 optional argmax_f32.cu
+# gelu.cu: gemma4 refuses to load without it.
 optional gelu.cu
 
 # ---- other --------------------------------------------------------------

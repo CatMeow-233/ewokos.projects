@@ -6,6 +6,8 @@
 #   fail <鍵>    已知的失敗項目，鍵是「<區段標題> :: <檢查名稱>」，數字換成 #；
 #                之後的失敗項目必須是這些的子集。依字典序排列。
 # 產生時的核心檔：kuda/cubin
+# 產生時的模式：fill（補齊模式：KUDA_SIM_FILL_TWINS=1）
+# 核心檔缺少、由 C 對應版本補上的核心：vadd
 passed 569
 failed 25
 fail gemma4 F32: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=# :: logits pos # vs double ref

@@ -8,7 +8,9 @@
 #                     例如拿上游較新的標頭來檢查；預設是這個 projects 檢出
 #   --locks <目錄>    鎖定檔所在的目錄（預設是同目錄的 locks/）
 #   --print <標頭檔>  只印出某個標頭抽取出來的項目（除錯用）
-#   --selftest        在暫存的標頭複本上驗證這個檢查本身（會失敗與會通過的各種改法）
+#   --selftest        驗證這個檢查本身：在暫存目錄寫出自己的小型測試標頭與鎖定檔，
+#                     跑各種會失敗與會通過的改法（不讀目前的標頭，所以上游改了標頭
+#                     也不影響自我測試的結果）
 #   -h, --help        顯示這段說明
 #
 # 抽取規則（DESIGN 1.7）：去掉註解；#ifdef __cplusplus 區塊與 extern "C" 當成不存在，
@@ -384,51 +386,237 @@ check_one() { # <rel header> <header file> <lock file>; sets BROKEN
 }
 
 # ---------------------------------------------------------------------------
+# write_fixture <dir>: small synthetic stand-ins for the four locked headers,
+# at the same relative paths.  The selftest runs every case against these
+# fixed texts, never against the live headers, so its result does not depend
+# on what upstream adds to kuda.h / llm.h / gguf.h / tok.h.  The fixtures
+# carry the constructs the extractor must handle: include guards,
+# #ifdef __cplusplus / extern "C", function-like and alias #defines, line
+# continuations, comments and strings that look like code, enums with and
+# without values (and expressions), structs with comma declarators, function
+# pointer members, arrays, nested unions and anonymous typedef structs.
+write_fixture() {
+    mkdir -p "$1/kuda/include" "$1/llm/include" || return 1
+    cat > "$1/kuda/include/kuda.h" <<'EOF_FIX'
+/* kuda.h - selftest fixture (not the real header) */
+#ifndef KUDA_H
+#define KUDA_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define KUDA_VERSION 12000
+#define KUDA_FLAG_MASK 0x10
+#define KUDA_ALIGN(x, a) (((x) + (a) - 1) & ~((a) - 1))
+#define KUDA_LONG_MACRO(a, b) \
+    ((a) * (b))
+
+typedef int CUdevice;
+typedef unsigned long long CUdeviceptr;
+typedef struct CUctx_st *CUcontext;
+typedef void (*CUhostFn)(void *userData);
+
+typedef enum kudaError_enum {
+    KUDA_SUCCESS                  = 0,
+    KUDA_ERROR_INVALID_VALUE      = 1,
+    KUDA_ERROR_NOT_READY          = 600,
+    KUDA_ERROR_UNKNOWN            = 999
+} CUresult;
+
+#define KU_LAUNCH_PARAM_END            ((void *)0x00)
+#define KU_LAUNCH_PARAM_BUFFER_POINTER ((void *)0x01)
+
+CUresult kuInit(unsigned int Flags);
+CUresult kuDeviceGet(CUdevice *device, int ordinal);
+CUresult kuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, size_t ByteCount);
+CUresult kuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize);
+CUresult kuLaunchHostFunc(CUcontext ctx, CUhostFn fn, void *userData);
+const char *kuName(void); /* "a ; b" in a comment: int fake(void); */
+
+#define kuMemAlloc       kuMemAlloc_v2
+#define kuMemcpyHtoD     kuMemcpyHtoD_v2
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* KUDA_H */
+EOF_FIX
+    cat > "$1/llm/include/llm.h" <<'EOF_FIX'
+// llm.h - selftest fixture (not the real header)
+#ifndef LLM_H
+#define LLM_H
+#include <stdint.h>
+
+typedef struct llm_engine llm_engine;
+
+struct llm_cfg {
+	int n_vocab;
+	int n_layers, n_embd, n_ff;
+	char arch[32];
+	float rope_theta, rms_eps;
+};
+
+struct llm_params {
+	int max_tokens;
+	float temperature;
+	/* draft() may write up to max_toks tokens */
+	int (*draft)(void *user, const int *hist, int n, int *toks, int max_toks);
+	void *draft_user;
+};
+
+struct llm_stats {
+	int prompt_tokens;
+	int gen_tokens;
+	int decode_steps;
+	double prefill_ms, decode_ms;
+	int spec_drafts, spec_accepted;
+};
+
+llm_engine *llm_load(const char *path, const struct llm_cfg *cfg);
+int llm_ctx(const llm_engine *e);
+int llm_step(llm_engine *e, int tok, int pos, float *logits);
+const char *llm_banner(void) ; const char *llm_arch(const llm_engine *e);
+int llm_ref_forward(llm_engine *e, const int *toks, int T, double *logits);
+
+#endif
+EOF_FIX
+    cat > "$1/llm/include/gguf.h" <<'EOF_FIX'
+/* gguf.h - selftest fixture (not the real header) */
+#ifndef GGUF_H
+#define GGUF_H
+#include <stdint.h>
+
+#define GGUF_MAGIC 0x46554747
+#define GGUF_NAME "gguf /* not a comment */"
+
+enum ggml_type {
+	GGML_TYPE_F32     = 0,
+	GGML_TYPE_F16     = 1,
+	GGML_TYPE_Q4_K    = 12,
+	GGML_TYPE_BF16    = 30,
+	GGML_TYPE_TABLE_SIZE = 40
+};
+
+struct gguf_tensor_info {
+	char name[64];
+	uint32_t n_dims;
+	uint64_t dims[4];
+	enum ggml_type type;
+	uint64_t offset;
+};
+
+struct gguf_kv {
+	char key[64];
+	int type;
+	union {
+		uint8_t u8;
+		int32_t i32;
+		float f32;
+	} v;
+};
+
+typedef struct {
+	uint32_t version;
+	uint64_t n_tensors;
+} gguf_header;
+
+int gguf_find(const struct gguf_tensor_info *ti, int n, const char *name);
+
+#endif
+EOF_FIX
+    cat > "$1/llm/include/tok.h" <<'EOF_FIX'
+/* tok.h - selftest fixture (not the real header) */
+#ifndef TOK_H
+#define TOK_H
+
+enum tok_chat {
+	TOK_CHAT_CHATML = 0,
+	TOK_CHAT_LLAMA3,
+	TOK_CHAT_MISTRAL,
+	TOK_CHAT_PHI3
+};
+
+enum { TOK_BASE = 1 << 4, TOK_NEXT, TOK_LAST };
+
+int tok_encode(const char *s, int *ids, int max_ids);
+
+#endif
+EOF_FIX
+}
+
 selftest() {
     ST=$WORK/st
-    mkdir -p "$ST/base" "$ST/locks"
-    for rel in $HEADERS; do
-        if [ -f "$DEF_ROOT/$rel" ]; then
-            mkdir -p "$ST/base/$(dirname "$rel")"
-            cp "$DEF_ROOT/$rel" "$ST/base/$rel"
-        fi
-    done
+    mkdir -p "$ST/locks" || return 1
+    write_fixture "$ST/base" || { echo "  失敗  無法寫出測試用的標頭"; return 1; }
     SPASS=0
     SFAIL=0
     sok()  { SPASS=$((SPASS + 1)); echo "  通過  $1"; }
     sbad() { SFAIL=$((SFAIL + 1)); echo "  失敗  $1"; }
 
-    if sh "$SELF" --update --root "$ST/base" --locks "$ST/locks" > "$ST/update.log" 2>&1; then
-        sok "用複本產生鎖定檔"
+    if sh "$SELF" --update --root "$ST/base" --locks "$ST/locks" > "$ST/update.log" 2>&1 &&
+        [ "$(ls "$ST/locks" | wc -l | tr -d ' ')" = 4 ]; then
+        sok "用測試標頭產生鎖定檔（4 個）"
     else
-        sbad "用複本產生鎖定檔"; sed 's/^/        /' "$ST/update.log"
+        sbad "用測試標頭產生鎖定檔"; sed 's/^/        /' "$ST/update.log"
     fi
     if sh "$SELF" --root "$ST/base" --locks "$ST/locks" > "$ST/base.log" 2>&1; then
         sok "沒改過的標頭通過"
     else
         sbad "沒改過的標頭應該通過"; sed 's/^/        /' "$ST/base.log"
     fi
+    # Extractor spot checks on the fixture: one item per construct.
+    sh "$SELF" --print "$ST/base/llm/include/gguf.h" > "$ST/print.txt" 2>&1
+    sh "$SELF" --print "$ST/base/kuda/include/kuda.h" >> "$ST/print.txt" 2>&1
+    sh "$SELF" --print "$ST/base/llm/include/tok.h" >> "$ST/print.txt" 2>&1
+    sh "$SELF" --print "$ST/base/llm/include/llm.h" >> "$ST/print.txt" 2>&1
+    for want in 'define GGUF_MAGIC 1179993927' 'define KUDA_FLAG_MASK 16' \
+                'define GGUF_NAME "gguf /* not a comment */"' 'enum TOK_NEXT = (1<<4)+1' \
+                'struct struct llm_stats #005 double decode_ms' 'struct gguf_header #001 uint32_t version' \
+                'decl int llm_ctx(const llm_engine *)' 'decl const char *llm_arch(const llm_engine *)' \
+                'struct struct gguf_kv #003 union { uint8_t u8; int32_t i32; float f32; } v'; do
+        if grep -qxF "$want" "$ST/print.txt"; then
+            sok "抽取結果含「$want」"
+        else
+            sbad "抽取結果應該含「$want」"
+        fi
+    done
+    if grep -Eq 'fake|__cplusplus|^define (KUDA|LLM|GGUF|TOK)_H$' "$ST/print.txt"; then
+        sbad "註解裡的宣告、include guard 不應該變成鎖定項目"
+        grep -E 'fake|__cplusplus|^define (KUDA|LLM|GGUF|TOK)_H$' "$ST/print.txt" | sed 's/^/        /'
+    else
+        sok "註解裡的宣告、include guard 沒有變成鎖定項目"
+    fi
 
     # case_ <pass|fail> <description> <rel header> <from> <to>: replace the first
     # occurrence of the literal text <from> by <to> (awk -v turns \n and \t in
     # <to> into newline and tab), then run the check against the original locks.
+    # <from> = @DELETE@ removes the whole header instead.
     case_() {
         expect=$1 what=$2 rel=$3
         rm -rf "$ST/m"
         cp -R "$ST/base" "$ST/m"
-        awk -v from="$4" -v to="$5" '
-            !done && (i = index($0, from)) > 0 {
-                $0 = substr($0, 1, i - 1) to substr($0, i + length(from)); done = 1
-            }
-            { print }' "$ST/base/$rel" > "$ST/m/$rel"
-        if cmp -s "$ST/base/$rel" "$ST/m/$rel"; then
-            sbad "$what（改法沒有作用：標頭的內容可能變了，請更新自我測試）"
-            return
+        if [ "$4" = @DELETE@ ]; then
+            rm -f "$ST/m/$rel"
+        else
+            awk -v from="$4" -v to="$5" '
+                !done && (i = index($0, from)) > 0 {
+                    $0 = substr($0, 1, i - 1) to substr($0, i + length(from)); done = 1
+                }
+                { print }' "$ST/base/$rel" > "$ST/m/$rel"
+            if cmp -s "$ST/base/$rel" "$ST/m/$rel"; then
+                sbad "$what（改法沒有作用：自我測試的標頭與改法對不上）"
+                return
+            fi
         fi
         sh "$SELF" --root "$ST/m" --locks "$ST/locks" > "$ST/case.log" 2>&1
         rc=$?
         if [ "$expect" = fail ] && [ "$rc" = 1 ]; then
-            sok "$what → 偵測到：$(grep '^          ' "$ST/case.log" | head -n 1 | sed 's/^ *//')"
+            hit=$(grep '^          ' "$ST/case.log" | head -n 1)
+            [ -n "$hit" ] || hit=$(grep '^  失敗' "$ST/case.log" | head -n 1)
+            sok "$what → 偵測到：$(printf '%s' "$hit" | sed 's/^ *//')"
         elif [ "$expect" = pass ] && [ "$rc" = 0 ]; then
             sok "$what → 照樣通過"
         else
@@ -457,6 +645,15 @@ selftest() {
     case_ fail "改逗號宣告裡的成員名稱（llm_cfg.n_embd）" $H 'int n_layers, n_embd, n_ff' 'int n_layers, n_embed, n_ff'
     case_ fail "移除 typedef（CUdevice）" $K 'typedef int CUdevice;' ''
     case_ fail "移除函式別名 #define（kuMemAlloc）" $K '#define kuMemAlloc       kuMemAlloc_v2' ''
+    case_ fail "改巢狀 union 裡的成員（gguf_kv.v）" $G 'int32_t i32;' 'int64_t i32;'
+    case_ fail "改陣列成員的長度（llm_cfg.arch）" $H 'char arch[32];' 'char arch[16];'
+    case_ fail "拿掉參數的 const（kuMemcpyHtoD_v2）" $K 'const void *srcHost' 'void *srcHost'
+    case_ fail "改函式指標 typedef（CUhostFn）" $K 'typedef void (*CUhostFn)(void *userData);' 'typedef int (*CUhostFn)(void *userData);'
+    case_ fail "改函式式巨集的內容（KUDA_ALIGN）" $K '& ~((a) - 1))' '& ~(a))'
+    case_ fail "在匿名 typedef 結構中間插入成員（gguf_header）" $G 'uint32_t version;' 'uint32_t magic;\n\tuint32_t version;'
+    case_ fail "改列舉中由運算式推算的值（TOK_BASE）" $T 'TOK_BASE = 1 << 4' 'TOK_BASE = 1 << 5'
+    case_ fail "同一行的第二個宣告被移除（llm_arch）" $H ' const char *llm_arch(const llm_engine *e);' ''
+    case_ fail "整個標頭不見了（tok.h，鎖定檔還在）" $T @DELETE@ ''
     echo "-- 必須通過的改法"
     case_ pass "追加函式" $H 'int llm_ref_forward(' 'int llm_new_api(llm_engine *e, int x);\nint llm_ref_forward('
     case_ pass "在結構最後追加成員（llm_stats）" $H 'int spec_drafts, spec_accepted;' 'int spec_drafts, spec_accepted;\n\tint appended_member;'
@@ -467,6 +664,11 @@ selftest() {
     case_ pass "註解裡出現看起來像宣告的文字" $H 'int llm_ctx(' '/* int llm_ctx(long x); #define LLM_LOOKUP_MAX 9 */ int llm_ctx('
     case_ pass "改參數名稱" $K 'kuDeviceGet(CUdevice *device, int ordinal)' 'kuDeviceGet(CUdevice *dev_out, int index)'
     case_ pass "整數寫法 0x00 改成 0" $K '((void *)0x00)' '((void *)0)'
+    case_ pass "整數寫法 0x10 改成 16" $K '#define KUDA_FLAG_MASK 0x10' '#define KUDA_FLAG_MASK 16'
+    case_ pass "在匿名 typedef 結構最後追加成員（gguf_header）" $G 'uint64_t n_tensors;' 'uint64_t n_tensors;\n\tuint64_t n_kv;'
+    case_ pass "新增結構型別" $G 'int gguf_find(' 'struct gguf_new {\n\tint a;\n};\nint gguf_find('
+    case_ pass "改函式指標成員的參數名稱（llm_params.draft）" $H 'int *toks, int max_toks);' 'int *out, int cap);'
+    case_ pass "#ifdef __cplusplus 區塊裡的改動不算" $K 'extern "C" {' 'extern "C" {\nint cxx_only(int);'
     echo
     echo "自我測試：通過 ${SPASS}、失敗 $SFAIL"
     [ "$SFAIL" -eq 0 ]

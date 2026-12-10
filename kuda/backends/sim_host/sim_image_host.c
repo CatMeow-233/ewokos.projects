@@ -34,6 +34,23 @@
  *   leaves mod->image_copy and mod->be_priv untouched (NULL) and frees
  *   everything it allocated.
  *
+ * Fill mode (opt-in, host diagnostics only):
+ *   With the environment variable KUDA_SIM_FILL_TWINS set to exactly "1",
+ *   after a successful parse every kernel of the stable twins table
+ *   (kuda_sim_module_ops) whose name the image does not contain is appended
+ *   to the module's kernel table, with the parameter layout the core derives
+ *   for sim descriptor modules (module.c module_load_sim: natural alignment
+ *   per parameter, param_base 0x160, param_total rounded up to 4), which is
+ *   exactly what sim_abi_matches() in backend_sim.c accepts.  This lets the
+ *   CPU sim run a prebuilt image that predates the newest kernels (their C
+ *   twins already exist in ops/sim_kernels.c).  At most KUDA_MAX_KERNELS
+ *   entries; twins that do not fit or have an invalid descriptor are named
+ *   as not filled.  One line on stderr names what was filled.  The filled
+ *   entries live in mod->kernels like the parsed ones: nothing is allocated.
+ *   Without the variable (or with any other value) the behaviour is the
+ *   plain parser's.  An image that fails to parse is rejected in both modes.
+ *   The machine BSP parser (image.c) has no fill mode.
+ *
  * The other BSP symbols keep their bsp_default.c weak fallbacks
  * (kuda_backend_bsp -> CPU sim, generic device model, kuda_sim_arch_ok
  * accepting every arch); kuda_sim_module_ops comes from ops/sim_kernels.c.
@@ -41,6 +58,8 @@
 #include "internal.h"
 #include "cubin.h"
 #include "fatbin.h"
+#include <kuda_sim.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -109,6 +128,92 @@ static CUresult fill_kernel(struct kuda_kernel_info *k,
     return KUDA_SUCCESS;
 }
 
+/* ---- fill mode ---------------------------------------------------------- */
+
+static int fill_twins_requested(void)
+{
+    const char *v = getenv("KUDA_SIM_FILL_TWINS");
+    return v && strcmp(v, "1") == 0;
+}
+
+static int module_has_kernel(const struct CUmod_st *mod, const char *name)
+{
+    for (int i = 0; i < mod->nkernels; i++)
+        if (strcmp(mod->kernels[i].name, name) == 0)
+            return 1;
+    return 0;
+}
+
+/* Kernel entry for twin sk, laid out like module.c's module_load_sim (the
+ * table sim_abi_matches compares against).  Returns 0, or -1 when the
+ * descriptor is one module_load_sim would refuse. */
+static int twin_entry(struct kuda_kernel_info *k, const struct kuda_sim_kernel *sk)
+{
+    if (!sk->name || !sk->invoke || sk->nparams > KUDA_SIM_MAX_PARAMS ||
+        sk->nparams > KUDA_MAX_PARAMS)
+        return -1;
+    size_t len = strlen(sk->name);
+    if (len == 0 || len >= KUDA_NAME_MAX)
+        return -1;
+    for (unsigned p = 0; p < sk->nparams; p++) {
+        unsigned sz = sk->param_size[p];
+        if (sz == 0 || sz > 16 || (sz & (sz - 1)))
+            return -1;
+    }
+
+    memset(k, 0, sizeof(*k));
+    memcpy(k->name, sk->name, len + 1);
+    k->nparams = (uint16_t)sk->nparams;
+    k->param_base = 0x160;
+    unsigned off = 0;
+    for (unsigned p = 0; p < sk->nparams; p++) {
+        unsigned sz = sk->param_size[p];
+        off = (off + sz - 1) & ~(sz - 1);
+        k->params[p].ordinal = (uint16_t)p;
+        k->params[p].offset = (uint16_t)off;
+        k->params[p].size = (uint16_t)sz;
+        off += sz;
+    }
+    k->param_total = (uint16_t)((off + 3) & ~3u);
+    return 0;
+}
+
+/* Appends the twins the image lacks; prints one line naming them. */
+static void fill_missing_twins(CUmodule mod)
+{
+    const struct kuda_sim_module *sm = &kuda_sim_module_ops;
+    int filled = 0, missed = 0;
+
+    if (!sm->kernels)
+        return;
+    for (unsigned i = 0; i < sm->nkernels; i++) {
+        const struct kuda_sim_kernel *sk = &sm->kernels[i];
+        if (!sk->name || module_has_kernel(mod, sk->name))
+            continue;
+        if (mod->nkernels < KUDA_MAX_KERNELS &&
+            twin_entry(&mod->kernels[mod->nkernels], sk) == 0) {
+            if (filled++ == 0)
+                fprintf(stderr, "kuda sim: KUDA_SIM_FILL_TWINS=1: image (sm_%d) "
+                        "lacks kernels that have C twins; filled:", mod->arch);
+            fprintf(stderr, " %s", sk->name);
+            mod->nkernels++;
+        } else {
+            missed++;
+        }
+    }
+    if (missed) {
+        fprintf(stderr, "%s not filled (kernel table full or invalid twin "
+                "descriptor):", filled ? ";" : "kuda sim: KUDA_SIM_FILL_TWINS=1:");
+        for (unsigned i = 0; i < sm->nkernels; i++) {
+            const struct kuda_sim_kernel *sk = &sm->kernels[i];
+            if (sk->name && !module_has_kernel(mod, sk->name))
+                fprintf(stderr, " %s", sk->name);
+        }
+    }
+    if (filled || missed)
+        fputc('\n', stderr);
+}
+
 CUresult kuda_sim_module_load_image(CUmodule mod, const void *image,
                                     size_t size_hint)
 {
@@ -155,6 +260,8 @@ CUresult kuda_sim_module_load_image(CUmodule mod, const void *image,
     mod->arch = img->sm;
     mod->nkernels = img->nkernels;
     mod->be_priv = img;       /* freed by sim_module_unload */
+    if (fill_twins_requested())
+        fill_missing_twins(mod);
     return KUDA_SUCCESS;
 
 fail:

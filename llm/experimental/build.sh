@@ -24,7 +24,12 @@
 #   cuda 專用：CUDA_HOME CUDA_INC CUDA_LINK（設成空字串＝不連結 libcuda）、CUDA_MOCK=1
 #   LLMX_NO_WRAP=1  test_dev 不用 GNU ld 的 --wrap（不支援的連結器會自動改用這個方式）
 #
-# 實驗層的程式都不需要主倉庫的 system/ 目錄（不連結伺服器）。
+# 主倉庫 system/ 目錄：llm_x 與不用合成模型的測試程式都不需要。test_ext、test_e2e、mksyn
+# 用到穩定版 CLI（llm/bin/llm/llm.c）裡的合成模型產生器；fork 目前的 CLI 不需要 system/，
+# 上游較新的 CLI 會引用 system/ 的標頭（<ewoksys/vfsc.h>）。這時沒有 system/ 的話，這三個
+# 會列為「略過」（不算失敗），其他的照常建置。
+# --tests 的每個測試程式各自建置：一個失敗不影響其他的；結果寫在 $OUT_DIR/targets.status
+# （每行「名稱|ok|」、「名稱|fail|原因」或「名稱|skip|原因」），有失敗時結束碼 1。
 
 X_DIR=$(cd "$(dirname "$0")" && pwd)
 PROJS=$(cd "$X_DIR/../.." && pwd)
@@ -146,53 +151,136 @@ echo "連結："
 # shellcheck disable=SC2086
 link llm_x $(objs $SRC_X_CLI) $O_SPEED $O_ENGINE $O_LIBS $O_BACKEND
 
+TSTATUS=0
 if [ "$TESTS" = 1 ]; then
+    # Every test binary is built on its own: one that cannot be built is
+    # recorded and the others still are.  $OUT_DIR/targets.status gets one
+    # line per target, "<name>|ok|", "<name>|fail|<reason>" or
+    # "<name>|skip|<reason>" (read by tests/run.sh).
+    STATUS=$OUT_DIR/targets.status
+    : > "$STATUS"
+    st() {
+        printf '%s|%s|%s\n' "$1" "$2" "${3:-}" >> "$STATUS"
+        case $2 in
+            fail) TSTATUS=1; echo "  失敗  $1：$3" ;;
+            skip) echo "  略過  $1：$3" ;;
+        esac
+    }
+    # tcompile <log> <srcs...>: compile without stopping the script
+    tcompile() {
+        _tl=$1
+        shift
+        host_compile_objs "$OBJ" "$FLAGS" "$@" > "$_tl" 2>&1
+        _trc=$?
+        [ "$_trc" -eq 0 ] || sed 's/^/      /' "$_tl" | tail -20
+        return "$_trc"
+    }
+    # tlink <name> <objs/flags...>
+    tlink() {
+        _tn=$1
+        shift
+        # shellcheck disable=SC2086
+        if $CC $CFLAGS_EXTRA "$@" $HOST_LINK -o "$OUT_DIR/$_tn" > "$OBJ/$_tn.link.log" 2>&1; then
+            echo "  $OUT_DIR/$_tn"
+            st "$_tn" ok
+        else
+            sed 's/^/      /' "$OBJ/$_tn.link.log" | tail -20
+            st "$_tn" fail "連結失敗"
+        fi
+    }
+    # tbuild <name> <main src> <other objs...>
+    tbuild() {
+        _bn=$1
+        _bs=$2
+        shift 2
+        if [ ! -f "$_bs" ]; then
+            st "$_bn" fail "缺少原始檔 $_bs"
+        elif tcompile "$OBJ/$_bn.cc.log" "$_bs"; then
+            tlink "$_bn" "$(objs "$_bs")" "$@"
+        else
+            st "$_bn" fail "編譯 $(basename "$_bs") 失敗"
+        fi
+    }
+
     T_XK=$HOST_KUDA/experimental/ops/tests/test_xkernels.c
-    for f in "$T_XK" "$XT/test_ref.c" "$XT/test_fold.c" "$XT/test_dev.c" "$XT/test_ext.c" \
-             "$XT/test_e2e.c" "$XT/mksyn.c" "$XT/cli_unit.c"; do
-        [ -f "$f" ] || die "缺少測試原始檔 $f"
-    done
-    compile "$T_XK" "$XT/test_ref.c" "$XT/test_fold.c" "$XT/test_ext.c" "$XT/test_e2e.c" \
-        "$XT/mksyn.c" "$XT/cli_unit.c"
-    O_CLIU=$(objs "$XT/cli_unit.c")
     O_REF=$(objs "$SPEED_SRC/llmx_ref.c")
     O_FOLD=$(objs "$SPEED_SRC/llmx_fold.c")
     O_DEV=$(objs "$SPEED_SRC/llmx_dev.c")
     O_GGUF=$(objs "$HOST_LLM/libs/gguf/src/gguf.c")
 
+    # ---- tests that do not use the stable CLI ----
     # shellcheck disable=SC2086
-    link test_xkernels $(objs "$T_XK") $O_BACKEND
+    tbuild test_xkernels "$T_XK" $O_BACKEND
     # shellcheck disable=SC2086
-    link test_ref $(objs "$XT/test_ref.c") $O_REF
+    tbuild test_ref "$XT/test_ref.c" $O_REF
     # shellcheck disable=SC2086
-    link test_fold $(objs "$XT/test_fold.c") $O_FOLD $O_REF $O_GGUF
+    tbuild test_fold "$XT/test_fold.c" $O_FOLD $O_REF $O_GGUF
     # test_dev: device-memory accounting and fault injection need GNU ld --wrap
     WRAPS=kuMemAlloc_v2,--wrap=kuMemFree_v2,--wrap=kuMemsetD32_v2,--wrap=kuMemcpyHtoD_v2
     WRAPS=$WRAPS,--wrap=kuMemcpyDtoH_v2,--wrap=kuLaunchKernel,--wrap=kuStreamSynchronize
     WRAPPED=0
-    if [ "${LLMX_NO_WRAP:-}" != 1 ]; then
+    if [ ! -f "$XT/test_dev.c" ]; then
+        st test_dev fail "缺少原始檔 $XT/test_dev.c"
+        WRAPPED=2
+    elif [ "${LLMX_NO_WRAP:-}" != 1 ]; then
         # shellcheck disable=SC2086
         if $CC -DLLMX_TEST_WRAP $FLAGS -c "$XT/test_dev.c" -o "$OBJ/test_dev_wrap.o" &&
             $CC $CFLAGS_EXTRA "$OBJ/test_dev_wrap.o" $O_DEV $O_REF $O_BACKEND -Wl,--wrap=$WRAPS $HOST_LINK \
                 -o "$OUT_DIR/test_dev" 2>"$OBJ/test_dev_wrap.err"; then
             WRAPPED=1
             echo "  $OUT_DIR/test_dev（含 --wrap 記憶體帳與故障注入）"
+            st test_dev ok
         else
             echo "  注意：連結器不支援 --wrap，test_dev 改用不含記憶體帳的版本"
         fi
     fi
     if [ "$WRAPPED" = 0 ]; then
         # shellcheck disable=SC2086
-        $CC $FLAGS -c "$XT/test_dev.c" -o "$OBJ/test_dev_plain.o" || die "編譯 test_dev.c 失敗"
-        # shellcheck disable=SC2086
-        link test_dev "$OBJ/test_dev_plain.o" $O_DEV $O_REF $O_BACKEND
+        if $CC $FLAGS -c "$XT/test_dev.c" -o "$OBJ/test_dev_plain.o"; then
+            # shellcheck disable=SC2086
+            tlink test_dev "$OBJ/test_dev_plain.o" $O_DEV $O_REF $O_BACKEND
+        else
+            st test_dev fail "編譯 test_dev.c 失敗"
+        fi
+    fi
+
+    # ---- tests that use the synthetic models of the stable CLI ----
+    # cli_unit.c includes bin/llm/llm.c (upstream-owned).  Upstream's newer
+    # CLI includes system-dir headers (<ewoksys/vfsc.h>) and calls the
+    # ewoksys vfs functions that SRC_HOST_SHIM stands in for on a host.  When
+    # the system dir is missing and the CLI cannot compile without it, these
+    # targets are skipped (not failed); everything else is still built.
+    CLIU=ok
+    CLIU_WHY=
+    if [ ! -f "$XT/cli_unit.c" ] || [ ! -f "$SRC_CLI" ]; then
+        CLIU=fail
+        CLIU_WHY="缺少 $XT/cli_unit.c 或 $SRC_CLI"
+    elif ! tcompile "$OBJ/cli_unit.cc.log" "$XT/cli_unit.c" $SRC_HOST_SHIM; then
+        if ! host_have_sys && grep -Eq 'No such file|file not found' "$OBJ/cli_unit.cc.log"; then
+            CLIU=skip
+            CLIU_WHY="穩定版 CLI（llm/bin/llm/llm.c）需要 system 目錄的標頭才能編譯，找不到 $HOST_SYS（用 EWOKOS_SYS 指定）"
+        else
+            CLIU=fail
+            CLIU_WHY="編譯 cli_unit.c（含穩定版 CLI）失敗"
+        fi
     fi
     # shellcheck disable=SC2086
-    link test_ext $(objs "$XT/test_ext.c") $O_CLIU $O_ENGINE $O_LIBS $O_BACKEND
-    # shellcheck disable=SC2086
-    link test_e2e $(objs "$XT/test_e2e.c") $O_CLIU $O_SPEED $O_ENGINE $O_LIBS $O_BACKEND
-    # shellcheck disable=SC2086
-    link mksyn $(objs "$XT/mksyn.c") $O_CLIU $O_ENGINE $O_LIBS $O_BACKEND
+    O_CLIU="$(objs "$XT/cli_unit.c") $(objs $SRC_HOST_SHIM)"
+    for t in test_ext test_e2e mksyn; do
+        case $CLIU in
+            ok)
+                # shellcheck disable=SC2086
+                case $t in
+                    test_ext) tbuild test_ext "$XT/test_ext.c" $O_CLIU $O_ENGINE $O_LIBS $O_BACKEND ;;
+                    test_e2e) tbuild test_e2e "$XT/test_e2e.c" $O_CLIU $O_SPEED $O_ENGINE $O_LIBS $O_BACKEND ;;
+                    mksyn) tbuild mksyn "$XT/mksyn.c" $O_CLIU $O_ENGINE $O_LIBS $O_BACKEND ;;
+                esac
+                ;;
+            skip) st "$t" skip "$CLIU_WHY" ;;
+            *) st "$t" fail "$CLIU_WHY" ;;
+        esac
+    done
+    echo "測試程式：$(grep -c '|ok|' "$STATUS") 個建好，$(grep -c '|skip|' "$STATUS") 個略過，$(grep -c '|fail|' "$STATUS") 個失敗（$STATUS）"
 fi
 
 echo
@@ -206,5 +294,9 @@ elif [ "${CUDA_MOCK:-}" = 1 ]; then
 else
     echo "下一步（真顯卡，實驗核心模組用 build_cubins_sm120.sh 產生的那一份）："
     echo "  $OUT_DIR/llm_x selftest --module $HOST_LLM/build/cubin_sm_120/ops_x.cubin"
+fi
+if [ "$TSTATUS" != 0 ]; then
+    echo "有測試程式建置失敗（見上面的訊息）。" >&2
+    exit 1
 fi
 exit 0

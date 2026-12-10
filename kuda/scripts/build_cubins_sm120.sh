@@ -9,7 +9,8 @@
 #   1. 檢查工具鏈認不認得目標架構（認不得是工具鏈太舊，不是核心的問題）。
 #   2. 逐檔試編，依 kuda/scripts/kernels.manifest 的分組回報：
 #        必備   llm 引擎少了就不能啟動的核心
-#        加速   llm 有用到但缺了會自動退回較慢路徑的核心
+#        加速   llm 有用到但缺了會自動退回較慢路徑的核心，以及只有某些模型架構
+#               （例如 qwen35、gemma4）載入時才要的核心：編不過時那些架構無法載入
 #        其他   ops_all.cu 裡 llm 用不到的核心
 #      清單沒列到的核心檔（例如上游新加的）一律當「加速」處理，並標成「未分類」。
 #      有些檔要先引入別的檔才編得過（清單裡寫在檔名後面的相依檔），
@@ -36,7 +37,7 @@
 # 結束碼：
 #   0  ops.cubin 已產生，可以進行下一步
 #   1  有必備核心編不過
-#   2  工具鏈有問題：找不到 nvcc，或它不認得目標架構
+#   2  工具鏈有問題：找不到 nvcc，或它不認得目標架構；或輸出目錄不能用（建不起來，或就是核心原始檔目錄）
 #   3  必備核心逐檔都過，但合併成單一檔時失敗
 #
 # 不會改動既有的 cubin/ops.cubin（那是 sm_87 的版本）。
@@ -90,6 +91,17 @@ gpu gpu/tiled_gemm.cu
 gpu gpu/wmma_gemm.cu
 gpu gpu/tf32rate_gemm.cu'
 
+# The output dirs must not be a kernel source dir: the generated ops_llm.cu
+# (or a later glob) would be picked up as a kernel file on the next run.
+same_dir() { [ -d "$1" ] && [ -d "$2" ] && [ "$(cd "$1" && pwd -P)" = "$(cd "$2" && pwd -P)" ]; }
+for d in "$OPS" "$OPS/gpu" "$XOPS"; do
+    for o in "$OUT_DIR" "$X_OUT_DIR"; do
+        if same_dir "$o" "$d"; then
+            echo "輸出目錄 $o 就是核心原始檔目錄，請用 OUT_DIR／X_OUT_DIR 指定別的目錄。" >&2
+            exit 2
+        fi
+    done
+done
 mkdir -p "$OUT_DIR/logs" "$OUT_DIR/trial" || { echo "無法建立輸出目錄 $OUT_DIR" >&2; exit 2; }
 # 輸出目錄預設在程式碼庫裡。只有 ops.cubin（與 ops_full.cubin）值得提交；
 # 試編的中間產物、記錄，以及含本機絕對路徑的彙總檔都不該進版本庫。
@@ -120,7 +132,9 @@ if ! $NVCC $NVCC_FLAGS -arch="$CUDA_ARCH" -cubin -o "$OUT_DIR/trial/_probe.cubin
         > "$OUT_DIR/logs/_probe.log" 2>&1 < /dev/null; then
     echo
     echo "工具鏈不認得 ${CUDA_ARCH}，或無法產生 cubin。這是工具鏈的問題，不是核心的問題。" >&2
-    echo "sm_120 需要 CUDA Toolkit 12.8 以上，建議 13.x。nvcc 的訊息：" >&2
+    echo "sm_120 需要 CUDA Toolkit 12.8 以上，建議 13.x。" >&2
+    echo "如果訊息是 unsupported GNU version（主機的 gcc 太新），請用 NVCC_FLAGS=\"-ccbin <支援的 gcc>\" 指定。" >&2
+    echo "nvcc 的訊息：" >&2
     sed 's/^/    /' "$OUT_DIR/logs/_probe.log" | tail -5 >&2
     exit 2
 fi
@@ -259,7 +273,9 @@ grep "^W$TAB" "$OUT_DIR/logs/classes.txt" | cut -f2- | sed 's/^/注意：/'
 UNCLASSIFIED=$(awk -F'\t' '$1 == "E" && $5 == "unclassified" { printf "%s ", $3 }' "$OUT_DIR/logs/classes.txt")
 if [ -n "$UNCLASSIFIED" ]; then
     echo "未分類的核心檔（清單沒有列；可能是上游新加的）：$UNCLASSIFIED"
-    echo "  暫時當成「加速」（ops/gpu/ 底下的當成「純 GPU」）處理。請把它們補進 $MANIFEST。"
+    echo "  暫時當成「加速」（ops/gpu/ 底下的當成「純 GPU」）處理。"
+    echo "  請在 $MANIFEST 為每個檔加一行「<分組> <檔名.cu> [相依檔.cu ...]」，"
+    echo "  分組是 required、optional、other 或 gpu（說明在清單開頭），例如：optional rms_add.cu"
 fi
 echo
 
@@ -360,6 +376,8 @@ done
 # nvcc -cubin 一次只吃一個輸入檔，llm 也只載入一個模組檔，
 # 所以照 scripts/ops_all.cu 的順序產生一份彙總檔，但拿掉純 GPU 組的檔。
 AGG="$OUT_DIR/ops_llm.cu"
+# $OPS as a sed replacement text: escape the characters special there.
+OPS_SED=$(printf '%s\n' "$OPS" | sed 's/[\\|&]/\\&/g')
 
 # gen_agg <要排除的核心名稱，以空白分隔>：產生彙總檔。
 gen_agg() {
@@ -371,7 +389,7 @@ gen_agg() {
                 case "$line" in *"/$x.cu\""*) skip=1 ;; esac
             done
             [ "$skip" -eq 0 ] && echo "$line"
-        done | sed "s|\"\.\./libs/kuda/ops/|\"$OPS/|"
+        done | sed "s|\"\.\./libs/kuda/ops/|\"$OPS_SED/|"
     } > "$AGG"
 }
 
@@ -514,7 +532,8 @@ echo "  其他核心：通過 $(count 其他 通過)、失敗 $(count 其他 失
 echo "  純 GPU 核心（llm 不需要）：通過 $(count 純GPU 通過)、失敗 $GPU_FAIL"
 
 if [ "$(count 加速 失敗)" -gt 0 ]; then
-    echo "  加速核心編不過的：$(failed_list 加速)（llm 會自動退回較慢的路徑）"
+    echo "  加速核心編不過的：$(failed_list 加速)（llm 會退回較慢的路徑；若是某些模型架構才要的核心，"
+    echo "    那些架構會無法載入，見 kernels.manifest 的註解）"
 fi
 if [ "$GPU_FAIL" -gt 0 ]; then
     echo "  純 GPU 核心編不過的：$(failed_list 純GPU)（不影響 llm）"

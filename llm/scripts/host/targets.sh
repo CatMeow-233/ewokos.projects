@@ -55,9 +55,14 @@
 #                        CLI also needs SRC_SERVER and SRC_SYSDEPS)
 #           SRC_SERVER   llm/bin/llm_server/llm_server.c (needs SRC_SYSDEPS;
 #                        -DLLM_SERVER_STANDALONE for the stand-alone server)
-#           SRC_SYSDEPS  tinyjson.c mstr.c (system dir) + llm/tests/host/vfs_shim.c
-#           SRC_KUDA_SIM libkuda core (src/*.c minus the pending Orin files
-#                        backend_ga10b.c backend_orin.c ga10b.c, whichever exist)
+#           SRC_HOST_SHIM llm/tests/host/vfs_shim.c: host stand-ins for the
+#                        ewoksys vfs calls of the CLI and tinyjson (no system
+#                        dir needed to compile it)
+#           SRC_SYSDEPS  tinyjson.c mstr.c (system dir) + SRC_HOST_SHIM
+#           SRC_KUDA_SIM libkuda core (src/*.c minus HOST_KUDA_CORE_SKIP, the
+#                        pending Orin files that kuda/libs/kuda/Makefile keeps
+#                        out through ORIN_PENDING; fallback list backend_ga10b.c
+#                        backend_orin.c ga10b.c)
 #                        + ops/*.cu + sim_kernels.c + sim_perf.c + the image
 #                        parser: the machine BSP's image.c (+ ga10b_model.c)
 #                        when $HOST_ORIN_BSP/src/image.c exists, otherwise the
@@ -157,15 +162,34 @@ SRC_TOK="$HOST_LLM/libs/tok/src/tok.c"
 SRC_GGUF="$HOST_LLM/libs/gguf/src/gguf.c $HOST_LLM/libs/gguf/src/dequant.c $HOST_LLM/libs/gguf/src/quant.c"
 SRC_CLI="$HOST_LLM/bin/llm/llm.c"
 SRC_SERVER="$HOST_LLM/bin/llm_server/llm_server.c"
-SRC_SYSDEPS="$HOST_SYS/basic/libs/tinyjson/src/tinyjson.c $HOST_SYS/basic/libc/libewoksys/ewoksys/src/mstr.c $HOST_LLM/tests/host/vfs_shim.c"
+SRC_HOST_SHIM="$HOST_LLM/tests/host/vfs_shim.c"
+SRC_SYSDEPS="$HOST_SYS/basic/libs/tinyjson/src/tinyjson.c $HOST_SYS/basic/libc/libewoksys/ewoksys/src/mstr.c $SRC_HOST_SHIM"
 
 # libkuda core: every src/*.c except the pre-split Orin backend files that
-# libs/kuda/Makefile keeps out (ORIN_PENDING); they do not compile on a host.
+# libs/kuda/Makefile keeps out of the library; they do not compile on a host.
+# The list is read from the Makefile's ORIN_PENDING variable (object paths
+# like $(ARCH)/src/ga10b.o, '=' or '+=', '\' continuations), so an upstream
+# change of that list needs no edit here.  Fallback when the Makefile or the
+# variable is missing: the list as of this writing.
+HOST_KUDA_CORE_SKIP=
+if [ -f "$HOST_KUDA/libs/kuda/Makefile" ]; then
+    HOST_KUDA_CORE_SKIP=$(awk '
+        !on && /^[ \t]*ORIN_PENDING[ \t]*[:+]?=/ { on = 1; sub(/^[^=]*=/, "") }
+        on {
+            line = $0
+            cont = sub(/\\[ \t]*$/, "", line)
+            n = split(line, w, /[ \t]+/)
+            for (i = 1; i <= n; i++)
+                if (w[i] ~ /\.o$/) { x = w[i]; sub(/^.*\//, "", x); sub(/\.o$/, ".c", x); print x }
+            if (!cont) on = 0
+        }' "$HOST_KUDA/libs/kuda/Makefile" | tr '\n' ' ' | sed 's/ $//')
+fi
+[ -n "$HOST_KUDA_CORE_SKIP" ] || HOST_KUDA_CORE_SKIP="backend_ga10b.c backend_orin.c ga10b.c"
 _host_core=
 for _host_f in "$HOST_KUDA"/libs/kuda/src/*.c; do
     [ -f "$_host_f" ] || continue
-    case ${_host_f##*/} in
-        backend_ga10b.c|backend_orin.c|ga10b.c) ;;
+    case " $HOST_KUDA_CORE_SKIP " in
+        *" ${_host_f##*/} "*) ;;
         *) _host_core="$_host_core $_host_f" ;;
     esac
 done

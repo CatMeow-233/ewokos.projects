@@ -16,11 +16,13 @@
 #   6. 用真的建置腳本 build_linux_5090.sh 對假驅動連結出 llm 與 llm_server
 #   7. build_cubins_sm120.sh 在各種情況下的摘要與結束碼（用假的 nvcc）
 #   8. 真顯卡建置的引擎載入煙霧測試：假驅動的寬鬆模式（MOCK_CUDA_ANY_KERNEL=1）下
-#      跑 llm --selftest，不能因訊號結束（例如記憶體區段錯誤），而且要印出摘要行
+#      跑 llm --selftest，要正常結束（不能因訊號結束，例如記憶體區段錯誤）、
+#      至少進到第一個模型的檢查段落、真的發射過核心、而且沒有模型載入失敗。
+#      數值沒有意義，所以不看摘要行，也不看任何數值檢查有沒有通過
 #
 # 所有產物都寫到暫存目錄，不會寫進這個程式碼庫。
 # 用法：sh run_selfcheck.sh        （可用 CC、OUT_DIR 覆寫編譯器與暫存目錄）
-# 需要主倉庫 system 目錄的項目（[2] 的 llm_server、[6]、[8]）預設找 projects 旁邊的
+# 需要主倉庫 system 目錄的項目（[2] 的 llm 與 llm_server、[6]、[8]）預設找 projects 旁邊的
 # system/；可用 EWOKOS_SYS 指定。找不到時那些項目會略過並說明，不算失敗。
 
 set -u
@@ -118,8 +120,10 @@ else
                 echo "$comp absent 0" >> "$NM/components.txt"
                 continue
             fi
-            # llm_server.c includes tinyjson.h from the system dir.
-            if [ "$comp" = SERVER ] && ! host_have_sys; then
+            # llm_server.c includes tinyjson.h from the system dir, and
+            # upstream's newer bin/llm/llm.c includes ewoksys headers from it:
+            # both are checked only when the system dir exists (as in [6]).
+            if { [ "$comp" = SERVER ] || [ "$comp" = CLI ]; } && ! host_have_sys; then
                 echo "$comp nosys $nsrc" >> "$NM/components.txt"
                 continue
             fi
@@ -142,7 +146,7 @@ else
             case $st in
                 ok)     COMP_OK="$COMP_OK $comp"; cat "$NM/$comp.objs" >> "$NM/consumer_objs.txt" ;;
                 absent) echo "  略過  元件 $comp：還沒有原始檔" ;;
-                nosys)  echo "  略過  元件 $comp：找不到 ${SYS}（llm_server 需要 system 目錄的 tinyjson）" ;;
+                nosys)  echo "  略過  元件 $comp：找不到 ${SYS}（llm 與 llm_server 需要 system 目錄的標頭）" ;;
                 *)      COMP_FAIL="$COMP_FAIL $comp"
                         bad "元件 $comp（$nsrc 個原始檔）以真顯卡設定編譯失敗，無法檢查它用到的符號"
                         grep -i 'error' "$NM/$comp.log" | head -6 | sed 's/^/        /' ;;
@@ -320,10 +324,46 @@ if [ -f "$OUT/cub_ok/ops_llm.cu" ] && ! grep '^#include' "$OUT/cub_ok/ops_llm.cu
 else
     bad "彙總檔內容不對（預期 $NAGG 個核心檔）"
 fi
-if grep -q '未分類' "$OUT/cub_ok.log"; then
-    bad "kernels.manifest 沒有涵蓋全部核心檔：$(grep -m1 '未分類的核心檔' "$OUT/cub_ok.log")"
+# Deliberately a failure: a merge that adds kernel files must classify them.
+UNCL=$(awk -F'\t' '$1 == "E" && $5 == "unclassified" { printf "%s ", $3 }' "$OUT/cub_ok/logs/classes.txt" 2>/dev/null)
+if [ -n "$UNCL" ] || grep -q '未分類' "$OUT/cub_ok.log"; then
+    bad "kernels.manifest 沒有涵蓋全部核心檔。未分類的檔：${UNCL:-（見 $OUT/cub_ok.log）}"
+    cat <<EOF
+        請在 kuda/scripts/kernels.manifest 為每個未分類的檔加一行：<分組> <檔名.cu> [相依檔.cu ...]
+        分組決定這個檔在 5090 上（build_cubins_sm120.sh）編不過時的後果：
+          required  llm.c 用 CHECK(kuModuleGetFunction(...)) 取用、每個模型都要的核心。
+                    編不過時建置失敗（結束碼 1），不產生 ops.cubin。只有這一組會擋下建置。
+          optional  llm.c 選用表裡的核心（缺了退回較慢路徑），或只有某些模型架構載入時
+                    才要的核心（例如 qwen35、gemma4；請在註解寫明是哪個架構）。
+                    編不過時從 ops.cubin 拿掉再合併，結束碼 0，那些架構會無法載入。
+          other     ops_all.cu 有、llm 用不到。編不過時同樣拿掉，結束碼 0。
+          gpu       ops/gpu/ 底下的純 GPU 效能核心。不進 ops.cubin，編不過不影響結束碼。
+        怎麼判斷：在 llm/libs/engine/src/llm.c 的 kuda_setup() 找這個檔的核心名稱
+        （CHECK(...) 是 required；opt[] 表或「needs kernel」「requires」的架構檢查是 optional）。
+        用到別的核心檔的裝置函式或巨集時，把那些檔寫在後面當相依檔。
+        例：optional rms_add.cu
+            optional gemv_an.cu q4k_gemv.cu q6k_gemv.cu
+        同一批行也要照抄進 kuda/scripts/build_cubins_sm120.sh 的 FALLBACK_MANIFEST（下一項會比對兩者）。
+EOF
 else
     ok "kernels.manifest 涵蓋全部核心檔（沒有未分類的檔）"
+fi
+# The embedded fallback of build_cubins_sm120.sh must equal the manifest
+# (group, file and deps of every line, in order; comments and spacing ignored).
+# Compared directly: comparing build results alone cannot see a difference in
+# the order or the deps of optional entries.
+sed 's/#.*//' "$MANIFEST" 2>/dev/null | awk 'NF { $1 = $1; print }' > "$OUT/manifest.norm"
+awk 'BEGIN { q = sprintf("%c", 39) }
+     !on && index($0, "FALLBACK_MANIFEST=" q) == 1 { on = 1; $0 = substr($0, length("FALLBACK_MANIFEST=") + 2) }
+     on { last = (substr($0, length($0), 1) == q); if (last) $0 = substr($0, 1, length($0) - 1)
+          if (NF) { $1 = $1; print }
+          if (last) exit }' "$CUB" > "$OUT/fallback.norm"
+if [ -s "$OUT/manifest.norm" ] && cmp -s "$OUT/manifest.norm" "$OUT/fallback.norm"; then
+    ok "build_cubins_sm120.sh 內建的 FALLBACK_MANIFEST 和 kernels.manifest 一致（$(wc -l < "$OUT/manifest.norm" | tr -d ' ') 行）"
+else
+    bad "build_cubins_sm120.sh 內建的 FALLBACK_MANIFEST 和 kernels.manifest 不一致"
+    echo "        把 kernels.manifest 去掉註解後的每一行照順序抄進 FALLBACK_MANIFEST。差異（< 清單、> 內建）："
+    diff "$OUT/manifest.norm" "$OUT/fallback.norm" | grep '^[<>]' | head -12 | sed 's/^/          /'
 fi
 
 if [ -f "$OUT/cub_ok/.gitignore" ] && grep -q '^ops_llm.cu$' "$OUT/cub_ok/.gitignore" && grep -q '^trial/$' "$OUT/cub_ok/.gitignore"; then
@@ -412,11 +452,35 @@ echo
 echo "[8] 真顯卡建置的引擎載入煙霧測試（假驅動的寬鬆模式）"
 # The llm from [6] is linked against the mock driver.  With
 # MOCK_CUDA_ANY_KERNEL=1 every kernel name resolves to a no-op, so the engine
-# gets through loading and --selftest; the numbers mean nothing, the check is
-# only "not killed by a signal" and "summary line printed".  This is the
-# regression test for the missing ALLOCs in weights_bind() (SIGSEGV at load).
+# can load every synthetic model and step it, but every number it computes is
+# garbage.  What this section must catch is a crash while loading or stepping
+# (the missing ALLOCs in weights_bind() died with SIGSEGV in weights_upload),
+# NOT the outcome of any numeric check: upstream's selftest keeps growing and
+# may stop early on a data-dependent check (e.g. "qwen35 verify step of 8
+# tokens > 4", exit 1) before its summary line.  The smoke passes iff ALL of:
+#   (a) exit code < 128 and not the timeout's 124: the process ended on its
+#       own, not by a signal (the shell reports 128+N) and not by a hang;
+#   (b) the mock's exit report "mock: N no-op launches" with N > 0: it is
+#       printed by a destructor of mock_cuda.c, which runs only on a normal
+#       exit()/return from main (never after a signal or abort), and N > 0
+#       proves the engine got past loading and launched kernels;
+#   (c) at least one selftest section header ("== ... ==", printed after the
+#       first model loaded): the first model section was reached;
+#   (d) no "load failed" line: under the permissive mock kernel lookup cannot
+#       fail, so any model that fails to load is a load-time regression.
+# Not required: the summary line, exit code 0, or any [PASS] line.
 # --selftest writes temporary .gguf files into the cwd: run in the scratch dir.
 SMOKE_CUBIN="$KUDA/cubin/ops.cubin"
+# Upper bound for one --selftest run (seconds), used only when timeout(1) exists.
+SMOKE_TIMEOUT=${SMOKE_TIMEOUT:-900}
+smoke_run() { # <dir> <log> [env assignments...]
+    sr_dir=$1; sr_log=$2; shift 2
+    if command -v timeout > /dev/null 2>&1; then
+        (cd "$sr_dir" && env "$@" timeout "$SMOKE_TIMEOUT" "$OUT/build/llm" --selftest "$SMOKE_CUBIN" > "$sr_log" 2>&1; echo $?)
+    else
+        (cd "$sr_dir" && env "$@" "$OUT/build/llm" --selftest "$SMOKE_CUBIN" > "$sr_log" 2>&1; echo $?)
+    fi
+}
 if [ ! -f "$SYS/basic/libs/tinyjson/src/tinyjson.c" ]; then
     echo "  略過  找不到 ${SYS}（需要 [6] 連結出的 llm）"
 elif [ ! -x "$OUT/build/llm" ]; then
@@ -426,15 +490,26 @@ elif [ ! -f "$SMOKE_CUBIN" ]; then
 else
     rm -rf "$OUT/smoke" "$OUT/smoke_neg"
     mkdir -p "$OUT/smoke" "$OUT/smoke_neg"
-    rc=$(cd "$OUT/smoke" && MOCK_CUDA_ANY_KERNEL=1 "$OUT/build/llm" --selftest "$SMOKE_CUBIN" > "$OUT/smoke.log" 2>&1; echo $?)
-    summary=$(grep -E '^selftest: [0-9]+ passed' "$OUT/smoke.log" | tail -1)
-    if [ "$rc" -lt 128 ] && [ -n "$summary" ]; then
-        ok "寬鬆模式下 llm --selftest 跑完（結束碼 ${rc}，「${summary}」；$(grep -o 'mock: [0-9]* no-op launches, max [0-9]* between syncs' "$OUT/smoke.log" | head -1)）"
+    rc=$(smoke_run "$OUT/smoke" "$OUT/smoke.log" MOCK_CUDA_ANY_KERNEL=1)
+    # (b): the report may share a line with unflushed stdout, so match anywhere.
+    nnop=$(grep -o 'mock: [0-9]* no-op launches' "$OUT/smoke.log" | tail -1 | awk '{ print $2 }')
+    nsec=$(grep -c '^== .* ==$' "$OUT/smoke.log")
+    nlf=$(grep -c 'load failed' "$OUT/smoke.log")
+    why=""
+    if [ "$rc" -ge 128 ]; then why="被訊號 $((rc - 128)) 結束"
+    elif [ "$rc" = 124 ] && command -v timeout > /dev/null 2>&1; then why="超過 ${SMOKE_TIMEOUT} 秒沒有結束"
+    elif [ -z "$nnop" ] || [ "$nnop" -eq 0 ]; then why="沒有假驅動的結束報告（不是正常結束，或沒有發射過任何核心）"
+    elif [ "$nsec" -eq 0 ]; then why="沒有進到第一個模型的檢查段落"
+    elif [ "$nlf" -gt 0 ]; then why="有模型載入失敗：$(grep -m1 'load failed' "$OUT/smoke.log")"
+    fi
+    if [ -z "$why" ]; then
+        summary=$(grep -E '^selftest: [0-9]+ passed' "$OUT/smoke.log" | tail -1)
+        ok "寬鬆模式下真顯卡建置的引擎能載入並執行（結束碼 ${rc}，走過 $nsec 個檢查段落，${summary:-沒有摘要行（數值檢查提早結束，不影響判定）}；$(grep -o 'mock: [0-9]* no-op launches, max [0-9]* between syncs' "$OUT/smoke.log" | tail -1)）"
     else
-        bad "寬鬆模式下 llm --selftest 沒有跑完（結束碼 ${rc}$( [ "$rc" -ge 128 ] && echo "，被訊號 $((rc - 128)) 結束")）"
+        bad "寬鬆模式下真顯卡建置的引擎沒有通過煙霧測試：$why（結束碼 ${rc}）"
         tail -4 "$OUT/smoke.log" | sed 's/^/        /'
     fi
-    rc=$(cd "$OUT/smoke_neg" && "$OUT/build/llm" --selftest "$SMOKE_CUBIN" > "$OUT/smoke_neg.log" 2>&1; echo $?)
+    rc=$(smoke_run "$OUT/smoke_neg" "$OUT/smoke_neg.log")
     if [ "$rc" != 0 ] && [ "$rc" -lt 128 ] && grep -q 'named symbol not found' "$OUT/smoke_neg.log"; then
         ok "對照組：不開寬鬆模式時，假驅動照樣回報 named symbol not found（結束碼 ${rc}）"
     else
