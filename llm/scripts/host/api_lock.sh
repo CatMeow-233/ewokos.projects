@@ -1,9 +1,12 @@
 #!/bin/sh
-# api_lock.sh - 穩定 API 的鎖定檢查：kuda.h、llm.h、gguf.h、tok.h 只能「新增」，不能改動或移除。
+# api_lock.sh - 穩定 API 的鎖定檢查：kuda.h、kuda_sim.h、llm.h、gguf.h、tok.h 只能「新增」，
+# 不能改動或移除。
 #
 # 用法：sh llm/scripts/host/api_lock.sh [選項]
-#   （不帶選項）      檢查目前的標頭是否仍然包含鎖定檔裡的每一項（允許新增）
-#   --update          用目前的標頭改寫鎖定檔（刻意改動 API 時才用，並在提交說明裡交代）
+#   （不帶選項）      檢查目前的標頭是否仍然包含鎖定檔裡的每一項（允許新增）。
+#                     標頭存在卻沒有鎖定檔、或鎖定檔裡一項都沒有，都算失敗
+#   --update          用目前的標頭改寫鎖定檔（刻意改動 API 時才用，並在提交說明裡交代）；
+#                     這也是建立鎖定檔唯一的方法
 #   --root <目錄>     到這個目錄底下找標頭（結構同 projects：kuda/include/kuda.h 等），
 #                     例如拿上游較新的標頭來檢查；預設是這個 projects 檢出
 #   --locks <目錄>    鎖定檔所在的目錄（預設是同目錄的 locks/）
@@ -19,7 +22,15 @@
 #   define <名稱> <值>           #define（整數字面值一律換成十進位；沒有值的不鎖）
 #   enum <名稱> = <值>           列舉常數（沒寫值的照 C 規則推算）
 #   struct <型別> #<序號> <成員> 結構成員：成員只能加在最後面（前綴規則）
-# 檢查通過的條件：鎖定檔的每一行都還在（多出來的不管）。
+# 條件編譯：#if 0 的內容當成不存在（#else 那一段照常）；include guard 與 __cplusplus 區塊
+# 不算條件；其他 #if／#ifdef／#ifndef／#elif／#else 裡的項目前面加上
+#   cond <條件> <項目>           例如 cond defined(FLAG) decl int f(int)
+# 所以鎖定的項目被移進新的條件裡，會當成「被移除」。
+# 巨集遮蓋：任何一個標頭裡的 #define（含沒有值的、函式式的；include guard 除外）的名稱，
+# 不能和鎖定的宣告、typedef 或列舉常數的名稱相同（鎖定檔裡本來就有的同名 define 除外）。
+# 檢查通過的條件：鎖定檔的每一行都還在（多出來的不管），而且沒有上面那種巨集。
+# 另外，kuda/libs/kuda/include/kuda_sim.h 存在而且和 kuda/include/kuda_sim.h 不同時，
+# 印一行「注意」（不算失敗）。
 #
 # 結束碼：0 通過；1 有項目被改動或移除（或自我測試失敗）；2 用法錯誤。
 
@@ -27,7 +38,10 @@ set -u
 HOST_DIR=$(cd "$(dirname "$0")" && pwd)
 SELF=$HOST_DIR/api_lock.sh
 DEF_ROOT=$(cd "$HOST_DIR/../../.." && pwd)
-HEADERS="kuda/include/kuda.h llm/include/llm.h llm/include/gguf.h llm/include/tok.h"
+HEADERS="kuda/include/kuda.h kuda/include/kuda_sim.h llm/include/llm.h llm/include/gguf.h llm/include/tok.h"
+# Second copy of kuda_sim.h inside the upstream library (host builds see only
+# kuda/include); a difference between the two is reported as a note.
+SIM_COPY=kuda/libs/kuda/include/kuda_sim.h
 
 usage() {
     sed -n '2,/^$/s/^# \{0,1\}//p' "$SELF"
@@ -216,26 +230,75 @@ function canon_plain(T, a, b,    O, n, k) {
 }
 
 # ---- preprocessor ----------------------------------------------------------
+# Condition stack (DESIGN 1.7): ty[k] is "g" (include guard, transparent),
+# "c" (__cplusplus, its C++ branch skipped), "z" (#if 0 / the dead branch of
+# #if 1, skipped), "t" (transparent: the live branch of #if 0 / #if 1) or "o"
+# (any other condition; its canonical text is cnd[k] and items under it get
+# a "cond <text> " prefix).  cu[k] is the expression of the current branch,
+# pv[k] the negated earlier branches of the same #if/#elif chain.
 function skipping(    k) { for (k = 1; k <= sp; k++) if (sk[k]) return 1; return 0 }
-function directive(line,    kw, arg, nm, body, P, np) {
+function cur_cond(    k, s) {
+    s = ""
+    for (k = 1; k <= sp; k++) if (ty[k] == "o") s = s (s == "" ? "" : "&&") cnd[k]
+    return s
+}
+# Canonical condition text: "defined X" -> "defined(X)", no whitespace.
+function canon_cond(e,    out, nm) {
+    out = ""
+    while (match(e, /defined[ \t]+[A-Za-z_][A-Za-z0-9_]*/)) {
+        nm = substr(e, RSTART + 7, RLENGTH - 7); gsub(/[ \t]/, "", nm)
+        out = out substr(e, 1, RSTART - 1) "defined(" nm ")"; e = substr(e, RSTART + RLENGTH)
+    }
+    e = out e; gsub(/[ \t]+/, "", e)
+    return e
+}
+function directive(line, ln,    kw, arg, nm, body, P, np, c) {
     sub(/^[ \t]*#[ \t]*/, "", line)
     kw = line; sub(/[ \t(].*$/, "", kw)
     arg = substr(line, length(kw) + 1); sub(/^[ \t]+/, "", arg); sub(/[ \t]+$/, "", arg)
     if (kw == "ifdef" || kw == "ifndef" || kw == "if") {
-        sp++; ty[sp] = "o"; sk[sp] = 0
-        if ((kw == "ifdef" && arg == "__cplusplus") || (kw == "if" && arg ~ /^(defined[ \t]*\(?[ \t]*__cplusplus[ \t]*\)?|__cplusplus)$/)) { ty[sp] = "c"; sk[sp] = 1 }
+        sp++; ty[sp] = "o"; sk[sp] = 0; pv[sp] = ""
+        if (ln == guard_line) ty[sp] = "g"
+        else if ((kw == "ifdef" && arg == "__cplusplus") || (kw == "if" && arg ~ /^(defined[ \t]*\(?[ \t]*__cplusplus[ \t]*\)?|__cplusplus)$/)) { ty[sp] = "c"; sk[sp] = 1 }
         else if ((kw == "ifndef" && arg == "__cplusplus") || (kw == "if" && arg ~ /^![ \t]*defined[ \t]*\(?[ \t]*__cplusplus[ \t]*\)?$/)) { ty[sp] = "c"; sk[sp] = 0 }
+        else if (kw == "if" && arg ~ /^\(?[ \t]*0[ \t]*\)?$/) { ty[sp] = "z"; sk[sp] = 1 }
+        else if (kw == "if" && arg ~ /^\(?[ \t]*1[ \t]*\)?$/) ty[sp] = "t"
+        else if (kw == "ifdef") cnd[sp] = "defined(" arg ")"
+        else if (kw == "ifndef") cnd[sp] = "!defined(" arg ")"
+        else cnd[sp] = canon_cond(arg)
+        cu[sp] = cnd[sp]
         return
     }
-    if (kw == "else" || kw == "elif") { if (sp > 0 && ty[sp] == "c") sk[sp] = !sk[sp]; return }
+    if (kw == "else" || kw == "elif") {
+        if (sp == 0) return
+        if (ty[sp] == "c") { sk[sp] = !sk[sp]; return }
+        if (ty[sp] == "g") return
+        if (ty[sp] == "z" && sk[sp] && kw == "else") { ty[sp] = "t"; sk[sp] = 0; return }
+        if (ty[sp] == "z" && sk[sp]) { ty[sp] = "o"; sk[sp] = 0; pv[sp] = ""; cnd[sp] = cu[sp] = canon_cond(arg); return }
+        if (ty[sp] == "t" || ty[sp] == "z") { ty[sp] = "z"; sk[sp] = 1; return }
+        pv[sp] = pv[sp] (pv[sp] == "" ? "" : "&&") "!(" cu[sp] ")"
+        cu[sp] = (kw == "else") ? "" : canon_cond(arg)
+        cnd[sp] = (kw == "else") ? pv[sp] : pv[sp] "&&(" cu[sp] ")"
+        return
+    }
     if (kw == "endif") { if (sp > 0) sp--; return }
     if (kw != "define" || skipping()) return
     if (!match(arg, /^[A-Za-z_][A-Za-z0-9_]*/)) return
     nm = substr(arg, 1, RLENGTH); body = substr(arg, RLENGTH + 1)
+    if (nm != guard_name) print "macro " nm
     if (substr(body, 1, 1) != "(") sub(/^[ \t]+/, "", body)
     if (body == "") return            # include guards and flags without a value
     np = tokenize(body, P)
-    print "define " nm " " canon_plain(P, 1, np)
+    c = cur_cond()
+    print (c == "" ? "" : "cond " c " ") "define " nm " " canon_plain(P, 1, np)
+}
+# Condition prefix of the tokens a..b (TC[] is the condition of each token);
+# several distinct conditions are joined with "&&".
+function cpfx(a, b,    k, s, SEEN) {
+    s = ""
+    for (k = a; k <= b; k++)
+        if (TC[k] != "" && !(TC[k] in SEEN)) { SEEN[TC[k]] = 1; s = s (s == "" ? "" : "&&") TC[k] }
+    return s == "" ? "" : "cond " s " "
 }
 
 # ---- declarations ----------------------------------------------------------
@@ -256,7 +319,7 @@ function do_enum(a, b,    i, p, d, nm, val, prev_num, prev_expr, k) {
             } else {
                 k++; val = "(" prev_expr ")+" k
             }
-            print "enum " nm " = " val
+            print cpfx(p, i - 1) "enum " nm " = " val
         }
         p = i + 1
     }
@@ -281,7 +344,7 @@ function member(key, a, b, idx,    i, d, plain, nc, C, k, j, s, base, BO, nb, r,
         else if (t == "," && d == 0) C[++nc] = i
     }
     if (!plain || nc == 0) {
-        printf "struct %s #%03d %s\n", key, ++idx, canon(T, a, b)
+        printf "%sstruct %s #%03d %s\n", cpfx(a, b), key, ++idx, canon(T, a, b)
         return idx
     }
     # declarator of the first piece: name, trailing [..], leading * (+ qualifiers after a *)
@@ -297,19 +360,19 @@ function member(key, a, b, idx,    i, d, plain, nc, C, k, j, s, base, BO, nb, r,
     r = a
     for (i = 1; i <= nc + 1; i++) {
         s = (i <= nc) ? C[i] - 1 : b
-        if (i == 1) printf "struct %s #%03d %s\n", key, ++idx, canon(T, a, s)
-        else printf "struct %s #%03d %s %s\n", key, ++idx, base, canon(T, r, s)
+        if (i == 1) printf "%sstruct %s #%03d %s\n", cpfx(a, s), key, ++idx, canon(T, a, s)
+        else printf "%sstruct %s #%03d %s %s\n", cpfx(a, s), key, ++idx, base, canon(T, r, s)
         r = s + 2
     }
     return idx
 }
-function item(a, b,    k, fb, cb, kind, tag, tdef, key, TL, nt, t) {
+function item(a, b,    k, fb, cb, kind, tag, tdef, key, TL, nt, t, pf) {
     if (b < a) return
     if (T[a] == "extern" && T[a + 1] == DQ "C" DQ) a += 2
     if (b < a) return
     fb = 0
     for (k = a; k <= b; k++) if (T[k] == "{") { fb = k; break }
-    if (fb == 0) { print "decl " canon(T, a, b); return }
+    if (fb == 0) { print cpfx(a, b) "decl " canon(T, a, b); return }
     cb = close_of(T, fb, b)
     tdef = (T[a] == "typedef")
     kind = ""; tag = ""
@@ -321,19 +384,34 @@ function item(a, b,    k, fb, cb, kind, tag, tdef, key, TL, nt, t) {
         key = (tdef && t != "") ? t : (tag != "" ? kind " " tag : "")
         if (key != "") do_struct(key, fb + 1, cb - 1)
     }
-    if (tdef && t != "") print "decl typedef " kind " " (tag != "" ? tag : "{}") " " t
-    else if (!tdef && tag != "") print "decl " kind " " tag
+    pf = cpfx(a, fb - 1); if (pf == "" && cb < b) pf = cpfx(cb + 1, b)
+    if (tdef && t != "") print pf "decl typedef " kind " " (tag != "" ? tag : "{}") " " t
+    else if (!tdef && tag != "") print pf "decl " kind " " tag
 }
 
 END {
     s = strip_comments(src)
     gsub(/\\\n/, " ", s)
-    n = split(s, L, "\n"); code = ""; sp = 0
+    n = split(s, L, "\n"); sp = 0; nt = 0
+    # Include guard: the first conditional is "#ifndef X" and the next
+    # non-blank line is "#define X" (nothing after X).
+    guard_line = 0; guard_name = ""
     for (i = 1; i <= n; i++) {
-        if (L[i] ~ /^[ \t]*#/) { directive(L[i]); continue }
-        if (!skipping()) code = code " " L[i]
+        if (L[i] !~ /^[ \t]*#[ \t]*if/) continue
+        if (L[i] ~ /^[ \t]*#[ \t]*ifndef[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*$/) {
+            g = L[i]; sub(/^[ \t]*#[ \t]*ifndef[ \t]+/, "", g); sub(/[ \t]+$/, "", g)
+            for (j = i + 1; j <= n && L[j] ~ /^[ \t]*$/; j++) ;
+            if (j <= n && L[j] ~ ("^[ \t]*#[ \t]*define[ \t]+" g "[ \t]*$")) { guard_line = i; guard_name = g }
+        }
+        break
     }
-    nt = tokenize(code, T)
+    # Tokens line by line so that every token knows its condition (TC[]).
+    for (i = 1; i <= n; i++) {
+        if (L[i] ~ /^[ \t]*#/) { directive(L[i], i); continue }
+        if (skipping()) continue
+        c = cur_cond(); m = tokenize(L[i], LT)
+        for (k = 1; k <= m; k++) { T[++nt] = LT[k]; TC[nt] = c }
+    }
     depth = 0; start = 1; fbr = 0; xc = 0
     for (i = 1; i <= nt; i++) {
         t = T[i]
@@ -357,14 +435,19 @@ write_lock() { # <rel header> <header file> <lock file>
         echo "# $(basename "$1") 的 API 鎖定清單（$1）"
         echo "# 由 llm/scripts/host/api_lock.sh --update 產生，請不要手動修改。"
         echo "# 每一行都必須在標頭裡找得到（允許新增）。格式見 api_lock.sh 開頭的說明。"
-        extract "$2"
+        extract "$2" | grep -v '^macro '
     } > "$3.tmp.$$" && mv "$3.tmp.$$" "$3"
 }
 
-check_one() { # <rel header> <header file> <lock file>; sets BROKEN
+# check_one <rel header> <header file> <lock file>: sets BROKEN; appends
+# "<rel> <name>" for every macro of the header to $WORK/macros and the locked
+# lines to $WORK/all_locked (for the macro shadowing check in check_shadow).
+check_one() {
     if [ ! -f "$3" ]; then
         if [ -f "$2" ]; then
-            echo "  注意  $1 沒有鎖定檔（$3），沒有檢查；要鎖定請用 --update"
+            echo "  失敗  $1：標頭存在，但沒有鎖定檔（$3）。鎖定檔只能用 --update 建立"
+            echo "          （第一次鎖定這個標頭、或確定要重新鎖定時才用，並在提交說明裡交代）"
+            BROKEN=1
         fi
         return 0
     fi
@@ -373,8 +456,16 @@ check_one() { # <rel header> <header file> <lock file>; sets BROKEN
         BROKEN=1
         return 0
     fi
-    extract "$2" > "$WORK/cur"
+    extract "$2" > "$WORK/cur_all"
+    grep '^macro ' "$WORK/cur_all" | sed "s|^macro |$1 |" >> "$WORK/macros"
+    grep -v '^macro ' "$WORK/cur_all" > "$WORK/cur"
     grep -v '^#' "$3" | grep -v '^[ 	]*$' | LC_ALL=C sort -u > "$WORK/locked"
+    cat "$WORK/locked" >> "$WORK/all_locked"
+    if [ ! -s "$WORK/locked" ]; then
+        echo "  失敗  $1：鎖定檔裡一項都沒有（$3），等於沒有檢查。鎖定檔只能用 --update 重新產生"
+        BROKEN=1
+        return 0
+    fi
     LC_ALL=C comm -23 "$WORK/locked" "$WORK/cur" > "$WORK/missing"
     if [ -s "$WORK/missing" ]; then
         echo "  失敗  $1：下列鎖定的項目被改動或移除了（$(wc -l < "$WORK/missing" | tr -d ' ') 項）"
@@ -382,6 +473,59 @@ check_one() { # <rel header> <header file> <lock file>; sets BROKEN
         BROKEN=1
     else
         echo "  通過  $1（鎖定 $(wc -l < "$WORK/locked" | tr -d ' ') 項，目前 $(wc -l < "$WORK/cur" | tr -d ' ') 項）"
+    fi
+}
+
+# check_shadow: a #define in any checked header must not carry the name of a
+# locked declaration, typedef or enum constant (a function-like or object-like
+# macro would silently change what every consumer compiles).  Names that the
+# locks themselves record as "define NAME ..." are exempt.  Sets BROKEN.
+check_shadow() {
+    [ -s "$WORK/macros" ] && [ -s "$WORK/all_locked" ] || return 0
+    awk '
+        FNR == NR { mac[$2] = mac[$2] (mac[$2] == "" ? "" : "、") $1; next }
+        {
+            s = $0
+            sub(/^cond [^ ]* /, "", s)
+            if (s ~ /^define /) { split(s, w, " "); def[w[2]] = 1; next }
+            nm = ""
+            if (s ~ /^enum [A-Za-z_][A-Za-z0-9_]* = /) { split(s, w, " "); nm = w[2] }
+            else if (s ~ /^decl /) {
+                s = substr(s, 6)
+                p = index(s, "(")
+                if (p > 0) {
+                    r = substr(s, p + 1)
+                    if (match(r, /^\*[ ]*[A-Za-z_][A-Za-z0-9_]*/)) {
+                        nm = substr(r, RSTART, RLENGTH); sub(/^\*[ ]*/, "", nm)
+                    } else {
+                        l = substr(s, 1, p - 1); sub(/[ ]+$/, "", l)
+                        if (match(l, /[A-Za-z_][A-Za-z0-9_]*$/)) nm = substr(l, RSTART, RLENGTH)
+                    }
+                } else {
+                    p = index(s, "["); if (p > 0) s = substr(s, 1, p - 1)
+                    sub(/[ ]+$/, "", s)
+                    if (match(s, /[A-Za-z_][A-Za-z0-9_]*$/)) nm = substr(s, RSTART, RLENGTH)
+                }
+            }
+            if (nm != "" && nm != "{}") ids[nm] = 1
+        }
+        END {
+            for (nm in ids) if ((nm in mac) && !(nm in def)) print nm "（#define 在 " mac[nm] "）"
+        }' "$WORK/macros" "$WORK/all_locked" | LC_ALL=C sort > "$WORK/shadow"
+    if [ -s "$WORK/shadow" ]; then
+        echo "  失敗  有 #define 和鎖定的宣告、typedef 或列舉常數同名（巨集會蓋掉它們，等於改了 API）："
+        sed 's/^/          /' "$WORK/shadow"
+        BROKEN=1
+    fi
+}
+
+# check_sim_copy: kuda_sim.h exists twice (kuda/include for host builds,
+# kuda/libs/kuda/include inside the library); a difference is only a note.
+check_sim_copy() {
+    if [ -f "$ROOT/$SIM_COPY" ] && [ -f "$ROOT/kuda/include/kuda_sim.h" ] &&
+        ! cmp -s "$ROOT/$SIM_COPY" "$ROOT/kuda/include/kuda_sim.h"; then
+        echo "  注意  $SIM_COPY 和 kuda/include/kuda_sim.h 內容不同；主機建置只看得到 kuda/include 那份，"
+        echo "        上游只改了其中一份時要確認另一份是否也該跟著改（這一項不算失敗）"
     fi
 }
 
@@ -443,6 +587,25 @@ const char *kuName(void); /* "a ; b" in a comment: int fake(void); */
 }
 #endif
 #endif /* KUDA_H */
+EOF_FIX
+    cat > "$1/kuda/include/kuda_sim.h" <<'EOF_FIX'
+/* kuda_sim.h - selftest fixture (not the real header) */
+#ifndef KUDA_SIM_H
+#define KUDA_SIM_H
+
+#define KUDA_SIM_MAX_PARAMS 32
+
+struct kuda_sim_kernel {
+    const char *name;
+    unsigned nparams;
+    unsigned short param_size[KUDA_SIM_MAX_PARAMS];
+    void (*invoke)(const void *packed_params);
+    unsigned flags;
+};
+
+extern const struct kuda_sim_kernel kuda_sim_kernels[4];
+
+#endif /* KUDA_SIM_H */
 EOF_FIX
     cat > "$1/llm/include/llm.h" <<'EOF_FIX'
 // llm.h - selftest fixture (not the real header)
@@ -557,8 +720,8 @@ selftest() {
     sbad() { SFAIL=$((SFAIL + 1)); echo "  失敗  $1"; }
 
     if sh "$SELF" --update --root "$ST/base" --locks "$ST/locks" > "$ST/update.log" 2>&1 &&
-        [ "$(ls "$ST/locks" | wc -l | tr -d ' ')" = 4 ]; then
-        sok "用測試標頭產生鎖定檔（4 個）"
+        [ "$(ls "$ST/locks" | wc -l | tr -d ' ')" = 5 ]; then
+        sok "用測試標頭產生鎖定檔（5 個）"
     else
         sbad "用測試標頭產生鎖定檔"; sed 's/^/        /' "$ST/update.log"
     fi
@@ -583,9 +746,9 @@ selftest() {
             sbad "抽取結果應該含「$want」"
         fi
     done
-    if grep -Eq 'fake|__cplusplus|^define (KUDA|LLM|GGUF|TOK)_H$' "$ST/print.txt"; then
+    if grep -Eq 'fake|__cplusplus|^(define|macro) (KUDA|LLM|GGUF|TOK)_H$' "$ST/print.txt"; then
         sbad "註解裡的宣告、include guard 不應該變成鎖定項目"
-        grep -E 'fake|__cplusplus|^define (KUDA|LLM|GGUF|TOK)_H$' "$ST/print.txt" | sed 's/^/        /'
+        grep -E 'fake|__cplusplus|^(define|macro) (KUDA|LLM|GGUF|TOK)_H$' "$ST/print.txt" | sed 's/^/        /'
     else
         sok "註解裡的宣告、include guard 沒有變成鎖定項目"
     fi
@@ -654,6 +817,13 @@ selftest() {
     case_ fail "改列舉中由運算式推算的值（TOK_BASE）" $T 'TOK_BASE = 1 << 4' 'TOK_BASE = 1 << 5'
     case_ fail "同一行的第二個宣告被移除（llm_arch）" $H ' const char *llm_arch(const llm_engine *e);' ''
     case_ fail "整個標頭不見了（tok.h，鎖定檔還在）" $T @DELETE@ ''
+    case_ fail "把宣告包進 #if 0（llm_step）" $H 'int llm_step(llm_engine *e, int tok, int pos, float *logits);' '#if 0\nint llm_step(llm_engine *e, int tok, int pos, float *logits);\n#endif'
+    case_ fail "把宣告移進 #ifdef FLAG（tok_encode）" $T 'int tok_encode(const char *s, int *ids, int max_ids);' '#ifdef TOK_LEGACY_API\nint tok_encode(const char *s, int *ids, int max_ids);\n#endif'
+    case_ fail "把結構成員移進 #ifndef（llm_params.draft_user）" $H 'void *draft_user;' '#ifndef LLM_NO_DRAFT\n\tvoid *draft_user;\n#endif'
+    case_ fail "函式式巨集蓋掉函式（kuInit）" $K '#define kuMemAlloc       kuMemAlloc_v2' '#define kuMemAlloc       kuMemAlloc_v2\n#define kuInit(f) kuInit_v2(f)'
+    case_ fail "物件式巨集蓋掉 typedef（CUdeviceptr）" $K '#define KUDA_VERSION 12000' '#define KUDA_VERSION 12000\n#define CUdeviceptr unsigned int'
+    case_ fail "別的標頭裡的巨集蓋掉列舉常數（KUDA_SUCCESS）" $T 'int tok_encode(' '#define KUDA_SUCCESS 1\nint tok_encode('
+    case_ fail "改 kuda_sim.h 的結構成員順序（invoke 與 flags）" kuda/include/kuda_sim.h '    void (*invoke)(const void *packed_params);' '    unsigned flags0;'
     echo "-- 必須通過的改法"
     case_ pass "追加函式" $H 'int llm_ref_forward(' 'int llm_new_api(llm_engine *e, int x);\nint llm_ref_forward('
     case_ pass "在結構最後追加成員（llm_stats）" $H 'int spec_drafts, spec_accepted;' 'int spec_drafts, spec_accepted;\n\tint appended_member;'
@@ -669,6 +839,56 @@ selftest() {
     case_ pass "新增結構型別" $G 'int gguf_find(' 'struct gguf_new {\n\tint a;\n};\nint gguf_find('
     case_ pass "改函式指標成員的參數名稱（llm_params.draft）" $H 'int *toks, int max_toks);' 'int *out, int cap);'
     case_ pass "#ifdef __cplusplus 區塊裡的改動不算" $K 'extern "C" {' 'extern "C" {\nint cxx_only(int);'
+    case_ pass "#if 0 裡的內容不算" $H 'int llm_ref_forward(' '#if 0\nlong llm_ctx(void);\n#define llm_step(e) 0\n#endif\nint llm_ref_forward('
+    case_ pass "#if 0 的 #else 那一段照常鎖定" $H 'int llm_step(llm_engine *e, int tok, int pos, float *logits);' '#if 0\nint llm_step(void);\n#else\nint llm_step(llm_engine *e, int tok, int pos, float *logits);\n#endif'
+    case_ pass "在新的 #ifdef 區塊裡追加宣告與 #define" $H 'int llm_ref_forward(' '#ifdef LLM_NEW_FEATURE\nint llm_new_feature(int x);\n#define LLM_NEW_LIMIT 8\n#endif\nint llm_ref_forward('
+    case_ pass "新增沒有值的 #define 與函式式巨集（名稱不同）" $K '#define KUDA_VERSION 12000' '#define KUDA_VERSION 12000\n#define KUDA_HAS_NEW\n#define KUDA_MIN(a, b) ((a) < (b) ? (a) : (b))'
+
+    # Lock files themselves (DESIGN 1.7: a header that exists is always locked).
+    echo "-- 鎖定檔本身"
+    lock_case() { # <description> <prepare command> ; expects rc 1 on the base headers
+        rm -rf "$ST/l2"
+        cp -R "$ST/locks" "$ST/l2"
+        eval "$2"
+        sh "$SELF" --root "$ST/base" --locks "$ST/l2" > "$ST/case.log" 2>&1
+        rc=$?
+        if [ "$rc" = 1 ]; then
+            sok "$1 → 偵測到：$(grep '^  失敗' "$ST/case.log" | head -n 1 | sed 's/^ *//')"
+        else
+            sbad "$1（預期 fail，結束碼 ${rc}）"
+            sed 's/^/        /' "$ST/case.log" | head -12
+        fi
+    }
+    lock_case "標頭存在卻沒有鎖定檔（kuda.h.lock 被刪掉）" 'rm -f "$ST/l2/kuda.h.lock"'
+    lock_case "鎖定檔只剩註解（llm.h.lock，鎖定 0 項）" 'grep "^#" "$ST/locks/llm.h.lock" > "$ST/l2/llm.h.lock"'
+    lock_case "鎖定檔是空的（tok.h.lock）" ': > "$ST/l2/tok.h.lock"'
+    rm -f "$ST/l2/tok.h.lock"
+    if sh "$SELF" --update --root "$ST/base" --locks "$ST/l2" > "$ST/case.log" 2>&1 &&
+        sh "$SELF" --root "$ST/base" --locks "$ST/l2" > "$ST/case2.log" 2>&1; then
+        sok "--update 重新建立缺少的鎖定檔之後通過"
+    else
+        sbad "--update 重新建立缺少的鎖定檔之後應該通過"; sed 's/^/        /' "$ST/case.log" "$ST/case2.log" | head -12
+    fi
+    # Second copy of kuda_sim.h in the library: a difference is a note, not a failure.
+    rm -rf "$ST/m"
+    cp -R "$ST/base" "$ST/m"
+    mkdir -p "$ST/m/kuda/libs/kuda/include"
+    cp "$ST/base/kuda/include/kuda_sim.h" "$ST/m/kuda/libs/kuda/include/kuda_sim.h"
+    sh "$SELF" --root "$ST/m" --locks "$ST/locks" > "$ST/case.log" 2>&1
+    rc=$?
+    if [ "$rc" = 0 ] && ! grep -q '注意' "$ST/case.log"; then
+        sok "兩份 kuda_sim.h 相同 → 通過、沒有注意"
+    else
+        sbad "兩份 kuda_sim.h 相同時應該通過且沒有注意（結束碼 ${rc}）"; sed 's/^/        /' "$ST/case.log" | head -12
+    fi
+    echo '/* upstream-only edit */' >> "$ST/m/kuda/libs/kuda/include/kuda_sim.h"
+    sh "$SELF" --root "$ST/m" --locks "$ST/locks" > "$ST/case.log" 2>&1
+    rc=$?
+    if [ "$rc" = 0 ] && grep -q '注意  kuda/libs/kuda/include/kuda_sim.h' "$ST/case.log"; then
+        sok "兩份 kuda_sim.h 不同 → 照樣通過，但印出注意"
+    else
+        sbad "兩份 kuda_sim.h 不同時應該通過並印出注意（結束碼 ${rc}）"; sed 's/^/        /' "$ST/case.log" | head -12
+    fi
     echo
     echo "自我測試：通過 ${SPASS}、失敗 $SFAIL"
     [ "$SFAIL" -eq 0 ]
@@ -739,9 +959,13 @@ fi
 
 echo "== API 鎖定檢查（標頭：$ROOT；鎖定檔：$LOCKS）"
 BROKEN=0
+: > "$WORK/macros"
+: > "$WORK/all_locked"
 for rel in $HEADERS; do
     check_one "$rel" "$ROOT/$rel" "$LOCKS/$(basename "$rel").lock"
 done
+check_shadow
+check_sim_copy
 if [ "$BROKEN" = 0 ]; then
     echo "結果：通過（只有新增，沒有破壞）"
     exit 0

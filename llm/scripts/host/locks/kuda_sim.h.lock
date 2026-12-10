@@ -1,0 +1,17 @@
+# kuda_sim.h 的 API 鎖定清單（kuda/include/kuda_sim.h）
+# 由 llm/scripts/host/api_lock.sh --update 產生，請不要手動修改。
+# 每一行都必須在標頭裡找得到（允許新增）。格式見 api_lock.sh 開頭的說明。
+decl extern const struct kuda_sim_module kuda_sim_module_ops
+decl struct kuda_sim_kernel
+decl struct kuda_sim_module
+define KUDA_SIM_KERNEL_WHOLE_LAUNCH 1
+define KUDA_SIM_MAX_PARAMS 32
+define KUDA_SIM_MODULE_MAGIC 1163086157
+struct struct kuda_sim_kernel #001 const char *name
+struct struct kuda_sim_kernel #002 unsigned nparams
+struct struct kuda_sim_kernel #003 unsigned short param_size[KUDA_SIM_MAX_PARAMS]
+struct struct kuda_sim_kernel #004 void (*invoke)(const void *)
+struct struct kuda_sim_kernel #005 unsigned flags
+struct struct kuda_sim_module #001 unsigned magic
+struct struct kuda_sim_module #002 unsigned nkernels
+struct struct kuda_sim_module #003 const struct kuda_sim_kernel *kernels

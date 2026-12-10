@@ -11,6 +11,8 @@
 #
 # 可以用環境變數調整（細節見同目錄的 targets.sh 開頭）：
 #   CC CFLAGS_EXTRA EXTRA_SRCS OUT_DIR HOST_OPT EWOKOS_SYS
+#   sim 專用：HOST_SIM_IMAGE＝glue（預設，主機接合層 kuda/backends/sim_host/sim_image_host.c）
+#             或 bsp（主倉庫 hardwares 子模組裡機器 BSP 的 image.c；沒有檢出就停止）
 #   cuda 專用：CUDA_HOME CUDA_INC CUDA_LINK（設成空字串＝不連結 libcuda）、
 #              CUDA_MOCK=1（沒有 CUDA Toolkit 時改用 B1 測試的假驅動，只用來檢查編譯與連結）
 #
@@ -96,7 +98,10 @@ fi
 
 # 模擬後端的核心檔是 .cu（其實是 C 的對應版本），要用 -x c 當成 C 編譯。
 XC=
-if [ "$FLAVOUR" = sim ]; then XC="-x c"; fi
+if [ "$FLAVOUR" = sim ]; then
+    XC="-x c"
+    echo "== 模擬核心檔載入器：$HOST_SIM_IMAGE_KIND（HOST_SIM_IMAGE 選擇，見 targets.sh）"
+fi
 
 if [ "$WHAT" != llm_server ]; then
     echo "== 建置 llm（命令列，含 -s 伺服器模式）=="

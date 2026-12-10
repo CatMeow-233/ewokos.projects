@@ -24,7 +24,12 @@
  * Module rules (DESIGN 2.2): CPU-sim builds (KUDA_SIM) always use the
  * built-in descriptor module ops_x, so --module is accepted and ignored with
  * a notice.  Real-CUDA builds load ops_x.cubin with kuModuleLoad: --module,
- * or for `ce` by default <directory of the stable cubin>/ops_x.cubin.
+ * or for `ce` by default the first existing file of
+ * <directory of the stable cubin>/ops_x.cubin and, when the stable cubin
+ * lies in <projects>/kuda/cubin/<arch>/, <projects>/llm/build/cubin_<arch>/
+ * ops_x.cubin (where kuda/scripts/build_cubins_sm120.sh writes it); no file
+ * there is a usage error.  `ce` opens the module before the expensive trunk
+ * and head upload.
  *
  * This file is also #included by llm/experimental/tests/test_e2e.c (with
  * main renamed to llm_x_main) so the test exercises the exact ce code path:
@@ -56,8 +61,15 @@
  * test_e2e can force many (and ragged) blocks on the tiny test models. */
 #define X_HEAD_BLOCK_BYTES ((size_t)16 << 20)
 static size_t x_head_block_bytes = X_HEAD_BLOCK_BYTES;
-/* Largest host allocation bench is willing to make (bytes). */
+/* Largest host memory bench is willing to use at once (bytes): H, the
+ * teacher logits (or one W staging block once they are freed) and the
+ * payload.  W itself is generated and uploaded block by block. */
 #define X_BENCH_HOST_MAX ((size_t)2 << 30)
+/* Host staging block for bench's W upload (bytes). */
+#define X_BENCH_W_BLOCK ((size_t)64 << 20)
+/* CPU sim: the "device" memory is host memory too, so the sum of the host
+ * arrays and the device buffers is capped as well (bytes). */
+#define X_BENCH_SIM_MAX ((size_t)2 << 30)
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
@@ -84,6 +96,14 @@ static int x_mul(size_t a, size_t b, size_t *out)
     if (a != 0 && b > SIZE_MAX / a)
         return -1;
     *out = a * b;
+    return 0;
+}
+
+static int x_add(size_t a, size_t b, size_t *out)
+{
+    if (b > SIZE_MAX - a)
+        return -1;
+    *out = a + b;
     return 0;
 }
 
@@ -265,6 +285,14 @@ static int x_is_help(const char *a)
 /* help texts                                                          */
 /* ------------------------------------------------------------------ */
 
+/* Stable cubin of the help examples: the sim loads the committed sm_87
+ * image, the real card (RTX 5090) the sm_120 one of build_cubins_sm120.sh. */
+#ifdef KUDA_SIM
+#define X_EX_CUBIN "kuda/cubin/ops.cubin"
+#else
+#define X_EX_CUBIN "kuda/cubin/sm_120/ops.cubin"
+#endif
+
 static void x_help_main(void)
 {
     printf(
@@ -283,7 +311,7 @@ static void x_help_main(void)
         "  llm_x selftest\n"
         "  llm_x selftest --module llm/build/cubin_sm_120/ops_x.cubin     （真顯卡的第一步）\n"
         "  llm_x fold model.gguf model.folded.gguf\n"
-        "  llm_x ce model.gguf --cubin kuda/cubin/ops.cubin --ids 1,7,42,3,99 --check\n"
+        "  llm_x ce model.gguf --cubin " X_EX_CUBIN " --ids 1,7,42,3,99 --check\n"
         "  llm_x bench --n 64 --v 32000 --e 1024 --k 32 --chunk 4096\n"
         "\n"
         "結束碼：0 成功；1 失敗；2 用法錯誤。\n");
@@ -300,9 +328,12 @@ static void x_help_selftest(void)
     printf(
         "用法：llm_x selftest [--module <ops_x.cubin>]\n"
         "\n"
-        "用固定的小型隨機資料檢查三個實驗功能：主機 FP64 參考實作（折疊恆等式、DESIGN 3.3 的\n"
-        "算例），以及裝置路徑 llmx_dev_ce／llmx_dev_kl_tail 和參考實作的差距（損失與梯度，\n"
-        "容許誤差同 DESIGN 3.2）。自己建立 context，不載入模型。\n"
+        "用固定的小型隨機資料檢查三個實驗功能：主機 FP64 參考實作（折疊恆等式、\n"
+        "llm/experimental/DESIGN.md 3.3 的算例），以及裝置路徑 llmx_dev_ce／llmx_dev_kl_tail\n"
+        "和參考實作的差距（損失與梯度，容許誤差同 llm/experimental/DESIGN.md 3.2）。\n"
+        "裝置路徑另外跑一組對抗性的小案例：K＝V（老師尾桶是空的）、學生尾桶極小（< 1e-7）、\n"
+        "尾桶比值 r 接近 1、log r > 88、chunk＝1 的 KL，以及 H 有 NaN、W 有 +Inf 時必須回報錯誤\n"
+        "（回傳 -1），之後同一個 handle 仍可使用。自己建立 context，不載入模型。\n"
         "\n"
         "  --module <檔>  實驗核心模組 ops_x.cubin（真顯卡版必填；模擬版忽略）\n"
         "\n"
@@ -322,6 +353,8 @@ static void x_help_fold(void)
         "只在 norm 和它所有的線性層都是 F32 時才折疊（全有或全無）；量化的權重會原封不動\n"
         "地略過並說明原因。支援 llama、mistral、qwen2、qwen3、phi3；其他架構（含 gemma 系列）\n"
         "會拒絕，也不會產生輸出檔。輸入和輸出不能是同一個檔。\n"
+        "輸出先寫到同一個目錄的暫存檔 <輸出>.tmp.<行程編號>.<n>，檢查無誤後才改名成 <輸出>；\n"
+        "折疊被中斷（例如 Ctrl-C，或超過檔案大小限制）時這個暫存檔可能留下來，可以放心刪掉。\n"
         "張量大小、型別、位移與中繼資料都不變；在這個引擎裡解碼速度預期不會變快\n"
         "（norm 權重本來就融合在 GEMV 核心裡），這是一個精確的轉換工具。\n"
         "\n"
@@ -341,16 +374,21 @@ static void x_help_ce(void)
         "\n"
         "  --cubin <檔或目錄>  穩定版核心檔（和 llm --cubin 相同）\n"
         "  --ids <清單>        逗號分隔的 token id，至少 2 個\n"
-        "  --module <檔>       實驗核心模組（真顯卡版預設：穩定版核心檔所在目錄的 ops_x.cubin；\n"
-        "                      模擬版忽略）\n"
+        "  --module <檔>       實驗核心模組（模擬版忽略）。真顯卡版沒給時依序找：\n"
+        "                      1. 穩定版核心檔所在目錄的 ops_x.cubin；\n"
+        "                      2. 穩定版核心檔在 <projects>/kuda/cubin/<架構>/ 時，\n"
+        "                         <projects>/llm/build/cubin_<架構>/ops_x.cubin\n"
+        "                         （kuda/scripts/build_cubins_sm120.sh 的預設輸出位置）；\n"
+        "                      都找不到就是用法錯誤（結束碼 2）\n"
         "  --chunk <C>         每次處理的詞彙列數（預設 4096；大於詞彙量時等於整個詞彙）\n"
         "  --ctx <n>           KV 長度（預設＝ids 的個數）\n"
         "  --check             另外用穩定版 llm_step 的 logits 算一次 CE，印出差距；\n"
         "                      差距超過容許值（F32 lm_head：1e-5×max(1,CE)，其他：1e-4×max(1,CE)）\n"
-        "                      時結束碼為 1\n"
+        "                      時結束碼為 1。lm_head 只能是 F32、BF16、Q8_0、Q4_K 或 Q6_K\n"
+        "                      （穩定版的矩陣向量乘法不能正確處理其他型別，例如 Q5_K）\n"
         "\n"
         "範例：\n"
-        "  llm_x ce model.gguf --cubin kuda/cubin/ops.cubin --ids 1,7,42,3,99,200 --chunk 64 --check\n");
+        "  llm_x ce model.gguf --cubin " X_EX_CUBIN " --ids 1,7,42,3,99,200 --chunk 64 --check\n");
 }
 
 static void x_help_bench(void)
@@ -367,21 +405,95 @@ static void x_help_bench(void)
         "  --chunk C   分塊列數（預設 1024）   --iters I  重複次數，取平均（預設 3）\n"
         "  --module    實驗核心模組（真顯卡版必填；模擬版忽略）\n"
         "\n"
-        "模擬版量到的是 CPU 模擬器的耗時，和 GPU 效能無關。\n"
+        "W 分塊產生、逐塊上傳，不會整個放在主機記憶體裡。主機上同時存在的陣列\n"
+        "（H、老師 logits N×V×8 位元組或一塊 W 暫存區、Top-K 資料）最多 2 GiB；\n"
+        "模擬版的「裝置」記憶體也在主機上，所以主機與裝置合計也最多 2 GiB。\n"
+        "超過時結束碼為 2。模擬版量到的是 CPU 模擬器的耗時，和 GPU 效能無關。\n"
         "\n"
         "範例：\n"
         "  llm_x bench --n 8 --v 300 --e 32 --k 4 --chunk 64 --iters 1\n"
-        "  llm_x bench --n 64 --v 152064 --e 3584 --k 32 --chunk 8192 --module ops_x.cubin\n");
+        "  llm_x bench --n 64 --v 152064 --e 3584 --k 32 --chunk 8192 \\\n"
+        "              --module llm/build/cubin_sm_120/ops_x.cubin      （真顯卡版）\n");
 }
 
 /* ------------------------------------------------------------------ */
 /* module path                                                         */
 /* ------------------------------------------------------------------ */
 
+#ifndef KUDA_SIM
+/* Last path component of p[0..n) (no trailing slash expected): *c, *cl. */
+static void x_last_comp(const char *p, size_t n, const char **c, size_t *cl)
+{
+    size_t i = n;
+
+    while (i > 0 && p[i - 1] != '/')
+        i--;
+    *c = p + i;
+    *cl = n - i;
+}
+
+/* 1 when s[0..n) is a CUDA architecture directory name: "sm_" followed by
+ * digits and an optional lower-case letter (sm_120, sm_90a). */
+static int x_is_arch(const char *s, size_t n)
+{
+    size_t i = 3;
+
+    if (n < 4 || strncmp(s, "sm_", 3) != 0)
+        return 0;
+    while (i < n && s[i] >= '0' && s[i] <= '9')
+        i++;
+    if (i == 3)
+        return 0;
+    if (i < n && s[i] >= 'a' && s[i] <= 'z')
+        i++;
+    return i == n;
+}
+
+/* The second default place of ops_x.cubin, derived from the canonical path
+ * of the stable cubin's directory dir: <P>/kuda/cubin/<arch> gives
+ * <P>/llm/build/cubin_<arch>/ops_x.cubin (build_cubins_sm120.sh's X_OUT_DIR
+ * default).  NULL when the layout does not match (or out of memory). */
+static char *x_module_build_path(const char *dir)
+{
+    char *real = realpath(dir, NULL), *out = NULL;
+    const char *arch, *c;
+    size_t n, al, cl;
+
+    if (!real)
+        return NULL;
+    n = strlen(real);
+    x_last_comp(real, n, &arch, &al);
+    if (x_is_arch(arch, al) && arch > real) {
+        n = (size_t)(arch - real) - 1;          /* .../kuda/cubin */
+        x_last_comp(real, n, &c, &cl);
+        if (cl == 5 && strncmp(c, "cubin", 5) == 0 && c > real) {
+            n = (size_t)(c - real) - 1;         /* .../kuda */
+            x_last_comp(real, n, &c, &cl);
+            if (cl == 4 && strncmp(c, "kuda", 4) == 0) {
+                size_t pl = (size_t)(c - real); /* "<P>/" (or "/" at the root) */
+                size_t need = pl + sizeof("llm/build/cubin_") - 1 + al + sizeof("/ops_x.cubin");
+
+                out = (char *)malloc(need);
+                if (out) {
+                    memcpy(out, real, pl);
+                    memcpy(out + pl, "llm/build/cubin_", sizeof("llm/build/cubin_") - 1);
+                    memcpy(out + pl + sizeof("llm/build/cubin_") - 1, arch, al);
+                    strcpy(out + pl + sizeof("llm/build/cubin_") - 1 + al, "/ops_x.cubin");
+                }
+            }
+        }
+    }
+    free(real);
+    return out;
+}
+#endif
+
 /* Resolves the ops_x module path.  Sim: always NULL (notice when one was
- * given).  Real CUDA: `module` when given, else <dir of cubin>/ops_x.cubin
- * when cubin is given, else an error.  *buf receives a malloc'd string
- * when one had to be built.  Returns 0 or -1 (usage-level error). */
+ * given).  Real CUDA: `module` when given; else, when cubin is given, the
+ * first existing file of <dir of cubin>/ops_x.cubin and
+ * <projects>/llm/build/cubin_<arch>/ops_x.cubin (x_module_build_path);
+ * else an error.  *buf receives a malloc'd string when one had to be built.
+ * Returns 0 or -1 (usage-level error, message printed). */
 static int x_module_path(const char *module, const char *cubin, const char **out, char **buf)
 {
     *out = NULL;
@@ -394,6 +506,7 @@ static int x_module_path(const char *module, const char *cubin, const char **out
 #else
     struct stat sb;
     const char *slash = NULL;
+    char *dir, *alt;
     size_t dl = 0;
     int isdir;
 
@@ -403,34 +516,72 @@ static int x_module_path(const char *module, const char *cubin, const char **out
             return -1;
         }
         *out = module;
-    } else if (!cubin) {
+        if (stat(*out, &sb) != 0)
+            printf("llm_x：注意：找不到實驗核心模組 %s（用 kuda/scripts/build_cubins_sm120.sh 產生）\n",
+                   *out);
+        return 0;
+    }
+    if (!cubin) {
         printf("llm_x：真顯卡版需要用 --module 指定實驗核心模組 ops_x.cubin\n"
                "（由 kuda/scripts/build_cubins_sm120.sh 產生，預設在 llm/build/cubin_sm_120/ops_x.cubin）\n");
         return -1;
-    } else {
-        /* default: <directory of the stable cubin>/ops_x.cubin */
-        isdir = stat(cubin, &sb) == 0 && S_ISDIR(sb.st_mode);
-        if (isdir)
-            dl = strlen(cubin);
-        else if ((slash = strrchr(cubin, '/')) != NULL)
-            dl = (size_t)(slash - cubin);
-        *buf = (char *)malloc(dl + sizeof("/ops_x.cubin"));
-        if (!*buf) {
-            printf("llm_x：記憶體不足\n");
-            return -1;
-        }
-        if (!isdir && !slash) {
-            strcpy(*buf, "ops_x.cubin");
-        } else {
-            memcpy(*buf, cubin, dl);
-            strcpy(*buf + dl, "/ops_x.cubin");
-        }
-        *out = *buf;
     }
-    if (stat(*out, &sb) != 0)
-        printf("llm_x：注意：找不到實驗核心模組 %s（用 kuda/scripts/build_cubins_sm120.sh 產生，"
-               "或用 --module 指定）\n", *out);
-    return 0;
+    /* 1. <directory of the stable cubin>/ops_x.cubin */
+    isdir = stat(cubin, &sb) == 0 && S_ISDIR(sb.st_mode);
+    if (isdir)
+        dl = strlen(cubin);
+    else if ((slash = strrchr(cubin, '/')) != NULL)
+        dl = (size_t)(slash - cubin);
+    dir = (char *)malloc(dl + sizeof("/ops_x.cubin"));
+    if (!dir) {
+        printf("llm_x：記憶體不足\n");
+        return -1;
+    }
+    if (!isdir && !slash) {
+        strcpy(dir, ".");
+    } else if (dl == 0) {
+        strcpy(dir, "/");                       /* cubin directly under / */
+    } else {
+        memcpy(dir, cubin, dl);
+        dir[dl] = '\0';
+    }
+    *buf = (char *)malloc(strlen(dir) + sizeof("/ops_x.cubin"));
+    if (!*buf) {
+        free(dir);
+        printf("llm_x：記憶體不足\n");
+        return -1;
+    }
+    if (!isdir && !slash)
+        strcpy(*buf, "ops_x.cubin");
+    else
+        sprintf(*buf, "%s%sops_x.cubin", dir, dl == 0 ? "" : "/");
+    if (stat(*buf, &sb) == 0 && S_ISREG(sb.st_mode)) {
+        free(dir);
+        *out = *buf;
+        return 0;
+    }
+    /* 2. <projects>/llm/build/cubin_<arch>/ops_x.cubin */
+    alt = x_module_build_path(dir);
+    free(dir);
+    if (alt && stat(alt, &sb) == 0 && S_ISREG(sb.st_mode)) {
+        printf("llm_x：使用實驗核心模組 %s\n", alt);
+        free(*buf);
+        *buf = alt;
+        *out = alt;
+        return 0;
+    }
+    printf("llm_x：找不到實驗核心模組 ops_x.cubin。找過：\n"
+           "  %s\n"
+           "  %s\n"
+           "請先用 kuda/scripts/build_cubins_sm120.sh 產生（預設輸出 llm/build/cubin_<架構>/ops_x.cubin），\n"
+           "或用 --module 指定。\n",
+           *buf,
+           alt ? alt : "（無法從穩定版核心檔的位置推出 <projects>/llm/build/cubin_<架構>/："
+                       "它不在 <projects>/kuda/cubin/<架構>/ 底下）");
+    free(alt);
+    free(*buf);
+    *buf = NULL;
+    return -1;
 #endif
 }
 
@@ -526,7 +677,8 @@ static int x_trunk_build(llm_engine *e, const llm_ext_head_info *hi, const int *
     t->E = E;
     t->N = N;
     if (N == 0 || N > (size_t)llm_ctx(e)) {
-        printf("llm_x：位置數 %zu 超過引擎的 KV 長度 %d（請加大 --ctx）\n", N, llm_ctx(e));
+        printf("llm_x：位置數 %zu 超過引擎的 KV 長度 %d（--ctx 或模型本身的 context 長度太小）\n", N,
+               llm_ctx(e));
         return -1;
     }
     for (size_t p = 0; p < N; p++)
@@ -591,6 +743,17 @@ fail:
     return -1;
 }
 
+/* 1 when the stable engine's matrix-vector path computes llm_step logits
+ * correctly for a head of this ggml type: F32 and BF16 (f32 GEMV), Q4_K and
+ * Q6_K (their own kernels) and Q8_0 (newer engines expand it to f32 on the
+ * device; older ones refuse to load such a head).  The engine sends every
+ * other quantised head, e.g. Q5_K, to the Q6_K kernel, which then reads the
+ * wrong bytes (an engine bug, not fixed here). */
+static int x_stable_head_ok(uint32_t t)
+{
+    return t == 0 || t == 30 || t == 8 || t == 12 || t == 14;
+}
+
 /* Mean next-token CE from llm_step logits (the stable path) in double.
  * Resets the sticky greedy decode state first.  Returns 0 or -1. */
 static int x_ce_stable(llm_engine *e, const int *ids, size_t N, size_t V, double *ce)
@@ -643,7 +806,10 @@ static double x_ce_tol(uint32_t head_type, double ce)
 
 /* The `ce` computation on a loaded engine: n ids give N = n-1 positions.
  * module: ops_x path (real CUDA) or NULL (sim).  chunk 0 = 4096.
- * check: also compute the CE from llm_step logits.
+ * check: also compute the CE from llm_step logits (refused for a head type
+ * the stable path mishandles, x_stable_head_ok).  The experimental module is
+ * opened before the trunk and head upload, so a missing or unloadable
+ * module fails fast.
  * Returns 0, X_REFUSED (unsupported model, message printed) or -1. */
 static int x_ce_engine(llm_engine *e, const char *module, const int *ids, size_t n,
                        size_t chunk, int check, x_ce_result *res)
@@ -671,15 +837,22 @@ static int x_ce_engine(llm_engine *e, const char *module, const int *ids, size_t
             printf("llm_x：token id %d 超出詞彙範圍 [0, %zu)\n", ids[i], res->V);
             return -1;
         }
+    if (check && !x_stable_head_ok(res->hi.ggml_type)) {
+        printf("llm_x：--check 要用穩定版 llm_step 的 logits 對照，但穩定版的矩陣向量乘法不能正確處理\n"
+               "%s 型別的 lm_head（會把它當成別的量化格式讀，算出錯誤的 logits）；\n"
+               "對照只支援 F32、BF16、Q8_0、Q4_K、Q6_K。不加 --check 可以照常算 CE。\n",
+               x_type_name(res->hi.ggml_type));
+        return X_REFUSED;
+    }
     if (llm_ext_device(e, &ctx, &st) != 0) {
         printf("llm_x：無法取得引擎的裝置 context\n");
         return -1;
     }
-    if (x_trunk_build(e, &res->hi, ids, res->N, &t) != 0)
-        return -1;
     d = llmx_dev_open(ctx, st, module);
-    if (!d) {
-        x_trunk_free(&t);
+    if (!d)
+        return -1;
+    if (x_trunk_build(e, &res->hi, ids, res->N, &t) != 0) {
+        llmx_dev_close(d);
         return -1;
     }
     if (llmx_dev_ce(d, t.H, t.W, ids + 1, res->N, res->V, res->E, res->chunk, &res->ce, 0,
@@ -868,12 +1041,12 @@ static void xs_host(void)
     tk.log_ptail = &lpt;
     rc = llmx_ref_kl_tail_logits(zS, &tk, 1, 3, &loss, gz);
     xs_check(rc == 0 && fabs(loss - 1.2645648698) <= 1e-9,
-             "DESIGN 3.3 算例 KL_tail = 1.2645648698", fabs(loss - 1.2645648698), 1e-9);
+             "算例（V=3、K=2，老師 logits (0,0,0)，學生 (0,0,-5)）KL_tail = 1.2645648698", fabs(loss - 1.2645648698), 1e-9);
     md = 0.0;
     for (int i = 0; i < 3; i++)
         if (fabs(gz[i] - exp_g[i]) > md)
             md = fabs(gz[i] - exp_g[i]);
-    xs_check(rc == 0 && md <= 1e-6, "DESIGN 3.3 算例梯度 (0.164988, 0.164988, -0.329976)", md, 1e-6);
+    xs_check(rc == 0 && md <= 1e-6, "同一個算例的梯度 (0.164988, 0.164988, -0.329976)", md, 1e-6);
 
     /* chunked == full in FP64 */
     {
@@ -1073,6 +1246,494 @@ out:
     free(zS);
 }
 
+/* ---- adversarial device cases (ported from tests/test_dev.c) ---------- */
+
+/* A small problem: f32 H, W on the host and the device, their double
+ * copies and the double logits z = W h of the f32 values. */
+typedef struct {
+    size_t N, V, E;
+    float *Hf, *Wf;
+    double *H, *W, *z;
+    CUdeviceptr dH, dW;
+} xs_prob;
+
+static void xs_prob_free(xs_prob *p)
+{
+    x_free(&p->dH);
+    x_free(&p->dW);
+    free(p->Hf);
+    free(p->Wf);
+    free(p->H);
+    free(p->W);
+    free(p->z);
+    memset(p, 0, sizeof(*p));
+}
+
+/* Refreshes the double copies and the logits from Hf/Wf and uploads both.
+ * Returns 0 or -1. */
+static int xs_prob_sync(xs_prob *p)
+{
+    for (size_t i = 0; i < p->N * p->E; i++)
+        p->H[i] = p->Hf[i];
+    for (size_t i = 0; i < p->V * p->E; i++)
+        p->W[i] = p->Wf[i];
+    for (size_t n = 0; n < p->N; n++)
+        for (size_t v = 0; v < p->V; v++) {
+            double a = 0.0;
+            for (size_t k = 0; k < p->E; k++)
+                a += p->H[n * p->E + k] * p->W[v * p->E + k];
+            p->z[n * p->V + v] = a;
+        }
+    if (kuMemcpyHtoD(p->dH, p->Hf, p->N * p->E * 4) != KUDA_SUCCESS ||
+        kuMemcpyHtoD(p->dW, p->Wf, p->V * p->E * 4) != KUDA_SUCCESS)
+        return -1;
+    return 0;
+}
+
+/* Random H, W in [-1, 1), W then scaled so that max|z| == zmax (as
+ * test_dev's problem_init).  Returns 0 or -1 (check printed). */
+static int xs_prob_init(xs_prob *p, size_t N, size_t V, size_t E, double zmax)
+{
+    double m = 0.0, f;
+
+    memset(p, 0, sizeof(*p));
+    p->N = N;
+    p->V = V;
+    p->E = E;
+    p->Hf = (float *)malloc(N * E * 4);
+    p->Wf = (float *)malloc(V * E * 4);
+    p->H = (double *)malloc(N * E * 8);
+    p->W = (double *)malloc(V * E * 8);
+    p->z = (double *)malloc(N * V * 8);
+    if (!p->Hf || !p->Wf || !p->H || !p->W || !p->z || x_alloc(&p->dH, N * E * 4, "H") ||
+        x_alloc(&p->dW, V * E * 4, "W")) {
+        xs_check(0, "準備對抗性案例的記憶體", -1, -1);
+        xs_prob_free(p);
+        return -1;
+    }
+    for (size_t i = 0; i < N * E; i++)
+        p->Hf[i] = x_rng_f(1.0f);
+    for (size_t i = 0; i < V * E; i++)
+        p->Wf[i] = x_rng_f(1.0f);
+    if (xs_prob_sync(p) != 0)
+        goto fail;
+    for (size_t i = 0; i < N * V; i++)
+        if (fabs(p->z[i]) > m)
+            m = fabs(p->z[i]);
+    f = m > 0.0 ? zmax / m : 1.0;
+    for (size_t i = 0; i < V * E; i++)
+        p->Wf[i] = (float)(p->Wf[i] * f);
+    if (xs_prob_sync(p) != 0)
+        goto fail;
+    return 0;
+fail:
+    xs_check(0, "上傳對抗性案例的資料", -1, -1);
+    xs_prob_free(p);
+    return -1;
+}
+
+/* log-sum-exp of z[0..n) in double, entries with skip[i] != 0 left out */
+static double xs_lse(const double *z, size_t n, const unsigned char *skip)
+{
+    double m = -INFINITY, s = 0.0;
+
+    for (size_t i = 0; i < n; i++)
+        if ((!skip || !skip[i]) && z[i] > m)
+            m = z[i];
+    if (m == -INFINITY)
+        return -INFINITY;
+    for (size_t i = 0; i < n; i++)
+        if (!skip || !skip[i])
+            s += exp(z[i] - m);
+    return m + log(s);
+}
+
+/* Teacher payload over the given ids[N*K] from full teacher logits zT[N*V]:
+ * logit = zT at the ids, logZ = LSE of the row, log_ptail = masked LSE -
+ * logZ.  A real distribution (it satisfies the payload rules of
+ * llmx_speed.h).  Returns 0 or -1. */
+static int xs_payload_ids(const double *zT, size_t N, size_t V, size_t K, const int *ids,
+                          double *logit, double *logZ, double *lpt)
+{
+    unsigned char *mask = (unsigned char *)malloc(V);
+
+    if (!mask)
+        return -1;
+    for (size_t n = 0; n < N; n++) {
+        memset(mask, 0, V);
+        for (size_t i = 0; i < K; i++) {
+            mask[ids[n * K + i]] = 1;
+            logit[n * K + i] = zT[n * V + ids[n * K + i]];
+        }
+        logZ[n] = xs_lse(zT + n * V, V, NULL);
+        lpt[n] = xs_lse(zT + n * V, V, mask) - logZ[n];
+    }
+    free(mask);
+    return 0;
+}
+
+/* Device KL (loss, gH, gW through the callback) at `chunk` vs the FP64
+ * reference, with selftest's tolerances (loss 1e-5 x max(1,|L|), gradients
+ * 3e-5 relative to max|ref|). */
+static void xs_kl_vs_ref(x_own *o, const xs_prob *p, const llmx_topk *tk, size_t chunk,
+                         const char *label)
+{
+    size_t N = p->N, V = p->V, E = p->E;
+    double *gH = (double *)malloc(N * E * 8), *gHr = (double *)malloc(N * E * 8);
+    double *gW = (double *)calloc(V * E, 8), *gWr = (double *)malloc(V * E * 8);
+    float *gHf = (float *)malloc(N * E * 4);
+    CUdeviceptr dgH = 0;
+    xs_gw_sink sink;
+    double L, Lr, e1, tol;
+    char what[200];
+    int rc;
+
+    if (!gH || !gHr || !gW || !gWr || !gHf || x_alloc(&dgH, N * E * 4, "gH")) {
+        snprintf(what, sizeof(what), "%s：配置記憶體", label);
+        xs_check(0, what, -1, -1);
+        goto out;
+    }
+    if (llmx_ref_kl_tail(p->H, p->W, tk, N, V, E, V, &Lr, gHr, gWr) != 0) {
+        snprintf(what, sizeof(what), "%s：KL 參考實作", label);
+        xs_check(0, what, -1, -1);
+        goto out;
+    }
+    memset(&sink, 0, sizeof(sink));
+    sink.gW = gW;
+    sink.E = E;
+    rc = llmx_dev_kl_tail(o->d, p->dH, p->dW, tk, N, V, E, chunk, &L, dgH, xs_gw_cb, &sink, NULL);
+    if (rc != 0) {
+        snprintf(what, sizeof(what), "%s（chunk=%zu）：%s", label, chunk, llmx_dev_error(o->d));
+        xs_check(0, what, -1, -1);
+        goto out;
+    }
+    e1 = fabs(L - Lr);
+    tol = 1e-5 * (fabs(Lr) > 1 ? fabs(Lr) : 1);
+    snprintf(what, sizeof(what), "%s（chunk=%zu）：損失 vs FP64", label, chunk);
+    xs_check(e1 <= tol, what, e1, tol);
+    if (kuMemcpyDtoH(gHf, dgH, N * E * 4) != KUDA_SUCCESS) {
+        xs_check(0, "讀回 gH", -1, -1);
+        goto out;
+    }
+    for (size_t i = 0; i < N * E; i++)
+        gH[i] = gHf[i];
+    e1 = xs_rel(gH, gHr, N * E);
+    snprintf(what, sizeof(what), "%s：梯度 gH（相對 max|ref|）", label);
+    xs_check(e1 <= 3e-5, what, e1, 3e-5);
+    e1 = xs_rel(gW, gWr, V * E);
+    snprintf(what, sizeof(what), "%s：梯度 gW（相對 max|ref|）", label);
+    xs_check(!sink.bad && sink.next == V && e1 <= 3e-5, what, e1, 3e-5);
+out:
+    x_free(&dgH);
+    free(gH);
+    free(gHr);
+    free(gW);
+    free(gWr);
+    free(gHf);
+}
+
+/* Student puts almost all mass on a fixed id set S (H[n][0] = 1,
+ * W[S][0] = shift, the other features halved), the teacher (random logits
+ * of scale 2) keeps a large tail.  Payload over S.  Checks the student tail
+ * q_tail (< 1e-7) and log r = log p_T(tail) - log q_tail (> min_lr) in
+ * double, then compares the device KL with the reference at `chunk`. */
+static void xs_small_tail(x_own *o, size_t N, size_t V, size_t E, size_t K, float shift,
+                          double qmax_lim, double min_lr, const size_t *chunks, size_t nch,
+                          const char *label)
+{
+    xs_prob p;
+    int *ids = (int *)malloc(N * K * sizeof(int));
+    unsigned char *inS = (unsigned char *)calloc(V, 1);
+    double *zT = (double *)malloc(N * V * 8), *tl = (double *)malloc(N * K * 8);
+    double *lz = (double *)malloc(N * 8), *lpt = (double *)malloc(N * 8);
+    double qmax = 0.0, lrmin = INFINITY;
+    llmx_topk tk;
+    char what[200];
+
+    if (!ids || !inS || !zT || !tl || !lz || !lpt) {
+        xs_check(0, "配置主機記憶體", -1, -1);
+        goto out0;
+    }
+    if (xs_prob_init(&p, N, V, E, 1.0) != 0)
+        goto out0;
+    for (size_t i = 0; i < K; i++) {        /* same id set in every row, rotated */
+        size_t id;
+
+        do
+            id = (size_t)(x_rng_u64() % V);
+        while (inS[id]);
+        inS[id] = 1;
+        for (size_t n = 0; n < N; n++)
+            ids[n * K + (n + i) % K] = (int)id;
+    }
+    for (size_t n = 0; n < N; n++)
+        p.Hf[n * E] = 1.0f;
+    for (size_t v = 0; v < V; v++) {
+        p.Wf[v * E] = inS[v] ? shift : 0.0f;
+        for (size_t k = 1; k < E; k++)
+            p.Wf[v * E + k] *= 0.5f;
+    }
+    if (xs_prob_sync(&p) != 0) {
+        xs_check(0, "上傳對抗性案例的資料", -1, -1);
+        goto out;
+    }
+    for (size_t i = 0; i < N * V; i++)
+        zT[i] = 2.0 * x_rng_f(1.0f);
+    if (xs_payload_ids(zT, N, V, K, ids, tl, lz, lpt) != 0) {
+        xs_check(0, "建立 Top-K 資料", -1, -1);
+        goto out;
+    }
+    for (size_t n = 0; n < N; n++) {
+        double lq = xs_lse(p.z + n * V, V, inS) - xs_lse(p.z + n * V, V, NULL);
+
+        if (exp(lq) > qmax)
+            qmax = exp(lq);
+        if (lpt[n] - lq < lrmin)
+            lrmin = lpt[n] - lq;
+    }
+    snprintf(what, sizeof(what), "%s：學生尾桶 max q_tail = %.3g < %.0e，min log r = %.1f > %.0f",
+             label, qmax, qmax_lim, lrmin, min_lr);
+    xs_check(qmax < qmax_lim && lrmin > min_lr, what, -1, -1);
+    tk.K = K;
+    tk.ids = ids;
+    tk.logit = tl;
+    tk.logZ = lz;
+    tk.log_ptail = lpt;
+    for (size_t c = 0; c < nch; c++)
+        xs_kl_vs_ref(o, &p, &tk, chunks[c], label);
+out:
+    xs_prob_free(&p);
+out0:
+    free(ids);
+    free(inS);
+    free(zT);
+    free(tl);
+    free(lz);
+    free(lpt);
+}
+
+/* The device paths that differ most between the sim and a real card
+ * (DESIGN 3.2-3.4): empty teacher tail, tiny student
+ * tail, tail factor r ~ 1, log r > 88 (expf overflows to +inf on the S
+ * entries before x_scatter_set overwrites them), KL at chunk = 1, and the
+ * finite check on NaN / +Inf inputs followed by a reuse of the handle.
+ * Same tolerances as xs_device.  Constructions as in tests/test_dev.c. */
+static void xs_adversarial(x_own *o)
+{
+    char what[200];
+
+#ifndef KUDA_SIM
+    printf("  （真顯卡版：這組案例還沒有在 RTX 5090 上實測過。用 B1 假驅動建置時核心什麼都不做，\n"
+           "    結果沒有意義，只檢查流程能跑完。）\n");
+#endif
+    /* K == V: log_ptail = -inf (empty teacher tail), chunk 7 */
+    {
+        enum { N = 3, V = 53, E = 8 };
+        xs_prob p;
+        double zT[N * V], tl[N * V], lz[N], lpt[N];
+        int ids[N * V], allinf = 1;
+        llmx_topk tk;
+
+        x_rng_seed(41);
+        if (xs_prob_init(&p, N, V, E, 5.0) == 0) {
+            for (int i = 0; i < N * V; i++)
+                zT[i] = 3.0 * x_rng_f(1.0f);
+            if (llmx_topk_from_logits(zT, N, V, V, ids, tl, lz, lpt) != 0) {
+                xs_check(0, "建立 Top-K 資料（K＝V）", -1, -1);
+            } else {
+                for (int n = 0; n < N; n++)
+                    if (lpt[n] != -INFINITY)
+                        allinf = 0;
+                xs_check(allinf, "K＝V 時 log_ptail ＝ -inf（老師尾桶是空的）", -1, -1);
+                tk.K = V;
+                tk.ids = ids;
+                tk.logit = tl;
+                tk.logZ = lz;
+                tk.log_ptail = lpt;
+                xs_kl_vs_ref(o, &p, &tk, 7, "KL K＝V、log_ptail＝-inf");
+            }
+            xs_prob_free(&p);
+        }
+    }
+
+    /* tiny student tail (q_tail < 1e-7, r ~ 1e10) */
+    {
+        static const size_t ch[] = {7, 64};
+
+        x_rng_seed(42);
+        xs_small_tail(o, 3, 257, 8, 4, 30.0f, 1e-7, 0.0, ch, 2, "KL 學生尾桶極小");
+    }
+
+    /* log r > 88: exp(z - lse_eff) overflows f32 on the S entries */
+    {
+        static const size_t ch[] = {7};
+
+        x_rng_seed(43);
+        xs_small_tail(o, 2, 53, 8, 2, 120.0f, 1e-30, 88.0, ch, 1, "KL log r > 88");
+    }
+
+    /* tail factor r = p_T(tail) / q_tail close to 1: teacher = student
+     * logits + 0.05 U(-1,1), small K, large V, near-uniform logits */
+    {
+        static const size_t cfg[2][4] = {{1, 1000, 8, 1}, {4, 1000, 64, 2}};
+
+        x_rng_seed(44);
+        for (int c = 0; c < 2; c++) {
+            size_t N = cfg[c][0], V = cfg[c][1], E = cfg[c][2], K = cfg[c][3];
+            xs_prob p;
+            double *zT = (double *)malloc(N * V * 8), *tl = (double *)malloc(N * K * 8);
+            double lz[4], lpt[4], rmax = 0.0;
+            int *ids = (int *)malloc(N * K * sizeof(int));
+            unsigned char *m = (unsigned char *)malloc(V);
+            llmx_topk tk;
+
+            if (!zT || !tl || !ids || !m) {
+                xs_check(0, "配置主機記憶體", -1, -1);
+            } else if (xs_prob_init(&p, N, V, E, 1.0) == 0) {
+                for (size_t i = 0; i < N * V; i++)
+                    zT[i] = p.z[i] + 0.05 * x_rng_f(1.0f);
+                if (llmx_topk_from_logits(zT, N, V, K, ids, tl, lz, lpt) != 0) {
+                    xs_check(0, "建立 Top-K 資料", -1, -1);
+                } else {
+                    for (size_t n = 0; n < N; n++) {
+                        double lq;
+
+                        memset(m, 0, V);
+                        for (size_t j = 0; j < K; j++)
+                            m[ids[n * K + j]] = 1;
+                        lq = xs_lse(p.z + n * V, V, m) - xs_lse(p.z + n * V, V, NULL);
+                        if (fabs(lpt[n] - lq) > rmax)
+                            rmax = fabs(lpt[n] - lq);
+                    }
+                    tk.K = K;
+                    tk.ids = ids;
+                    tk.logit = tl;
+                    tk.logZ = lz;
+                    tk.log_ptail = c == 0 ? lpt : NULL;
+                    snprintf(what, sizeof(what), "KL r 接近 1（max|log r| = %.1e，N=%zu V=%zu K=%zu，%s）",
+                             rmax, N, V, K, c == 0 ? "有 log_ptail" : "log_ptail 為 NULL");
+                    xs_kl_vs_ref(o, &p, &tk, 64, what);
+                }
+                xs_prob_free(&p);
+            }
+            free(zT);
+            free(tl);
+            free(ids);
+            free(m);
+        }
+    }
+
+    /* KL at chunk = 1 (every chunk one row, also the gW callback) */
+    {
+        enum { N = 3, V = 53, E = 8, K = 4 };
+        xs_prob p;
+        double zT[N * V], tl[N * K], lz[N], lpt[N];
+        int ids[N * K];
+        llmx_topk tk;
+
+        x_rng_seed(45);
+        if (xs_prob_init(&p, N, V, E, 5.0) == 0) {
+            for (int i = 0; i < N * V; i++)
+                zT[i] = 3.0 * x_rng_f(1.0f);
+            if (llmx_topk_from_logits(zT, N, V, K, ids, tl, lz, lpt) != 0) {
+                xs_check(0, "建立 Top-K 資料", -1, -1);
+            } else {
+                tk.K = K;
+                tk.ids = ids;
+                tk.logit = tl;
+                tk.logZ = lz;
+                tk.log_ptail = lpt;
+                xs_kl_vs_ref(o, &p, &tk, 1, "KL 每塊只有一列");
+            }
+            xs_prob_free(&p);
+        }
+    }
+
+    /* NaN in H, +Inf in W: CE and KL must return -1 with a message (the
+     * finite check), and the handle must work again afterwards */
+    {
+        enum { N = 3, V = 53, E = 8, K = 4 };
+        xs_prob p;
+        double zT[N * V], tl[N * K], lz[N], lpt[N], L, Lce, Lkl;
+        int ids[N * K], y[N] = {3, 30, 52};
+        llmx_topk tk;
+        int rc;
+
+        x_rng_seed(46);
+        if (xs_prob_init(&p, N, V, E, 5.0) == 0) {
+            for (int i = 0; i < N * V; i++)
+                zT[i] = 3.0 * x_rng_f(1.0f);
+            if (llmx_topk_from_logits(zT, N, V, K, ids, tl, lz, lpt) != 0 ||
+                llmx_ref_ce_full(p.H, p.W, y, N, V, E, &Lce, NULL, NULL) != 0) {
+                xs_check(0, "建立 Top-K 資料與 CE 參考值", -1, -1);
+                xs_prob_free(&p);
+                return;
+            }
+            tk.K = K;
+            tk.ids = ids;
+            tk.logit = tl;
+            tk.logZ = lz;
+            tk.log_ptail = lpt;
+            if (llmx_ref_kl_tail(p.H, p.W, &tk, N, V, E, V, &Lkl, NULL, NULL) != 0) {
+                xs_check(0, "KL 參考實作", -1, -1);
+                xs_prob_free(&p);
+                return;
+            }
+            for (int bad = 0; bad < 2; bad++) {
+                float *arr = bad == 0 ? p.Hf : p.Wf;
+                size_t pos = bad == 0 ? 1 * E + 3 : 17 * E + 2;
+                float save = arr[pos];
+                const char *nm = bad == 0 ? "H 有 NaN" : "W 有 +Inf";
+
+                arr[pos] = bad == 0 ? NAN : INFINITY;
+                if (kuMemcpyHtoD(p.dH, p.Hf, N * E * 4) != KUDA_SUCCESS ||
+                    kuMemcpyHtoD(p.dW, p.Wf, V * E * 4) != KUDA_SUCCESS) {
+                    xs_check(0, "上傳對抗性案例的資料", -1, -1);
+                    break;
+                }
+                for (int kl = 0; kl < 2; kl++) {
+                    double ref = kl ? Lkl : Lce, tol = 1e-5 * (fabs(ref) > 1 ? fabs(ref) : 1);
+
+                    rc = kl ? llmx_dev_kl_tail(o->d, p.dH, p.dW, &tk, N, V, E, 7, &L, 0, NULL, NULL,
+                                               NULL)
+                            : llmx_dev_ce(o->d, p.dH, p.dW, y, N, V, E, 7, &L, 0, NULL, NULL, NULL);
+                    snprintf(what, sizeof(what), "%s %s：回傳 -1 並留下錯誤訊息", kl ? "KL" : "CE", nm);
+                    xs_check(rc == -1 && llmx_dev_error(o->d)[0] != '\0', what, -1, -1);
+                    arr[pos] = save;
+                    if (kuMemcpyHtoD(p.dH, p.Hf, N * E * 4) != KUDA_SUCCESS ||
+                        kuMemcpyHtoD(p.dW, p.Wf, V * E * 4) != KUDA_SUCCESS) {
+                        xs_check(0, "上傳對抗性案例的資料", -1, -1);
+                        break;
+                    }
+                    rc = kl ? llmx_dev_kl_tail(o->d, p.dH, p.dW, &tk, N, V, E, 7, &L, 0, NULL, NULL,
+                                               NULL)
+                            : llmx_dev_ce(o->d, p.dH, p.dW, y, N, V, E, 7, &L, 0, NULL, NULL, NULL);
+                    if (rc != 0) {
+                        snprintf(what, sizeof(what), "%s %s 之後同一個 handle 仍可使用：%s",
+                                 kl ? "KL" : "CE", nm, llmx_dev_error(o->d));
+                        xs_check(0, what, -1, -1);
+                    } else {
+                        snprintf(what, sizeof(what), "%s %s 之後同一個 handle 仍可使用（損失 vs FP64）",
+                                 kl ? "KL" : "CE", nm);
+                        xs_check(llmx_dev_error(o->d)[0] == '\0' && fabs(L - ref) <= tol, what,
+                                 fabs(L - ref), tol);
+                    }
+                    if (kl == 0) {
+                        arr[pos] = bad == 0 ? NAN : INFINITY;
+                        if (kuMemcpyHtoD(p.dH, p.Hf, N * E * 4) != KUDA_SUCCESS ||
+                            kuMemcpyHtoD(p.dW, p.Wf, V * E * 4) != KUDA_SUCCESS) {
+                            xs_check(0, "上傳對抗性案例的資料", -1, -1);
+                            arr[pos] = save;
+                            break;
+                        }
+                    }
+                }
+            }
+            xs_prob_free(&p);
+        }
+    }
+}
+
 static int cmd_selftest(int argc, char **argv)
 {
     const char *module = NULL, *mpath;
@@ -1115,6 +1776,8 @@ static int cmd_selftest(int argc, char **argv)
         xs_check(0, "開啟裝置與實驗核心模組", -1, -1);
     } else {
         xs_device(&o);
+        printf("[裝置路徑：對抗性案例]\n");
+        xs_adversarial(&o);
         x_own_close(&o);
     }
     free(mbuf);
@@ -1274,6 +1937,17 @@ static int cmd_ce(int argc, char **argv)
         free(mbuf);
         return X_EXIT_FAIL;
     }
+    if (n - 1 > (size_t)llm_ctx(e)) {
+        /* ctx >= n - 1 was checked above: the engine clamped it */
+        printf("llm_x ce：%zu 個 id 需要 %zu 個位置，但這個模型本身的 context 長度（或滑動視窗）\n"
+               "只允許 %d 個位置（--ctx %zu 已被限制成 %d）；加大 --ctx 沒有用，請把 --ids 減到\n"
+               "最多 %d 個\n",
+               n, n - 1, llm_ctx(e), ctx, llm_ctx(e), llm_ctx(e) + 1);
+        llm_free(e);
+        free(ids);
+        free(mbuf);
+        return X_EXIT_FAIL;
+    }
     rc = x_ce_engine(e, mpath, ids, n, chunk, check, &res);
     if (rc == 0) {
         printf("== 分塊交叉熵 ==\n");
@@ -1299,7 +1973,7 @@ static int cmd_ce(int argc, char **argv)
                 ret = X_EXIT_FAIL;
         }
     } else if (rc == X_REFUSED) {
-        printf("llm_x ce：這個模型不能用這個 CE 路徑（見上面的原因）\n");
+        printf("llm_x ce：這個模型（或這個選項）不能用這個 CE 路徑（見上面的原因）\n");
     }
     llm_free(e);
     free(ids);
@@ -1320,15 +1994,17 @@ static int xb_noop_cb(void *user, size_t row0, size_t nrows, CUdeviceptr gWb)
     return 0;
 }
 
-/* One timed configuration; returns 0 or -1. */
+/* One timed configuration; *lossp receives the loss of the last run.
+ * Returns 0 or -1. */
 static int xb_time(x_own *o, int kl, int grad, CUdeviceptr H, CUdeviceptr W, CUdeviceptr gH,
                    const int *y, const llmx_topk *tk, size_t N, size_t V, size_t E, size_t chunk,
-                   size_t iters, double *ms, llmx_dev_stats *st)
+                   size_t iters, double *ms, llmx_dev_stats *st, double *lossp)
 {
     double t0, total = 0.0, loss;
     CUresult r;
     int rc;
 
+    *lossp = NAN;
     for (size_t it = 0; it < iters; it++) {
         r = kuStreamSynchronize(o->st);
         if (r != KUDA_SUCCESS)
@@ -1349,6 +2025,7 @@ static int xb_time(x_own *o, int kl, int grad, CUdeviceptr H, CUdeviceptr W, CUd
         if (r != KUDA_SUCCESS)
             return x_ku_fail("kuStreamSynchronize", r);
         total += x_now_ms() - t0;
+        *lossp = loss;
     }
     *ms = total / (double)iters;
     return 0;
@@ -1357,19 +2034,20 @@ static int xb_time(x_own *o, int kl, int grad, CUdeviceptr H, CUdeviceptr W, CUd
 static int cmd_bench(int argc, char **argv)
 {
     size_t N = 32, V = 4096, E = 256, K = 16, chunk = 1024, iters = 3;
-    size_t ne, ve, nv, nk, host;
+    size_t ne, ve, nv, nk, host, fixed, wrows, wblk, dev, lg, r0;
     const char *module = NULL, *mpath;
     char *mbuf = NULL;
-    float *Hf = NULL, *Wf = NULL;
+    float *Hf = NULL, *Wb = NULL;
     double *zT = NULL, *tl = NULL, *lz = NULL, *lpt = NULL;
     int *y = NULL, *ids = NULL, rc, ret = X_EXIT_FAIL;
+    uint64_t wstate;
     CUdeviceptr dH = 0, dW = 0, dgH = 0;
     llmx_topk tk;
     x_own o;
     static const char *const names[4] = {
         "CE  只算損失（第 1 遍）", "CE  損失＋梯度（兩遍）",
         "KL  只算損失（第 1 遍）", "KL  損失＋梯度（兩遍）"};
-    double ms[4];
+    double ms[4], loss[4];
     llmx_dev_stats st[4];
 
     for (int i = 0; i < argc; i++) {
@@ -1415,42 +2093,82 @@ static int cmd_bench(int argc, char **argv)
         printf("llm_x bench：--k %zu 不能大於 --v %zu\n", K, V);
         return X_EXIT_USAGE;
     }
-    /* host memory: H, W (f32), teacher logits N*V (f64), payload */
+    /* Host memory in use at once: H (f32), the payload (ids, logits, logZ,
+     * log_ptail) and the targets, plus the teacher logits N*V (f64), which
+     * are freed before the W staging block is allocated.  W itself is
+     * generated and uploaded block by block (X_BENCH_W_BLOCK), so it never
+     * sits whole in host memory.  Every sum is checked for overflow. */
     if (x_mul(N, E, &ne) || x_mul(V, E, &ve) || x_mul(N, V, &nv) || x_mul(N, K, &nk) ||
-        ne > SIZE_MAX / 8 || ve > SIZE_MAX / 8 || nv > SIZE_MAX / 16 || nk > SIZE_MAX / 16) {
+        ne > SIZE_MAX / 8 || ve > SIZE_MAX / 8 || nv > SIZE_MAX / 16 || nk > SIZE_MAX / 16 ||
+        N > SIZE_MAX / 32 || E > SIZE_MAX / 8) {
         printf("llm_x bench：大小相乘溢位\n");
         return X_EXIT_USAGE;
     }
-    host = ne * 4 + ve * 4 + nv * 8 + nk * 12;
+    wrows = X_BENCH_W_BLOCK / (E * 4);
+    if (wrows == 0)
+        wrows = 1;
+    if (wrows > V)
+        wrows = V;
+    wblk = wrows * E * 4;           /* <= max(X_BENCH_W_BLOCK, E * 4) <= ve * 4 */
+    if (x_add(ne * 4, nk * 12, &fixed) || x_add(fixed, N * 20, &fixed) ||
+        x_add(fixed, nv * 8 > wblk ? nv * 8 : wblk, &host)) {
+        printf("llm_x bench：大小相加溢位\n");
+        return X_EXIT_USAGE;
+    }
     if (host > X_BENCH_HOST_MAX) {
-        printf("llm_x bench：需要約 %zu 位元組的主機記憶體，超過上限 %zu（請縮小 --n／--v／--e）\n",
+        printf("llm_x bench：需要約 %zu 位元組的主機記憶體，超過上限 %zu（請縮小 --n／--v／--k／--e；\n"
+               "W 是分塊上傳的，不算在內）\n",
                host, X_BENCH_HOST_MAX);
         return X_EXIT_USAGE;
     }
+    /* device: H, gH, W and about two logits buffers N x min(chunk, V) */
+    lg = chunk < V ? chunk : V;
+    if (x_mul(N, lg, &lg) || lg > SIZE_MAX / 8 || x_add(ne * 8, ve * 4, &dev) ||
+        x_add(dev, lg * 8, &dev)) {
+        printf("llm_x bench：大小相加溢位\n");
+        return X_EXIT_USAGE;
+    }
+#ifdef KUDA_SIM
+    {
+        size_t total;
+
+        if (x_add(host, dev, &total) || total > X_BENCH_SIM_MAX) {
+            printf("llm_x bench：CPU 模擬版的「裝置」記憶體也在主機上：需要約 %zu 位元組的主機暫存\n"
+                   "加上約 %zu 位元組的裝置記憶體（W 就佔 %zu），合計超過模擬版的上限 %zu\n"
+                   "（請縮小 --n／--v／--e；這種大小請在真顯卡版上量）\n",
+                   host, dev, ve * 4, X_BENCH_SIM_MAX);
+            return X_EXIT_USAGE;
+        }
+    }
+#endif
     if (x_module_path(module, NULL, &mpath, &mbuf) != 0)
         return X_EXIT_USAGE;
 
     Hf = (float *)malloc(ne * sizeof(float));
-    Wf = (float *)malloc(ve * sizeof(float));
     zT = (double *)malloc(nv * sizeof(double));
     tl = (double *)malloc(nk * sizeof(double));
     ids = (int *)malloc(nk * sizeof(int));
     lz = (double *)malloc(N * sizeof(double));
     lpt = (double *)malloc(N * sizeof(double));
     y = (int *)malloc(N * sizeof(int));
-    if (!Hf || !Wf || !zT || !tl || !ids || !lz || !lpt || !y) {
+    if (!Hf || !zT || !tl || !ids || !lz || !lpt || !y) {
         printf("llm_x bench：主機記憶體不足\n");
         goto out_host;
     }
+    /* One generator stream, always in the order H, W, teacher logits,
+     * targets.  splitmix64 advances its state by a constant per draw, so the
+     * W draws are skipped here and replayed block by block at upload time
+     * from wstate: the same numbers as generating W whole. */
     x_rng_seed(31);
     for (size_t i = 0; i < ne; i++)
         Hf[i] = x_rng_f(1.0f);
-    for (size_t i = 0; i < ve; i++)
-        Wf[i] = x_rng_f(0.1f);
+    wstate = x_rng_state;
+    x_rng_state += (uint64_t)ve * 0x9e3779b97f4a7c15ull;
     for (size_t i = 0; i < nv; i++)
         zT[i] = 3.0 * x_rng_f(1.0f);
     for (size_t n = 0; n < N; n++)
         y[n] = (int)(x_rng_u64() % V);
+    /* the payload is the top-K of these teacher logits: a distribution */
     if (llmx_topk_from_logits(zT, N, V, K, ids, tl, lz, lpt) != 0) {
         printf("llm_x bench：建立 Top-K 資料失敗\n");
         goto out_host;
@@ -1469,12 +2187,31 @@ static int cmd_bench(int argc, char **argv)
         goto out_host;
     if (x_alloc(&dH, ne * 4, "H") || x_alloc(&dW, ve * 4, "W") || x_alloc(&dgH, ne * 4, "gH"))
         goto out_dev;
-    if (kuMemcpyHtoD(dH, Hf, ne * 4) != KUDA_SUCCESS || kuMemcpyHtoD(dW, Wf, ve * 4) != KUDA_SUCCESS) {
+    if (kuMemcpyHtoD(dH, Hf, ne * 4) != KUDA_SUCCESS) {
         printf("llm_x bench：上傳資料失敗\n");
         goto out_dev;
     }
+    Wb = (float *)malloc(wblk);
+    if (!Wb) {
+        printf("llm_x bench：主機記憶體不足（W 暫存區）\n");
+        goto out_dev;
+    }
+    x_rng_state = wstate;
+    for (r0 = 0; r0 < V; r0 += wrows) {
+        size_t nr = V - r0 < wrows ? V - r0 : wrows;
+
+        for (size_t i = 0; i < nr * E; i++)
+            Wb[i] = x_rng_f(0.1f);
+        if (kuMemcpyHtoD(dW + (CUdeviceptr)(r0 * E * 4), Wb, nr * E * 4) != KUDA_SUCCESS) {
+            printf("llm_x bench：上傳資料失敗（W 第 %zu..%zu 列）\n", r0, r0 + nr - 1);
+            goto out_dev;
+        }
+    }
+    free(Wb);
+    Wb = NULL;
     for (int c = 0; c < 4; c++)
-        if (xb_time(&o, c >= 2, c & 1, dH, dW, dgH, y, &tk, N, V, E, chunk, iters, &ms[c], &st[c]) != 0)
+        if (xb_time(&o, c >= 2, c & 1, dH, dW, dgH, y, &tk, N, V, E, chunk, iters, &ms[c], &st[c],
+                    &loss[c]) != 0)
             goto out_dev;
 
     printf("%-28s %14s %12s %20s\n", "項目", "每次(ms)", "發射次數", "logits 峰值(位元組)");
@@ -1484,6 +2221,7 @@ static int cmd_bench(int argc, char **argv)
     printf("第 2 遍（估計＝兩遍－第 1 遍）：CE %.3f ms，KL %.3f ms\n", ms[1] - ms[0], ms[3] - ms[2]);
     printf("logits 緩衝區：分塊峰值 %zu 位元組（N×min(chunk,V)×4），不分塊需要 %zu 位元組（N×V×4）\n",
            st[0].peak_logit_bytes, st[0].full_logit_bytes);
+    printf("損失（固定種子，最後一次）：CE %.9f，KL_tail %.9f\n", loss[0], loss[2]);
 #ifdef KUDA_SIM
     printf("注意：以上是 CPU 模擬器的耗時，只反映模擬器本身，和 GPU 效能無關；\n"
            "      真顯卡的數字要在 RTX 5090 上實測（待 RTX 5090 實測）。\n");
@@ -1499,7 +2237,7 @@ out_dev:
     x_own_close(&o);
 out_host:
     free(Hf);
-    free(Wf);
+    free(Wb);
     free(zT);
     free(tl);
     free(ids);

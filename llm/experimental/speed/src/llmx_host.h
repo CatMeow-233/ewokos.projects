@@ -15,6 +15,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 #include <llmx_speed.h>
@@ -104,39 +105,74 @@ static inline int llmx_ce_row_host(double lse, double zy, size_t N, double *loss
  *   1 <= K <= V, V <= INT_MAX, ids/logit/logZ non-NULL,
  *   every id in [0, V) and distinct within its row,
  *   teacher logits not NaN and not +inf (-inf = zero probability allowed),
- *   logZ finite, log_ptail (if given) not NaN and not +inf.
- * Returns 0 or -1 (also on allocation failure).
+ *   logZ finite, log_ptail (if given) not NaN and not +inf,
+ *   and the buckets of every row form a distribution within
+ *   LLMX_TEACHER_TOL (the four rules documented at llmx_topk in
+ *   llmx_speed.h; computed in double, -inf entries count as 0).
+ * Returns 0 or -1 (also on allocation failure).  msg (optional, cap bytes)
+ * receives a one-line zh-TW reason naming the row; "" on success.
  */
-static inline int llmx_topk_validate(const llmx_topk *t, size_t N, size_t V)
+static inline int llmx_topk_validate(const llmx_topk *t, size_t N, size_t V,
+                                     char *msg, size_t cap)
 {
     size_t n, i, K;
     size_t *stamp;
 
+#define LLMX_TV_FAIL(...)                                                   \
+    do {                                                                    \
+        if (msg && cap)                                                     \
+            snprintf(msg, cap, __VA_ARGS__);                                \
+        goto bad;                                                           \
+    } while (0)
+    if (msg && cap)
+        msg[0] = '\0';
+    stamp = NULL;
     if (!t || N == 0 || V == 0 || V > (size_t)INT32_MAX)
-        return -1;
+        LLMX_TV_FAIL("老師資料是空指標，或 N、V 不合法（N=%zu V=%zu）", N, V);
     K = t->K;
     if (K == 0 || K > V || !t->ids || !t->logit || !t->logZ)
-        return -1;
+        LLMX_TV_FAIL("K 需在 [1, V]（K=%zu V=%zu），ids、logit、logZ 不可為空指標", K, V);
     if (N > SIZE_MAX / K)
-        return -1;
+        LLMX_TV_FAIL("N x K 溢位（N=%zu K=%zu）", N, K);
     stamp = (size_t *)calloc(V, sizeof(*stamp));
     if (!stamp)
-        return -1;
+        LLMX_TV_FAIL("主機記憶體不足");
     for (n = 0; n < N; n++) {
-        if (!isfinite(t->logZ[n]))
-            goto bad;
+        double logZ = t->logZ[n], sum = 0.0;
+        if (!isfinite(logZ))
+            LLMX_TV_FAIL("第 %zu 列的 logZ 不是有限值（%g）", n, logZ);
         if (t->log_ptail && (isnan(t->log_ptail[n]) || t->log_ptail[n] == INFINITY))
-            goto bad;
+            LLMX_TV_FAIL("第 %zu 列的 log_ptail 是 NaN 或 +inf", n);
         for (i = 0; i < K; i++) {
             int id = t->ids[n * K + i];
-            double zt = t->logit[n * K + i];
-            if (id < 0 || (size_t)id >= V || stamp[id] == n + 1)
-                goto bad;
+            double zt = t->logit[n * K + i], lp;
+            if (id < 0 || (size_t)id >= V)
+                LLMX_TV_FAIL("第 %zu 列的 id %d 超出範圍 [0, %zu)", n, id, V);
+            if (stamp[id] == n + 1)
+                LLMX_TV_FAIL("第 %zu 列的 id %d 重複", n, id);
             stamp[id] = n + 1;
             if (isnan(zt) || zt == INFINITY)
-                goto bad;
+                LLMX_TV_FAIL("第 %zu 列 id %d 的老師 logit 是 NaN 或 +inf", n, id);
+            lp = zt - logZ;             /* -inf for zt == -inf: probability 0 */
+            if (lp > LLMX_TEACHER_TOL)
+                LLMX_TV_FAIL("第 %zu 列 id %d 的老師 logit - logZ = %g > %g（機率大於 1）",
+                             n, id, lp, LLMX_TEACHER_TOL);
+            sum += exp(lp);
+        }
+        if (t->log_ptail) {
+            double lpt = t->log_ptail[n];
+            if (lpt > LLMX_TEACHER_TOL)
+                LLMX_TV_FAIL("第 %zu 列的 log_ptail = %g > %g（tail 機率大於 1）",
+                             n, lpt, LLMX_TEACHER_TOL);
+            if (fabs(sum + exp(lpt) - 1.0) > LLMX_TEACHER_TOL)
+                LLMX_TV_FAIL("第 %zu 列的老師機率總和不是 1（K 個 id %.6g + tail %.6g = %.6g，"
+                             "容許誤差 %g）", n, sum, exp(lpt), sum + exp(lpt), LLMX_TEACHER_TOL);
+        } else if (sum > 1.0 + LLMX_TEACHER_TOL) {
+            LLMX_TV_FAIL("第 %zu 列 K 個 id 的老師機率總和 %.6g 大於 1（容許誤差 %g）",
+                         n, sum, LLMX_TEACHER_TOL);
         }
     }
+#undef LLMX_TV_FAIL
     free(stamp);
     return 0;
 bad:
@@ -184,7 +220,9 @@ bad:
  * The gradient above is the exact derivative of loss_n only when the teacher
  * buckets sum to one (sum_i p_T(i) + p_T(tail) == 1); otherwise it omits a
  * term p_S(u) (sum_i p_T(i) + p_T(tail) - 1) / N, i.e. rounding level for a
- * payload built by llmx_topk_from_logits.  The teacher is NOT renormalised.
+ * payload built by llmx_topk_from_logits.  The teacher is NOT renormalised;
+ * llmx_topk_validate bounds that inconsistency by LLMX_TEACHER_TOL (public
+ * contract at llmx_topk in llmx_speed.h).
  *
  * Returns 0, or -1 when p_T(tail) > 0 while the student tail is empty
  * (KL = +inf), or when an input is not finite where it must be.

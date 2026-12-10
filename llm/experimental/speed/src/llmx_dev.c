@@ -672,9 +672,12 @@ fail:
  * the sim: up to 4e-3 norm-wise for V = 1000, K = 1).
  *
  * When P_S(S) = sum_i exp(zS_i - lse) <= 1/2, log q_tail = log1p(-P_S(S))
- * is well conditioned (condition number P_S / q_tail <= 1) and its error is
- * only that of the K gathered student probabilities (~1e-7 relative of
- * P_S, i.e. P_S * 1e-7 relative of q_tail).  So the device passes
+ * is well conditioned: each gathered p_S(i) = exp(zS_i - lse) uses the same
+ * f32-derived lse, so it still carries the absolute error of zS_i - lse (a
+ * few ulp(|lse|)), but that error reaches log q_tail multiplied by
+ * P_S / q_tail <= 1, against about 2 ulp(|lse|) at full weight for
+ * lse_tail - lse in the masked form (the gain is this conditioning factor,
+ * not a smaller per-term error).  So the device passes
  *     lse_tail' = lse + log1p(-P_S(S))   if P_S(S) <= 1/2 and the tail is
  *                                        not empty,
  *     lse_tail' = lse_tail (masked)      otherwise,
@@ -723,10 +726,12 @@ int llmx_dev_kl_tail(llmx_dev *d, CUdeviceptr H, CUdeviceptr W, const llmx_topk 
     K = t->K;
     if (check_shape(d, fn, H, W, N, V, E, K == 0 ? 1 : K, chunk, gH, &sh))
         return -1;
-    if (llmx_topk_validate(t, N, V)) {
-        set_err(d, "%s：老師資料不合法（K 需在 [1, V]、id 需在 [0, V) 且每列不重複、"
-                "老師 logit 不可為 NaN/+inf、logZ 需為有限值、log_ptail 不可為 NaN/+inf）", fn);
-        return -1;
+    {
+        char why[256];
+        if (llmx_topk_validate(t, N, V, why, sizeof(why))) {
+            set_err(d, "%s：老師資料不合法：%s", fn, why);
+            return -1;
+        }
     }
     TRY(hbufs_alloc(d, &h, N, K, 1));
     zS = (double *)malloc(K * sizeof(double));

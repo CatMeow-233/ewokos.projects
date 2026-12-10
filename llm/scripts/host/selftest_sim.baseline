@@ -1,16 +1,40 @@
 # selftest_sim.baseline - CPU 模擬自我測試（llm --selftest）的基準。
 # 由 llm/scripts/host/selftest_sim.sh --update 產生，請不要手動修改。
 # 格式：
-#   passed <N>   通過項數：之後的執行不得少於這個數
-#   failed <M>   失敗項數（僅供參考）
-#   fail <鍵>    已知的失敗項目，鍵是「<區段標題> :: <檢查名稱>」，數字換成 #；
-#                之後的失敗項目必須是這些的子集。依字典序排列。
+#   passed <N>     通過項數：之後的執行不得少於這個數
+#   failed <M>     失敗項數：之後的執行不得多於這個數
+#   section <p> <f> <區段標題>
+#                  自我測試的區段（「== ... ==」標題，數字換成 #），依出現順序，附通過數 p
+#                  與失敗數 f；之後每個區段都要出現，通過數不得少於 p。新的區段只列為資訊。
+#   fail <n> <鍵>  已知的失敗項目與出現次數 n，鍵是「<區段標題> :: <檢查名稱>」，數字換成 #；
+#                  之後的失敗項目必須是這些的子集，次數不得多於 n。依字典序排列。
+#   abort <原因>   （最多一行）已接受的提早中止，只由 --update --accept-abort 寫入；
+#                  之後必須在最後一個 section 之後、因同樣的原因中止，否則比對失敗。
 # 產生時的核心檔：kuda/cubin
 # 產生時的模式：fill（補齊模式：KUDA_SIM_FILL_TWINS=1）
 # 核心檔缺少、由 C 對應版本補上的核心：vadd
+# 產生時已清掉引擎與命令列程式會讀的 LLM_* 環境變數。
 passed 569
 failed 25
-fail gemma4 F32: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=# :: logits pos # vs double ref
-fail gemma4 F32: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=# :: token pos # vs ref argmax
-fail gemma4 quantized: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=# :: logits pos # vs double ref
-fail gemma4 quantized: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=# :: token pos # vs ref argmax
+section 36 0 llama F32: llama embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 llama quantized (Q4_K/Q6_K/F32): llama embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 mistral F32: mistral embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 mistral quantized (Q4_K/Q6_K/F32): mistral embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 qwen2 F32: qwen2 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 qwen2 quantized (Q4_K/Q6_K/F32): qwen2 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 qwen3 F32: qwen3 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 qwen3 quantized (Q4_K/Q6_K/F32): qwen3 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 gemma F32: gemma embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 gemma quantized (Q4_K/Q6_K/F32): gemma embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 gemma2 F32: gemma2 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 gemma2 quantized (Q4_K/Q6_K/F32): gemma2 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 phi3 F32: phi3 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 phi3 quantized (Q4_K/Q6_K/F32): phi3 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 23 13 gemma4 F32: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 24 12 gemma4 quantized: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 9 0 llama F32: long sequence heads=#/# ctx=#
+section 9 0 llama quantized: long sequence heads=#/# ctx=#
+fail 8 gemma4 F32: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=# :: logits pos # vs double ref
+fail 5 gemma4 F32: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=# :: token pos # vs ref argmax
+fail 8 gemma4 quantized: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=# :: logits pos # vs double ref
+fail 4 gemma4 quantized: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=# :: token pos # vs ref argmax

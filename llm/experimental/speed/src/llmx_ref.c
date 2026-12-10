@@ -365,7 +365,7 @@ int llmx_ref_kl_tail(const double *H, const double *W, const llmx_topk *t,
     size_t C, K, n, i, v, v0;
     int rc = -1;
 
-    if (chunk == 0 || hw_check(H, W, N, V, E) || llmx_topk_validate(t, N, V))
+    if (chunk == 0 || hw_check(H, W, N, V, E) || llmx_topk_validate(t, N, V, NULL, 0))
         return -1;
     K = t->K;
     C = chunk < V ? chunk : V;
@@ -471,7 +471,7 @@ int llmx_ref_kl_tail_logits(const double *zS, const llmx_topk *t, size_t N, size
     size_t K, n, i, v;
     int rc = -1;
 
-    if (logits_check(zS, N, V) || llmx_topk_validate(t, N, V))
+    if (logits_check(zS, N, V) || llmx_topk_validate(t, N, V, NULL, 0))
         return -1;
     K = t->K;
     tmp = (double *)malloc(V * sizeof(*tmp));
@@ -560,7 +560,7 @@ int llmx_ref_kl_topk_renorm_logits(const double *zS, const llmx_topk *t, size_t 
     size_t K, n, i;
     int rc = -1;
 
-    if (logits_check(zS, N, V) || llmx_topk_validate(t, N, V))
+    if (logits_check(zS, N, V) || llmx_topk_validate(t, N, V, NULL, 0))
         return -1;
     K = t->K;
     zs = (double *)malloc(K * sizeof(*zs));

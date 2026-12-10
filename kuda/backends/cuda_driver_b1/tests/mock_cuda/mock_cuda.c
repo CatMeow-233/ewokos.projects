@@ -26,6 +26,13 @@
  * check, but is never queued: the engine issues several hundred launches
  * between two syncs, more than the queue holds.  Any other value, or no
  * variable at all, keeps the strict default (unknown name -> NOT_FOUND).
+ *
+ * Failure injection (negative control of the smoke test only): when
+ * MOCK_CUDA_FAIL_ALLOC_AT is a positive integer N, the N-th cuMemAlloc call
+ * of the process (counted from 1, never reset) returns
+ * CUDA_ERROR_OUT_OF_MEMORY; every other call behaves as usual.  Unset, empty
+ * or anything else: no injection.  The real shim and the real driver know
+ * nothing of this variable.
  */
 #include "cuda.h"
 #include "mock_ctl.h"
@@ -71,6 +78,9 @@ static int n_allocs, n_modules, n_ctx_sync, n_ctx_created;
  * exit report covers the whole process. */
 static long n_nop_launch;
 static int n_nop_burst, n_nop_max_burst;
+/* cuMemAlloc calls of the whole process, for MOCK_CUDA_FAIL_ALLOC_AT.  Not
+ * cleared by mock_reset. */
+static long n_alloc_calls;
 
 /* 每個執行緒各自的「目前 context」。 */
 static __thread struct CUctx_st *tls_current;
@@ -109,6 +119,19 @@ static int any_kernel_mode(void)
     const char *v = getenv("MOCK_CUDA_ANY_KERNEL");
 
     return v != NULL && strcmp(v, "1") == 0;
+}
+
+/* The cuMemAlloc call number that must fail (MOCK_CUDA_FAIL_ALLOC_AT), or 0. */
+static long fail_alloc_at(void)
+{
+    const char *v = getenv("MOCK_CUDA_FAIL_ALLOC_AT");
+    char *end;
+    long n;
+
+    if (v == NULL || *v == '\0')
+        return 0;
+    n = strtol(v, &end, 10);
+    return (*end == '\0' && n > 0) ? n : 0;
 }
 
 /* Exit report for smoke runs: printed only when the no-op was launched and
@@ -372,13 +395,17 @@ CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name)
 CUresult cuMemAlloc(CUdeviceptr *dptr, size_t bytesize)
 {
     CUresult r;
+    long call;
     void *p;
 
     pthread_mutex_lock(&lock);
+    call = ++n_alloc_calls;
     r = need_ctx_locked();
     pthread_mutex_unlock(&lock);
     if (r != CUDA_SUCCESS)
         return r;
+    if (call == fail_alloc_at())
+        return CUDA_ERROR_OUT_OF_MEMORY;
     p = calloc(1, bytesize);
     if (!p)
         return CUDA_ERROR_OUT_OF_MEMORY;

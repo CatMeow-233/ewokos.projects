@@ -25,7 +25,17 @@
  *       (sticky greedy state); after llm_ext_reset_decode_state it writes
  *       them again;
  *   (f) llm_ext_device handles are usable (alloc / memset / sync / read back
- *       / free) and the engine still works afterwards.
+ *       / free) and the engine still works afterwards;
+ *   (g) head types the synthetic writers do not produce (F16, BF16, Q8_0):
+ *       the untied output.weight of an F32 model is re-encoded by hand and
+ *       patched into the file (syn_patch_tensor); llm_ext_head reports the
+ *       type and llm_ext_head_rows_f32 equals this file's own reference
+ *       dequantisation of the same bytes exactly, for all rows and for a
+ *       ragged sub-range.  A head with a malformed shape (dims not
+ *       [n_embd, n_vocab]) and one of a type outside the list (Q5_0) are
+ *       refused, and the engine still runs its trunk.  Only llm_ext_hidden
+ *       (llm_step without logits) is used on these files: the stable engine
+ *       does not compute logits for such heads.
  * Prints one line per check and "ext: N passed, M failed"; exit 1 on any
  * failure, 2 on a setup error.
  */
@@ -42,7 +52,7 @@
 
 /* GGUF tensor types used by the synthetic models (values of gguf.h, which
  * this TU does not include). */
-enum { T_F32 = 0, T_Q4_K = 12, T_Q6_K = 14 };
+enum { T_F32 = 0, T_F16 = 1, T_Q5_0 = 6, T_Q8_0 = 8, T_Q4_K = 12, T_Q6_K = 14, T_BF16 = 30 };
 
 /* (b) per-logit tolerances, DESIGN 3.6(a): quantised heads 1e-3 absolute,
  * F32 heads tighter. */
@@ -453,6 +463,268 @@ static void test_unsupported(int fi, int q)
     remove(path);
 }
 
+/* ---- (g) hand-encoded head types --------------------------------------- */
+
+/* IEEE half <-> float, round to nearest even (reference codecs of this
+ * test, independent of libs/gguf). */
+static uint16_t enc_f16(float x)
+{
+    uint32_t u, sign, mant;
+    int exp;
+    memcpy(&u, &x, 4);
+    sign = (u >> 16) & 0x8000u;
+    exp = (int)((u >> 23) & 0xff) - 127 + 15;
+    mant = u & 0x7fffffu;
+    if (((u >> 23) & 0xff) == 0xff)
+        return (uint16_t)(sign | 0x7c00u | (mant ? 0x200u : 0));
+    if (exp >= 31)
+        return (uint16_t)(sign | 0x7c00u);
+    if (exp <= 0) {
+        if (exp < -10)
+            return (uint16_t)sign;
+        mant |= 0x800000u;
+        uint32_t shift = (uint32_t)(14 - exp);
+        uint32_t h = mant >> shift, rem = mant & ((1u << shift) - 1), half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (h & 1)))
+            h++;
+        return (uint16_t)(sign | h);
+    }
+    uint32_t h = ((uint32_t)exp << 10) | (mant >> 13), rem = mant & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1)))
+        h++;                                /* may carry into the exponent: fine */
+    return (uint16_t)(sign | h);
+}
+
+static float dec_f16(uint16_t h)
+{
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ffu;
+    float f;
+    if (e == 0) {
+        f = ldexpf((float)m, -24);
+        return sign ? -f : f;
+    }
+    uint32_t u = sign | (e == 31 ? 0x7f800000u | (m << 13) : ((e - 15 + 127) << 23) | (m << 13));
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static uint16_t enc_bf16(float x)
+{
+    uint32_t u;
+    memcpy(&u, &x, 4);
+    u += 0x7fffu + ((u >> 16) & 1);         /* finite inputs only */
+    return (uint16_t)(u >> 16);
+}
+
+static float dec_bf16(uint16_t b)
+{
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static void put16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xff);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static uint16_t get16(const uint8_t *p)
+{
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+
+/* Encodes n floats (n % 32 == 0 for Q8_0) as type t; returns the byte
+ * count, 0 on an unknown type.  Q8_0 block: f16 scale d = amax / 127,
+ * then 32 int8 q = round(x / d). */
+static size_t enc_type(int t, const float *x, size_t n, uint8_t *out)
+{
+    switch (t) {
+    case T_F16:
+        for (size_t i = 0; i < n; i++)
+            put16(out + 2 * i, enc_f16(x[i]));
+        return 2 * n;
+    case T_BF16:
+        for (size_t i = 0; i < n; i++)
+            put16(out + 2 * i, enc_bf16(x[i]));
+        return 2 * n;
+    case T_Q8_0:
+        for (size_t b = 0; b < n / 32; b++) {
+            const float *xb = x + 32 * b;
+            uint8_t *ob = out + 34 * b;
+            float amax = 0.0f;
+            for (int j = 0; j < 32; j++)
+                if (fabsf(xb[j]) > amax)
+                    amax = fabsf(xb[j]);
+            float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+            put16(ob, enc_f16(d));
+            for (int j = 0; j < 32; j++) {
+                long q = lroundf(xb[j] * id);
+                if (q > 127)
+                    q = 127;
+                if (q < -127)
+                    q = -127;
+                ob[2 + j] = (uint8_t)(int8_t)q;
+            }
+        }
+        return n / 32 * 34;
+    default:
+        return 0;
+    }
+}
+
+/* Reference dequantisation of element i of an encoded type-t array. */
+static float dec_elem(int t, const uint8_t *p, size_t i)
+{
+    switch (t) {
+    case T_F16:
+        return dec_f16(get16(p + 2 * i));
+    case T_BF16:
+        return dec_bf16(get16(p + 2 * i));
+    case T_Q8_0: {
+        const uint8_t *b = p + 34 * (i / 32);
+        return dec_f16(get16(b)) * (float)(int8_t)b[2 + i % 32];
+    }
+    default:
+        return NAN;
+    }
+}
+
+static const char *tname(int t)
+{
+    return t == T_F16 ? "F16" : t == T_BF16 ? "BF16" : t == T_Q8_0 ? "Q8_0" :
+           t == T_Q5_0 ? "Q5_0" : "?";
+}
+
+/* Writes family fi (F32) to path; with a patch, retypes output.weight.
+ * Returns the loaded engine or NULL (check printed). */
+static llm_engine *head_model(int fi, const char *path, int type, const uint64_t *dims,
+                              const void *bytes, size_t nbytes, const char *what)
+{
+    if (syn_write_model(fi, path, 0, CTX) != 0) {
+        check(0, "(g) %s: write synthetic model", what);
+        return NULL;
+    }
+    if (type >= 0 &&
+        syn_patch_tensor(path, "output.weight", (uint32_t)type, dims, bytes, nbytes) != 0) {
+        check(0, "(g) %s: patch output.weight", what);
+        remove(path);
+        return NULL;
+    }
+    llm_engine *e = load(path);
+    if (!e) {
+        check(0, "(g) %s: load", what);
+        remove(path);
+    }
+    return e;
+}
+
+static void test_head_types(void)
+{
+    static const int types[] = { T_F16, T_BF16, T_Q8_0 };
+    const char *path = "ext_head_types.gguf";
+    int fi = -1;
+    for (int i = 0; i < syn_count() && fi < 0; i++)
+        if (syn_untied(i) == 1 && !strcmp(syn_arch(i), "qwen2"))
+            fi = i;
+    if (fi < 0) {
+        check(0, "(g) synthetic family qwen2 (untied head) exists");
+        return;
+    }
+
+    /* the F32 head values to encode */
+    llm_engine *e = head_model(fi, path, -1, NULL, NULL, 0, "qwen2 f32");
+    if (!e)
+        return;
+    llm_ext_head_info hi;
+    if (llm_ext_head(e, &hi) != 0 || hi.tied || hi.ggml_type != T_F32 || hi.cols % 32 != 0) {
+        check(0, "(g) qwen2 f32: untied F32 head of a width divisible by 32");
+        llm_free(e);
+        remove(path);
+        return;
+    }
+    size_t V = (size_t)hi.rows, E = (size_t)hi.cols, n = V * E;
+    float *src = malloc(n * sizeof(float)), *got = malloc(n * sizeof(float));
+    uint8_t *enc = malloc(n * 4);
+    float *before = malloc(E * sizeof(float));
+    int ok = src && got && enc && before && llm_ext_head_rows_f32(e, 0, V, src) == 0;
+    llm_free(e);
+    remove(path);
+    if (!ok) {
+        check(0, "(g) qwen2 f32: read the F32 head");
+        goto out;
+    }
+
+    for (size_t ti = 0; ti < sizeof(types) / sizeof(types[0]); ti++) {
+        int t = types[ti];
+        size_t nb = enc_type(t, src, n, enc);
+        e = head_model(fi, path, t, NULL, enc, nb, tname(t));
+        if (!e)
+            continue;
+        int hr = llm_ext_head(e, &hi);
+        check(hr == 0 && hi.ggml_type == (uint32_t)t && hi.rows == V && hi.cols == E && !hi.tied,
+              "(g) %s head: llm_ext_head reports type %u, %llu x %llu", tname(t),
+              hr == 0 ? hi.ggml_type : 0u, hr == 0 ? (unsigned long long)hi.rows : 0ull,
+              hr == 0 ? (unsigned long long)hi.cols : 0ull);
+        int rr = llm_ext_head_rows_f32(e, 0, V, got);
+        size_t bad = 0;
+        double dq = 0.0;
+        for (size_t i = 0; rr == 0 && i < n; i++) {
+            float r = dec_elem(t, enc, i);
+            if (memcmp(&r, &got[i], sizeof(float)) != 0)
+                bad++;
+            if (fabs((double)got[i] - src[i]) > dq)
+                dq = fabs((double)got[i] - src[i]);
+        }
+        check(rr == 0 && bad == 0, "(g) %s head: all %zu rows equal the reference dequantisation "
+              "bit for bit (%zu differ; max |value - F32 original| = %.2e)", tname(t), V, bad, dq);
+        /* a ragged sub-range at the end of the head */
+        rr = llm_ext_head_rows_f32(e, V - 3, 3, got);
+        bad = 0;
+        for (size_t i = 0; rr == 0 && i < 3 * E; i++) {
+            float r = dec_elem(t, enc, (V - 3) * E + i);
+            if (memcmp(&r, &got[i], sizeof(float)) != 0)
+                bad++;
+        }
+        check(rr == 0 && bad == 0, "(g) %s head: rows %zu..%zu equal the reference (%zu differ)",
+              tname(t), V - 3, V - 1, bad);
+        CUdeviceptr h = 0;
+        check(llm_ext_hidden(e, 1, 0, &h) == 0 && h != 0,
+              "(g) %s head: llm_ext_hidden still runs the trunk", tname(t));
+        llm_free(e);
+        remove(path);
+    }
+
+    /* refusals: malformed shape (same element count, dims not
+     * [n_embd, n_vocab]) and a type outside the list */
+    for (int k = 0; k < 2; k++) {
+        uint64_t dims[2] = { E / 2, V * 2 };
+        const char *what = k == 0 ? "malformed shape [n_embd/2, 2*n_vocab]" : "type Q5_0";
+        e = head_model(fi, path, k == 0 ? T_F32 : T_Q5_0, k == 0 ? dims : NULL, NULL, 0, what);
+        if (!e)
+            continue;
+        for (size_t j = 0; j < E; j++)
+            before[j] = got[j] = -7.0f;
+        int hr = llm_ext_head(e, &hi);
+        int rr = llm_ext_head_rows_f32(e, 0, 1, got);
+        int rz = llm_ext_head_rows_f32(e, 0, 0, got);
+        check(hr == -1 && rr == -1 && rz == -1 && memcmp(before, got, E * sizeof(float)) == 0,
+              "(g) %s head refused (head %d, rows %d, empty read %d), dst untouched", what, hr,
+              rr, rz);
+        CUdeviceptr h = 0;
+        check(llm_ext_hidden(e, 1, 0, &h) == 0 && h != 0,
+              "(g) %s head: llm_ext_hidden still runs the trunk", what);
+        llm_free(e);
+        remove(path);
+    }
+out:
+    free(src);
+    free(got);
+    free(enc);
+    free(before);
+}
+
 int main(int argc, char **argv)
 {
     static char cubin_buf[1024];
@@ -505,6 +777,7 @@ int main(int argc, char **argv)
         if (allowed && syn_untied(fi) == 1)
             saw_untied = 1;
     }
+    test_head_types();
     int all_found = syn_find("gemma4") >= 0;
     for (size_t k = 0; k < sizeof(allow) / sizeof(allow[0]); k++)
         all_found &= syn_find(allow[k]) >= 0;

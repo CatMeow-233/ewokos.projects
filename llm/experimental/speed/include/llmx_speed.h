@@ -89,6 +89,9 @@ int llmx_ref_ce_chunked(const double *H, const double *W, const int *y,
 /*    with equality iff the conditional tail distributions coincide.   */
 /* ------------------------------------------------------------------ */
 
+/* Tolerance of the teacher-payload consistency check (see llmx_topk). */
+#define LLMX_TEACHER_TOL 1e-2
+
 /* Teacher payload.  All arrays are host arrays owned by the caller. */
 typedef struct {
     size_t K;                 /* ids per position, 1 <= K <= V */
@@ -97,8 +100,28 @@ typedef struct {
     const double *logZ;       /* [N]   teacher log-sum-exp over the FULL vocabulary */
     const double *log_ptail;  /* [N] or NULL: log p_T(tail) (-INFINITY allowed).
                                * NULL: derived as log(max(0, 1 - sum_S p_T)),
-                               * which loses precision for tiny tails. */
+                               * which loses precision for tiny tails; with
+                               * K == V (empty tail) the tail mass is taken
+                               * as 0. */
 } llmx_topk;
+/*
+ * Payload validation (every function taking an llmx_topk, host reference
+ * and device path alike): besides the structural rules above (ids, NaN,
+ * +inf teacher logits or log_ptail, non-finite logZ), a row whose buckets
+ * are not a probability distribution is rejected (-1; the device path names
+ * the row in llmx_dev_error).  With p_T(i) = exp(logit[i] - logZ), computed
+ * in double, -INFINITY entries counting as probability 0, a row is rejected
+ * when
+ *   - some logit[i] - logZ > LLMX_TEACHER_TOL (a bucket clearly above 1);
+ *   - log_ptail is given and log_ptail > LLMX_TEACHER_TOL;
+ *   - log_ptail is given and |sum_S p_T(i) + exp(log_ptail) - 1| > LLMX_TEACHER_TOL;
+ *   - log_ptail is NULL and sum_S p_T(i) > 1 + LLMX_TEACHER_TOL.
+ * The teacher is NOT renormalised.  Within the tolerance, the loss is the
+ * formula above on the given buckets, and the returned gradient equals
+ * d loss / d z only up to that inconsistency: it omits the term
+ * p_S(u) (sum_S p_T(i) + p_T(tail) - 1) / N at every vocabulary entry u
+ * (rounding level for a payload built by llmx_topk_from_logits).
+ */
 
 /* Build a payload from full teacher logits zT[N*V]: the K largest logits per
  * row (ties: lower id first), logZ and log_ptail computed with a masked
@@ -112,7 +135,8 @@ int llmx_ref_kl_tail(const double *H, const double *W, const llmx_topk *t,
                      double *loss, double *gH, double *gW);
 
 /* Test/analysis baselines on explicit logits zS[N*V] (and zT[N*V]).
- * gz[N*V] (optional) = d loss / d zS. */
+ * gz[N*V] (optional) = d loss / d zS (for llmx_topk payloads: up to the
+ * payload inconsistency described at llmx_topk). */
 int llmx_ref_kl_tail_logits(const double *zS, const llmx_topk *t, size_t N, size_t V,
                             double *loss, double *gz);
 int llmx_ref_kl_full_logits(const double *zS, const double *zT, size_t N, size_t V,

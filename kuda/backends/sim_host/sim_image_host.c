@@ -12,10 +12,11 @@
  *   kuModuleLoad with "operation not supported".
  *   The core files are upstream-owned and must stay untouched, so the host
  *   parser is a separate, fork-owned object that host builds add to the link
- *   (llm/scripts/host/targets.sh).  When the upstream machine BSP sources
- *   (hardwares/nvidia/orin.nano/system/libs/kuda/src/image.c) are checked
- *   out, targets.sh links those instead and this file is not compiled: never
- *   link both, they define the same strong symbol.
+ *   (llm/scripts/host/targets.sh, the default HOST_SIM_IMAGE=glue).  Only
+ *   with HOST_SIM_IMAGE=bsp does targets.sh link the upstream machine BSP
+ *   sources (hardwares/nvidia/orin.nano/system/libs/kuda/src/image.c)
+ *   instead, and then this file is not compiled: never link both, they
+ *   define the same strong symbol.
  *
  * What it does:
  *   Accepts a raw cubin (ELF) or an nvcc fatbin container, keeps an owned copy
@@ -50,6 +51,9 @@
  *   Without the variable (or with any other value) the behaviour is the
  *   plain parser's.  An image that fails to parse is rejected in both modes.
  *   The machine BSP parser (image.c) has no fill mode.
+ *   Tested by tests/run.sh (test_sim_image.c): strict and fill tables, the
+ *   filled layout against the core's descriptor conversion, real launches
+ *   of filled twins, the table-full path, garbage images, unload/reload.
  *
  * The other BSP symbols keep their bsp_default.c weak fallbacks
  * (kuda_backend_bsp -> CPU sim, generic device model, kuda_sim_arch_ok

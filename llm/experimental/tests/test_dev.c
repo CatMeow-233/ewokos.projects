@@ -34,10 +34,15 @@
  * (teacher == student) the device gradient is compared with the CE gradient
  * of the same problem as the scale (documented at that check).  A gradient
  * that misses the max|ref| metric is accepted through one of two explicit,
- * COUNTED fallbacks (printed in the summary, never silent):
- *   - cancellation scale (cancel_scale): E == 1 with few rows makes each
- *     gH entry one cancelling sum over V (rows of G sum to 0); the error is
- *     measured against sum |G| |W| instead, still at 3e-5;
+ * COUNTED fallbacks (printed in the summary, never silent; their counts and
+ * worst values are bounded by FB_* checks at the end, see main):
+ *   - cancellation scale (cancel_scale): any gradient that misses the
+ *     max|ref| metric may be measured against sum |G| |W| (gH) or
+ *     sum |G| |H| (gW) instead, still at 3e-5.  Sound for every shape: an
+ *     f32 dot product has |err| <= ~u * sum |terms|, whatever the result.
+ *     It matters where an entry is a cancelling sum (rows of G sum to 0):
+ *     E == 1 with few rows, but also near-converged runs (observed: E = 256
+ *     with N = 1, and N = 64 with E = 1);
  *   - f32 resolution floor (res_floor): lse is passed to the kernels as an
  *     f32 by design, so every gradient entry carries an absolute error of
  *     ~2^-24 * max(1, |lse|) / N; nearly converged rows (p ~ 1 - 1e-7)
@@ -603,6 +608,12 @@ static int g_subnormal_runs;
  * <= 4 * F (four such roundings); every such run is counted and printed.
  */
 #define RES_MULT 4.0
+/* upper bounds on the counted fallbacks (measured values: see main) */
+#define FB_CANCEL_RUNS_MAX 130
+#define FB_CANCEL_PRIMARY_MAX 1e-3
+#define FB_RES_RUNS_MAX 45
+#define FB_RES_RATIO_MAX 0.40
+#define FB_RES_PRIMARY_MAX 8e-3
 static int g_strict;         /* 1: no fallback metrics (DESIGN metric only) */
 static int g_res_runs;
 static double g_res_worst, g_res_primary;
@@ -643,10 +654,12 @@ static double res_floor(const problem *p, int which)
 /*
  * Cancellation scale of a gradient that is a dot product over a cancelling
  * sum.  gH[n,k] = sum_v G[n,v] W[v,k] and gW[v,k] = sum_n G[n,v] H[n,k],
- * with G = d loss / d z (rows of G sum to 0 for both losses).  With E == 1
- * and few rows the result can be a small fraction of its terms (observed
- * 0.2 % .. 5 %), and an f32 sum of L terms has an error of order
- * sqrt(L) * 2^-24 * sum |terms|, NOT of the result.  The scale returned is
+ * with G = d loss / d z (rows of G sum to 0 for both losses).  The result
+ * can be a small fraction of its terms (observed 0.2 % .. 5 % with E == 1
+ * and few rows; also in near-converged runs of other shapes), and an f32
+ * sum of L terms has an error of order sqrt(L) * 2^-24 * sum |terms|, NOT
+ * of the result.  run_dev therefore tries this scale for ANY gradient that
+ * misses the max|ref| metric (every such run is counted and bounded).  The scale returned is
  * max over entries of sum |G| |W| (which = 0) or sum |G| |H| (which = 1),
  * computed in double from the reference logit gradient.
  */
@@ -1385,6 +1398,91 @@ static void expect_err(llmx_dev *d, int rc, memsnap ms, const char *what)
         expect_err(d, rc_, ms_, what);                                              \
     } while (0)
 
+/* One payload-consistency case (llmx_speed.h, llmx_topk, LLMX_TEACHER_TOL)
+ * on the device: rejected (-1, message naming row 1, no leak, like the
+ * reference) or accepted (loss equal to the reference's). */
+static void tv_dev(llmx_dev *d, const problem *p, const llmx_topk *t, size_t N, size_t V, size_t E,
+                   CUdeviceptr gHd, int want_ok, const char *what)
+{
+    memsnap ms = mem_before();
+    double Ld = 0.0, Lr = 0.0;
+    int rc = llmx_dev_kl_tail(d, p->H, p->W, t, N, V, E, 7, &Ld, gHd, NULL, NULL, NULL);
+    int rr = llmx_ref_kl_tail(p->Hd, p->Wd, t, N, V, E, 7, &Lr, NULL, NULL);
+    const char *msg = llmx_dev_error(d);
+
+    if (want_ok)
+        check(rc == 0 && rr == 0 && msg[0] == '\0' && loss_err(Ld, Lr) <= TOL_LOSS && mem_leak_free(ms),
+              "kl payload %s: accepted like the reference (rc=%d ref=%d dL=%.2e)", what, rc, rr,
+              loss_err(Ld, Lr));
+    else
+        check(rc == -1 && rr == -1 && strstr(msg, "第 1 列") != NULL && mem_leak_free(ms),
+              "kl payload %s: rejected like the reference (rc=%d ref=%d) \"%s\"", what, rc, rr, msg);
+}
+
+/* Each consistency rule just outside (rejected) and just inside (accepted)
+ * the tolerance, all on row 1 of a valid payload pl. */
+static void payload_consistency(llmx_dev *d, const problem *p, const payload *pl, CUdeviceptr gHd)
+{
+    size_t N = p->N, V = p->V, E = p->E, K = pl->t.K, i, j;
+    const double tol = LLMX_TEACHER_TOL;
+    double *lg = (double *)xmalloc(N * K * 8), *lz = (double *)xmalloc(N * 8);
+    double *lp = (double *)xmalloc(N * 8), pS = 0.0, pt = exp(pl->lpt[1]);
+    llmx_topk t;
+    char what[96];
+
+    for (j = 0; j < K; j++)
+        pS += exp(pl->logit[K + j] - pl->logZ[1]);
+    check(fabs(pS + pt - 1.0) <= 1e-12 && pt > 0.05 && pt < 0.95,
+          "kl payload: base row 1 sums to 1 (ids %.4f + tail %.4f)", pS, pt);
+    for (i = 0; i < 10; i++) {
+        int ok = 0;
+        memcpy(lg, pl->logit, N * K * 8);
+        memcpy(lz, pl->logZ, N * 8);
+        memcpy(lp, pl->lpt, N * 8);
+        t = pl->t;
+        t.logit = lg;
+        t.logZ = lz;
+        t.log_ptail = lp;
+        if (i < 4) {
+            /* rule 1: one bucket above 1 (other ids and the tail at 0);
+             * i = 2, 3 with log_ptail NULL */
+            double dd = (i & 1) ? 1.5 * tol : 0.9 * tol;
+            for (j = 0; j < K; j++)
+                lg[K + j] = -INFINITY;
+            lg[K] = lz[1] + dd;
+            lp[1] = -INFINITY;
+            if (i >= 2)
+                t.log_ptail = NULL;
+            ok = !(i & 1);
+            snprintf(what, sizeof(what), "logit - logZ = %.2g tol%s", dd / tol, i >= 2 ? ", log_ptail NULL" : "");
+        } else if (i < 6) {
+            /* rule 2: log_ptail above 0, every id at probability 0 */
+            for (j = 0; j < K; j++)
+                lg[K + j] = -INFINITY;
+            lp[1] = i == 5 ? 1.5 * tol : 0.9 * tol;
+            ok = i == 4;
+            snprintf(what, sizeof(what), "log_ptail = %.2g tol", lp[1] / tol);
+        } else if (i < 8) {
+            /* rule 3: buckets sum to 1 -/+ (1.05 or 0.95) tol */
+            double dd = (i == 6 ? -1.05 : 0.95) * tol;
+            lp[1] = log(pt + dd);
+            ok = i == 7;
+            snprintf(what, sizeof(what), "buckets sum to 1 %+.4f", dd);
+        } else {
+            /* rule 4: log_ptail NULL and sum_S p_T above 1 (logZ too small) */
+            double f = 1.0 + (i == 8 ? 1.05 : 0.95) * tol;
+            lz[1] = pl->logZ[1] + log(pS) - log(f);
+            t.log_ptail = NULL;
+            ok = i == 9;
+            snprintf(what, sizeof(what), "log_ptail NULL, sum_S p_T = 1 + %.2f tol", (f - 1.0) / tol);
+        }
+        tv_dev(d, p, &t, N, V, E, gHd, ok, what);
+    }
+    free(lg);
+    free(lz);
+    free(lp);
+}
+
 static void errors(llmx_dev *d)
 {
     size_t N = 3, V = 53, E = 8, K = 4, n, i;
@@ -1522,11 +1620,15 @@ static void errors(llmx_dev *d)
     }
     payload_free(&pv);
 
-    /* teacher logit -inf (p_T = 0) is valid, as in the reference */
+    /* teacher logit -inf (p_T = 0) is valid, as in the reference; its mass
+     * moves to the tail so that the buckets still sum to 1 (LLMX_TEACHER_TOL) */
     memcpy(logit_bad, pl.logit, N * K * 8);
+    memcpy(lpt_bad, pl.lpt, sizeof(lpt_bad));
+    lpt_bad[1] = log(exp(pl.lpt[1]) + exp(pl.logit[K + 2] - pl.logZ[1]));
     logit_bad[K + 2] = -INFINITY;
     tb = pl.t;
     tb.logit = logit_bad;
+    tb.log_ptail = lpt_bad;
     {
         double Lr, Ld;
         int rr = llmx_ref_kl_tail(p.Hd, p.Wd, &tb, N, V, E, 7, &Lr, NULL, NULL);
@@ -1535,6 +1637,7 @@ static void errors(llmx_dev *d)
               "kl teacher logit -inf is valid like the reference (rc=%d ref=%d dL=%.2e)", rc, rr,
               loss_err(Ld, Lr));
     }
+    payload_consistency(d, &p, &pl, gHd);
     free(ids_bad);
     free(logit_bad);
 
@@ -1748,6 +1851,29 @@ int main(int argc, char **argv)
            RES_MULT, g_res_runs, g_res_worst * RES_MULT, g_res_primary);
     printf("     runs whose reference gradient is below the normal f32 range (max|ref| < "
            "FLT_MIN,\n     compared against FLT_MIN): %d\n", g_subnormal_runs);
+    /*
+     * Bounds on the counted fallbacks.  The data come from fixed seeds, so
+     * the counts and worst values are deterministic for a given build; a
+     * real accuracy regression shows up here as more fallback runs or larger
+     * errors (e.g. always using the masked tail LSE in tail_lse_for_host:
+     * 228 cancellation-scale and 155 resolution-floor runs).  Measured on the
+     * CPU sim, gcc 13 and clang 18 at -O0, -O2, -O3 and -O3 -march=native
+     * (with and without the --wrap accounting build):
+     *   cancellation-scale runs   120 (114 gcc -O3 -march=native), worst
+     *                             2.77e-05 (2.42e-05 clang -march=native),
+     *                             their max|ref|-metric worst 7.05e-04;
+     *   resolution-floor runs     39 (37 clang -march=native), worst error /
+     *                             floor 0.32, max|ref|-metric worst 6.04e-03.
+     * The limits below leave a modest margin above the largest measured value.
+     */
+    check(g_cancel_runs <= FB_CANCEL_RUNS_MAX && g_cancel_primary <= FB_CANCEL_PRIMARY_MAX,
+          "fallback bound: cancellation-scale runs %d <= %d, their max|ref|-metric worst %.2e <= %.0e",
+          g_cancel_runs, FB_CANCEL_RUNS_MAX, g_cancel_primary, FB_CANCEL_PRIMARY_MAX);
+    check(g_res_runs <= FB_RES_RUNS_MAX && g_res_worst * RES_MULT <= FB_RES_RATIO_MAX &&
+          g_res_primary <= FB_RES_PRIMARY_MAX,
+          "fallback bound: resolution-floor runs %d <= %d, worst error / floor %.3f <= %.2f, "
+          "max|ref|-metric worst %.2e <= %.0e", g_res_runs, FB_RES_RUNS_MAX, g_res_worst * RES_MULT,
+          FB_RES_RATIO_MAX, g_res_primary, FB_RES_PRIMARY_MAX);
     llmx_dev_close(d);
     CK(kuStreamDestroy(g_st));
     CK(kuCtxDestroy(ctx));

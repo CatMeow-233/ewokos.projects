@@ -25,6 +25,9 @@
 #ifndef SYN_MODELS_H
 #define SYN_MODELS_H
 
+#include <stddef.h>
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -55,6 +58,18 @@ int syn_untied(int i);
  * file (<= 0: SYN_DEFAULT_CTX); gemma4 always uses 8.  Returns 0 on
  * success, -1 on error (bad index, bad ctx, cannot write). */
 int syn_write_model(int i, const char *path, int quantized, int ctx);
+
+/* Rewrites one tensor of a file written by syn_write_model IN PLACE, for
+ * tests of head types the writers do not produce: the tensor `name` gets
+ * ggml type `type` (gguf.h values), dims[0..n_dims) when dims is not NULL
+ * (same number of dimensions), and, when bytes is not NULL, its data region
+ * starts with bytes[0..nbytes) (nbytes must be exactly the encoded size of
+ * the new type and shape).  The new encoded size must not exceed the old
+ * one: no other tensor moves, the rest of the old region stays as slack.
+ * The file must have no general.alignment key (32-byte alignment).
+ * Returns 0, or -1 (parse error, no such tensor, size mismatch, I/O). */
+int syn_patch_tensor(const char *path, const char *name, uint32_t type, const uint64_t *dims,
+                     const void *bytes, size_t nbytes);
 
 /* The CLI's own main() (renamed); exported by cli_unit.c. */
 int llm_cli_main(int argc, char **argv);

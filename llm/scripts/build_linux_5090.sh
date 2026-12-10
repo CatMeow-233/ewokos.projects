@@ -22,7 +22,7 @@
 # 產出：$OUT_DIR/llm 與 $OUT_DIR/llm_server
 #
 # 需要完整的 ewokos 檢出：會編譯主倉庫 system/ 底下的 tinyjson 與 mstr。
-#   system/ 的位置可用 EWOKOS_SYS 指定（預設是 projects 旁邊的 system/）。
+#   system/ 的位置可用 EWOKOS_SYS 指定（預設是 projects 旁邊的 system/；相對路徑以執行時的目前目錄為準）。
 # 執行前要先有 sm_120 的核心檔：projects/kuda/scripts/build_cubins_sm120.sh
 #
 # 實際的原始檔清單與編譯參數在 scripts/host/targets.sh（主機建置唯一的清單），
@@ -30,6 +30,14 @@
 # 然後轉呼叫它（-DLLM_HOST -DLLM_REAL_CUDA 等參數的說明也在 targets.sh）。
 
 set -e
+# EWOKOS_SYS is read after the cd below: make a relative value absolute from
+# the caller's directory first (an absolute value is kept as it is).
+if [ -n "${EWOKOS_SYS:-}" ]; then
+    case $EWOKOS_SYS in
+        /*) ;;
+        *)  if [ -d "$EWOKOS_SYS" ]; then EWOKOS_SYS=$(cd "$EWOKOS_SYS" && pwd); else EWOKOS_SYS="$(pwd)/$EWOKOS_SYS"; fi ;;
+    esac
+fi
 cd "$(dirname "$0")/.."
 LLM_ROOT=$(pwd)
 PROJS=$(dirname "$LLM_ROOT")

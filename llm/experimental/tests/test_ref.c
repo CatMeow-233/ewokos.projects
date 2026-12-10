@@ -1115,7 +1115,7 @@ static void test_row_host(void)
 static void test_kl_errors(void)
 {
     size_t N = 2, V = 6, K = 2;
-    double zS[12], zT[12], logit[4] = { 1, 0.5, 2, 1 }, logZ[2] = { 2.5, 3.0 }, lpt[2] = { -1, -1 }, L;
+    double zS[12], zT[12], logit[4] = { 1, 0.5, 2, 1 }, logZ[2] = { 2.5, 3.0 }, lpt[2], lpt0[2], L;
     int ids[4] = { 0, 3, 5, 1 };
     llmx_topk t;
     int i;
@@ -1125,6 +1125,10 @@ static void test_kl_errors(void)
         zS[i] = 0.1 * i;
         zT[i] = -0.2 * i;
     }
+    /* a consistent payload (buckets sum to 1), so that every "-> -1" below
+     * fails for the reason it names and every "accepted" is a valid row */
+    lpt0[0] = lpt[0] = log(1.0 - exp(1 - 2.5) - exp(0.5 - 2.5));
+    lpt0[1] = lpt[1] = log(1.0 - exp(2 - 3.0) - exp(1 - 3.0));
     t.K = K; t.ids = ids; t.logit = logit; t.logZ = logZ; t.log_ptail = lpt;
     check(llmx_ref_kl_tail_logits(zS, &t, N, V, &L, NULL) == 0, "valid payload accepted");
     ids[1] = 6;
@@ -1147,18 +1151,24 @@ static void test_kl_errors(void)
     lpt[0] = INFINITY;
     check(llmx_ref_kl_tail_logits(zS, &t, N, V, &L, NULL) == -1, "log_ptail +inf -> -1");
     lpt[0] = -INFINITY;
+    logZ[0] = log(exp(1.0) + exp(0.5));         /* all teacher mass on S */
     check(llmx_ref_kl_tail_logits(zS, &t, N, V, &L, NULL) == 0, "log_ptail -inf accepted (no tail term)");
-    lpt[0] = -1;
+    logZ[0] = 2.5;
+    lpt[0] = lpt0[0];
     logit[2] = NAN;
     check(llmx_ref_kl_tail_logits(zS, &t, N, V, &L, NULL) == -1, "teacher logit NaN -> -1");
     logit[2] = INFINITY;
     check(llmx_ref_kl_tail_logits(zS, &t, N, V, &L, NULL) == -1, "teacher logit +inf -> -1");
     logit[2] = -INFINITY;
+    lpt[1] = log(1.0 - exp(1 - 3.0));
     check(llmx_ref_kl_tail_logits(zS, &t, N, V, &L, NULL) == 0, "teacher logit -inf accepted (p_T = 0)");
     logit[3] = -INFINITY;
-    check(llmx_ref_kl_topk_renorm_logits(zS, &t, N, V, &L) == -1, "renorm: no teacher mass on S -> -1");
+    lpt[1] = 0.0;                               /* all teacher mass in the tail */
+    check(llmx_ref_kl_tail_logits(zS, &t, N, V, &L, NULL) == 0 &&
+          llmx_ref_kl_topk_renorm_logits(zS, &t, N, V, &L) == -1, "renorm: no teacher mass on S -> -1");
     logit[2] = 2;
     logit[3] = 1;
+    lpt[1] = lpt0[1];
     zS[4] = NAN;
     check(llmx_ref_kl_tail_logits(zS, &t, N, V, &L, NULL) == -1 &&
           llmx_ref_kl_full_logits(zS, zT, N, V, &L, NULL) == -1 &&
@@ -1193,6 +1203,96 @@ static void test_kl_errors(void)
     check(llmx_ref_kl_tail_logits(zS, &t, N, V, &L, NULL) == -1, "logZ NULL -> -1");
 }
 
+/* Payload consistency (llmx_speed.h, llmx_topk; LLMX_TEACHER_TOL): each
+ * rule rejected just outside the tolerance (-1, message naming the row) and
+ * accepted just inside it, through llmx_topk_validate and the reference. */
+static void tv_case(const char *what, const llmx_topk *t, const double *zS, size_t N, size_t V, int want_ok,
+                    size_t row)
+{
+    char msg[256], tag[32];
+    double L;
+    int rc = llmx_topk_validate(t, N, V, msg, sizeof(msg));
+    int rr = llmx_ref_kl_tail_logits(zS, t, N, V, &L, NULL);
+
+    snprintf(tag, sizeof(tag), "第 %zu 列", row);
+    if (want_ok)
+        check(rc == 0 && rr == 0 && msg[0] == 0, "%s: accepted (validate %d, ref %d)", what, rc, rr);
+    else
+        check(rc == -1 && rr == -1 && strstr(msg, tag) != NULL, "%s: rejected (validate %d, ref %d): %s",
+              what, rc, rr, msg);
+}
+
+static void test_payload_validate(void)
+{
+    enum { N = 3, V = 6, K = 2 };
+    const double tol = LLMX_TEACHER_TOL;
+    klcase c;
+    double lg[N * K], lz[N], lp[N], pS, pt;
+    size_t i;
+
+    printf("== 3.3 teacher payload consistency (LLMX_TEACHER_TOL = %g) ==\n", tol);
+    rng_seed(41);
+    kl_make(&c, N, V, K, 1.0, 1.0);
+    kl_payload(&c);
+    memcpy(lg, c.logit, sizeof(lg));
+    memcpy(lz, c.logZ, sizeof(lz));
+    memcpy(lp, c.lpt, sizeof(lp));
+#define TV_RESET() do { memcpy(c.logit, lg, sizeof(lg)); memcpy(c.logZ, lz, sizeof(lz)); \
+                        memcpy(c.lpt, lp, sizeof(lp)); c.t.log_ptail = c.lpt; } while (0)
+    pS = exp(lg[K] - lz[1]) + exp(lg[K + 1] - lz[1]);
+    pt = exp(lp[1]);
+    check(fabs(pS + pt - 1.0) <= 1e-14 && pt > 0.05 && pt < 0.95,
+          "base payload (llmx_topk_from_logits): row 1 sums to 1 (p_S %.4f + tail %.4f)", pS, pt);
+    tv_case("base payload", &c.t, c.zS, N, V, 1, 0);
+    c.t.log_ptail = NULL;
+    tv_case("base payload, log_ptail NULL", &c.t, c.zS, N, V, 1, 0);
+
+    /* rule 1: logit - logZ > tol (one bucket clearly above 1); the other id
+     * and the tail at 0 so that only this rule can fire */
+    for (i = 0; i < 2; i++) {
+        double d = i ? 1.5 * tol : 0.9 * tol;
+        TV_RESET();
+        c.logit[K] = lz[1] + d;
+        c.logit[K + 1] = -INFINITY;
+        c.lpt[1] = -INFINITY;
+        tv_case(i ? "logit - logZ = 1.5 tol" : "logit - logZ = 0.9 tol (p = 1.009)", &c.t, c.zS, N, V, !i, 1);
+        c.t.log_ptail = NULL;
+        tv_case(i ? "logit - logZ = 1.5 tol, log_ptail NULL" : "logit - logZ = 0.9 tol, log_ptail NULL",
+                &c.t, c.zS, N, V, !i, 1);
+    }
+    /* rule 2: log_ptail > tol, all ids at probability 0 (-inf logits) */
+    for (i = 0; i < 2; i++) {
+        TV_RESET();
+        c.logit[K] = c.logit[K + 1] = -INFINITY;
+        c.lpt[1] = i ? 1.5 * tol : 0.9 * tol;
+        tv_case(i ? "log_ptail = 1.5 tol" : "log_ptail = 0.9 tol (tail 1.009, ids -inf)", &c.t, c.zS, N, V, !i, 1);
+    }
+    /* rule 3: |sum_S p_T + p_T(tail) - 1| > tol, both signs */
+    for (i = 0; i < 4; i++) {
+        static const double dd[4] = { 1.05, 0.95, -1.05, -0.95 };
+        char what[96];
+        TV_RESET();
+        c.lpt[1] = log(pt + dd[i] * tol);
+        snprintf(what, sizeof(what), "buckets sum to 1 %+.4f", dd[i] * tol);
+        tv_case(what, &c.t, c.zS, N, V, i == 1 || i == 3, 1);
+    }
+    /* rule 4: log_ptail NULL and sum_S p_T > 1 + tol (logZ too small) */
+    for (i = 0; i < 2; i++) {
+        double f = i ? 1.0 + 1.05 * tol : 1.0 + 0.95 * tol;
+        TV_RESET();
+        c.t.log_ptail = NULL;
+        c.logZ[1] = lz[1] + log(pS) - log(f);
+        tv_case(i ? "log_ptail NULL, sum_S p_T = 1 + 1.05 tol" : "log_ptail NULL, sum_S p_T = 1 + 0.95 tol",
+                &c.t, c.zS, N, V, !i, 1);
+    }
+    /* the message of a structural error names the row too */
+    TV_RESET();
+    c.ids[2 * K + 1] = c.ids[2 * K];
+    tv_case("duplicate id in row 2", &c.t, c.zS, N, V, 0, 2);
+#undef TV_RESET
+    kl_free(&c);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1212,6 +1312,7 @@ int main(void)
     test_kl_worked();
     test_row_host();
     test_kl_errors();
+    test_payload_validate();
     printf("ref: %d passed, %d failed\n", n_pass, n_fail);
     return n_fail ? 1 : 0;
 }

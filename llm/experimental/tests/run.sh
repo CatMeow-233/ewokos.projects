@@ -12,6 +12,10 @@
 #   2. 每個測試程式在建置目錄底下自己的暫存目錄裡執行（有些會寫暫存 GGUF），
 #      從「名稱: N passed, M failed」這一行讀出通過／失敗數，並檢查沒有留下暫存檔：
 #        test_xkernels  test_ref  test_fold  test_dev  test_ext  test_e2e  llm_x selftest
+#      再加上每個實驗模組的測試程式（llm/experimental/<模組>/tests/test_*.c，照慣例找到，
+#      每個一列）：在自己的空目錄裡執行，唯一的參數是 kuda/cubin 目錄；結束碼 0、最後的
+#      「<名稱>: N passed, M failed」（<名稱>＝檔名去掉 test_ 與 .c）M＝0、N>0，
+#      而且沒有留下暫存檔，才算通過；
 #   3. llm_x 煙霧測試：--help、用法錯誤回傳 2、合成的 F32 模型（llama、qwen2）
 #      fold 之後原檔與折疊檔的 ce --check 都一致且 CE 相同、gemma 拒絕、bench 小尺寸；
 #   4. 真顯卡版的離線檢查：CUDA_MOCK=1 sh llm/experimental/build.sh cuda（B1 假驅動，
@@ -24,8 +28,15 @@
 # 以及要用 mksyn 的煙霧測試與假驅動版 ce 檢查）在上游較新的 CLI 下需要它的標頭；
 # 這時沒有 system/ 就列為「略過」（附原因），其他項目照常執行。fork 目前的 CLI 不需要。
 # 環境變數：CC、HOST_OPT、CFLAGS_EXTRA、EWOKOS_SYS（傳給建置腳本），
-#           OUT_DIR（建置與執行的目錄，預設 projects/llm/build/x_tests_run）。
-# 所有產出都在 OUT_DIR（git 不追蹤的 llm/build/ 底下），不會寫進程式碼庫。
+#           X_TESTS_OUT（建置與執行的目錄，預設 projects/llm/build/x_tests_run），
+#           X_TEST_TIMEOUT（每個測試程式與每個煙霧測試命令的時間上限，秒，預設 1800；
+#           0 表示不設上限；沒有 timeout 指令時不設上限。超過的算失敗）。
+#           通用的 OUT_DIR 不會被讀取（那是別的腳本的設定）。
+# 所有產出都在 X_TESTS_OUT（預設在 git 不追蹤的 llm/build/ 底下），不會寫進程式碼庫。
+# 目錄安全：run.sh 在它建立或接手（原本是空的）的目錄裡寫一個標記檔 .x_tests_run；
+# 已經存在、不是空的、又沒有標記檔的目錄一律拒絕使用（結束碼 2）。清理時只刪它自己
+# 產生的子目錄與檔案（logs run sim cuda_mock table.txt 與標記檔），目錄本身只有在是
+# run.sh 建立的、而且清完是空的時候才移除。
 
 TESTS_DIR=$(cd "$(dirname "$0")" && pwd)
 PROJS=$(cd "$TESTS_DIR/../../.." && pwd)
@@ -67,10 +78,54 @@ done
 CC=${CC:-cc}
 export CC
 
-W=${OUT_DIR:-$LLM/build/x_tests_run}
-rm -rf "$W"
-mkdir -p "$W/logs" "$W/run" || { echo "無法建立 $W" >&2; exit 1; }
+TMO=${X_TEST_TIMEOUT:-1800}
+case $TMO in
+    ''|*[!0-9]*)
+        echo "X_TEST_TIMEOUT 要是秒數（非負整數），現在是「$TMO」" >&2
+        exit 2
+        ;;
+esac
+HAVE_TIMEOUT=0
+if [ "$TMO" -gt 0 ] && command -v timeout > /dev/null 2>&1; then
+    HAVE_TIMEOUT=1
+fi
+
+# ---- work directory ------------------------------------------------------------
+# Only X_TESTS_OUT names it (the generic OUT_DIR belongs to other scripts and
+# is ignored).  run.sh deletes only what it created: the marker file records
+# that the directory was created ("created") or adopted while empty
+# ("adopted") by run.sh; a non-empty directory without it is refused.
+W=${X_TESTS_OUT:-$LLM/build/x_tests_run}
+MARK=.x_tests_run
+WKIND=
+if [ -e "$W" ] && [ ! -d "$W" ]; then
+    echo "X_TESTS_OUT 指的「$W」已經存在，但不是目錄；請換一個目錄。" >&2
+    exit 2
+elif [ -d "$W" ]; then
+    if [ -f "$W/$MARK" ]; then
+        WKIND=$(sed -n 1p "$W/$MARK")
+    elif [ -z "$(ls -A "$W" 2>/dev/null)" ]; then
+        WKIND=adopted
+        echo adopted > "$W/$MARK" || { echo "無法寫入 $W" >&2; exit 1; }
+    else
+        echo "拒絕使用「$W」：目錄已經存在、不是空的，而且沒有 run.sh 的標記檔 $MARK。" >&2
+        echo "run.sh 只會清理它自己建立的目錄，不會動別人的檔案。請用 X_TESTS_OUT 指定一個" >&2
+        echo "不存在或空的目錄；如果這是舊版 run.sh 留下的目錄，確認內容不需要之後自己刪掉。" >&2
+        exit 2
+    fi
+else
+    mkdir -p "$W" || { echo "無法建立 $W" >&2; exit 1; }
+    WKIND=created
+    echo created > "$W/$MARK" || { echo "無法寫入 $W" >&2; exit 1; }
+fi
 W=$(cd "$W" && pwd)
+# clean_work: removes the entries run.sh creates, never anything else
+clean_work() {
+    rm -rf "$W/logs" "$W/run" "$W/sim" "$W/cuda_mock"
+    rm -f "$W/table.txt"
+}
+clean_work
+mkdir -p "$W/logs" "$W/run" || { echo "無法建立 $W" >&2; exit 1; }
 B=$W/sim
 M=$W/cuda_mock
 TABLE=$W/table.txt
@@ -96,9 +151,21 @@ summary() {
     sed -n "s/^$2: \([0-9][0-9]*\) passed, \([0-9][0-9]*\) failed\$/\1 \2/p" "$1" | tail -1
 }
 
+# tmo <cmd...>: runs the command under timeout(1) with X_TEST_TIMEOUT when
+# available; its exit status 124 then means the limit was exceeded.
+tmo() {
+    if [ "$HAVE_TIMEOUT" = 1 ]; then
+        timeout "$TMO" "$@"
+    else
+        "$@"
+    fi
+}
+
 # rc_note <rc>: explanation of an exit status
 rc_note() {
-    if [ "$1" -ge 128 ]; then
+    if [ "$1" = 124 ] && [ "$HAVE_TIMEOUT" = 1 ]; then
+        echo "超過 $TMO 秒（X_TEST_TIMEOUT），被 timeout 中止"
+    elif [ "$1" -ge 128 ]; then
         echo "結束碼 $1（被訊號 $(($1 - 128)) 中止）"
     else
         echo "結束碼 $1"
@@ -115,7 +182,7 @@ run_test() {
     _log=$W/logs/$_name.log
     mkdir -p "$_cwd"
     _t0=$(date +%s)
-    (cd "$_cwd" && "$@") > "$_log" 2>&1
+    (cd "$_cwd" && tmo "$@") > "$_log" 2>&1
     _rc=$?
     _dt=$(($(date +%s) - _t0))
     _s=$(summary "$_log" "$_pfx")
@@ -203,6 +270,18 @@ if [ "$BUILT" = 1 ]; then
 else
     row llm_x_selftest 失敗 - - 0 "沒有執行（建置失敗）"
 fi
+# Module tests: llm/experimental/<mod>/tests/test_*.c, found by convention
+# through targets.sh (X_MOD_TESTS); build.sh builds each as $B/test_<x> and
+# the test must end with "<x>: N passed, M failed".  One row each.
+XMODT=$( (. "$LLM/scripts/host/targets.sh" > /dev/null 2>&1 && echo $X_MOD_TESTS) )
+XSEEN=" "
+for _xs in $XMODT; do
+    _xn=${_xs##*/}
+    _xn=${_xn%.c}
+    case $XSEEN in *" $_xn "*) continue ;; esac
+    XSEEN="$XSEEN$_xn "
+    trun "$_xn" 0 "${_xn#test_}" "$B/$_xn" "$CUBIN_DIR"
+done
 
 # ---- 3. llm_x 煙霧測試 ------------------------------------------------------------
 SP=0
@@ -225,13 +304,17 @@ sx() {
     _want=$1
     _d=$2
     shift 2
-    (cd "$SD" && "$@") > "$SD/out.txt" 2>&1
+    (cd "$SD" && tmo "$@") > "$SD/out.txt" 2>&1
     _rc=$?
     {
         echo "---- $_d：$*"
         cat "$SD/out.txt"
     } >> "$SLOG"
-    if [ "$_rc" = "$_want" ]; then sk 1 "$_d（結束碼 $_rc）"; else sk 0 "$_d（結束碼 $_rc，預期 $_want）"; fi
+    if [ "$_rc" = "$_want" ]; then
+        sk 1 "$_d（結束碼 $_rc）"
+    else
+        sk 0 "$_d（$(rc_note "$_rc")，預期 $_want）"
+    fi
 }
 # ce_val <file>: the CE value printed by llm_x ce
 ce_val() {
@@ -334,37 +417,45 @@ else
         mkdir -p "$MD"
         # mod: any existing file; the mock only checks that it exists
         MOD=$CUBIN
-        (cd "$MD" && "$M/llm_x" selftest) > "$MD/o.txt" 2>&1
+        (cd "$MD" && tmo "$M/llm_x" selftest) > "$MD/o.txt" 2>&1
         rc=$?
         cat "$MD/o.txt" >> "$CLOG"
-        [ "$rc" = 2 ]; ck $((1 - $?)) "真顯卡版 selftest 沒有 --module → 用法錯誤（結束碼 $rc）"
+        [ "$rc" = 2 ]; ck $((1 - $?)) "真顯卡版 selftest 沒有 --module → 用法錯誤（$(rc_note "$rc")）"
         if [ -f "$MOD" ]; then
-            (unset MOCK_CUDA_ANY_KERNEL; cd "$MD" && "$M/llm_x" selftest --module "$MOD") > "$MD/o.txt" 2>&1
+            (unset MOCK_CUDA_ANY_KERNEL; cd "$MD" && tmo "$M/llm_x" selftest --module "$MOD") > "$MD/o.txt" 2>&1
             rc=$?
             cat "$MD/o.txt" >> "$CLOG"
             [ "$rc" = 1 ] && grep -q 'named symbol not found' "$MD/o.txt"
-            ck $((1 - $?)) "嚴格模式：找不到 x_* 核心而失敗（結束碼 $rc，named symbol not found）"
-            (cd "$MD" && MOCK_CUDA_ANY_KERNEL=1 "$M/llm_x" selftest --module "$MOD") > "$MD/o.txt" 2>&1
+            ck $((1 - $?)) "嚴格模式：找不到 x_* 核心而失敗（$(rc_note "$rc")，named symbol not found）"
+            (cd "$MD" && MOCK_CUDA_ANY_KERNEL=1 tmo "$M/llm_x" selftest --module "$MOD") > "$MD/o.txt" 2>&1
             rc=$?
             cat "$MD/o.txt" >> "$CLOG"
-            [ "$rc" -lt 128 ] && grep -q '^llm_x selftest: [0-9]* passed' "$MD/o.txt" &&
+            [ "$rc" -lt 128 ] && [ "$rc" != 124 ] && grep -q '^llm_x selftest: [0-9]* passed' "$MD/o.txt" &&
                 grep -q '^mock: ' "$MD/o.txt"
             ck $((1 - $?)) "寬鬆模式：selftest 跑完、沒有當掉（$(rc_note "$rc")；結果沒有意義）"
-            (cd "$MD" && MOCK_CUDA_ANY_KERNEL=1 "$M/llm_x" bench --n 4 --v 100 --e 8 --k 2 \
+            (cd "$MD" && MOCK_CUDA_ANY_KERNEL=1 tmo "$M/llm_x" bench --n 4 --v 100 --e 8 --k 2 \
                 --chunk 16 --iters 1 --module "$MOD") > "$MD/o.txt" 2>&1
             rc=$?
             cat "$MD/o.txt" >> "$CLOG"
-            [ "$rc" -lt 128 ] && grep -q '^mock: ' "$MD/o.txt"
+            [ "$rc" -lt 128 ] && [ "$rc" != 124 ] && grep -q '^mock: ' "$MD/o.txt"
             ck $((1 - $?)) "寬鬆模式：bench 跑完、沒有當掉（$(rc_note "$rc")）"
             if [ "$MKSYN" = skip ]; then
                 ck skip "寬鬆模式：ce（需要 mksyn 寫的合成模型：$(twhy mksyn)）"
-            elif [ "$MKSYN" = ok ] && (cd "$MD" && "$B/mksyn" llama f32 m.gguf 16) >> "$CLOG" 2>&1; then
-                (cd "$MD" && MOCK_CUDA_ANY_KERNEL=1 "$M/llm_x" ce m.gguf --cubin "$MOD" \
+            elif [ "$MKSYN" = ok ] && (cd "$MD" && tmo "$B/mksyn" llama f32 m.gguf 16) >> "$CLOG" 2>&1; then
+                (cd "$MD" && MOCK_CUDA_ANY_KERNEL=1 tmo "$M/llm_x" ce m.gguf --cubin "$MOD" \
                     --ids 1,2,3,4,5 --check --module "$MOD") > "$MD/o.txt" 2>&1
                 rc=$?
                 cat "$MD/o.txt" >> "$CLOG"
-                [ "$rc" -lt 128 ] && grep -q '^mock: ' "$MD/o.txt"
+                [ "$rc" -lt 128 ] && [ "$rc" != 124 ] && grep -q '^mock: ' "$MD/o.txt"
                 ck $((1 - $?)) "寬鬆模式：ce（載入引擎、llm_ext_hidden、上傳 lm_head）跑完、沒有當掉（$(rc_note "$rc")）"
+                # no --module and no ops_x.cubin next to --cubin (nor in a
+                # kuda/cubin/<arch> layout): refused up front, before loading
+                (cd "$MD" && MOCK_CUDA_ANY_KERNEL=1 tmo "$M/llm_x" ce m.gguf --cubin "$MD/ops.cubin" \
+                    --ids 1,2) > "$MD/o.txt" 2>&1
+                rc=$?
+                cat "$MD/o.txt" >> "$CLOG"
+                [ "$rc" = 2 ] && grep -q '找不到實驗核心模組' "$MD/o.txt"
+                ck $((1 - $?)) "ce 沒有 --module、也找不到 ops_x.cubin → 先拒絕（$(rc_note "$rc")，找不到實驗核心模組）"
                 rm -f "$MD/m.gguf"
             else
                 ck 0 "寫出合成模型給假驅動版 ce 用"
@@ -401,7 +492,10 @@ if [ "$N_FAIL" -eq 0 ]; then
     if [ "$KEEP" = 1 ]; then
         echo "建置與執行目錄保留在 $W"
     else
-        rm -rf "$W"
+        clean_work
+        rm -f "$W/$MARK"
+        # only a directory run.sh created itself, and only when now empty
+        [ "$WKIND" != created ] || rmdir "$W" 2>/dev/null
     fi
     exit 0
 fi

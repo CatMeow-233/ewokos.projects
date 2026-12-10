@@ -14,14 +14,19 @@
 #   4. 反向驗證：故意拿掉綁定、故意把發射排到別條 stream，測試必須失敗
 #   5. llm.c 的開關：模擬建置不變；真顯卡建置走 GPU 分支
 #   6. 用真的建置腳本 build_linux_5090.sh 對假驅動連結出 llm 與 llm_server
-#   7. build_cubins_sm120.sh 在各種情況下的摘要與結束碼（用假的 nvcc）
+#   7. build_cubins_sm120.sh 在各種情況下的摘要與結束碼（用假的 nvcc），
+#      以及 kernels.manifest 的必備組涵蓋 llm.c 用 CHECK 取用的每個核心
 #   8. 真顯卡建置的引擎載入煙霧測試：假驅動的寬鬆模式（MOCK_CUDA_ANY_KERNEL=1）下
 #      跑 llm --selftest，要正常結束（不能因訊號結束，例如記憶體區段錯誤）、
-#      至少進到第一個模型的檢查段落、真的發射過核心、而且沒有模型載入失敗。
-#      數值沒有意義，所以不看摘要行，也不看任何數值檢查有沒有通過
+#      至少進到第一個模型的檢查段落、真的發射過核心、沒有模型載入失敗、
+#      沒有任何驅動呼叫失敗（引擎 CHECK 的錯誤行），而且要嘛跑到摘要行，
+#      要嘛停在允許清單裡的、和資料有關的中止訊息。
+#      數值沒有意義，所以不看任何數值檢查有沒有通過。
+#      判定規則另外用幾份固定的記錄，以及讓假驅動故意配置失敗的一次執行做反向驗證
 #
 # 所有產物都寫到暫存目錄，不會寫進這個程式碼庫。
 # 用法：sh run_selfcheck.sh        （可用 CC、OUT_DIR 覆寫編譯器與暫存目錄）
+# 沒有指定 OUT_DIR 時，腳本自己用 mktemp 建暫存目錄：全部通過就刪掉，有失敗就保留並印出位置。
 # 需要主倉庫 system 目錄的項目（[2] 的 llm 與 llm_server、[6]、[8]）預設找 projects 旁邊的
 # system/；可用 EWOKOS_SYS 指定。找不到時那些項目會略過並說明，不算失敗。
 
@@ -33,13 +38,36 @@ KUDA=$(cd "$B1/../.." && pwd)
 PROJS=$(dirname "$KUDA")
 LLM="$PROJS/llm"
 SYS=${EWOKOS_SYS:-$(dirname "$PROJS")/system}
+# Later steps run from other directories (build_linux_5090.sh changes to
+# projects/llm): a relative system dir is taken from the caller's cwd here.
+case $SYS in
+    /*) ;;
+    *)  if [ -d "$SYS" ]; then SYS=$(cd "$SYS" && pwd); else SYS="$(pwd)/$SYS"; fi ;;
+esac
 MOCK="$TESTS/mock_cuda"
 # The mock's permissive mode is switched on for [8] only; all else runs strict.
 unset MOCK_CUDA_ANY_KERNEL
 
 CC=${CC:-cc}
-OUT=${OUT_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/kuda_b1_selfcheck.XXXXXX")}
-mkdir -p "$OUT"
+# OWN_OUT=1: the scratch dir was created here by mktemp, so it is ours to
+# remove at the end (only after a run without failures).  A given OUT_DIR is
+# never removed.
+OWN_OUT=0
+OWN_PATH=
+if [ -n "${OUT_DIR:-}" ]; then
+    OUT=$OUT_DIR
+else
+    OUT=$(mktemp -d "${TMPDIR:-/tmp}/kuda_b1_selfcheck.XXXXXX") || OUT=""
+    if [ -z "$OUT" ] || [ ! -d "$OUT" ]; then
+        echo "無法建立暫存目錄（mktemp 失敗），請用 OUT_DIR 指定。" >&2
+        exit 1
+    fi
+    OWN_OUT=1
+    OWN_PATH=$OUT
+fi
+mkdir -p "$OUT" || { echo "無法建立暫存目錄 $OUT" >&2; exit 1; }
+# Absolute from here on: [6] builds from projects/llm, [8] runs in subdirs.
+OUT=$(cd "$OUT" && pwd)
 
 PASS=0
 FAIL=0
@@ -112,8 +140,18 @@ else
         # shellcheck disable=SC1090
         . "$TARGETS" || exit 1
         host_select cuda || exit 1
+        # Stable components: a fixed list (upstream's binaries).  Experimental
+        # components: every SRC_X_* list that targets.sh defines (X_ENGINE,
+        # X_SPEED, X_CLI, X_MODS = every further llm/experimental/<mod>/src,
+        # and whatever is added later), so a new one is checked without
+        # editing this script.  Excluded, because they never link against the
+        # shim: X_KERNELS_SIM (the C twins of the experimental kernels and
+        # their descriptor table, built only into the CPU simulator; the real
+        # GPU runs the .cu files through ops_x.cubin).
+        X_COMPS=$(set | sed -n 's/^SRC_\(X_[A-Za-z0-9_]*\)=.*/\1/p' | grep -vx 'X_KERNELS_SIM' | sort -u)
         : > "$NM/components.txt"
-        for comp in ENGINE TOK GGUF CLI SERVER X_ENGINE X_SPEED X_CLI; do
+        # shellcheck disable=SC2086
+        for comp in ENGINE TOK GGUF CLI SERVER $X_COMPS; do
             eval "srcs=\$SRC_$comp"
             nsrc=$(echo $srcs | wc -w | tr -d ' ')
             if [ -z "$srcs" ]; then
@@ -145,7 +183,10 @@ else
         while read -r comp st nsrc; do
             case $st in
                 ok)     COMP_OK="$COMP_OK $comp"; cat "$NM/$comp.objs" >> "$NM/consumer_objs.txt" ;;
-                absent) echo "  略過  元件 $comp：還沒有原始檔" ;;
+                # No further experimental module is the normal state: a note,
+                # not a skip (check_host counts the skip lines).
+                absent) if [ "$comp" = X_MODS ]; then echo "        註：沒有其他實驗模組（llm/experimental/<模組>/src/*.c）"
+                        else echo "  略過  元件 $comp：還沒有原始檔"; fi ;;
                 nosys)  echo "  略過  元件 $comp：找不到 ${SYS}（llm 與 llm_server 需要 system 目錄的標頭）" ;;
                 *)      COMP_FAIL="$COMP_FAIL $comp"
                         bad "元件 $comp（$nsrc 個原始檔）以真顯卡設定編譯失敗，無法檢查它用到的符號"
@@ -366,6 +407,81 @@ else
     diff "$OUT/manifest.norm" "$OUT/fallback.norm" | grep '^[<>]' | head -12 | sed 's/^/          /'
 fi
 
+# Every kernel llm.c fetches with CHECK(kuModuleGetFunction(...)) stops the
+# engine when missing, so the file that defines it must be 'required' (only
+# that group stops build_cubins_sm120.sh; any other group is dropped from
+# ops.cubin with exit code 0).  Names: the string literal of each such call;
+# when the name is a variable (rope_name), every literal of that variable's
+# "const char *<var> = ...;" initialiser.  File: the ops/ .cu that has
+# "__global__ void <name>(".
+# chk_kernels <llm.c>: one name per line.
+chk_kernels() {
+    awk 'function lits(t) {
+            while (match(t, /"[A-Za-z_][A-Za-z0-9_]*"/)) {
+                print substr(t, RSTART + 1, RLENGTH - 2)
+                t = substr(t, RSTART + RLENGTH)
+            }
+        }
+        NR == FNR {
+            if (index($0, "CHECK(kuModuleGetFunction(") == 0) next
+            t = substr($0, index($0, "CHECK(kuModuleGetFunction("))
+            if (t ~ /"[A-Za-z_][A-Za-z0-9_]*"/) { lits(t); next }
+            if (match(t, /, *[A-Za-z_][A-Za-z0-9_]* *\) *\)/)) {
+                v = substr(t, RSTART + 1, RLENGTH - 1); gsub(/[ )]/, "", v); var[v] = 1
+            }
+            next
+        }
+        on { lits($0); if (index($0, ";")) on = 0; next }
+        {
+            for (v in var)
+                if (match($0, "const char \\*" v " *=")) {
+                    t = substr($0, RSTART); lits(t)
+                    if (!index(t, ";")) on = 1
+                }
+        }' "$1" "$1" | sort -u
+}
+# req_check <manifest>: prints one line per problem; returns 1 if any.
+req_check() {
+    rq_req=$(sed 's/#.*//' "$1" 2>/dev/null | awk '$1 == "required" { print $2 }')
+    rq_bad=0
+    for k in $CHK_NAMES; do
+        rq_files=$(cd "$KUDA/libs/kuda/ops" && grep -lE "__global__[[:space:]]+void[[:space:]]+$k[[:space:]]*\(" ./*.cu gpu/*.cu 2>/dev/null | sed 's|^\./||')
+        if [ -z "$rq_files" ]; then
+            echo "核心 $k：llm.c 用 CHECK 取用它，但 kuda/libs/kuda/ops/ 裡沒有任何 .cu 定義它（__global__ void $k）"
+            rq_bad=1
+            continue
+        fi
+        rq_hit=""
+        for f in $rq_files; do
+            if printf '%s\n' "$rq_req" | grep -qxF "$f"; then rq_hit=$f; fi
+        done
+        if [ -z "$rq_hit" ]; then
+            echo "核心 $k：llm.c 用 CHECK(kuModuleGetFunction(...)) 取用，定義在 $(echo $rq_files)，但這個檔不在 kernels.manifest 的 required 組；請把它那一行的分組改成 required（FALLBACK_MANIFEST 也要一起改）"
+            rq_bad=1
+        fi
+    done
+    [ "$rq_bad" -eq 0 ]
+}
+CHK_NAMES=$(chk_kernels "$LLMC" 2>/dev/null)
+NCHK=$(echo $CHK_NAMES | wc -w | tr -d ' ')
+if [ "$NCHK" -eq 0 ]; then
+    bad "從 $LLMC 找不到任何 CHECK(kuModuleGetFunction(...)) 取用的核心名稱（llm.c 的寫法變了，請更新這支腳本）"
+else
+    if req_check "$MANIFEST" > "$OUT/req_check.log"; then
+        ok "llm.c 用 CHECK 取用的 $NCHK 個核心（$(echo $CHK_NAMES)）都定義在 kernels.manifest 的 required 組的檔裡"
+    else
+        bad "kernels.manifest 的 required 組沒有涵蓋 llm.c 用 CHECK 取用的核心"
+        sed 's/^/        /' "$OUT/req_check.log"
+    fi
+    # Negative control: the same check on a copy that demotes q6k_row.cu.
+    sed 's/^required[[:space:]][[:space:]]*q6k_row\.cu/optional q6k_row.cu/' "$MANIFEST" > "$OUT/manifest_neg"
+    if ! req_check "$OUT/manifest_neg" > "$OUT/req_neg.log" && grep -q '核心 q6k_row：' "$OUT/req_neg.log"; then
+        ok "反向驗證：把 q6k_row.cu 改成 optional 時，這項檢查會失敗並指出核心 q6k_row"
+    else
+        bad "反向驗證：把 q6k_row.cu 改成 optional，必備組檢查卻沒有失敗"
+    fi
+fi
+
 if [ -f "$OUT/cub_ok/.gitignore" ] && grep -q '^ops_llm.cu$' "$OUT/cub_ok/.gitignore" && grep -q '^trial/$' "$OUT/cub_ok/.gitignore"; then
     ok "輸出目錄有 .gitignore，擋掉中間產物與含絕對路徑的彙總檔"
 else
@@ -402,6 +518,29 @@ if [ -n "$Q4K_DEPENDENTS" ] && [ -z "$DEP_BAD" ]; then
     ok "相依 q4k_gemv 的檔（$(echo $Q4K_DEPENDENTS)）回報成「失敗（相依 q4k_gemv.cu 失敗）」，不是各自編不過"
 else
     bad "相依失敗的回報不對：${DEP_BAD:-清單裡沒有相依 q4k_gemv.cu 的檔}"
+fi
+
+# A failing run into a directory that holds an earlier good build (the
+# bring-up loop reuses kuda/cubin/sm_120) must not leave the old images.
+if [ -f "$OUT/cub_ok/ops.cubin" ] && [ -f "$OUT/cub_ok/ops_full.cubin" ]; then
+    rm -rf "$OUT/cub_stale" "$OUT/cub_stale2"
+    cp -R "$OUT/cub_ok" "$OUT/cub_stale" && cp -R "$OUT/cub_ok" "$OUT/cub_stale2"
+    rc=$(run_cub cub_stale FAKE_NVCC_FAIL="q4k_gemv wmma_gemm")
+    if [ "$rc" = 1 ] && [ ! -f "$OUT/cub_stale/ops.cubin" ] && [ ! -f "$OUT/cub_stale/ops_full.cubin" ] \
+            && [ ! -f "$OUT/cub_stale/ops.cubin.tmp" ]; then
+        ok "在已有上次成功產物的目錄重建、必備與純 GPU 核心編不過：結束碼 1，舊的 ops.cubin 與 ops_full.cubin 都被刪掉"
+    else
+        bad "在已有上次成功產物的目錄重建失敗時，留下了舊的 ops.cubin 或 ops_full.cubin（結束碼 ${rc}）"
+    fi
+    rc=$(run_cub cub_stale2 FAKE_NVCC_FAIL=wmma_gemm)
+    if [ "$rc" = 0 ] && [ -f "$OUT/cub_stale2/ops.cubin" ] && [ ! -f "$OUT/cub_stale2/ops_full.cubin" ] \
+            && [ ! -f "$OUT/cub_stale2/ops.cubin.tmp" ]; then
+        ok "在已有上次成功產物的目錄重建、只有純 GPU 核心編不過：產生新的 ops.cubin，舊的 ops_full.cubin 被刪掉"
+    else
+        bad "在已有上次成功產物的目錄重建、只有純 GPU 核心編不過的情況不對（結束碼 ${rc}）"
+    fi
+else
+    bad "沒有全部編得過的產物（$OUT/cub_ok），無法檢查重建時會不會留下舊產物"
 fi
 
 rc=$(run_cub cub_gpu FAKE_NVCC_FAIL=wmma_gemm)
@@ -448,16 +587,22 @@ if [ "$rc" = 2 ] && grep -q "工具鏈" "$OUT/cub_arch.log"; then ok "工具鏈�
 rc=$(env NVCC=/不存在/nvcc OUT_DIR="$OUT/cub_none" X_OUT_DIR="$OUT/cub_none.x" sh "$CUB" > "$OUT/cub_none.log" 2>&1; echo $?)
 if [ "$rc" = 2 ]; then ok "找不到 nvcc：結束碼 2"; else bad "找不到 nvcc 的情況不對（結束碼 ${rc}）"; fi
 
+rc=$(run_cub cub_noops OPS_DIR="$OUT/沒有這個目錄")
+if [ "$rc" = 2 ] && grep -q "找不到核心原始檔目錄" "$OUT/cub_noops.log" && [ ! -f "$OUT/cub_noops/ops.cubin" ]; then
+    ok "找不到核心原始檔目錄：結束碼 2，訊息指出是哪個目錄"
+else
+    bad "找不到核心原始檔目錄的情況不對（結束碼 ${rc}）"
+fi
+
 echo
 echo "[8] 真顯卡建置的引擎載入煙霧測試（假驅動的寬鬆模式）"
 # The llm from [6] is linked against the mock driver.  With
 # MOCK_CUDA_ANY_KERNEL=1 every kernel name resolves to a no-op, so the engine
 # can load every synthetic model and step it, but every number it computes is
 # garbage.  What this section must catch is a crash while loading or stepping
-# (the missing ALLOCs in weights_bind() died with SIGSEGV in weights_upload),
-# NOT the outcome of any numeric check: upstream's selftest keeps growing and
-# may stop early on a data-dependent check (e.g. "qwen35 verify step of 8
-# tokens > 4", exit 1) before its summary line.  The smoke passes iff ALL of:
+# (the missing ALLOCs in weights_bind() died with SIGSEGV in weights_upload)
+# and any failing driver call, NOT the outcome of any numeric check.
+# smoke_judge applies the rules; it passes iff ALL of:
 #   (a) exit code < 128 and not the timeout's 124: the process ended on its
 #       own, not by a signal (the shell reports 128+N) and not by a hang;
 #   (b) the mock's exit report "mock: N no-op launches" with N > 0: it is
@@ -467,12 +612,104 @@ echo "[8] 真顯卡建置的引擎載入煙霧測試（假驅動的寬鬆模式�
 #   (c) at least one selftest section header ("== ... ==", printed after the
 #       first model loaded): the first model section was reached;
 #   (d) no "load failed" line: under the permissive mock kernel lookup cannot
-#       fail, so any model that fails to load is a load-time regression.
-# Not required: the summary line, exit code 0, or any [PASS] line.
-# --selftest writes temporary .gguf files into the cwd: run in the scratch dir.
-SMOKE_CUBIN="$KUDA/cubin/ops.cubin"
+#       fail, so any model that fails to load is a load-time regression;
+#   (e) no failed driver call: the engine's CHECK() prints
+#       "llm: <file>.c:<line>: <call> -> <error>" and calls exit(1), a normal
+#       exit that (a)-(c) alone accept; a weight upload that fails prints
+#       "llm: device alloc failed ...".  The shim itself (kuda_cuda.c,
+#       cuda_bridge.c) prints nothing: its errors reach the log only as
+#       return codes, i.e. through these two engine lines;
+#   (f) the run either printed the summary line ("selftest: N passed, M
+#       failed"; its numbers are garbage and not looked at) or its last line
+#       is one of SMOKE_ALLOWED_ABORTS below.
+# Not required: exit code 0 or any [PASS] line.
+# SMOKE_ALLOWED_ABORTS: the ONLY early stops tolerated, one extended regex per
+# line, each a data-dependent abort of upstream's engine that does not depend
+# on the backend.  Add a line only after reading the engine code behind it.
+#   - "llm: qwen35 verify step of 8 tokens > 4": q35_forward() exits when a
+#     prefill step is longer than its verify limit (upstream llm.c, qwen35;
+#     the selftest's 10-token MTP prompt hits it on every backend).
+SMOKE_ALLOWED_ABORTS='^llm: [a-z0-9_]+ verify step of [0-9]+ tokens > [0-9]+$'
+# Driver failures of (e), one extended regex per line.
+SMOKE_DRIVER_FAIL='^llm: [^ :]+\.c:[0-9]+: .* -> 
+^llm: device alloc failed '
 # Upper bound for one --selftest run (seconds), used only when timeout(1) exists.
 SMOKE_TIMEOUT=${SMOKE_TIMEOUT:-900}
+# smoke_judge <log> <exit code>: sets SJ_RULE (empty = pass, otherwise the
+# rule that failed: signal hang nomock nosection load driver abort), SJ_WHY
+# (the reason, for the message), SJ_NSEC and SJ_SUMMARY.  Works on any log,
+# so the canned cases below exercise exactly the code that judges the run.
+smoke_judge() {
+    sj_log=$1; sj_rc=$2
+    SJ_RULE=""; SJ_WHY=""
+    # The mock's report goes to stderr (unbuffered) from a destructor, before
+    # exit() flushes stdout, so it can land in the middle of a stdout line:
+    # drop it and glue the two halves together again.
+    awk '{
+        if (match($0, /mock: [0-9]+ no-op launches, max [0-9]+ between syncs$/)) {
+            held = held substr($0, 1, RSTART - 1)
+            next
+        }
+        print held $0; held = ""
+    } END { if (held != "") print held }' "$sj_log" > "$sj_log.clean"
+    printf '%s\n' "$SMOKE_ALLOWED_ABORTS" > "$sj_log.allow"
+    printf '%s\n' "$SMOKE_DRIVER_FAIL" > "$sj_log.drv"
+    # (b): the report may share a line with unflushed stdout, so match anywhere.
+    sj_nnop=$(grep -o 'mock: [0-9]* no-op launches' "$sj_log" | tail -1 | awk '{ print $2 }')
+    SJ_NSEC=$(grep -c '^== .* ==$' "$sj_log.clean")
+    SJ_SUMMARY=$(grep -E '^selftest: [0-9]+ passed' "$sj_log.clean" | tail -1)
+    sj_drv=$(grep -m1 -Ef "$sj_log.drv" "$sj_log.clean")
+    sj_last=$(grep -v '^[[:space:]]*$' "$sj_log.clean" | tail -1)
+    if [ "$sj_rc" -ge 128 ]; then SJ_RULE=signal; SJ_WHY="被訊號 $((sj_rc - 128)) 結束"
+    elif [ "$sj_rc" = 124 ] && command -v timeout > /dev/null 2>&1; then SJ_RULE=hang; SJ_WHY="超過 ${SMOKE_TIMEOUT} 秒沒有結束"
+    elif [ -z "$sj_nnop" ] || [ "$sj_nnop" -eq 0 ]; then SJ_RULE=nomock; SJ_WHY="沒有假驅動的結束報告（不是正常結束，或沒有發射過任何核心）"
+    elif [ "$SJ_NSEC" -eq 0 ]; then SJ_RULE=nosection; SJ_WHY="沒有進到第一個模型的檢查段落"
+    elif grep -q 'load failed' "$sj_log.clean"; then SJ_RULE=load; SJ_WHY="有模型載入失敗：$(grep -m1 'load failed' "$sj_log.clean")"
+    elif [ -n "$sj_drv" ]; then SJ_RULE=driver; SJ_WHY="有驅動呼叫失敗：$sj_drv"
+    elif [ -z "$SJ_SUMMARY" ] && ! printf '%s\n' "$sj_last" | grep -qEf "$sj_log.allow"; then
+        SJ_RULE=abort
+        SJ_WHY="沒有摘要行，而且停在允許清單（run_selfcheck.sh 的 SMOKE_ALLOWED_ABORTS）以外的地方：${sj_last:-（記錄是空的）}"
+    fi
+}
+
+# Canned logs: the judge must give every one of them the expected verdict
+# (no build and no system dir needed).  One case per line: <name> <exit code>
+# <expected rule> ("-" = pass), then the log lines, "|" separated
+# ("@MOCK@" stands for the mock's exit report).
+SMOKE_MOCK='mock: 12 no-op launches, max 5 between syncs'
+mkdir -p "$OUT/smoke_cases"
+CASES_BAD=""
+NCASES=0
+while read -r sc_name sc_rc sc_want sc_lines; do
+    [ -n "$sc_name" ] || continue
+    NCASES=$((NCASES + 1))
+    printf '%s\n' "$sc_lines" | tr '|' '\n' | sed "s/@MOCK@/$SMOKE_MOCK/" > "$OUT/smoke_cases/$sc_name.log"
+    smoke_judge "$OUT/smoke_cases/$sc_name.log" "$sc_rc"
+    [ "${SJ_RULE:--}" = "$sc_want" ] || CASES_BAD="$CASES_BAD $sc_name（預期 $sc_want，判成 ${SJ_RULE:--}）"
+done <<EOF
+summary        1   -         llm: device 0: Mock|== a F32: load ==|[FAIL] x|selftest: 3 passed, 1 failed|@MOCK@
+allowed_abort  1   -         == a F32: load ==|== qwen35 F32: MTP drafting ==|@MOCK@|llm: qwen35 verify step of 8 tokens > 4
+check          1   driver    == a F32: load ==|== b F32: load ==|@MOCK@|llm: libs/engine/src/llm.c:757: kuMemAlloc(&p, nfloats * sizeof(float)) -> out of memory
+check_split    1   driver    == a F32: load ==|llm: libs/engine/src/llm.c:7@MOCK@|57: kuMemAlloc(&p, n) -> out of memory
+dev_alloc      1   driver    == a F32: load ==|llm: device alloc failed blk.0.attn_q.weight (4096 B), rc=2|selftest: 3 passed, 0 failed|@MOCK@
+other_abort    1   abort     == a F32: load ==|@MOCK@|llm: tensor x: unsupported type Q9_K
+load           1   load      == a F32: load ==|load failed: llm_selftest_b.gguf|selftest: 3 passed, 1 failed|@MOCK@
+no_section     1   nosection llm: device 0: Mock|selftest: 0 passed, 0 failed|@MOCK@
+signal         139 signal    == a F32: load ==|== b F32: load ==
+no_report      1   nomock    == a F32: load ==|selftest: 3 passed, 0 failed
+EOF
+if [ "$NCASES" -gt 0 ] && [ -z "$CASES_BAD" ]; then
+    ok "判定規則：$NCASES 份固定的記錄都判對（驅動呼叫失敗、允許清單以外的中止、載入失敗、訊號等都判失敗）"
+else
+    bad "判定規則對固定的記錄判錯了：${CASES_BAD:- 沒有任何記錄}"
+fi
+
+# --selftest writes temporary .gguf files into the cwd: run in the scratch dir.
+SMOKE_CUBIN="$KUDA/cubin/ops.cubin"
+# Negative control: the mock fails this cuMemAlloc call (MOCK_CUDA_FAIL_ALLOC_AT,
+# honoured only by mock_cuda.c).  150 lands after the first sections, where
+# the engine stops through CHECK(kuMemAlloc(...)) with a normal exit.
+SMOKE_FAIL_ALLOC_AT=150
 smoke_run() { # <dir> <log> [env assignments...]
     sr_dir=$1; sr_log=$2; shift 2
     if command -v timeout > /dev/null 2>&1; then
@@ -488,35 +725,41 @@ elif [ ! -x "$OUT/build/llm" ]; then
 elif [ ! -f "$SMOKE_CUBIN" ]; then
     bad "找不到 $SMOKE_CUBIN"
 else
-    rm -rf "$OUT/smoke" "$OUT/smoke_neg"
-    mkdir -p "$OUT/smoke" "$OUT/smoke_neg"
-    rc=$(smoke_run "$OUT/smoke" "$OUT/smoke.log" MOCK_CUDA_ANY_KERNEL=1)
-    # (b): the report may share a line with unflushed stdout, so match anywhere.
-    nnop=$(grep -o 'mock: [0-9]* no-op launches' "$OUT/smoke.log" | tail -1 | awk '{ print $2 }')
-    nsec=$(grep -c '^== .* ==$' "$OUT/smoke.log")
-    nlf=$(grep -c 'load failed' "$OUT/smoke.log")
-    why=""
-    if [ "$rc" -ge 128 ]; then why="被訊號 $((rc - 128)) 結束"
-    elif [ "$rc" = 124 ] && command -v timeout > /dev/null 2>&1; then why="超過 ${SMOKE_TIMEOUT} 秒沒有結束"
-    elif [ -z "$nnop" ] || [ "$nnop" -eq 0 ]; then why="沒有假驅動的結束報告（不是正常結束，或沒有發射過任何核心）"
-    elif [ "$nsec" -eq 0 ]; then why="沒有進到第一個模型的檢查段落"
-    elif [ "$nlf" -gt 0 ]; then why="有模型載入失敗：$(grep -m1 'load failed' "$OUT/smoke.log")"
-    fi
-    if [ -z "$why" ]; then
-        summary=$(grep -E '^selftest: [0-9]+ passed' "$OUT/smoke.log" | tail -1)
-        ok "寬鬆模式下真顯卡建置的引擎能載入並執行（結束碼 ${rc}，走過 $nsec 個檢查段落，${summary:-沒有摘要行（數值檢查提早結束，不影響判定）}；$(grep -o 'mock: [0-9]* no-op launches, max [0-9]* between syncs' "$OUT/smoke.log" | tail -1)）"
+    rm -rf "$OUT/smoke" "$OUT/smoke_neg" "$OUT/smoke_fail"
+    mkdir -p "$OUT/smoke" "$OUT/smoke_neg" "$OUT/smoke_fail"
+    rc=$(smoke_run "$OUT/smoke" "$OUT/smoke.log" MOCK_CUDA_ANY_KERNEL=1 MOCK_CUDA_FAIL_ALLOC_AT=)
+    smoke_judge "$OUT/smoke.log" "$rc"
+    if [ -z "$SJ_RULE" ]; then
+        ok "寬鬆模式下真顯卡建置的引擎能載入並執行（結束碼 ${rc}，走過 $SJ_NSEC 個檢查段落，${SJ_SUMMARY:-沒有摘要行（停在允許的中止訊息：$(grep -v '^[[:space:]]*$' "$OUT/smoke.log.clean" | tail -1)）}；$(grep -o 'mock: [0-9]* no-op launches, max [0-9]* between syncs' "$OUT/smoke.log" | tail -1)）"
     else
-        bad "寬鬆模式下真顯卡建置的引擎沒有通過煙霧測試：$why（結束碼 ${rc}）"
+        bad "寬鬆模式下真顯卡建置的引擎沒有通過煙霧測試：$SJ_WHY（結束碼 ${rc}）"
         tail -4 "$OUT/smoke.log" | sed 's/^/        /'
     fi
-    rc=$(smoke_run "$OUT/smoke_neg" "$OUT/smoke_neg.log")
+    rc=$(smoke_run "$OUT/smoke_neg" "$OUT/smoke_neg.log" MOCK_CUDA_FAIL_ALLOC_AT=)
     if [ "$rc" != 0 ] && [ "$rc" -lt 128 ] && grep -q 'named symbol not found' "$OUT/smoke_neg.log"; then
         ok "對照組：不開寬鬆模式時，假驅動照樣回報 named symbol not found（結束碼 ${rc}）"
     else
         bad "對照組不對：不開寬鬆模式時應該因 named symbol not found 結束（結束碼 ${rc}）"
         tail -4 "$OUT/smoke_neg.log" | sed 's/^/        /'
     fi
+    rc=$(smoke_run "$OUT/smoke_fail" "$OUT/smoke_fail.log" MOCK_CUDA_ANY_KERNEL=1 MOCK_CUDA_FAIL_ALLOC_AT=$SMOKE_FAIL_ALLOC_AT)
+    smoke_judge "$OUT/smoke_fail.log" "$rc"
+    if [ -n "$SJ_RULE" ]; then
+        ok "反向驗證：假驅動讓第 $SMOKE_FAIL_ALLOC_AT 次 cuMemAlloc 失敗時，煙霧測試判為失敗（$SJ_WHY）"
+    else
+        bad "反向驗證：假驅動讓第 $SMOKE_FAIL_ALLOC_AT 次 cuMemAlloc 失敗，煙霧測試卻判為通過（結束碼 ${rc}）"
+        tail -4 "$OUT/smoke_fail.log" | sed 's/^/        /'
+    fi
 fi
 echo
 echo "共 $((PASS + FAIL)) 項：通過 ${PASS}、失敗 $FAIL"
+if [ "$OWN_OUT" = 1 ]; then
+    if [ "$FAIL" -eq 0 ]; then
+        # Only the directory mktemp created above, by the path it returned.
+        rm -rf "$OWN_PATH"
+        echo "已刪除暫存目錄 $OUT"
+    else
+        echo "暫存目錄保留在 $OUT（記錄檔在裡面）"
+    fi
+fi
 [ "$FAIL" -eq 0 ]

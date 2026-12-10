@@ -27,11 +27,25 @@
 #                the backend sources.  Equivalent to the explicit form used by
 #                kuda/backends/cuda_driver_b1/tests/run_selfcheck.sh [6]:
 #                  CUDA_INC=$B1/tests/mock_cuda CUDA_LINK= EXTRA_SRCS=$B1/tests/mock_cuda/mock_cuda.c
+#   HOST_SIM_IMAGE which binary image parser the sim links (SRC_KUDA_SIM):
+#                  glue  (default; also when unset or empty) the gated host
+#                        glue kuda/backends/sim_host/sim_image_host.c (fill
+#                        mode KUDA_SIM_FILL_TWINS lives there only).
+#                  bsp   the machine BSP's image.c (+ ga10b_model.c) from
+#                        $HOST_ORIN_BSP/src, i.e. the main repo's hardwares
+#                        submodule.  No gate builds this path.  Sourcing
+#                        fails (return 1, reason on stderr) when
+#                        $HOST_ORIN_BSP/src/image.c does not exist.
+#                  Any other value: sourcing fails (return 1, reason on
+#                  stderr).  A checked-out hardwares submodule alone never
+#                  changes the parser.
 #
 # ---------------------------------------------------------------------------
 # OUTPUT variables
 #   Paths:  HOST_PROJS HOST_LLM HOST_KUDA HOST_B1 HOST_SYS HOST_MOCK_DIR
 #           HOST_ORIN_BSP (dir of the upstream machine BSP, may not exist)
+#   HOST_SIM_IMAGE_KIND  glue or bsp: the parser SRC_KUDA_SIM links
+#                        (the value of HOST_SIM_IMAGE after its default)
 #   Flags:  HOST_CFLAGS  = -std=gnu99 $HOST_OPT -Wall -Wextra
 #           DEFS_SIM     = -DKUDA_SIM -DLLM_HOST   (llm.c derives
 #                          LLM_HOST_UNIFIED_PTR: device pointers are host pointers)
@@ -40,7 +54,7 @@
 #   Include flags (order matters, keep it):
 #           INC_LLM      llm/tests/host/shim, llm/include
 #           INC_KUDA_SIM kuda/include, kuda/libs/kuda/src, kuda/libs/kuda/ops
-#                        (+ the machine BSP include dir when it is used)
+#                        (+ the machine BSP include dir with HOST_SIM_IMAGE=bsp)
 #           INC_KUDA_CUDA kuda/include, kuda/libs/kuda/ops, the B1 shim dir
 #           INC_SYS      tinyjson and ewoksys include dirs of the system dir
 #           INC_CUDA     -I$CUDA_INC
@@ -64,10 +78,10 @@
 #                        out through ORIN_PENDING; fallback list backend_ga10b.c
 #                        backend_orin.c ga10b.c)
 #                        + ops/*.cu + sim_kernels.c + sim_perf.c + the image
-#                        parser: the machine BSP's image.c (+ ga10b_model.c)
-#                        when $HOST_ORIN_BSP/src/image.c exists, otherwise the
-#                        host glue kuda/backends/sim_host/sim_image_host.c.
-#                        Never both.
+#                        parser chosen by HOST_SIM_IMAGE: the host glue
+#                        kuda/backends/sim_host/sim_image_host.c (glue,
+#                        default) or the machine BSP's image.c
+#                        (+ ga10b_model.c) (bsp).  Never both.
 #           SRC_KUDA_CUDA kuda/backends/cuda_driver_b1/{kuda_cuda.c,cuda_bridge.c}
 #                        (+ mock_cuda.c when CUDA_MOCK=1)
 #           SRC_X_KERNELS_SIM kuda/experimental/ops/x_*.cu + sim_xkernels.c
@@ -126,6 +140,15 @@ HOST_B1=$HOST_KUDA/backends/cuda_driver_b1
 HOST_MOCK_DIR=$HOST_B1/tests/mock_cuda
 HOST_SYS=${EWOKOS_SYS:-$(dirname "$PROJS")/system}
 HOST_ORIN_BSP=$(dirname "$PROJS")/hardwares/nvidia/orin.nano/system/libs/kuda
+# The source lists below are space-separated words: refuse what would split.
+for _host_p in "$PROJS" "$HOST_SYS"; do
+    case $_host_p in
+        *' '*|*'	'*)
+            echo "targets.sh：路徑含空白，不支援：「$_host_p」（原始檔清單以空白分隔；請把檢出移到不含空白的路徑）" >&2
+            return 1 2>/dev/null || exit 1
+            ;;
+    esac
+done
 
 CC=${CC:-cc}
 HOST_OPT=${HOST_OPT:--O2}
@@ -204,14 +227,29 @@ for _host_f in "$HOST_KUDA"/libs/kuda/src/*.c; do
         *) _host_core="$_host_core $_host_f" ;;
     esac
 done
-# Binary image parser for the sim: the machine BSP when checked out,
-# otherwise the host glue (both define kuda_sim_module_load_image).
-if [ -f "$HOST_ORIN_BSP/src/image.c" ]; then
-    _host_image=$(host_list "$HOST_ORIN_BSP/src/image.c" "$HOST_ORIN_BSP/src/ga10b_model.c")
-    INC_KUDA_SIM="$INC_KUDA_SIM -I$HOST_ORIN_BSP/include"
-else
-    _host_image="$HOST_KUDA/backends/sim_host/sim_image_host.c"
-fi
+# Binary image parser for the sim (both define kuda_sim_module_load_image):
+# the gated host glue unless HOST_SIM_IMAGE=bsp asks for the machine BSP.
+# Only an explicit choice switches: a checked-out hardwares submodule alone
+# must not change what every gate has built.
+case ${HOST_SIM_IMAGE:-glue} in
+    glue)
+        HOST_SIM_IMAGE_KIND=glue
+        _host_image="$HOST_KUDA/backends/sim_host/sim_image_host.c"
+        ;;
+    bsp)
+        if [ ! -f "$HOST_ORIN_BSP/src/image.c" ]; then
+            echo "targets.sh：HOST_SIM_IMAGE=bsp，但找不到機器 BSP 的 $HOST_ORIN_BSP/src/image.c（主倉庫的 hardwares 子模組沒有檢出？）；不設 HOST_SIM_IMAGE 就用主機接合層 kuda/backends/sim_host/sim_image_host.c" >&2
+            return 1 2>/dev/null || exit 1
+        fi
+        HOST_SIM_IMAGE_KIND=bsp
+        _host_image=$(host_list "$HOST_ORIN_BSP/src/image.c" "$HOST_ORIN_BSP/src/ga10b_model.c")
+        INC_KUDA_SIM="$INC_KUDA_SIM -I$HOST_ORIN_BSP/include"
+        ;;
+    *)
+        echo "targets.sh：不認得的 HOST_SIM_IMAGE「$HOST_SIM_IMAGE」（只有 glue 或 bsp；不設就是 glue）" >&2
+        return 1 2>/dev/null || exit 1
+        ;;
+esac
 SRC_KUDA_SIM="${_host_core# } $(host_list "$HOST_KUDA"/libs/kuda/ops/*.cu) \
 $HOST_KUDA/libs/kuda/ops/sim_kernels.c $HOST_KUDA/libs/kuda/ops/sim_perf.c $_host_image"
 SRC_KUDA_SIM=$(echo $SRC_KUDA_SIM)
@@ -249,7 +287,7 @@ SRC_X_MODS=${SRC_X_MODS# }
 X_MOD_NAMES=${X_MOD_NAMES# }
 X_MOD_TESTS=${X_MOD_TESTS# }
 
-unset _host_core _host_image _host_f _host_m _host_s _host_t
+unset _host_core _host_image _host_f _host_m _host_p _host_s _host_t
 
 # ---- functions ------------------------------------------------------------
 host_have_sys() {

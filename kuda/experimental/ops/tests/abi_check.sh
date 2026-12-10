@@ -12,7 +12,7 @@
 #   X_OPS_DIR 指定（參數優先）。拿來檢查一份改過的副本時就指向那個目錄。
 #
 # 可以用環境變數調整：
-#   CLANG         clang 的指令（預設 clang）
+#   CLANG         clang 的指令（預設 clang；可以帶參數，例如 "ccache clang"）
 #   X_ABI_ARCH    給 clang 的 --cuda-gpu-arch（預設 sm_90；.param 版面和架構無關，
 #                 clang 18 還不認得 sm_120）
 #   ABI_WORK_DIR  暫存 PTX 的目錄（預設 projects/llm/build/x_abi_check，已被 .gitignore
@@ -57,11 +57,16 @@ done
 echo "== ops_x 參數 ABI 檢查：$OPS"
 
 # ---- prerequisites: clang with NVPTX support --------------------------------
-if ! command -v "$CLANG" > /dev/null 2>&1; then
+# CLANG may carry arguments (like CC and NVCC elsewhere): it is split on
+# blanks where it is run, and only its first word must be a command.
+# shellcheck disable=SC2086
+set -- $CLANG
+if [ $# -eq 0 ] || ! command -v "$1" > /dev/null 2>&1; then
     echo "略過：找不到 clang（$CLANG），無法離線檢查 PTX 參數版面。"
     exit 0
 fi
-RES=$("$CLANG" -print-resource-dir 2> /dev/null)
+# shellcheck disable=SC2086
+RES=$($CLANG -print-resource-dir 2> /dev/null)
 if [ -z "$RES" ] || [ ! -f "$RES/include/__clang_cuda_builtin_vars.h" ]; then
     echo "略過：$CLANG 沒有 CUDA 支援（找不到 __clang_cuda_builtin_vars.h）。"
     exit 0
@@ -83,7 +88,8 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 
 ptx_compile() { # <src.cu> <out.ptx> <log>
-    "$CLANG" -x cuda --cuda-gpu-arch="$X_ABI_ARCH" --cuda-device-only \
+    # shellcheck disable=SC2086
+    $CLANG -x cuda --cuda-gpu-arch="$X_ABI_ARCH" --cuda-device-only \
         -nocudainc -nocudalib -nostdinc \
         -isystem "$STUB/include" -isystem "$RES/include" \
         -include "$STUB/cuda_stub_pre.h" \

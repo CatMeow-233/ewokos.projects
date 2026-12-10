@@ -283,9 +283,15 @@ static void test_descriptor(void)
 {
     const struct kuda_sim_module *m = &kuda_sim_module_ops_x;
     report(m->magic == KUDA_SIM_MODULE_MAGIC, "descriptor: magic");
+    /* A count mismatch is what a contributor hits first after adding a
+     * kernel: say on the FAIL line itself (the test runner shows only those)
+     * which table to extend. */
     report((int)m->nkernels == NEXPECT && m->nkernels <= 64,
-           "descriptor: %u kernels (expected %d, kuda limit 64)",
-           m->nkernels, NEXPECT);
+           "descriptor: %u kernels (expected %d, kuda limit 64)%s",
+           m->nkernels, NEXPECT,
+           (int)m->nkernels == NEXPECT ? "" :
+           "；新增或移除核心時，要在 kuda/experimental/ops/tests/test_xkernels.c"
+           " 的 g_expect[] 加上或刪掉那一列（名稱、參數個數、各參數大小）");
     for (unsigned i = 0; i < m->nkernels; i++) {
         const struct kuda_sim_kernel *k = &m->kernels[i];
         int sizes_ok = k->nparams <= KUDA_SIM_MAX_PARAMS && k->invoke;

@@ -7,7 +7,18 @@
 #            ops_x.cubin 由 kuda/scripts/build_cubins_sm120.sh 產生。
 #   --tests  （只限 sim）另外建置全部實驗測試程式：
 #              test_xkernels（kuda/experimental/ops/tests）、test_ref、test_fold、
-#              test_dev、test_ext、test_e2e，以及產生合成模型的小工具 mksyn。
+#              test_dev、test_ext、test_e2e，以及產生合成模型的小工具 mksyn；
+#              再加上每個模組的測試程式（見下面「實驗模組」）。
+#
+# 實驗模組（照慣例找到，不必改任何清單；見 llm/scripts/host/targets.sh 的 SRC_X_MODS）：
+#   llm/experimental/<模組>/src/*.c       sim 與 cuda 兩種建置都用跟 speed 一樣的旗標編譯；
+#                                         編不過＝建置失敗（結束碼 1）
+#   llm/experimental/<模組>/include/      自動加進 include 路徑
+#   llm/experimental/<模組>/tests/test_*.c --tests 時每個檔建成一個同名的測試程式
+#                                         （speed/tests 也算），連結全部模組、speed、
+#                                         實驗引擎、tok、gguf、實驗核心模組（sim）與 sim 後端；
+#                                         不需要主倉庫的 system/ 目錄。
+#   <模組> 不能叫 engine、bin、include、tests；測試程式不能跟上面的測試同名。
 #
 # 產出：$OUT_DIR/llm_x（測試程式也在 $OUT_DIR）；中間檔在 $OUT_DIR/obj。
 #   OUT_DIR 預設 projects/llm/build/x_sim、x_cuda，假驅動建置是 x_cuda_mock
@@ -22,7 +33,9 @@
 # 可以用環境變數調整（細節見 llm/scripts/host/targets.sh 開頭）：
 #   CC CFLAGS_EXTRA OUT_DIR HOST_OPT EWOKOS_SYS
 #   cuda 專用：CUDA_HOME CUDA_INC CUDA_LINK（設成空字串＝不連結 libcuda）、CUDA_MOCK=1
-#   LLMX_NO_WRAP=1  test_dev 不用 GNU ld 的 --wrap（不支援的連結器會自動改用這個方式）
+#   LLMX_NO_WRAP=1  test_dev 不用 GNU ld 的 --wrap。不設時先用一個小程式試連結
+#                   -Wl,--wrap：連結器不支援才自動改用不含記憶體帳的版本；支援時
+#                   --wrap 版本編譯或連結失敗就是 test_dev 建置失敗（不會改用別的版本）。
 #
 # 主倉庫 system/ 目錄：llm_x 與不用合成模型的測試程式都不需要。test_ext、test_e2e、mksyn
 # 用到穩定版 CLI（llm/bin/llm/llm.c）裡的合成模型產生器；fork 目前的 CLI 不需要 system/，
@@ -151,6 +164,33 @@ echo "連結："
 # shellcheck disable=SC2086
 link llm_x $(objs $SRC_X_CLI) $O_SPEED $O_ENGINE $O_LIBS $O_BACKEND
 
+# ---- experimental modules (llm/experimental/<mod>/src, found by convention) ----
+# Compiled for every flavour with the flags of the speed library, one module
+# at a time: a module that does not compile is reported, the others are
+# still compiled, and the build ends with exit 1.  O_MODS collects the
+# objects of the modules that compiled (linked into the module tests).
+MSTATUS=0
+O_MODS=
+MOD_BAD=
+for m in $X_MOD_NAMES; do
+    _ms=
+    for _s in $SRC_X_MODS; do
+        case $_s in "$HOST_LLM/experimental/$m/src/"*) _ms="${_ms:+$_ms }$_s" ;; esac
+    done
+    [ -n "$_ms" ] || continue
+    # shellcheck disable=SC2086
+    if host_compile_objs "$OBJ" "$FLAGS" $_ms > "$OBJ/mod_$m.cc.log" 2>&1; then
+        echo "  模組 $m：$(echo $_ms | wc -w | tr -d ' ') 個原始檔編譯完成"
+        # shellcheck disable=SC2086
+        O_MODS="${O_MODS:+$O_MODS }$(objs $_ms)"
+    else
+        MSTATUS=1
+        MOD_BAD="$MOD_BAD $m"
+        echo "  失敗  模組 $m：編譯失敗（$FLAVOUR；記錄：$OBJ/mod_$m.cc.log）"
+        sed 's/^/      /' "$OBJ/mod_$m.cc.log" | tail -20
+    fi
+done
+
 TSTATUS=0
 if [ "$TESTS" = 1 ]; then
     # Every test binary is built on its own: one that cannot be built is
@@ -223,15 +263,31 @@ if [ "$TESTS" = 1 ]; then
         st test_dev fail "缺少原始檔 $XT/test_dev.c"
         WRAPPED=2
     elif [ "${LLMX_NO_WRAP:-}" != 1 ]; then
+        # Whether the linker supports --wrap is decided by a tiny probe link
+        # (the call to llmx_wrap_probe resolves only through --wrap), never
+        # by the real build: a compile or link error of the wrap variant is a
+        # test_dev failure, not a reason to drop its checks.
+        printf '%s\n' 'int llmx_wrap_probe(void); int __wrap_llmx_wrap_probe(void) { return 0; }' \
+            'int main(void) { return llmx_wrap_probe(); }' > "$OBJ/wrap_probe.c"
         # shellcheck disable=SC2086
-        if $CC -DLLMX_TEST_WRAP $FLAGS -c "$XT/test_dev.c" -o "$OBJ/test_dev_wrap.o" &&
-            $CC $CFLAGS_EXTRA "$OBJ/test_dev_wrap.o" $O_DEV $O_REF $O_BACKEND -Wl,--wrap=$WRAPS $HOST_LINK \
-                -o "$OUT_DIR/test_dev" 2>"$OBJ/test_dev_wrap.err"; then
-            WRAPPED=1
-            echo "  $OUT_DIR/test_dev（含 --wrap 記憶體帳與故障注入）"
-            st test_dev ok
+        if ! $CC $CFLAGS_EXTRA "$OBJ/wrap_probe.c" -Wl,--wrap=llmx_wrap_probe \
+                -o "$OBJ/wrap_probe" > "$OBJ/wrap_probe.log" 2>&1; then
+            echo "  注意：連結器不支援 --wrap（試連結失敗，記錄：$OBJ/wrap_probe.log），test_dev 改用不含記憶體帳的版本"
         else
-            echo "  注意：連結器不支援 --wrap，test_dev 改用不含記憶體帳的版本"
+            WRAPPED=2
+            WLOG=$OBJ/test_dev_wrap.log
+            # shellcheck disable=SC2086
+            if ! $CC -DLLMX_TEST_WRAP $FLAGS -c "$XT/test_dev.c" -o "$OBJ/test_dev_wrap.o" > "$WLOG" 2>&1; then
+                sed 's/^/      /' "$WLOG" | tail -20
+                st test_dev fail "編譯 test_dev.c（-DLLMX_TEST_WRAP）失敗，記錄：$WLOG"
+            elif $CC $CFLAGS_EXTRA "$OBJ/test_dev_wrap.o" $O_DEV $O_REF $O_BACKEND -Wl,--wrap=$WRAPS $HOST_LINK \
+                    -o "$OUT_DIR/test_dev" > "$WLOG" 2>&1; then
+                echo "  $OUT_DIR/test_dev（含 --wrap 記憶體帳與故障注入）"
+                st test_dev ok
+            else
+                sed 's/^/      /' "$WLOG" | tail -20
+                st test_dev fail "連結 test_dev（-Wl,--wrap）失敗，記錄：$WLOG"
+            fi
         fi
     fi
     if [ "$WRAPPED" = 0 ]; then
@@ -280,6 +336,31 @@ if [ "$TESTS" = 1 ]; then
             *) st "$t" fail "$CLIU_WHY" ;;
         esac
     done
+
+    # ---- module tests (llm/experimental/<mod>/tests/test_*.c) ----
+    # One program per source, named after the file.  Link set: the test, all
+    # module objects that compiled, speed, the experimental engine unit, tok,
+    # gguf and the sim backend with the experimental sim kernels (the set of
+    # test_e2e without the stable CLI, so no system dir is needed).
+    TNAMES=" test_xkernels test_ref test_fold test_dev test_ext test_e2e mksyn llm_x "
+    for _ts in $X_MOD_TESTS; do
+        _tn=${_ts##*/}
+        _tn=${_tn%.c}
+        _tm=${_ts#"$HOST_LLM/experimental/"}
+        _tm=${_tm%%/*}
+        case $TNAMES in
+            *" $_tn "*)
+                st "$_tn" fail "名稱重複：$_ts 跟另一個測試程式同名（每個測試程式要有不同的檔名）"
+                continue
+                ;;
+        esac
+        TNAMES="$TNAMES$_tn "
+        case " $MOD_BAD " in
+            *" $_tm "*) st "$_tn" fail "模組 $_tm 編譯失敗（記錄：$OBJ/mod_$_tm.cc.log）"; continue ;;
+        esac
+        # shellcheck disable=SC2086
+        tbuild "$_tn" "$_ts" $O_MODS $O_SPEED $O_ENGINE $O_LIBS $O_BACKEND
+    done
     echo "測試程式：$(grep -c '|ok|' "$STATUS") 個建好，$(grep -c '|skip|' "$STATUS") 個略過，$(grep -c '|fail|' "$STATUS") 個失敗（$STATUS）"
 fi
 
@@ -295,8 +376,11 @@ else
     echo "下一步（真顯卡，實驗核心模組用 build_cubins_sm120.sh 產生的那一份）："
     echo "  $OUT_DIR/llm_x selftest --module $HOST_LLM/build/cubin_sm_120/ops_x.cubin"
 fi
+if [ "$MSTATUS" != 0 ]; then
+    echo "有實驗模組編譯失敗：$(echo $MOD_BAD)（見上面的訊息）。" >&2
+fi
 if [ "$TSTATUS" != 0 ]; then
     echo "有測試程式建置失敗（見上面的訊息）。" >&2
-    exit 1
 fi
+[ "$MSTATUS" = 0 ] && [ "$TSTATUS" = 0 ] || exit 1
 exit 0

@@ -37,8 +37,12 @@
 # 結束碼：
 #   0  ops.cubin 已產生，可以進行下一步
 #   1  有必備核心編不過
-#   2  工具鏈有問題：找不到 nvcc，或它不認得目標架構；或輸出目錄不能用（建不起來，或就是核心原始檔目錄）
+#   2  工具鏈有問題：找不到 nvcc，或它不認得目標架構；或輸出目錄不能用（建不起來，或就是核心原始檔目錄）；
+#      或找不到核心原始檔目錄、彙總順序檔 ops_all.cu
 #   3  必備核心逐檔都過，但合併成單一檔時失敗
+#
+# 結束碼 1 或 3 時輸出目錄裡不會有 ops.cubin（上一次建好的也會先刪掉，以免被誤用）；
+# 有純 GPU 核心編不過、或合併全部核心失敗時，同樣不會留下 ops_full.cubin。
 #
 # 不會改動既有的 cubin/ops.cubin（那是 sm_87 的版本）。
 # 輸出目錄裡只有 ops.cubin 與 ops_full.cubin 值得提交；腳本會在那裡放一份 .gitignore 擋掉其餘產物。
@@ -90,6 +94,16 @@ other attention_decode.cu
 gpu gpu/tiled_gemm.cu
 gpu gpu/wmma_gemm.cu
 gpu gpu/tf32rate_gemm.cu'
+
+# Without the kernel sources every count below would be 0 and the summary
+# would blame the merge: say what is missing instead (e.g. the script was run
+# through a symlink, so the paths derived from $0 point elsewhere).
+if [ ! -d "$OPS" ] || [ ! -f "$OPS_ALL" ]; then
+    [ -d "$OPS" ] || echo "找不到核心原始檔目錄 $OPS" >&2
+    [ -f "$OPS_ALL" ] || echo "找不到彙總順序檔 $OPS_ALL" >&2
+    echo "請在 projects/kuda/scripts/ 底下直接執行這支腳本（不要經過符號連結），或用 OPS_DIR／OPS_ALL 指定。" >&2
+    exit 2
+fi
 
 # The output dirs must not be a kernel source dir: the generated ops_llm.cu
 # (or a later glob) would be picked up as a kernel file on the next run.
@@ -393,9 +407,20 @@ gen_agg() {
     } > "$AGG"
 }
 
+# Both images are built under a temporary name and moved into place only on
+# success, and a previous run's images are removed first: a failed run must
+# never leave an older ops.cubin / ops_full.cubin behind (the default output
+# dir is reused on every bring-up run).
+rm -f "$OUT_DIR/ops.cubin" "$OUT_DIR/ops.cubin.tmp" "$OUT_DIR/ops_full.cubin" "$OUT_DIR/ops_full.cubin.tmp"
+
 build_agg() {
-    $NVCC $NVCC_FLAGS -arch="$CUDA_ARCH" -cubin -I"$OPS" -o "$OUT_DIR/ops.cubin" "$AGG" \
-        > "$OUT_DIR/logs/ops_llm.log" 2>&1 < /dev/null
+    if $NVCC $NVCC_FLAGS -arch="$CUDA_ARCH" -cubin -I"$OPS" -o "$OUT_DIR/ops.cubin.tmp" "$AGG" \
+            > "$OUT_DIR/logs/ops_llm.log" 2>&1 < /dev/null \
+            && mv -f "$OUT_DIR/ops.cubin.tmp" "$OUT_DIR/ops.cubin"; then
+        return 0
+    fi
+    rm -f "$OUT_DIR/ops.cubin.tmp"
+    return 1
 }
 
 AGG_OK=0
@@ -430,10 +455,12 @@ fi
 
 # 純 GPU 核心都過時，再產生含全部核心的版本（和原本的 ops_all.cu 內容相同）。
 if [ "$GPU_FAIL" -eq 0 ]; then
-    if $NVCC $NVCC_FLAGS -arch="$CUDA_ARCH" -cubin -I"$OPS" -o "$OUT_DIR/ops_full.cubin" \
-            "$OPS_ALL" > "$OUT_DIR/logs/ops_full.log" 2>&1 < /dev/null; then
+    if $NVCC $NVCC_FLAGS -arch="$CUDA_ARCH" -cubin -I"$OPS" -o "$OUT_DIR/ops_full.cubin.tmp" \
+            "$OPS_ALL" > "$OUT_DIR/logs/ops_full.log" 2>&1 < /dev/null \
+            && mv -f "$OUT_DIR/ops_full.cubin.tmp" "$OUT_DIR/ops_full.cubin"; then
         echo "  通過  $OUT_DIR/ops_full.cubin（含 ops/gpu/ 的核心）"
     else
+        rm -f "$OUT_DIR/ops_full.cubin.tmp"
         echo "  失敗  ops_full.cubin（不影響 llm），記錄在 $OUT_DIR/logs/ops_full.log"
     fi
 fi

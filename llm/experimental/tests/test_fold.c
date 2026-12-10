@@ -8,7 +8,8 @@
  * correctly rounded f32 products W[r][j] * g[j] (bit-exact, asserted),
  * folded norms are 1.0, every other byte of the file is unchanged
  * (metadata, tensor directory, padding, unfolded tensors, trailing bytes),
- * report counters, refusals (no output file), error paths, idempotence.
+ * report counters, refusals (no output file), error paths, idempotence,
+ * overlapping tensor payloads (refused unless no folded tensor is involved).
  * One line per check, final "fold: N passed, M failed", exit 1 on failure.
  *
  * Usage: test_fold [workdir]   (temporary GGUFs are created in workdir,
@@ -87,9 +88,10 @@ typedef struct {
     char name[64];
     uint32_t type;
     uint32_t nd;
-    uint64_t d0, d1;
+    uint64_t d0, d1, d2;        /* d2: third dimension when nd == 3 */
     uint8_t *data;
     uint64_t nbytes;
+    uint64_t off;               /* data offset, only with model.explicit_off */
 } tdef;
 
 typedef struct {
@@ -99,6 +101,7 @@ typedef struct {
     tdef t[MAXT];
     int n;
     uint32_t trailer;           /* extra bytes after the last payload */
+    int explicit_off;           /* 1: tensors at t[].off (may overlap), not packed */
 } model;
 
 static uint64_t t_nbytes(uint32_t type, uint64_t ne)
@@ -119,6 +122,8 @@ static tdef *add_t(model *m, const char *name, uint32_t type, uint32_t nd, uint6
     t->nd = nd;
     t->d0 = d0;
     t->d1 = d1;
+    t->d2 = 1;
+    t->off = 0;
     t->nbytes = t_nbytes(type, ne);
     t->data = (uint8_t *)malloc(t->nbytes ? t->nbytes : 1);
     if (type == GGML_TYPE_F32) {
@@ -230,6 +235,12 @@ static int write_gguf(const model *m, const char *path)
     w_str(f, "\xe4\xbd\xa0\xe5\xa5\xbd");
     w_str(f, "<eos>");
     for (i = 0; i < m->n; i++) {
+        if (m->explicit_off) {
+            offs[i] = m->t[i].off;
+            if (m->t[i].off + m->t[i].nbytes > off)
+                off = m->t[i].off + m->t[i].nbytes;
+            continue;
+        }
         offs[i] = off;
         off += (m->t[i].nbytes + 31) & ~(uint64_t)31;
     }
@@ -239,6 +250,8 @@ static int write_gguf(const model *m, const char *path)
         w_u64(f, m->t[i].d0);
         if (m->t[i].nd > 1)
             w_u64(f, m->t[i].d1);
+        if (m->t[i].nd > 2)
+            w_u64(f, m->t[i].d2);
         w_u32(f, m->t[i].type);
         w_u64(f, offs[i]);
     }
@@ -248,7 +261,17 @@ static int write_gguf(const model *m, const char *path)
         fputc(0xA5, f);
         pos++;
     }
-    for (i = 0; i < m->n; i++) {
+    if (m->explicit_off) {
+        /* data section of `off` bytes (0x5A filler), payloads copied in
+         * directory order, so a later tensor wins where they overlap */
+        uint8_t *sec = (uint8_t *)malloc(off ? off : 1);
+        memset(sec, 0x5A, off);
+        for (i = 0; i < m->n; i++)
+            memcpy(sec + offs[i], m->t[i].data, m->t[i].nbytes);
+        fwrite(sec, 1, off, f);
+        free(sec);
+    }
+    for (i = 0; i < m->n && !m->explicit_off; i++) {
         uint64_t k, pad = ((m->t[i].nbytes + 31) & ~(uint64_t)31) - m->t[i].nbytes;
         fwrite(m->t[i].data, 1, m->t[i].nbytes, f);
         for (k = 0; k < pad; k++)
@@ -748,6 +771,127 @@ static void test_mixed(void)
     retype(&m, "blk.2.ffn_norm.weight", GGML_TYPE_F16, 0);
     run_case("llama_f16_norm", &m, 5, 13, 2);
     free_model(&m);
+
+    /* 3-D consumer [E, KD, 1] (same bytes as the 2-D matrix): not a plain
+     * matrix, so attn_norm.1 and all its consumers stay untouched */
+    build(&m, &ly);
+    t = find_t(&m, "blk.1.attn_k.weight");
+    t->nd = 3;
+    t->d2 = 1;
+    log_echo = 1;
+    run_case("llama_3d_consumer", &m, 5, 12, 2);
+    log_echo = 0;
+    free_model(&m);
+}
+
+/* Tensor payloads at explicit offsets (overlap checks).  A minimal llama
+ * without layers: output_norm.weight [E] folds into output.weight [E, 4];
+ * token_embd.weight [E, 4]; E = 8 (32-byte norm, 128-byte matrices). */
+static void ov_model(model *m)
+{
+    memset(m, 0, sizeof(*m));
+    snprintf(m->arch, sizeof(m->arch), "llama");
+    m->has_arch = m->has_blocks = 1;
+    m->L = 0;
+    m->E = 8;
+    m->explicit_off = 1;
+}
+
+static tdef *ov_add(model *m, const char *name, uint32_t type, uint32_t nd, uint64_t d0, uint64_t d1,
+                    int kind, uint64_t off)
+{
+    tdef *t = add_t(m, name, type, nd, d0, d1, kind);
+    t->off = off;
+    return t;
+}
+
+/* fold must refuse: rc -1, not refused as an architecture, no output file,
+ * no temporary file, input unchanged */
+static void ov_refused(const char *what, model *m)
+{
+    char in[512], out[512];
+    llmx_fold_report rep;
+    uint64_t s0 = 0, s1 = 0;
+    uint8_t *x0, *x1;
+    int rc;
+
+    snprintf(in, sizeof(in), "%s", path_in("ov.in.gguf"));
+    snprintf(out, sizeof(out), "%s", path_in("ov.out.gguf"));
+    remove(out);
+    write_gguf(m, in);
+    x0 = slurp(in, &s0);
+    log_lines = log_bad = 0;
+    log_echo = 1;
+    rc = llmx_fold_gguf(in, out, &rep, log_cb, NULL);
+    log_echo = 0;
+    x1 = slurp(in, &s1);
+    check(rc == -1 && !rep.refused && !file_exists(out) && no_temp_left() && x0 && x1 && s0 == s1 &&
+          memcmp(x0, x1, (size_t)s0) == 0,
+          "%s -> rc %d, no output file, input unchanged", what, rc);
+    free(x0);
+    free(x1);
+    remove(in);
+    remove(out);
+}
+
+static void test_overlap(void)
+{
+    model m;
+
+    printf("== overlapping tensor payloads ==\n");
+    rng_state = 16;
+    /* (a) a long unpatched tensor [0,512) covers a short one [32,64) and
+     * then the folded norm [96,128) and its consumer [128,256): the short
+     * span in between ends before the norm starts */
+    ov_model(&m);
+    ov_add(&m, "alias.view", GGML_TYPE_F32, 1, 128, 0, K_W, 0);
+    ov_add(&m, "small.t", GGML_TYPE_F32, 1, 8, 0, K_W, 32);
+    ov_add(&m, "output_norm.weight", GGML_TYPE_F32, 1, 8, 0, K_NORM, 96);
+    ov_add(&m, "output.weight", GGML_TYPE_F32, 2, 8, 4, K_W, 128);
+    ov_add(&m, "token_embd.weight", GGML_TYPE_F32, 2, 8, 4, K_W, 512);
+    ov_refused("unpatched tensor covering a short tensor and the folded norm + consumer", &m);
+    free_model(&m);
+
+    /* (b) the same with a zero-length tensor (Q4_K of 8 elements = 0 bytes)
+     * in between instead of the short one */
+    ov_model(&m);
+    ov_add(&m, "alias.view", GGML_TYPE_F32, 1, 128, 0, K_W, 0);
+    ov_add(&m, "empty.q4k", GGML_TYPE_Q4_K, 1, 8, 0, K_W, 64);
+    ov_add(&m, "output_norm.weight", GGML_TYPE_F32, 1, 8, 0, K_NORM, 96);
+    ov_add(&m, "output.weight", GGML_TYPE_F32, 2, 8, 4, K_W, 128);
+    ov_add(&m, "token_embd.weight", GGML_TYPE_F32, 2, 8, 4, K_W, 512);
+    ov_refused("unpatched tensor covering a zero-length tensor and the folded norm + consumer", &m);
+    free_model(&m);
+
+    /* (c) token_embd.weight [0,128) aliases the folded norm [0,32) */
+    ov_model(&m);
+    ov_add(&m, "token_embd.weight", GGML_TYPE_F32, 2, 8, 4, K_W, 0);
+    ov_add(&m, "output_norm.weight", GGML_TYPE_F32, 1, 8, 0, K_NORM, 0);
+    ov_add(&m, "output.weight", GGML_TYPE_F32, 2, 8, 4, K_W, 128);
+    ov_refused("token_embd aliasing the folded norm", &m);
+    free_model(&m);
+
+    /* (d) the consumer starts inside the norm (two patched spans overlap) */
+    ov_model(&m);
+    ov_add(&m, "output_norm.weight", GGML_TYPE_F32, 1, 8, 0, K_NORM, 0);
+    ov_add(&m, "output.weight", GGML_TYPE_F32, 2, 8, 4, K_W, 16);
+    ov_add(&m, "token_embd.weight", GGML_TYPE_F32, 2, 8, 4, K_W, 160);
+    ov_refused("folded norm and its consumer overlapping", &m);
+    free_model(&m);
+
+    /* positive: adjacent spans without gaps (end == next start), a
+     * zero-length tensor at a patched boundary and inside the consumer,
+     * and two unpatched tensors overlapping each other: all foldable */
+    ov_model(&m);
+    ov_add(&m, "output_norm.weight", GGML_TYPE_F32, 1, 8, 0, K_NORM, 0);
+    ov_add(&m, "output.weight", GGML_TYPE_F32, 2, 8, 4, K_W, 32);
+    ov_add(&m, "token_embd.weight", GGML_TYPE_F32, 2, 8, 4, K_W, 160);
+    ov_add(&m, "empty.a", GGML_TYPE_Q4_K, 1, 8, 0, K_W, 32);
+    ov_add(&m, "empty.b", GGML_TYPE_Q4_K, 1, 8, 0, K_W, 64);
+    ov_add(&m, "alias.a", GGML_TYPE_F32, 1, 32, 0, K_W, 288);
+    ov_add(&m, "alias.b", GGML_TYPE_F32, 1, 8, 0, K_W, 320);
+    run_case("ov_adjacent", &m, 1, 1, 0);
+    free_model(&m);
 }
 
 static void test_idempotent(void)
@@ -861,7 +1005,9 @@ static void test_errors(void)
     rc = link(in, lnk);
     check(rc == 0 && llmx_fold_gguf(in, lnk, &rep, log_cb, NULL) == -1, "out_path hard link to in_path -> -1");
     remove(lnk);
-    rc = symlink(in, lnk);
+    /* relative target: resolved from the link's directory (= workdir), so
+     * this holds for any workdir, relative or absolute */
+    rc = symlink("err.in.gguf", lnk);
     check(rc == 0 && llmx_fold_gguf(in, lnk, &rep, log_cb, NULL) == -1, "out_path symlink to in_path -> -1");
     remove(lnk);
     {
@@ -905,6 +1051,23 @@ static void test_errors(void)
     check(llmx_fold_gguf(in, out, &rep, log_cb, NULL) == -1 && !file_exists(out) && !rep.refused,
           "missing <arch>.block_count -> -1");
     m.has_blocks = 1;
+    /* block_count that cannot be real: above the fixed bound, or more
+     * layers than tensors in the file (crafted headers; bounded work) */
+    {
+        static const uint32_t bad_l[3] = { 4097, 65536, 30 };
+        int k;
+        check(m.n == 29, "error model has %d tensors (want 29)", m.n);
+        for (k = 0; k < 3; k++) {
+            m.L = bad_l[k];
+            write_gguf(&m, in);
+            log_echo = k == 0;
+            check(llmx_fold_gguf(in, out, &rep, log_cb, NULL) == -1 && !file_exists(out) && !rep.refused,
+                  "block_count %u (file has %d tensors) -> -1, no output", bad_l[k], m.n);
+            log_echo = 0;
+            remove(out);
+        }
+        m.L = ly.L;
+    }
     /* duplicate tensor name */
     {
         tdef *t = find_t(&m, "blk.0.attn_q.weight");
@@ -960,6 +1123,7 @@ int main(int argc, char **argv)
     test_idempotent();
     test_refused();
     test_errors();
+    test_overlap();
     check(no_temp_left(), "work directory has no temporary file of the tool");
     printf("fold: %d passed, %d failed\n", n_pass, n_fail);
     return n_fail ? 1 : 0;

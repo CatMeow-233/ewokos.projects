@@ -45,6 +45,7 @@
 #define FOLD_BUF (1u << 20)        /* streaming buffer, bytes */
 #define FOLD_MAX_CONS 3
 #define FOLD_NAME 96
+#define FOLD_MAX_LAYERS 4096       /* generous bound on block_count */
 
 static const char *const fold_archs[] = { "llama", "mistral", "qwen2", "qwen3", "phi3" };
 
@@ -414,8 +415,15 @@ int llmx_fold_gguf(const char *in_path, const char *out_path,
         goto out;
     }
     snprintf(key, sizeof(key), "%s.block_count", arch);
-    if (!gguf_u64(g, key, &nl) || nl > 65536) {
+    if (!gguf_u64(g, key, &nl)) {
         say(&lg, "錯誤：缺少或無效的 %s", key);
+        goto out;
+    }
+    /* a real model has several tensors per layer: a larger count is a
+     * corrupt or crafted header (and would only make the plan big) */
+    if (nl > FOLD_MAX_LAYERS || nl > g->n_tensors) {
+        say(&lg, "錯誤：%s = %llu 不合理（張量只有 %llu 個，上限 %u 層）", key,
+            (unsigned long long)nl, (unsigned long long)g->n_tensors, (unsigned)FOLD_MAX_LAYERS);
         goto out;
     }
     snprintf(key, sizeof(key), "%s.embedding_length", arch);
@@ -543,17 +551,25 @@ int llmx_fold_gguf(const char *in_path, const char *out_path,
     }
     qsort(pt, npt, sizeof(*pt), patch_cmp);
     /* a rewritten payload must not share bytes with any other tensor */
+    /* One sweep over the start-sorted non-empty spans: every overlapping
+     * pair is seen when its later-starting member is visited, as the largest
+     * end so far (of any span / of a patched span) reaching past its start.
+     * Zero-length spans share no bytes and are skipped.  O(n log n). */
     qsort(sp, (size_t)g->n_tensors, sizeof(*sp), span_cmp);
-    for (i = 1; i < g->n_tensors; i++) {
-        size_t a;
-        for (a = (size_t)i; a-- > 0;) {
-            if (sp[a].end <= sp[i].start)
-                break;
-            if (sp[a].start < sp[a].end && sp[i].start < sp[i].end &&
-                (sp[a].patched || sp[i].patched)) {
+    {
+        uint64_t max_end_all = 0, max_end_pat = 0;
+        for (i = 0; i < g->n_tensors; i++) {
+            if (sp[i].start >= sp[i].end)
+                continue;
+            if ((sp[i].patched && max_end_all > sp[i].start) ||
+                (!sp[i].patched && max_end_pat > sp[i].start)) {
                 say(&lg, "錯誤：要改寫的張量與其他張量的資料區重疊，無法安全折疊");
                 goto out;
             }
+            if (sp[i].end > max_end_all)
+                max_end_all = sp[i].end;
+            if (sp[i].patched && sp[i].end > max_end_pat)
+                max_end_pat = sp[i].end;
         }
     }
 
