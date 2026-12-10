@@ -1,0 +1,660 @@
+# llm 實驗層（`llm/experimental/`）
+
+這份文件是 llm 實驗層的入口：它是什麼、承諾什麼、怎麼建置與測試、目前有的三個演算法、
+怎麼新增一個演算法，以及已知的限制。
+
+相關文件：
+
+- [DESIGN.md](DESIGN.md)：設計約定（規則 C1–C7，以及程式註解與工具輸出裡寫的「DESIGN x.y」各節）。
+- [kuda/experimental/README.md](../../kuda/experimental/README.md)：實驗核心（`ops_x` 模組）的規則與新增核心的步驟。
+- [kuda/backends/README.md](../../kuda/backends/README.md)：兩個主機後端（真顯卡的 `cuda_driver_b1` 與模擬器的 `sim_host`）。
+- [README_5090.md](../../kuda/backends/cuda_driver_b1/README_5090.md)：RTX 5090 上機指南（穩定版的部分）。
+- [llm/scripts/README.md](../scripts/README.md)：主機腳本與離線總檢查 `check_host.sh`。
+- [CLAUDE.md](../../CLAUDE.md)：給下一位維護者的簡介（擁有權、規則、每次提交前的檢查）。
+
+本文所有命令都在 projects 的根目錄執行。文中的數字都是在一台 x86-64 Linux 主機
+（gcc 13、clang 18）上、用 CPU 模擬器量到的，旁邊附上量測的命令。
+**沒有任何東西在 GPU 上跑過，全部未在 RTX 5090 上驗證。**
+
+幾個名詞：
+
+- **CPU 模擬器**（簡稱模擬器、sim）：libkuda 內建的模擬後端，在 CPU 上執行核心的 C 對應版本（見第 2 節）。
+- **路線 B1**（真顯卡版）：在連結時把 libkuda 的 `ku*` 函式換成呼叫 NVIDIA 官方 CUDA Driver API 的轉接層
+  （`kuda/backends/cuda_driver_b1/`），RTX 5090 走這條路。它的測試用一個「假驅動」代替真的 libcuda，
+  假驅動的核心什麼都不做。見 [kuda/backends/README.md](../../kuda/backends/README.md)。
+- **總檢查**：`llm/scripts/check_host.sh`，一次跑完全部離線檢查（步驟 `b1 selftest simimg api x abi`）。
+
+---
+
+## 1. 這一層是什麼
+
+### 1.1 穩定核心與實驗層
+
+- **穩定核心**：`kuda/include/kuda.h`、`llm/include/llm.h`（以及 `gguf.h`、`tok.h`）、穩定核心檔
+  `ops.cubin`、現有的執行檔（`llm`、`llm_server`）和已經寫在文件裡的腳本。這些只能「加」，不能改或刪。
+- **實驗層**：`llm/experimental/` 與 `kuda/experimental/` 底下的全部東西。它有自己的標頭、
+  自己的核心模組 `ops_x`（實驗核心的集合；真顯卡上是 `ops_x.cubin`）、自己的執行檔 `llm_x`、自己的測試。
+
+### 1.2 加法原則
+
+實驗層只新增檔案，不改穩定核心的行為或介面：
+
+- 穩定版的建置（`llm/scripts/host/build.sh`、上游的 Makefile）不會編譯實驗層的任何檔案；
+  `llm`、`llm_server` 與板子的建置都不含實驗程式。
+- 實驗層要用引擎的內部狀態時，不改 `llm/libs/engine/src/llm.c`，而是用一個「單一編譯單元」
+  `engine/llm_ext_unit.c`：它 `#include` 原封不動的 `llm.c`，再 `#include` `engine/llm_ext.inc`。
+  實驗執行檔編這個檔，**取代** `llm.c`；穩定版執行檔從來不編它。上游改了某個內部名稱時，
+  只有實驗層的建置會失敗，而且是在編譯時。
+- 這條原則由離線總檢查 `llm/scripts/check_host.sh` 機械地檢查：
+  `api` 步驟鎖住穩定標頭（只准新增），`selftest` 步驟把穩定引擎的模擬自我測試和記錄下來的基準比對，
+  `b1` 步驟檢查全部使用端只呼叫真顯卡轉接層提供的 `ku*` 函式。各步驟的細節見
+  [llm/scripts/README.md](../scripts/README.md)。
+
+### 1.3 有版本號的實驗介面
+
+| 標頭 | 版本巨集 | 執行期查詢 | 內容 |
+|---|---|---|---|
+| `llm/experimental/speed/include/llmx_speed.h` | `LLMX_SPEED_API_VERSION`（目前 1） | `llmx_speed_api_version()` | 三個演算法的主機參考實作與裝置路徑 |
+| `llm/experimental/include/llm_ext.h` | `LLM_EXT_API_VERSION`（目前 1） | `llm_ext_api_version()` | 引擎擴充介面：借用引擎的 context／stream、讀 lm_head、取隱藏狀態 |
+
+`llm_x selftest` 檢查兩個版本號和實作一致；`llm_x ce` 在引擎擴充介面版本不符時拒絕執行。
+這兩個標頭**不在** API 鎖的範圍裡。
+
+### 1.4 「實驗」承諾什麼、不承諾什麼
+
+承諾：
+
+- 不改變穩定核心的行為與介面（1.2）。
+- `llm/experimental/tests/run.sh` 的全部測試在 CPU 模擬器上通過，gcc 與 clang 都一樣。
+- 真顯卡版（路線 B1）能編譯、能和假驅動連結，而且只用轉接層提供的 21 個 `ku*` 函式。
+
+不承諾：
+
+- 介面穩定：實驗介面在兩次提交之間可能改變或消失（改的時候應該調版本號）。
+- 真顯卡上的正確性與速度：未在 RTX 5090 上驗證。
+- 效能：實驗核心是「參考等級」，正確、簡單、沒有調校（沒有 tensor core、沒有 tiling）。
+
+升級成穩定版是另外一個、刻意的變更，不在這一層的範圍裡。
+
+---
+
+## 2. 目錄結構
+
+```
+llm/experimental/
+  build.sh                    建置 llm_x（sim／cuda）與 sim 版的全部測試程式
+  include/llm_ext.h           引擎擴充介面（LLM_EXT_API_VERSION）
+  engine/llm_ext_unit.c       單一編譯單元：#include 穩定版 llm.c，再 #include llm_ext.inc
+  engine/llm_ext.inc          llm_ext.h 的實作（看得到引擎的檔案層級靜態變數）
+  speed/include/llmx_speed.h  三個演算法的介面（LLMX_SPEED_API_VERSION）
+  speed/src/llmx_ref.c        主機參考實作（double）
+  speed/src/llmx_fold.c       GGUF 折疊工具（llmx_fold_gguf）
+  speed/src/llmx_dev.c        裝置路徑（f32，用 ops_x 模組）
+  speed/src/llmx_host.h       參考實作與裝置路徑共用的逐列計算
+  bin/llm_x/llm_x.c           實驗命令列工具 llm_x
+  tests/run.sh                建置並執行全部實驗測試
+  tests/test_*.c              測試程式（見 3.3）
+  tests/mksyn.c               寫出合成模型的小工具（測試與範例用）
+  tests/cli_unit.c, syn_models.h  把穩定版 CLI 的合成模型產生器包成獨立編譯單元
+
+kuda/experimental/ops/
+  x_<名稱>.cu                 實驗核心，一個檔一個核心；nvcc 編成 CUDA，模擬器編成 C 對應版本
+  x_common.h                  共用輔助
+  xkernels.h                  C 對應版本的原型與 kuda_sim_module_ops_x 的宣告
+  sim_xkernels.c              模擬器的描述表：核心名稱、參數大小、參數解包函式
+  manifest                    ops_x 的核心清單（全部是 optional）
+  tests/test_xkernels.c       每個核心對 double 參考的測試
+  tests/abi_check.sh          參數版面檢查（clang 產生 PTX，對照描述表）
+```
+
+「C 對應版本」指同一份 `.cu` 原始碼用 `cc -x c -DKUDA_SIM` 編成的 C 函式，CPU 模擬器執行的就是它。
+核心的規則見 [kuda/experimental/README.md](../../kuda/experimental/README.md)。
+
+---
+
+## 3. 建置與測試
+
+### 3.1 建置：`build.sh`
+
+```sh
+sh llm/experimental/build.sh sim            # CPU 模擬版 llm_x → llm/build/x_sim/llm_x
+sh llm/experimental/build.sh sim --tests    # 再加上全部測試程式與 mksyn（只限 sim）
+sh llm/experimental/build.sh cuda           # 真顯卡版（路線 B1，需要 CUDA Toolkit）→ llm/build/x_cuda/llm_x
+CUDA_MOCK=1 sh llm/experimental/build.sh cuda   # 沒有 CUDA Toolkit：用 B1 假驅動，只檢查編譯與連結 → llm/build/x_cuda_mock/
+```
+
+- 模擬版的實驗核心一律用內建的 `ops_x` 描述模組（`kuModuleLoadData`）；真顯卡版用 `kuModuleLoad`
+  載入 `kuda/scripts/build_cubins_sm120.sh` 產生的 `ops_x.cubin`。
+- 環境變數：`CC CFLAGS_EXTRA OUT_DIR HOST_OPT EWOKOS_SYS`；cuda 專用 `CUDA_HOME`（預設 `/usr/local/cuda`）、
+  `CUDA_INC`、`CUDA_LINK`（設成空字串＝不連結 libcuda）、`CUDA_MOCK=1`；`LLMX_NO_WRAP=1`（見 3.2）。
+  細節在 `llm/scripts/host/targets.sh` 的開頭。
+- 所有產出都在 git 不追蹤的 `llm/build/` 底下（`OUT_DIR` 可以改）。
+- 結束碼：0 成功；1 建置失敗；2 用法錯誤。
+- 主倉庫的 `system/` 目錄：`llm_x` 與大部分測試程式不需要。`test_ext`、`test_e2e`、`mksyn` 會編進穩定版 CLI
+  `llm/bin/llm/llm.c` 的合成模型產生器；fork 目前的 CLI 不需要 `system/`，上游較新的 CLI 需要
+  （`<ewoksys/vfsc.h>`）。這時沒有 `system/` 的話這三個列為「略過」。用 `EWOKOS_SYS=<主倉庫>/system` 指定。
+
+### 3.2 測試：`tests/run.sh`
+
+```sh
+sh llm/experimental/tests/run.sh                 # 建置並執行全部實驗測試，最後印總表
+sh llm/experimental/tests/run.sh --cc clang      # 換編譯器
+sh llm/experimental/tests/run.sh --keep          # 通過了也保留建置與執行目錄
+```
+
+它做四件事：`build.sh sim --tests`；在各自的空目錄裡執行每個測試程式；`llm_x` 的煙霧測試；
+真顯卡版的假驅動檢查。結束碼：0 全部通過（可能有「略過」）；1 有失敗；2 用法錯誤。
+
+| 選項／環境變數 | 預設 | 作用 |
+|---|---|---|
+| `--keep` | 不保留 | 全部通過時也保留建置與執行目錄（有失敗時一律保留） |
+| `--cc <編譯器>`、`CC` | `cc` | C 編譯器 |
+| `HOST_OPT`、`CFLAGS_EXTRA`、`EWOKOS_SYS` | 見 targets.sh | 傳給 `build.sh` |
+| `X_TESTS_OUT` | `llm/build/x_tests_run` | 建置與執行目錄。`run.sh` 在它建立或接手（原本是空的）的目錄裡寫標記檔 `.x_tests_run`；已存在、不是空的、又沒有標記檔的目錄一律拒絕（結束碼 2）。清理時只刪它自己產生的東西 |
+| `X_TEST_TIMEOUT` | `1800`（秒） | 每個測試程式與每個煙霧測試命令的時間上限；`0` 表示不設上限；系統沒有 `timeout` 指令時不設上限。超過算失敗 |
+| `LLMX_NO_WRAP=1` | 不設 | `test_dev` 不用 GNU ld 的 `--wrap` 建置，少跑故障注入與裝置記憶體帳目檢查；總表多一列 `test_dev_wrap 略過`，結果不會是「全部通過」 |
+
+通用的 `OUT_DIR` 不會被 `run.sh` 讀取。沒有設 `LLMX_NO_WRAP` 時，`build.sh` 先用一個小程式試連結
+`-Wl,--wrap`，連結器不支援才改用不含記憶體帳的版本。
+
+### 3.3 總表的每一列
+
+在目前的樹上量到（gcc；clang 的數字相同）：
+
+```sh
+sh llm/experimental/tests/run.sh
+```
+
+| 項目 | 通過 | 檢查的內容 |
+|---|---|---|
+| `build_sim` | 1 | `build.sh sim --tests`；每個測試程式各自建置，一個失敗不影響其他 |
+| `test_xkernels` | 124 | 每個 `x_*` 核心對 double 參考（fp32 誤差界）；穩定模組與 `ops_x` 共存在同一個 context；描述表合理性。需要 `kuda/cubin/ops.cubin` |
+| `test_ref` | 143 | 主機參考實作（double）：折疊恆等式、分塊 CE＝不分塊 CE、KL 的各個恆等式、有限差分梯度 |
+| `test_fold` | 114 | GGUF 折疊工具：位元層級的結果、其餘位元組不變、拒絕與錯誤路徑、冪等 |
+| `test_dev` | 5014 | 裝置路徑（f32）對 FP64 參考：大量形狀組合、錯誤路徑、統計值；`--wrap` 版另外檢查記憶體洩漏、峰值與故障注入 |
+| `test_ext` | 249 | 引擎擴充介面：lm_head 列 × 隱藏狀態＝`llm_step` 的 logits、拒絕條件、KV 記帳不受影響、貪婪解碼的黏滯狀態。需要 `kuda/cubin/ops.cubin` |
+| `test_e2e` | 311 | 三個演算法接上穩定引擎（見第 4 節各小節），以及 `ce --check` 接受的 lm_head 型別。需要 `kuda/cubin/ops.cubin` |
+| `llm_x_selftest` | 59 | `llm_x selftest` |
+| `smoke` | 39 | `llm_x` 的用法錯誤、`fold`→`ce --check` 的一致性、`gemma` 拒絕、`bench` 小尺寸。需要 `kuda/cubin/ops.cubin` 與 `mksyn` |
+| `cuda_mock` | 7 | `CUDA_MOCK=1 build.sh cuda` 能編譯連結；假驅動的嚴格模式回報 `named symbol not found`、寬鬆模式跑完不當掉（結果沒有意義） |
+
+最後兩行是 `合計：10 項，檢查通過 6061、失敗 0` 與 `結果：全部通過`；在這台主機上一次約 45 到 50 秒。
+另外可能出現的列：`test_dev_wrap`（見 3.2）、每個實驗模組的 `test_<名稱>`，以及有原始碼卻沒有測試的模組
+`mod:<名稱> 略過`（見第 6 節）。缺少前置條件（例如 `kuda/cubin/ops.cubin`）的列為「略過」，不算失敗。
+
+### 3.4 總檢查的 `x` 步驟
+
+`llm/scripts/check_host.sh` 的 `x` 步驟就是執行 `tests/run.sh`，建置目錄是 `<CHECK_HOST_OUT>/x_work`；
+執行前它會清掉 `LLMX_NO_WRAP`（並印出注意），所以總檢查一定跑完整的 `test_dev`。
+`abi` 步驟執行 `kuda/experimental/ops/tests/abi_check.sh`。
+
+```sh
+EWOKOS_SYS=<主倉庫>/system CHECK_HOST_OUT=llm/build/check_host sh llm/scripts/check_host.sh
+EWOKOS_SYS=<主倉庫>/system CHECK_HOST_OUT=llm/build/check_host sh llm/scripts/check_host.sh --only x,abi
+```
+
+`x` 那一列在目前的樹上是 `實驗層測試：結果：全部通過（10 項，檢查通過 6061、失敗 0）`。
+總檢查的選項、狀態與結束碼見 [llm/scripts/README.md](../scripts/README.md)。
+
+---
+
+## 4. 三個演算法
+
+符號：N 個位置、詞彙量 V、隱藏維度 E；H[N×E]、W[V×E] 都是逐列存放（row-major）；
+第 n 個位置的 logits 是 z_n = W · h_n；`chunk`（C）是每一步處理的 W 列數。
+LSE（log-sum-exp）是 log Σ exp(·)。損失與梯度都是對 N 取**平均**。
+`llmx_ref_*` 是主機參考實作（double，測試的標準答案）；`llmx_dev_*` 是裝置路徑（f32，用 `ops_x`）。
+回傳 `int` 的函式成功回 0、錯誤回 -1。
+
+先建好模擬版與合成模型，下面的範例都用它們：
+
+```sh
+sh llm/experimental/build.sh sim --tests
+mkdir -p llm/build/x_demo
+llm/build/x_sim/mksyn llama f32 llm/build/x_demo/llama.gguf 16
+```
+
+`mksyn <架構> <f32|quant> <輸出.gguf> [ctx]` 寫出穩定版自我測試用的小型合成模型
+（架構：llama、mistral、qwen2、qwen3、gemma、gemma2、phi3、gemma4）。上游較新的 CLI 需要 `system/` 才能建出
+`mksyn`（3.1），這時在命令前加 `EWOKOS_SYS=<主倉庫>/system`。設計上的細節在 [DESIGN.md](DESIGN.md) 3.1–3.5。
+
+### 4.1 RMSNorm 權重折疊
+
+**算什麼。** RMSNorm 後面接線性層時：
+
+```
+Linear_W(RMSNorm_g(x)) = (W · diag(g)) · (x / sqrt(mean(x²) + eps))
+```
+
+所以把 norm 的權重 g 乘進讀它的線性層（W[r][j] *= g[j]，GGUF 裡 dims[0] 是輸入維度），
+再把 g 設成 1.0，模型在數學上不變。
+
+**介面**（`llmx_speed.h`）：`llmx_fold_cols_f64`、`llmx_fold_cols_f32`（對一個矩陣）、
+`llmx_fold_gguf(in_path, out_path, &report, log, user)`（對整個 GGUF 檔，報告是 `llmx_fold_report`）。
+
+**規則。**
+
+- 支援的架構：llama、mistral、qwen2、qwen3、phi3。gemma 系列與其他架構一律拒絕（回傳 -1、
+  `report.refused = 1`），**不產生**輸出檔。
+- 每一層：`attn_norm` → `attn_q`、`attn_k`、`attn_v`（phi3 是合併的 `attn_qkv`）；`ffn_norm` → `ffn_gate`、`ffn_up`
+  （phi3 是合併 gate＋up 的 `ffn_up`）；`output_norm` → `output.weight`，只在有獨立的 `output.weight` 時
+  （lm_head 和 `token_embd` 共用時略過）。post-norm 與 QK-norm 不折疊（後面沒有線性層）。
+  已經全部是 1.0 的 norm 不動，所以再折疊一次不會改變任何東西。
+- 全有或全無：norm 和它**全部**的消費者都是 F32、長度相符才折疊；否則整組原封不動，並說明原因
+  （量化、F16、BF16 的權重要重新量化，不是無損的）。
+- 張量大小、型別、位移與中繼資料都不變；逐塊串流處理，不把整個檔讀進記憶體。
+  輸出先寫成同一個目錄的暫存檔 `<輸出>.tmp.<行程編號>.<n>`，檢查無誤才改名；中斷時這個暫存檔可能留下，可以刪掉。
+- 輸入和輸出是同一個檔（含硬連結、符號連結、另一種寫法的同一路徑）時拒絕。
+- 沒有可以折疊的 norm 時回傳 0，輸出是輸入的完整複本。
+
+**命令列（模擬器上可以直接跑）：**
+
+```sh
+llm/build/x_sim/llm_x fold llm/build/x_demo/llama.gguf llm/build/x_demo/llama.folded.gguf
+```
+
+在合成 llama（共用嵌入的 lm_head）上的輸出摘要：
+`架構 llama，2 層：折疊 4 個 norm、改寫 10 個線性層、略過 1 個 norm。`
+（略過的是 `output_norm.weight`：`輸出頭與 token_embd.weight 共用（tied），不折疊`。）
+用 `mksyn qwen2 quant ...` 寫出的量化模型則是折疊 0 個、略過 5 個，輸出檔是完整複本。
+
+**測試實際檢查的條件**（沒有退而求其次的指標）：
+
+- `test_ref`：`llmx_fold_cols_f64` 的結果和 W[r][j]·g[j] 完全相等；折疊前後 RMSNorm→Linear 的輸出相對誤差
+  max|dy|/max|y| ≤ 1e-14；`llmx_fold_cols_f32` 和 IEEE f32 乘法逐位元相同。
+- `test_fold`（自己寫的小型 GGUF，五種架構）：每個被改寫的權重等於 `(float)(W·g)`（逐位元）、
+  norm 是 1.0、檔案其餘的每個位元組（中繼資料、張量目錄、填補、沒折疊的張量、檔尾）都不變；
+  報告的計數；拒絕時沒有輸出檔；錯誤路徑；再折疊一次不變；張量資料重疊的檔案。
+- `test_e2e`（d）：llama、mistral、qwen2、qwen3、phi3 的 F32 合成模型折疊後，
+  - 引擎的 double 參考前向（`llm_ref_forward`）logits：max|dz|/max|z| ≤ 1e-6，量到最大 8.11e-08（qwen3）；
+  - 裝置前向（`llm_step`，模擬器）logits：≤ 1e-5，量到最大 9.67e-07（qwen3）；
+  - argmax 相同：參考前向比一個位置，裝置前向比每一個位置；top-2 差距不超過 1e-4·max|z| 的位置不算
+    （量到 0 個不同）；
+  - 折疊過的檔再折疊一次，輸出逐位元相同；量化模型什麼都不折疊、輸出逐位元相同、logits 相同；
+  - gemma、gemma2、gemma4 拒絕且沒有輸出檔。
+- `smoke`：llama 與 qwen2 的 F32 合成模型，原檔與折疊檔各跑一次 `ce --check`，兩者都和 `llm_step` 一致，
+  而且兩個 CE 相差 ≤ 1e-5·max(1, CE)。
+
+上面的「量到」來自 `sh llm/experimental/tests/run.sh --keep` 之後的 `<X_TESTS_OUT>/logs/test_e2e.log`。
+
+**速度。** 這個引擎**不會**因為折疊而少做任何事：解碼時 norm 的核心（`rmsnorm`、`add_rmsnorm`，
+以及把 add＋norm 融合進 gate／up 的路徑）照樣執行、照樣乘上 g，只是 g 變成 1.0。
+所以在這個引擎裡預期解碼速度不變；這裡沒有量過速度。這個工具的價值是一個精確的轉換：
+產生數學上等價、norm 權重全為 1 的 GGUF 檔。
+
+**限制。** 只處理 F32 的消費者（量化模型實際上什麼都不會折疊）；架構清單固定；f32 儲存的乘積有一次捨入，
+所以折疊檔和原檔的 logits 不是逐位元相同（誤差見上）。
+
+### 4.2 分塊交叉熵（線上 log-sum-exp）
+
+**算什麼。**
+
+```
+L = (1/N) · Σ_n ( LSE_v(z_n) − z_n[y_n] )
+dL/dz_n = (softmax(z_n) − onehot(y_n)) / N
+gH = dL/dH = Σ_塊 P_b · W_b        gW_b = P_b^T · H
+```
+
+這裡 W_b 是第 b 塊的 W 列，P_b 是這一塊的 dL/dz（N × 這一塊的列數）。
+
+LSE 沿著詞彙分塊「線上」累加，所以 N×V 的 logits 從來不會整個存在。每一列的狀態是 (m, s)：
+開始 m = −∞、s = 0；遇到一塊 logits 時，cm = 這塊的最大值（cm = −∞ 就不動）；mn = max(m, cm)；
+s = s·exp(m − mn) + Σ exp(z − mn)；m = mn。最後 LSE = m + log(s)（s = 0 時是 −∞）。
+
+**介面。** `llmx_ref_ce_full`（展開 N×V 的基準）、`llmx_ref_ce_chunked`（主機分塊版）、
+`llmx_dev_ce(d, H, W, y, N, V, E, chunk, &loss, gH, cb, user, &stats)`（裝置版）。
+裝置版的 H、W、gH 是裝置記憶體；`gH == 0` 而且 `cb == NULL` 時只跑第 1 遍（只算損失）；
+`cb` 每一塊被呼叫一次，拿到那一塊的 dL/dW（裝置緩衝區，只在呼叫期間有效）。
+`llmx_dev_open(ctx, stream, module_path)` 建立 handle：ctx 與 stream 是借來的（例如 `llm_ext_device` 的），
+模擬版忽略 `module_path`，真顯卡版要給 `ops_x.cubin` 的路徑。y 必須在 [0, V)，否則回傳 -1。
+
+裝置版每一塊的步驟：第 1 遍 `x_gemm_nt`（Z = H·W_b^T）→ 有限值檢查 → `x_lse_acc` → `x_gather`（取 z[y]）；
+主機用 double 算 LSE 與損失；第 2 遍 `x_gemm_nt` → `x_softmax_scale` → `x_scatter_add`（減 1/N）→
+`x_gemm_nn_acc`（累加 gH），要 gW 時再 `x_gemm_tn` 並呼叫 `cb`。有限值檢查是把每一列 logits 加總：
+H 或 W 只要有一個非有限值，就會讓某個 logit 非有限，函式回傳 -1（和參考實作拒絕的輸入相同）。
+
+**峰值記憶體。** 裝置上唯一的 logits 緩衝區是 N × min(C, V) 個 float，也就是
+`N·min(C,V)·4` 位元組；不分塊需要 `N·V·4`。兩個數字都在 `llmx_dev_stats` 的
+`peak_logit_bytes`、`full_logit_bytes` 裡（由大小計算，不是查詢裝置）。其他的暫存都是 O(N)、O(N·K) 或 O(C)，
+要 gW 時再加一塊 C·E。`test_dev` 的 `--wrap` 版檢查（這裡 C = min(chunk, V)，CE 時 K = 1）：
+一次呼叫額外的裝置記憶體峰值 ≤ 4·(N·C + 8N + C + 3N·K + C·E〔有 cb 時〕) 位元組、沒有洩漏，
+而且單一配置不超過 4·max(N·C, N·K, C, C·E〔有 cb 時〕) 位元組，所以 chunk < V 時不會配置 N×V 的 logits。
+舉例（由公式計算，不是量測）：N = 2048、V = 152064 時，不分塊要 1,245,708,288 位元組，
+chunk = 4096 時是 33,554,432 位元組。
+
+**命令列（模擬器）：**
+
+```sh
+llm/build/x_sim/llm_x ce llm/build/x_demo/llama.gguf --cubin kuda/cubin \
+    --ids 1,7,42,3,99,200,5,17 --chunk 64 --check
+```
+
+`ce` 用引擎算位置 0..n−2 的隱藏狀態（`llm_ext_hidden`），把 lm_head 以 F32 上傳，再用 `llmx_dev_ce` 算
+預測 `ids[1..n-1]` 的平均交叉熵。在模擬器上的輸出（節錄）：
+
+```
+平均交叉熵 CE = 5.765076027
+logits 緩衝區峰值：1792 位元組（N×min(chunk,V)×4）；不分塊需要 7168 位元組（N×V×4）
+對照（穩定版 llm_step 的 logits）CE = 5.765076030
+差距 |ΔCE| = 2.473e-09（容許 5.8e-05）：一致
+```
+
+選項：`--cubin <ops.cubin|目錄>`（必填，和 `llm --cubin` 相同）、`--ids`（至少 2 個）、
+`--chunk <C>`（預設 4096）、`--ctx <n>`（KV 長度，預設＝ids 的個數）、`--module <ops_x.cubin>`（模擬版忽略並印注意）、
+`--check`（另外用穩定版 `llm_step` 的 logits 算一次 CE；差距超過 1e-5·max(1,CE)〔F32 lm_head〕或
+1e-4·max(1,CE)〔其他型別〕時結束碼 1）。結束碼：0 成功、1 失敗、2 用法錯誤。
+
+**測試實際檢查的條件。**
+
+- `test_ref`（double）：分塊＝不分塊，chunk ∈ {1, 2, 5, 7, V−1, V, V+11, 1000}，損失與梯度 ≤ 1e-13；
+  中央有限差分（h = 1e-6）的梯度絕對誤差 ≤ 1e-7。
+- `test_dev`（裝置 f32 對 FP64）：|dL| ≤ 1e-5·max(1, |L|)；梯度逐範數 max|dev − ref| / max|ref| ≤ 3e-5。
+  沒有達到這個指標的梯度可以經由兩個**計數且有上限**的退而求其次指標通過（見 4.4）。
+  形狀：N ∈ {1, 3, 64} × V ∈ {1, 2, 53, 257, 1000} × E ∈ {1, 8, 256} × 兩種 logit 尺度 ×
+  chunk ∈ {1, 7, 64, V−1, V, V+5, 4096}，外加剛好落在塊邊界的目標、各種模式（只算損失、只要 gH、只要 cb、兩者都要）、
+  cb 中止、統計值與發射次數、每一條錯誤路徑。量到的最大誤差（直接達到主要指標的情形）：
+  損失 1.17e-06、gH 5.98e-06、gW 6.06e-06（`test_dev.log` 的 `worst device-vs-FP64 errors` 段落）。
+- `test_e2e`（b）：llama、mistral、qwen2、qwen3、phi3，F32 與量化，chunk ∈ {1, 7, 64, V−1, V, V+11}：
+  `llm_x` 的 `ce` 程式路徑算的 CE 和用穩定版 `llm_step` logits 算的 CE 相差 ≤ 1e-5·max(1,CE)（F32 lm_head）或
+  1e-4·max(1,CE)（量化）。另外每個模型用 chunk = 7 算一次 gH，對照 (softmax − onehot)/N 乘 lm_head 列，
+  容許 3e-5（F32）／1e-4（量化）。量到的最大 |ΔCE| 是 4.75e-06（qwen3 量化，CE ≈ 68.75，容許 6.9e-03），
+  gH 最大 1.88e-06（mistral 量化）。
+
+**限制。**
+
+- `ce` 只支援 `llm_ext_hidden` 允許的架構（llama、mistral、qwen2、qwen3、gemma、gemma2、phi3），而且
+  lm_head 之後不能有 softcap：GGUF 帶有 `final_logit_softcapping`（大於 0）的檔會被拒絕，一般的 gemma、gemma2
+  都是；位置數不能超過 KV 長度。
+- lm_head 的檔案型別要是 `llm_ext_head_rows_f32` 能讀的：F32、F16、BF16、Q4_0、Q8_0、Q4_K、Q5_K、Q6_K。
+  `--check` 只接受 F32、BF16、Q8_0、Q4_K、Q6_K（原因見第 7 節）。設了 `LLM_Q4F` 時 lm_head 介面回報錯誤。
+- 裝置路徑全部是 f32；`lse` 以 f32 傳給核心，梯度有約 2^-24·max(1,|lse|)/N 的絕對解析度下限。
+
+### 4.3 Top-K＋尾桶 KL 蒸餾損失
+
+**算什麼。** 白箱蒸餾、老師和學生用同一套詞彙。老師每個位置只給 K 個 token（集合 S）的 logits、
+整列的 logZ_T（全詞彙的 LSE），以及可選的尾桶機率 log p_T(tail)。其餘 V−K 個 token 合成一個「尾桶」：
+
+```
+p_T(v)    = exp(z_T[v] − logZ_T)            v ∈ S
+p_T(tail) = exp(log_ptail)，沒給時 = max(0, 1 − Σ_S p_T)
+q_tail    = p_S(tail) = 學生在 S 以外的機率總和
+KL_tail   = Σ_{v∈S} p_T(v)·log(p_T(v)/p_S(v)) + p_T(tail)·log(p_T(tail)/q_tail)
+```
+
+**它到底是什麼。** KL_tail **正好**是老師和學生都「粗化」成 K+1 個結果（K 個保留的 token＋一個尾桶）之後的
+KL 散度。它是全詞彙 KL 的**下界**：
+
+```
+KL_full = KL_tail + p_T(tail) · KL( p_T(·|tail) ‖ p_S(·|tail) )  ≥  KL_tail
+```
+
+只有在兩個分布於尾桶內部的形狀（條件分布）相同時才相等。它**不是**全詞彙 KL 本身。
+和「只在 S 上重新正規化」的 top-K KL 相比，它沒有正規化的偏差：
+KL_tail = KL_bin(P_T(S) ‖ P_S(S)) + P_T(S)·KL_renorm。
+
+**梯度**（對學生 logits，平均於 N）：u ∈ S 時是 p_S(u) − p_T(u)；u ∉ S 時是 p_S(u)·(1 − r)，
+r = p_T(tail)/q_tail。數值上不夾值：log q_tail 用第二個、遮掉 S 的線上 LSE 算（LSE_tail − LSE），
+不用 1 − Σ p_S；裝置路徑在 P_S(S) ≤ 1/2 時改用 LSE + log1p(−P_S(S))。p_T(tail) ≤ 0 時尾桶項與 r 都是 0。
+
+**介面。** `llmx_topk`（老師資料）、`llmx_topk_from_logits`（從完整的老師 logits 建資料：每列取最大的 K 個，
+同分時 id 小的優先，logZ 與 log_ptail 用 double 和遮罩 LSE 算）、`llmx_ref_kl_tail`（H、W 形式）、
+`llmx_ref_kl_tail_logits`、`llmx_ref_kl_full_logits`、`llmx_ref_kl_topk_renorm_logits`（分析用基準）、
+`llmx_dev_kl_tail`（裝置版，參數同 `llmx_dev_ce`，y 換成 `llmx_topk`）。
+
+**老師資料格式**（`llmx_topk`，陣列都是呼叫端擁有的主機陣列）：
+
+| 欄位 | 大小 | 內容 |
+|---|---|---|
+| `K` | — | 每個位置的 id 數，1 ≤ K ≤ V |
+| `ids` | N·K 個 `int` | 同一列不重複，每個都在 [0, V) |
+| `logit` | N·K 個 `double` | 老師在這些 id 的 logits |
+| `logZ` | N 個 `double` | 老師整列（全詞彙）的 LSE |
+| `log_ptail` | N 個 `double` 或 `NULL` | log p_T(tail)，可以是 −∞；`NULL` 時由 1 − Σ_S p_T 推出（尾桶很小時會失去精度） |
+
+**驗證規則**（主機參考與裝置路徑相同；違反時回傳 -1，裝置路徑在 `llmx_dev_error` 指出哪一列）。
+除了上表的結構規則（重複 id、超出範圍、NaN、+∞ 的 logit 或 log_ptail、非有限的 logZ），
+以 p_T(i) = exp(logit[i] − logZ)（double，−∞ 算機率 0）計算，一列在下列情形被拒絕，
+`LLMX_TEACHER_TOL` = 1e-2：
+
+- 某個 logit[i] − logZ > `LLMX_TEACHER_TOL`（某個桶明顯大於 1）；
+- 有給 log_ptail，而且 log_ptail > `LLMX_TEACHER_TOL`；
+- 有給 log_ptail，而且 |Σ_S p_T(i) + exp(log_ptail) − 1| > `LLMX_TEACHER_TOL`；
+- 沒給 log_ptail，而且 Σ_S p_T(i) > 1 + `LLMX_TEACHER_TOL`；
+- K == V、有給 log_ptail，而且 exp(log_ptail) > `LLMX_TEACHER_TOL`。
+
+**K == V 的規則。** 學生的尾桶是空的，所以老師的尾桶項被丟掉：通過上面規則的 log_ptail（尾桶質量最多
+`LLMX_TEACHER_TOL`，例如別的工具留下的捨入殘值 log(1e-16)）一律當成 0，主機參考與裝置路徑一致；
+損失與梯度和 log_ptail = −∞（或 `NULL`）時相同。K < V 時學生尾桶一定有質量：學生 logits 必須是有限值
+（有非有限值時回傳 -1），而 log q_tail 在對數域裡算，不會變成 −∞，所以學生尾桶極小時損失很大，但仍是有限值。
+
+老師資料**不會**被重新正規化。在容許範圍內，損失就是上面的公式套在給定的桶上；回傳的梯度只在
+「資料不一致」的程度內等於 d loss / d z：它省略了每個詞彙項上的 p_S(u)·(Σ_S p_T(i) + p_T(tail) − 1)/N
+（用 `llmx_topk_from_logits` 建的資料只有捨入等級的差）。
+
+**命令列。** `llm_x` 沒有專門的 KL 子命令；裝置版 KL 由 `llm_x selftest` 與 `llm_x bench` 執行：
+
+```sh
+llm/build/x_sim/llm_x selftest
+llm/build/x_sim/llm_x bench --n 8 --v 300 --e 32 --k 4 --chunk 64 --iters 1
+```
+
+`selftest` 最後一行是 `llm_x selftest: 59 passed, 0 failed`；裡面有下面的算例和一組對抗性案例
+（K == V、學生尾桶 < 1e-7、r 接近 1、log r > 88、chunk = 1、H 有 NaN、W 有 +Inf 或 NaN）。
+`bench` 印出四項（CE／KL × 只算損失／損失＋梯度）的每次耗時、發射次數與 logits 峰值；
+在模擬器上量到的是 CPU 模擬器本身的耗時，和 GPU 效能無關。
+
+算例（V = 3、K = 2，老師 logits (0, 0, 0)，學生 (0, 0, −5)，S = {0, 1}）：KL_renorm = 0，
+KL_tail = KL_full = 1.2645648698（尾桶只有一個 token，所以兩者相等），梯度 (0.164988, 0.164988, −0.329976)。
+
+**測試實際檢查的條件。**
+
+- `test_ref`（double）：KL_tail 等於直接算的 (K+1) 桶 KL（200 組，相對誤差 ≤ 1e-13）；
+  200 組隨機案例 KL_tail ≤ KL_full；上面的分解式；條件尾桶相同時 KL_tail == KL_full；
+  和 renorm KL 的關係式（≤ 1e-12）；有限差分梯度（h = 1e-6，≤ 1e-7）；K == V 與 logits ±700 的邊界案例；算例。
+- `test_dev`（裝置 f32 對 FP64）：容許誤差同 4.2，也適用 4.4 的退而求其次指標。K ∈ {1, 2, 8, 32, V}，
+  有給與沒給 log_ptail，老師 id 打亂順序跨過塊邊界；老師＝學生時梯度為 0；刻意做出 q_tail < 1e-7 的案例；
+  r 接近 1 的案例**只用主要指標**（不允許退而求其次）；每一條驗證規則剛好在邊界內外各測一次。
+  量到的最大誤差（直接達到主要指標的情形）：損失 5.00e-06、gH 3.00e-05（印到三位有效數字時等於容許值）、
+  gW 2.02e-05。
+- `test_e2e`：學生用模型自己的 lm_head 與 `llm_ext_hidden`，老師資料由同一家族另一種精度的模型的
+  `llm_step` logits 經 `llmx_topk_from_logits` 建出，K ∈ {1, 8, V}，對照 `llmx_ref_kl_tail_logits`
+  套在學生 `llm_step` logits 上；老師＝學生時損失與梯度約為 0。量到 gH 最大 3.17e-06。
+
+**限制。** 老師與學生必須用同一套詞彙；KL_tail 是下界，不是全詞彙 KL；`llm_x` 沒有從真實模型算 KL 的子命令；
+裝置路徑是 f32，限制同 4.2。
+
+### 4.4 裝置測試接受的退而求其次指標
+
+`test_dev` 對裝置路徑的梯度先用主要指標 max|dev − ref| / max|ref| ≤ 3e-5。沒達到的，可以經由下面兩個指標之一通過；
+每一次都會被計數並印在 `test_dev.log` 的量測段落，最後再用上限檢查（數量或最大值超過就失敗）：
+
+| 指標 | 意義 | 上限 | 量到 |
+|---|---|---|---|
+| 抵銷尺度 | 改用 Σ\|G\|·\|W\|（gH）或 Σ\|G\|·\|H\|（gW）當分母，仍是 3e-5。f32 內積的誤差和各項絕對值的總和成正比，結果本身因為 G 每列加總為 0 而互相抵銷時特別小 | 次數 ≤ 130；這些次數用主要指標算的最大值 ≤ 1e-3 | 120 次；對抵銷尺度最大 2.77e-05；主要指標最大 7.05e-04 |
+| f32 解析度下限 | `lse` 以 f32 傳給核心，每個梯度項有約 2^-24·max(1,\|lse\|)/N 的絕對誤差（幾乎收斂的列梯度就這麼小）；誤差在這個下限的 4 倍內就接受 | 次數 ≤ 45；誤差／下限 ≤ 0.40；主要指標最大值 ≤ 8e-3 | 39 次；誤差／下限 0.32；主要指標最大 6.04e-03 |
+
+另外，參考梯度整個低於 f32 正規數範圍（max|ref| < FLT_MIN）的情形改用 FLT_MIN 當分母；這次量到 0 次。
+測試資料用固定種子，所以這些數字對同一個建置是固定的；精度退步會表現成次數變多或誤差變大。
+量測命令：`sh llm/experimental/tests/run.sh --keep`，再看 `<X_TESTS_OUT>/logs/test_dev.log` 最後的段落。
+
+---
+
+## 5. 真顯卡檢查清單（RTX 5090）
+
+這一節的命令都**未在 RTX 5090 上驗證**。這裡只用假驅動確認過它們能編譯、連結、跑完不當掉
+（假驅動的核心什麼都不做，所以那些執行的數字沒有意義）。
+穩定版的上機步驟（驅動、`llm` 本身）見 [README_5090.md](../../kuda/backends/cuda_driver_b1/README_5090.md)。
+
+1. 產生核心檔。穩定版寫到 `kuda/cubin/sm_120/ops.cubin`，實驗模組寫到 `llm/build/cubin_sm_120/ops_x.cubin`
+   （實驗模組編不過不影響結束碼，摘要裡另外回報）。這支腳本只用假的 nvcc 測過流程，沒有用真的 nvcc 跑過：
+
+   ```sh
+   sh kuda/scripts/build_cubins_sm120.sh
+   ```
+
+2. 建置真顯卡版 `llm_x`（`llm/build/x_cuda/llm_x`）：
+
+   ```sh
+   sh llm/experimental/build.sh cuda
+   ```
+
+3. 自我檢查。真顯卡版一定要給 `--module`（沒給是用法錯誤）；全部通過時結束碼 0：
+
+   ```sh
+   llm/build/x_cuda/llm_x selftest --module llm/build/cubin_sm_120/ops_x.cubin
+   ```
+
+4. 用真模型算 CE，並和穩定版 `llm_step` 對照。不給 `--module` 時依序找
+   「穩定核心檔所在目錄的 `ops_x.cubin`」，再找（穩定核心檔在 `kuda/cubin/<架構>/` 時）
+   `llm/build/cubin_<架構>/ops_x.cubin`；都找不到是用法錯誤（結束碼 2）。`kuda/cubin/sm_120/` 裡沒有
+   `ops_x.cubin` 時，下面兩行等價：
+
+   ```sh
+   llm/build/x_cuda/llm_x ce model.gguf --cubin kuda/cubin/sm_120/ops.cubin --ids 1,7,42,3,99,200 --check
+   llm/build/x_cuda/llm_x ce model.gguf --cubin kuda/cubin/sm_120/ops.cubin --ids 1,7,42,3,99,200 --check \
+       --module llm/build/cubin_sm_120/ops_x.cubin
+   ```
+
+   `model.gguf` 換成要測的模型；ids 要是它詞彙裡的 token；架構、softcap 與 lm_head 型別的限制見 4.2。
+
+5. 量時間：
+
+   ```sh
+   llm/build/x_cuda/llm_x bench --n 64 --v 152064 --e 3584 --k 32 --chunk 8192 \
+       --module llm/build/cubin_sm_120/ops_x.cubin
+   ```
+
+   主機上同時存在的陣列最多 2 GiB，超過時結束碼 2（縮小 `--n`／`--v`／`--k`／`--e`）。
+
+真顯卡的結果預期和模擬器在同樣的 fp32 容許誤差內一致，但不會逐位元相同（FMA 合併、裝置的 `expf`）。
+
+**結果表**（量到之後填）：
+
+| 項目 | 命令 | 結果 |
+|---|---|---|
+| `llm_x selftest` 通過／失敗 | 步驟 3 | 待 RTX 5090 實測 |
+| `ce --check` 的 \|ΔCE\| 與容許值 | 步驟 4 | 待 RTX 5090 實測 |
+| `ce` 的總耗時 | 步驟 4 | 待 RTX 5090 實測 |
+| CE 只算損失，每次 (ms) | 步驟 5 | 待 RTX 5090 實測 |
+| CE 損失＋梯度，每次 (ms) | 步驟 5 | 待 RTX 5090 實測 |
+| KL 只算損失，每次 (ms) | 步驟 5 | 待 RTX 5090 實測 |
+| KL 損失＋梯度，每次 (ms) | 步驟 5 | 待 RTX 5090 實測 |
+| 裝置記憶體用量（分塊 vs 不分塊） | 步驟 5 | 待 RTX 5090 實測 |
+| 折疊前後的解碼速度（tokens/s） | `llm` 分別載入原檔與折疊檔 | 待 RTX 5090 實測 |
+
+---
+
+## 6. 新增一個實驗演算法（檢查清單）
+
+實驗模組是 `llm/experimental/<名稱>/` 這樣的一個目錄，照慣例被找到，不必改任何清單。
+下面的步驟在樹的副本上實際走過：一個小模組 `toy`（呼叫新加的玩具核心 `x_toy_scale`，核心照
+[kuda/experimental/README.md](../../kuda/experimental/README.md) 的步驟加入）加一個測試 `test_toy`。
+結果：`tests/run.sh` 用 gcc 與 clang 都是 `合計：11 項，檢查通過 6071、失敗 0`、`結果：全部通過`
+（多了 `test_toy 通過 4 0`，`test_xkernels` 從 124 變成 130）；總檢查（gcc）最後一行是 `結果：全部通過`，
+`b1` 第 [2] 段的使用端清單裡有 `X_MODS`。
+
+1. **開目錄。** `<名稱>` 不能是 `engine`、`bin`、`include`、`tests`（`speed` 是現有的模組）。
+
+   ```
+   llm/experimental/<名稱>/include/<名稱>.h   自動加進 include 路徑
+   llm/experimental/<名稱>/src/*.c            sim 與 cuda 兩種建置都用 speed 的旗標編譯
+   llm/experimental/<名稱>/tests/test_*.c     每個檔是一個測試程式
+   ```
+
+   `src/*.c` 編不過就是建置失敗（`build.sh` 結束碼 1）。模組**不會**連結進 `llm_x`；要加子命令就得改
+   `bin/llm_x/llm_x.c` 與 `build.sh` 的連結行。
+
+2. **只用允許的介面。** 模組只透過 `llm.h`、`llm_ext.h`、`llmx_speed.h`、`kuda.h`（和自己的標頭）使用引擎與裝置；
+   唯一的例外是步驟 3 的 `#ifdef KUDA_SIM` 分支，那裡另外引入 `kuda_sim.h` 與 `xkernels.h`。include 路徑不會擋住
+   別的標頭，這是規則，不是編譯器的限制。
+   `ku*` 只能用真顯卡轉接層提供的 21 個（清單在 [DESIGN.md](DESIGN.md) 的 C6），`kuModuleLoadData` 只能寫在
+   `#ifdef KUDA_SIM` 裡。只有總檢查的 `b1` 步驟（第 [2] 段，使用端清單裡的 `X_MODS`）會檢查每個模組用到的 `ku*`：
+   `build.sh cuda` 只編譯模組、不連結它，所以 `tests/run.sh` 的 `cuda_mock` 列抓不到這種錯。
+
+3. **載入實驗核心模組。** 只需要 CE 或 KL 時直接用 `llmx_dev_open`。要自己呼叫 `ops_x` 的核心時照
+   `speed/src/llmx_dev.c` 的寫法：
+
+   ```c
+   #ifdef KUDA_SIM
+   #include <kuda_sim.h>
+   #include "xkernels.h"          /* 宣告 kuda_sim_module_ops_x */
+       r = kuModuleLoadData(&mod, &kuda_sim_module_ops_x);   /* 模擬器：內建描述模組 */
+   #else
+       r = kuModuleLoad(&mod, module_path);   /* 真顯卡：ops_x.cubin，例如 llm/build/cubin_sm_120/ops_x.cubin */
+   #endif
+       r = kuModuleGetFunction(&fn, mod, "x_gemm_nt");
+   ```
+
+   `kuLaunchKernel` 的每個參數指標要指向**型別完全相同**的主機物件（指標用 `CUdeviceptr` 區域變數，
+   整數用 `int` 區域變數）；一維發射、block 256。卸載模組前先 `kuStreamSynchronize`。
+
+4. **context 規則。** 載入引擎時，用 `llm_ext_device` 借來的 context 與 stream，不要自己建 context、
+   不要銷毀借來的 stream。不載入引擎的測試可以自己 `kuInit`／`kuCtxCreate`／`kuStreamCreate`，
+   但在同一個行程裡 `llm_load` 之前要先銷毀。引擎是單例：模型一次載入一個。
+
+5. **寫測試。** `tests/test_<x>.c` 建成測試程式 `test_<x>`：
+   - 最後一行要印 `<x>: N passed, M failed`（`<x>` 是檔名去掉 `test_` 與 `.c`）；結束碼 0、M = 0、N > 0 才算通過；
+     沒有這一行時那一列失敗，備註裡有 `沒有摘要行（最後要印出「<x>: N passed, M failed」）`。
+   - 在自己的空目錄裡執行，唯一的參數是 `kuda/cubin` 目錄的路徑；結束時目錄要是空的（暫存檔自己刪），否則失敗。
+   - 連結的東西：這個測試、全部編譯成功的模組、speed、實驗引擎單元、tok、gguf、模擬器後端與實驗核心的 C 對應版本。
+     不含穩定版 CLI，所以拿不到 `mksyn` 的合成模型產生器，也不需要 `system/`。
+   - 只在模擬器上執行（`build.sh --tests` 只限 sim）。
+   - 檔名不能和現有的測試程式同名（`test_xkernels test_ref test_fold test_dev test_ext test_e2e mksyn llm_x`）。
+   - 有 `src/*.c` 卻沒有測試的模組在總表列一列 `mod:<名稱> 略過`，結果不會是「全部通過」。
+
+6. **需要新的核心時**，照 [kuda/experimental/README.md](../../kuda/experimental/README.md) 做：
+   新檔 `kuda/experimental/ops/x_<名稱>.cu`，再改四個地方（`manifest`、`xkernels.h`、`sim_xkernels.c`、
+   `tests/test_xkernels.c`），然後跑 `sh kuda/experimental/ops/tests/abi_check.sh`。
+   - 在 `test_xkernels.c` 為新核心寫數值測試。沒有任何檢查會要求它，而呼叫函式裡參數位移寫錯時，
+     只有數值測試會失敗（`abi_check.sh` 照樣通過）。
+   - 模組自己用 `kuModuleGetFunction` 取新核心（步驟 3）；`speed/src/llmx_dev.c` 的核心清單 `fn_names[]`
+     只在 speed 自己要用這個核心時才要改。
+   - 真顯卡上要重新產生 `ops_x.cubin`（第 5 節步驟 1）；舊的 `ops_x.cubin` 裡沒有新核心，
+     `kuModuleGetFunction` 會失敗。
+
+7. **跑檢查。**
+
+   ```sh
+   sh llm/experimental/tests/run.sh
+   sh llm/experimental/tests/run.sh --cc clang
+   EWOKOS_SYS=<主倉庫>/system CHECK_HOST_OUT=llm/build/check_host sh llm/scripts/check_host.sh
+   EWOKOS_SYS=<主倉庫>/system CHECK_HOST_OUT=llm/build/check_host sh llm/scripts/check_host.sh --cc clang
+   ```
+
+   改到 shell 腳本時再跑 `dash -n <腳本>`。總檢查的最後一行要是 `結果：全部通過`。
+
+8. **遵守設計規則**（全文見 [DESIGN.md](DESIGN.md)）：
+   - C1：不移動、不改名、不修改上游擁有的檔案；新東西放在 fork 自有的目錄。
+   - C2：已經寫在文件裡的命令照舊能用（參數、輸出、訊息、結束碼）。
+   - C3：這裡沒有 GPU；需要真顯卡的東西標成「待 RTX 5090 實測」，不能寫成量過。
+   - C4：建置產出只放在 `llm/build/` 底下，不寫進受追蹤的路徑。
+   - C5：程式註解用英文；fork 自有檔案的使用者訊息與說明用正體中文。
+   - C6：只用轉接層提供的 21 個 `ku*` 函式；載入引擎時借用它的 context 與 stream。
+   - C7：主倉庫的 `system/` 目錄用 `EWOKOS_SYS` 指定。
+
+9. **寫文件。** 在這份 README 的第 4 節加一小節（算什麼、介面、命令、測試實際檢查的條件、限制），
+   在第 5 節的結果表加列（格子寫「待 RTX 5090 實測」）。如果改了實驗介面，調版本號。
+
+---
+
+## 7. 已知限制
+
+- **核心參數的位移只有間接檢查。** `sim_xkernels.c` 裡每個核心的參數解包位移是手寫的。
+  `abi_check.sh` 只比對 clang（sm_90）產生的 PTX 參數寬度和描述表的 `param_size[]`；位移本身只由
+  `test_xkernels` 在模擬器上間接驗證（位移錯了結果就錯），而且只對有數值測試的核心有效：沒有數值測試的核心
+  位移寫錯也不會被發現。nvcc 為 sm_120 產生的版面沒有被比對過。
+- **實驗核心模組是全有或全無。** `build_cubins_sm120.sh` 把全部實驗核心合成一個 `ops_x_all.cu` 編譯，
+  這一步失敗就不產生 `ops_x.cubin`（不會拿掉某個核心再試）；`llmx_dev_open` 找不到 8 個核心中的任何一個就失敗。
+  一個壞核心會讓全部裝置路徑都不能用。
+- **取隱藏狀態的掛鉤只在模擬器的核心組合下驗證過。** `llm_ext_hidden` 依賴引擎在 `llm_step(..., NULL)` 時把
+  最後一層 norm 之後的隱藏狀態留在固定的緩衝區。引擎會依載入的核心檔選擇不同的計算路徑；數值只在模擬器上驗證，
+  真顯卡版只用假驅動確認能跑完（核心什麼都不做，結果沒有意義）。
+- **穩定核心的分類寫在兩個地方。** `kuda/scripts/kernels.manifest` 與 `build_cubins_sm120.sh` 內建的備用分組
+  （找不到清單檔時才用）要手動保持一致；`b1` 步驟的第 [7] 段檢查兩者一致。合併上游加了核心檔時兩邊都要補。
+- **穩定引擎對某些 lm_head 型別算錯，所以 `ce --check` 拒絕它們。** 穩定版的矩陣向量乘法只對 F32、BF16、
+  Q8_0、Q4_K、Q6_K 的 lm_head 算出正確的 logits；其他量化型別（例如 Q5_K）會被送到 Q6_K 的核心而讀錯位元組。
+  這是穩定引擎的問題，這裡沒有修。`ce` 不加 `--check` 時照樣可以算（lm_head 由實驗層自己反量化）。
+- **真顯卡上的行為未驗證。** 所有數值與正確性結果都來自 CPU 模擬器；真顯卡版只用 B1 假驅動檢查過編譯、連結與
+  不當掉。實驗核心沒有調校，效能數字要等 RTX 5090 實測。
+- **其他。** 折疊只支援固定的架構清單與 F32 消費者；`ce` 不支援 softcap 與清單外的架構（含 gemma4）；
+  KL 需要同一套詞彙，而且是全詞彙 KL 的下界；模擬器上的 `bench` 耗時只反映模擬器本身。

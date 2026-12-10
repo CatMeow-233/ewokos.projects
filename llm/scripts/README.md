@@ -1,0 +1,751 @@
+# llm/scripts：主機腳本與離線閘門
+
+這個目錄放在主機（Linux 或 macOS）上建置與檢查 `kuda` 與 `llm` 的腳本。大部分不需要顯卡，也不需要
+CUDA Toolkit：它們在 CPU 模擬器（libkuda 的 CPU sim）或 B1 測試用的假驅動上跑。
+
+這份文件寫的是「怎麼用」：選項、環境變數、預設值、結束碼、輸出，以及合併上游之後的步驟。
+規則與設計理由在 [llm/experimental/DESIGN.md](../experimental/DESIGN.md)（文中「DESIGN x.y」指那裡同號的一節）。
+
+**未在 RTX 5090 上驗證。** 這裡的每個結果都來自 CPU 模擬器或假驅動；核心只以 C 對應版本（C twin，
+`.cu` 檔當成 C 編譯）跑過。文中引用的數字都附上產生它的指令，是在一台 x86-64 Linux 主機（gcc 13、
+clang 18、dash、mawk）上量到的，不是顯卡的結果。
+
+所有指令都在 projects 根目錄（含 `kuda/` 與 `llm/` 的那一層）執行。`<主倉庫>` 指包含 `system/` 的
+ewokos 主倉庫檢出；projects 是它的子模組時，`system/` 就在 projects 旁邊，不必設 `EWOKOS_SYS`。
+
+## 目錄
+
+1. [這個目錄裡有什麼](#1-這個目錄裡有什麼)
+2. [check_host.sh：每次提交前的離線閘門](#2-check_hostsh每次提交前的離線閘門)
+3. [targets.sh 與 build.sh：主機建置](#3-targetssh-與-buildsh主機建置)
+4. [selftest_sim.sh：模擬自我測試與基準](#4-selftest_simsh模擬自我測試與基準)
+5. [api_lock.sh：穩定 API 的鎖](#5-api_locksh穩定-api-的鎖)
+6. [合併上游之後](#6-合併上游之後)
+
+相關文件：
+
+| 想做的事 | 文件 |
+| --- | --- |
+| 實驗層是什麼、怎麼加一個演算法 | [llm/experimental/README.md](../experimental/README.md) |
+| 寫實驗核心（ops_x） | [kuda/experimental/README.md](../../kuda/experimental/README.md) |
+| 兩個主機後端（真顯卡轉接層、模擬器的映像載入） | [kuda/backends/README.md](../../kuda/backends/README.md) |
+| 在 RTX 5090 上把整套跑起來 | [README_5090.md](../../kuda/backends/cuda_driver_b1/README_5090.md) |
+| 接手維護的人先看的摘要 | [CLAUDE.md](../../CLAUDE.md) |
+
+---
+
+## 1. 這個目錄裡有什麼
+
+| 檔案 | 歸屬 | 用途 |
+| --- | --- | --- |
+| `check_host.sh` | fork | 一次跑完六項離線檢查（第 2 節） |
+| `build_linux_5090.sh` | fork | 在裝了 NVIDIA 官方驅動的 Linux 上建置真顯卡版 `llm` 與 `llm_server`（見 [README_5090.md](../../kuda/backends/cuda_driver_b1/README_5090.md)） |
+| `host/targets.sh` | fork | 主機建置唯一的原始檔與旗標清單（第 3 節） |
+| `host/build.sh` | fork | 建置模擬版或真顯卡版的 `llm`、`llm_server`（第 3 節） |
+| `host/selftest_sim.sh` | fork | 模擬自我測試，和基準比對（第 4 節） |
+| `host/selftest_sim.baseline` | fork，產生的檔 | 自我測試的基準；只用 `selftest_sim.sh --update` 改寫 |
+| `host/api_lock.sh` | fork | 穩定 API 的鎖定檢查（第 5 節） |
+| `host/locks/*.lock` | fork，產生的檔 | 五個穩定標頭的鎖定清單；只用 `api_lock.sh --update` 改寫 |
+| `run_sim_selftest.sh`、`build_host_server.sh`、`run_host_tests.sh`，以及伺服器 HTTP 介面的測試腳本（這個目錄裡唯一的 `test_*.sh`） | 上游 | 照原樣保留，不修改 |
+
+上游的四個腳本會把執行檔寫進 `llm/tests/` 底下（伺服器測試腳本經由 `build_host_server.sh`），其中
+`llm/tests/llm_selftest.bin`、`llm/tests/llm_server_host.bin` 受版本控制（DESIGN C4）。不要在檢出裡直接
+執行它們；改用 `host/` 的對應腳本：建置用 `host/build.sh`，自我測試用 `host/selftest_sim.sh`。
+
+所有 fork 的腳本都是 POSIX sh，在 dash 與 mawk 下執行；印出的訊息是正體中文。建置產物只寫進
+`llm/build/` 底下（git 不追蹤）或呼叫者指定的目錄。
+
+---
+
+## 2. check_host.sh：每次提交前的離線閘門
+
+「閘門」指每次提交前都要通過的離線檢查。每次提交前用預設編譯器和 clang 各跑一次，兩次都要以「通過」
+結束：
+
+```sh
+EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh
+EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --cc clang
+```
+
+腳本可以從任何目錄執行，它從自己的位置找到 projects 目錄。這台主機上一次完整的執行約 90 到 110 秒。
+
+### 2.1 六個項目
+
+依序執行。每一項的完整輸出存在 `<輸出目錄>/<項目>.log`。
+
+| 項目 | 執行什麼 | 需要什麼 | 什麼時候列為「略過」 |
+| --- | --- | --- | --- |
+| `b1` | `kuda/backends/cuda_driver_b1/tests/run_selfcheck.sh`：路線 B1 轉接層的自檢（假驅動） | C 編譯器；其中 [2] 的 CLI／SERVER 元件、[6] 的完整連結、[8] 的煙霧測試另外需要 `system/` | 這一項本身不會略過。沒有 `system/` 時，需要它的小項各自略過，這一項算「部分略過」 |
+| `selftest` | `llm/scripts/host/selftest_sim.sh`，再跑 `selftest_sim.sh --selftest`（比對邏輯本身的測試） | `system/`、`kuda/cubin/` 的核心檔 | 自我測試回報缺少前置條件（結束碼 4），而且比對邏輯的測試通過 |
+| `simimg` | `kuda/backends/sim_host/tests/run.sh`：模擬器映像載入接合層的測試 | C 編譯器、`kuda/cubin/ops.cubin`、`kuda/cubin/vectorAdd.sm_87.cubin`；不需要 `system/` | `kuda/backends/sim_host` 整個不存在，或測試腳本回報缺少前置條件（結束碼 4） |
+| `api` | `llm/scripts/host/api_lock.sh`，再跑 `api_lock.sh --selftest` | 只要 sh 與 awk | 不會略過 |
+| `x` | `llm/experimental/tests/run.sh --cc <編譯器>`：實驗層的全部測試 | C 編譯器；合併上游之後，用到穩定版 CLI 的小項需要 `system/` | `llm/experimental` 整個不存在。小項略過時算「部分略過」 |
+| `abi` | `kuda/experimental/ops/tests/abi_check.sh`：實驗核心的參數版面檢查 | 支援 CUDA 的 clang | `kuda/experimental` 整個不存在，或 clang 不能編 CUDA |
+
+目錄還在、裡面的測試腳本卻不見了（例如 `llm/experimental` 在、`llm/experimental/tests/run.sh` 不在），
+算「失敗」，不是「略過」。
+
+### 2.2 選項
+
+| 選項 | 意思 |
+| --- | --- |
+| `--only <清單>` | 只跑這些項目。清單用逗號分隔，例如 `--only api,x`；也可以寫成 `--only=api,x` |
+| `--skip <清單>` | 跳過這些項目（寫法同上） |
+| `--cc <編譯器>` | 指定 C 編譯器，等同 `CC=<編譯器>`；預設 `cc` |
+| `--image-strict` | 模擬自我測試用嚴格模式（不補齊核心檔缺少的核心），傳給 `selftest_sim.sh` |
+| `--list` | 印出六個項目的名稱後結束 |
+| `-h`、`--help` | 印出腳本開頭的說明 |
+
+不認得的項目名稱（例如 `--only foo`）是用法錯誤，結束碼 2。
+
+### 2.3 環境變數
+
+| 變數 | 預設 | 意思 |
+| --- | --- | --- |
+| `EWOKOS_SYS` | projects 旁邊的 `system/` | 主倉庫的 `system/` 目錄（tinyjson、mstr）。相對路徑以執行時的目前目錄為準，傳給各項之前換成絕對路徑 |
+| `CHECK_HOST_OUT` | `llm/build/check_host` | 輸出目錄。相對路徑以目前目錄為準。無法建立時結束碼 2 |
+| `CHECK_HOST_STEP_TIMEOUT` | `3600` | 每一項的時間上限（秒）；`0` 表示不設上限。超過的項目列為失敗。沒有 `timeout` 指令時不設上限。不是非負整數時結束碼 2 |
+| `CC` | `cc` | C 編譯器；`--cc` 優先 |
+| `LLMX_NO_WRAP` | 不設定 | 閘門不用它：跑 `x` 之前如果有設定，會清掉並印一行 `注意  已清掉環境變數 LLMX_NO_WRAP（原本是「…」）…`，因為它會讓 test_dev 少跑錯誤注入與記憶體帳目的檢查 |
+
+projects、`system/` 與輸出目錄的路徑都不能含空白（結束碼 2）。
+
+### 2.4 每一項的狀態
+
+| 狀態 | 意思 |
+| --- | --- |
+| `通過` | 這一項跑完而且通過 |
+| `失敗` | 這一項失敗、超過時間上限，或它的目錄還在、測試腳本卻不見了 |
+| `略過` | 缺少前置條件（見 2.1 的表） |
+| `未執行` | 被 `--only` 或 `--skip` 排除；說明欄寫 `依要求沒有執行（--only）` 或 `（--skip）` |
+
+另外兩種情況，那一列仍是「通過」，但最後一行不會是「全部通過」：
+
+- **部分略過**：這一項通過，但裡面有小項略過。b1 的記錄裡有「略過」訊息時，說明欄加上
+  `（其中有 N 行略過訊息，見記錄）`；x 的結果是 `結果：通過（N 項略過）` 時也算。
+- **已接受的例外**：模擬自我測試用了基準裡審查過的中止記錄（4.5）。說明欄開頭是
+  `已接受的例外：<原因>（用了基準裡審查過的例外，不是乾淨的通過）`。
+
+### 2.5 最後一行與結束碼
+
+| 最後一行 | 意思 | 結束碼 |
+| --- | --- | --- |
+| `結果：全部通過` | 六項都跑了而且都通過，沒有略過、部分略過、未執行或已接受的例外。只有這一種是乾淨的全綠 | 0 |
+| `結果：通過（<…>）` | 沒有失敗。括號裡依序列出有的部分，以「；」分隔：`N 項略過`、`N 項部分略過：<項目>`、`N 項未執行：<項目>`、`N 項用了已接受的例外：selftest` | 0 |
+| `結果：有 N 項失敗（記錄在 <輸出目錄>）` | 至少一項失敗 | 1 |
+| （沒有總表） | 用法錯誤、路徑含空白、輸出目錄無法建立、`CHECK_HOST_STEP_TIMEOUT` 不是非負整數、`--only`／`--skip` 沒選到任何項目、腳本所在的位置不是 projects 檢出（例如經由符號連結或複製到別處執行） | 2 |
+
+這台主機上實際看到的幾種最後一行：
+
+| 情況 | 最後一行 |
+| --- | --- |
+| fork 的樹，有 `system/`（gcc 與 clang） | `結果：全部通過` |
+| fork 的樹，`EWOKOS_SYS` 指向不存在的目錄 | `結果：通過（1 項略過；1 項部分略過：b1）` |
+| 合併上游、做完第 6 節的手動步驟之後 | `結果：通過（1 項用了已接受的例外：selftest）` |
+| 同上，沒有 `system/` | `結果：通過（1 項略過；2 項部分略過：b1 x）` |
+| `--only b1` | `結果：通過（5 項未執行：selftest simimg api x abi）` |
+| `--skip b1,x` | `結果：通過（2 項未執行：b1 x）` |
+| `CHECK_HOST_STEP_TIMEOUT=3 … --only b1,api` | `結果：有 2 項失敗（記錄在 <輸出目錄>）`；兩列的說明都是 `超過時間上限 3 秒（CHECK_HOST_STEP_TIMEOUT），被中止；記錄：…` |
+
+結束碼 0 不等於全綠。提交前要看最後一行：沒有 `system/` 時略過的項目等於沒有檢查。
+
+### 2.6 輸出長什麼樣
+
+fork 的樹、有 `system/`、gcc（`EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh`，結束碼 0）：
+
+```text
+== 主機離線檢查總表（編譯器 cc，共 93 秒）==
+  b1        通過    21 秒  B1 轉接層自檢：共 46 項：通過 46、失敗 0
+  selftest  通過    14 秒  模擬自我測試與基準：這次：通過 569、失敗 25；基準：通過 569、失敗 25；核心檔缺少、已補上的核心：vadd；比對邏輯 自我測試：通過 46、失敗 0
+  simimg    通過     3 秒  主機模擬接合層：sim_image: 689 passed, 0 failed
+  api       通過     7 秒  API 鎖：結果：通過（只有新增，沒有破壞）；鎖定邏輯 自我測試：通過 95、失敗 0
+  x         通過    47 秒  實驗層測試：結果：全部通過（10 項，檢查通過 6061、失敗 0）
+  abi       通過     1 秒  實驗核心 ABI：abi_check：全部通過（8 個核心檔，clang sm_90）
+
+結果：全部通過
+```
+
+`selftest` 那一列的 `失敗 25` 不是退步：那是上游的引擎在這台主機上本來就失敗的 25 個檢查，記錄在基準裡
+（第 4 節）。`核心檔缺少、已補上的核心：vadd` 表示上游提交的核心檔沒有 `vadd`，補齊模式用 C 對應版本補上。
+
+沒有 `system/` 時，b1 是 `共 41 項：通過 41、失敗 0（其中有 4 行略過訊息，見記錄）`，selftest 是 `略過`。
+
+### 2.7 記錄放在哪裡
+
+全部在輸出目錄（`CHECK_HOST_OUT`，預設 `llm/build/check_host`）底下：
+
+| 路徑 | 內容 |
+| --- | --- |
+| `<輸出目錄>/<項目>.log` | 每一項的完整輸出，開頭一行是執行的指令 |
+| `<輸出目錄>/table.txt` | 總表的原始資料（每列 `項目`、`狀態`、`秒`、`說明`，以直線符號分隔） |
+| `<輸出目錄>/<項目>_work/` | 建置與執行目錄（`b1_work`、`selftest_work`、`simimg_work`、`x_work`、`abi_work`）。b1、selftest、simimg 通過時整個刪掉，失敗時留著供查看；x 的測試腳本全部通過時清掉自己的檔，有失敗時留著；abi 的 PTX 暫存檔一律刪掉（要保留就設 `ABI_KEEP=1`） |
+
+各項只寫進輸出目錄（另外只用 `mktemp` 建的暫存目錄），所以同一份檢出可以用不同的 `CHECK_HOST_OUT`
+同時跑兩次，例如 gcc 與 clang 一起跑：
+
+```sh
+CHECK_HOST_OUT=llm/build/check_gcc sh llm/scripts/check_host.sh &
+CHECK_HOST_OUT=llm/build/check_clang sh llm/scripts/check_host.sh --cc clang
+```
+
+### 2.8 某一項紅了怎麼辦
+
+失敗的項目在畫面上會多印幾行摘要，並指向它的記錄。先看記錄，再照下表找方向：
+
+| 項目 | 先看 | 常見的原因 |
+| --- | --- | --- |
+| `b1` | `b1.log` 裡標了「失敗」的小項 | [7] `kernels.manifest 沒有涵蓋全部核心檔`：上游加了核心檔，要分類（記錄的 [7] 寫了分組的意思與判斷方法；合併上游時見 6.4）。[2]：實驗層用了轉接層沒有的 ku* 函式（DESIGN C6） |
+| `selftest` | `selftest.log` 的「失敗」行與最後的處理說明 | 新的失敗鍵、通過數變少、提早中止。先用 `--tree` 分清是上游還是 fork 造成的（4.4） |
+| `simimg` | `simimg.log` 的 `FAIL` 行 | 改了 `kuda/backends/sim_host/sim_image_host.c`，或上游換了核心檔 |
+| `api` | `api.log` 裡「失敗」後面列出的項目 | 穩定標頭的項目被改動或移除（第 5 節） |
+| `x` | `x.log` 的總表與 `FAIL` 行 | 見 [llm/experimental/README.md](../experimental/README.md) |
+| `abi` | `abi.log` | 實驗核心的參數寬度和描述表不一致、manifest 少一行、檔名不合規則；見 [kuda/experimental/README.md](../../kuda/experimental/README.md) |
+
+不要用 `--skip` 讓閘門變綠再提交：`未執行` 會寫在最後一行，等於那一項沒有檢查。
+
+---
+
+## 3. targets.sh 與 build.sh：主機建置
+
+### 3.1 targets.sh
+
+`llm/scripts/host/targets.sh` 是主機建置唯一的原始檔與旗標清單。它只被 `.`（source）載入，不直接執行；
+載入時不切目錄、不編譯、不寫檔，只設定變數與函式。使用它的有 `host/build.sh`、`host/selftest_sim.sh`、
+B1 自檢、`kuda/backends/sim_host/tests/run.sh`，以及實驗層的 `llm/experimental/build.sh` 與
+`llm/experimental/tests/run.sh`（`build_linux_5090.sh` 不直接載入它，而是轉呼叫 `host/build.sh`）。
+
+```sh
+PROJS=$(pwd); . llm/scripts/host/targets.sh
+```
+
+讀的變數（細節在檔案開頭的註解）：
+
+| 變數 | 預設 | 意思 |
+| --- | --- | --- |
+| `PROJS` | 必填 | projects 目錄的絕對路徑；沒有或不對時載入失敗（return 1） |
+| `EWOKOS_SYS` | projects 旁邊的 `system/` | 主倉庫的 `system/` |
+| `CC` | `cc` | C 編譯器 |
+| `HOST_OPT` | `-O2` | 最佳化旗標 |
+| `CFLAGS_EXTRA` | 空 | 額外的編譯旗標，放在最後 |
+| `EXTRA_SRCS` | 空 | 另外一起連結的原始檔（B1 自檢用來加入假驅動） |
+| `CUDA_HOME` | `/usr/local/cuda` | CUDA Toolkit 目錄 |
+| `CUDA_INC` | `$CUDA_HOME/include` | `cuda.h` 所在的目錄 |
+| `CUDA_LINK` | 沒設定時 `-L$CUDA_HOME/lib64/stubs -L$CUDA_HOME/lib64 -lcuda` | 連結 libcuda 的參數；設成空字串表示不連結（假驅動建置） |
+| `CUDA_MOCK` | 不設定 | `1` 表示真顯卡版改用 B1 測試的假驅動建置，只檢查編譯與連結 |
+| `HOST_SIM_IMAGE` | `glue` | 模擬器連結哪個映像載入器：`glue` 是 `kuda/backends/sim_host/sim_image_host.c`（只有它有補齊模式）；`bsp` 是主倉庫 hardwares 子模組裡機器 BSP 的 `image.c`，沒有那個檔就載入失敗。其他值也載入失敗。沒有閘門建置 `bsp` |
+
+它設定的路徑、旗標與原始檔清單（`SRC_ENGINE`、`SRC_KUDA_SIM`、`SRC_X_*` 等）和函式
+（`host_have_sys`、`host_require_sys`、`host_select`、`host_obj_name`、`host_compile_objs`）的說明也在
+檔案開頭。新的實驗模組（`llm/experimental/<模組>/`）靠目錄慣例自動進入 `SRC_X_MODS` 與 `X_MOD_TESTS`，
+不必改這個檔。路徑不能含空白。
+
+### 3.2 build.sh
+
+```sh
+sh llm/scripts/host/build.sh sim          # CPU 模擬版：llm/build/host_sim/{llm,llm_server}
+sh llm/scripts/host/build.sh cuda         # 真顯卡版（路線 B1，連結官方 libcuda）
+CUDA_MOCK=1 sh llm/scripts/host/build.sh cuda   # 沒有 CUDA Toolkit：用假驅動檢查編譯與連結
+```
+
+用法：`sh llm/scripts/host/build.sh <sim|cuda> [llm|llm_server|all]`；第二個參數只建其中一個執行檔，
+預設兩個都建。輸出目錄 `OUT_DIR`，預設 `llm/build/host_<sim|cuda>`。其他環境變數同 3.1。需要 `system/`。
+
+結束碼：0 完成；2 用法錯誤；找不到 `cuda.h`、缺少原始檔或 `system/` 時 1；編譯失敗時是編譯器的結束碼
+（腳本用 `set -e`）。
+
+`build_linux_5090.sh` 是給 RTX 5090 用的既有入口：它先檢查 `cuda.h`、轉接層原始檔與 `system/`，再以
+`OUT_DIR` 預設 `llm/build/linux_5090` 轉呼叫 `build.sh cuda`。用法見
+[README_5090.md](../../kuda/backends/cuda_driver_b1/README_5090.md)。真顯卡版在這裡只用假驅動建置過，
+未在 RTX 5090 上驗證。
+
+---
+
+## 4. selftest_sim.sh：模擬自我測試與基準
+
+### 4.1 它做什麼
+
+建置模擬版 `llm`，在 `$OUT_DIR/run` 裡執行 `llm --selftest <核心檔>`，再和受版本控制的基準
+`llm/scripts/host/selftest_sim.baseline` 比對。`llm --selftest` 是上游引擎內建的自我測試：每種模型
+架構用一個合成的小 GGUF，比對 logits 與雙精度參考值等。
+
+基準把穩定引擎在這台主機上的行為固定下來：實驗層或 fork 腳本的改動，都不能讓結果變差。上游的引擎在
+模擬器上本來就有一些檢查失敗；這些「已知的失敗」記錄在基準裡，不算退步。
+
+```sh
+EWOKOS_SYS=<主倉庫>/system sh llm/scripts/host/selftest_sim.sh
+```
+
+fork 的樹上這行的結果：`這次：通過 569、失敗 25；基準：通過 569、失敗 25`，`結果：通過（沒有退步）`。
+
+### 4.2 比對的模型：記錄什麼、什麼算失敗、什麼只是資訊
+
+**失敗鍵**：`<區段標題> :: <檢查名稱>`，兩者裡的數字都換成 `#`。區段是輸出裡 `== ... ==` 的標題。
+
+**基準記錄的東西**（檔案格式，`#` 開頭是註解）：
+
+| 行 | 意思 |
+| --- | --- |
+| `passed <N>` | 通過項數：之後不得少於 N |
+| `failed <M>` | 失敗項數：之後不得多於 M |
+| `section <p> <f> <區段標題>` | 每個區段的通過數 p 與失敗數 f，依出現順序 |
+| `fail <n> <鍵>` | 已知的失敗鍵與出現次數，依字典序 |
+| `abort <原因>` | 最多一行：已接受的提早中止（4.5） |
+
+檔案開頭的註解另外記錄產生時的核心檔、模式（補齊或嚴格）與補上的核心。fork 的基準：`passed 569`、
+`failed 25`、18 個 `section`、4 個 `fail` 鍵、沒有 `abort`。
+
+**算失敗**（任何一條就失敗，結束碼 1）：
+
+- 輸出裡沒有 `selftest: N passed, M failed` 摘要行；
+- 通過數比基準少，或失敗數比基準多；
+- 出現基準裡沒有的失敗鍵，或某個已知鍵的次數變多；
+- 基準裡的區段不見了，或區段的通過數變少；
+- 含 `[PASS]`／`[FAIL]` 的行數和摘要行對不起來；看起來是失敗、卻不是 `  [FAIL] <檢查名稱>` 格式的行；
+- 輸出裡有 `load failed`，或 `llm` 被訊號中止。
+
+**只是資訊**（印 `資訊`，不算失敗）：新的區段；基準裡失敗、這次通過的鍵；已知鍵的次數變少；通過數變多。
+結果比基準好時，腳本提示可以用 `--update` 更新基準。
+
+**比對抓不到的事**（刻意的限制，基準檔開頭也寫著）：
+
+- 失敗鍵不含位置，只比次數。已知的失敗換到同一個鍵的另一個位置、次數不變時，不會被發現。
+- 不記錄已知失敗的數值（例如 `max_diff`）。已知的失敗在數值上變得更糟，不會被發現。
+- 有已接受的中止時，中止之後的區段沒有執行，也就沒有比對。
+- 結果只代表這台主機的 CPU、編譯器與最佳化選項；和速度無關，也不代表顯卡上的結果。
+
+前兩條的原因：有幾個已知的失敗只差在捨入誤差，會隨編譯器與主機換位置；記錄位置或數值會讓基準時好時壞。
+通過的檢查由引擎自己的容許誤差判定。
+
+### 4.3 選項、環境變數、結束碼
+
+| 選項 | 意思 |
+| --- | --- |
+| （不帶選項） | 建置、執行、和基準比對 |
+| `--update` | 用這次的結果改寫基準。只接受跑完的結果（有摘要行、沒有 `load failed`、沒有其他問題）；基準裡的 `abort` 記錄會被拿掉 |
+| `--update --accept-abort` | 這次提早中止時，把它記錄成已接受的中止（4.5）。這次跑完了就拒絕（結束碼 1，基準不動）。`--accept-abort` 單獨用是用法錯誤 |
+| `--keep-env` | 不清掉 `LLM_*` 環境變數；結果會註明。不能和 `--update` 合用（結束碼 2） |
+| `--image <路徑>` | 核心檔：目錄（預設 `kuda/cubin`）、`ops.cubin` 或 `ops.fatbin` |
+| `--image-strict` | 嚴格模式：核心檔裡沒有的核心就是沒有（不補齊），並清掉繼承來的 `KUDA_SIM_FILL_TWINS` |
+| `--tree <目錄>` | 拿另一份 projects 檢出（例如同一個上游 commit 的乾淨樹）建置與執行，用這裡的主機腳本、接合層與基準比對。不能和 `--update` 或 `--log` 合用，也不能指向這份檢出本身（結束碼 2） |
+| `--baseline <檔>` | 改用另一個基準檔 |
+| `--log <檔>` | 測試用：不建置也不執行，拿這份輸出和基準比對 |
+| `--selftest` | 用合成的輸出與基準測試比對邏輯本身（不建置、不執行 `llm`）。結果：`自我測試：通過 46、失敗 0` |
+| `-h`、`--help` | 印出腳本開頭的說明 |
+
+**補齊模式**（預設）：執行 `llm` 時設 `KUDA_SIM_FILL_TWINS=1`。上游提交的 `kuda/cubin/ops.cubin`（sm_87）
+常常比 C 對應版本舊；模擬接合層在這個模式下，把核心檔缺少、但有 C 對應版本的核心補進模組的核心表
+（上限 64 個）。`HOST_SIM_IMAGE=bsp` 時沒有補齊模式（腳本會提示）。基準記錄產生它的模式；這次的模式和
+基準不同時，印一行「注意」。
+
+**`LLM_*` 環境變數**：引擎與命令列程式會讀一些 `LLM_*` 變數（例如 `LLM_PB`、`LLM_SPEC_*`），它們會改變
+自我測試實際跑的內容。執行前，腳本從受測那份樹的 `llm/libs`、`llm/bin` 原始碼找出 `getenv("LLM_...")`，
+清掉有設定的，並用一行「注意」列出。
+
+| 環境變數 | 預設 | 意思 |
+| --- | --- | --- |
+| `CC` | `cc` | C 編譯器 |
+| `HOST_OPT` | `-O2` | 最佳化旗標 |
+| `CFLAGS_EXTRA` | 空 | 額外的編譯旗標 |
+| `EWOKOS_SYS` | projects 旁邊的 `system/` | 主倉庫的 `system/` |
+| `OUT_DIR` | `llm/build/selftest_sim` | 建置與執行目錄。自我測試在目前目錄寫暫存 GGUF，所以一律在 `$OUT_DIR/run` 裡執行 |
+| `KUDA_SIM_FILL_TWINS` | 由腳本設定 | 補齊模式設 `1`，`--image-strict` 時清掉 |
+| `LLM_*` | 清掉 | 見上面；`--keep-env` 保留 |
+
+| 結束碼 | 意思 |
+| --- | --- |
+| 0 | 通過（沒有退步），或 `--update` 成功 |
+| 1 | 退步；或拒絕用有問題的結果更新基準（基準不動） |
+| 2 | 用法錯誤，或基準檔格式不對 |
+| 3 | 建置失敗（記錄在 `$OUT_DIR/build.log`） |
+| 4 | 缺少前置條件：`system/` 或核心檔不存在 |
+
+### 4.4 出現新的失敗時：先分清楚來源
+
+失敗時，記錄最後會印出處理步驟（`== 怎麼處理新的失敗項目／變少的通過數`、`== 怎麼處理提早中止的自我測試`）。
+步驟是：
+
+1. 在同一個上游 commit 的乾淨上游樹上跑同樣的檢查：
+
+   ```sh
+   git worktree add --detach <暫存目錄> <上游 commit>
+   EWOKOS_SYS=<主倉庫>/system sh llm/scripts/host/selftest_sim.sh --tree <暫存目錄>
+   git worktree remove <暫存目錄>
+   ```
+
+   乾淨的上游樹也出現同樣的失敗鍵（或在同一個區段之後、因同樣的原因中止）→ 來自上游在這台主機上的
+   行為，不是 fork 的退步。
+2. 只有 fork 的樹出現 → fork 的退步，先修好，不要更新基準。
+
+### 4.5 已接受的中止
+
+合併上游之後，自我測試可能跑不到摘要行（例如某個模型載入失敗）。查明原因在上游之後，可以把這次的中止
+記成基準裡唯一的一行 `abort <原因>`：
+
+- 原因的寫法：模型載入失敗時是 `load failed: <模型檔>; kernels not supplied: <補不上的核心>`；其他中止是
+  最後一行 `llm: ...` 診斷（數字換成 `#`、路徑只留檔名）。中止的位置是基準裡最後一個區段。
+- 之後每次執行，必須在同一個區段之後、因同樣的原因中止。中止前的區段照常比對失敗鍵、區段通過數，以及
+  整理不出鍵的失敗行；摘要行的規則（通過數、失敗數、`[PASS]`／`[FAIL]` 行數的核對）不用，`load failed`
+  也不再算失敗（它就是記錄下來的原因）。`llm` 被訊號中止仍然算失敗。通過時印出 `已接受的例外：<原因>`，
+  閘門的最後一行也會註明（2.5）。
+- 記錄會自己失效：這次跑完了、或中止的原因或位置不同，都算失敗，訊息是
+  `已接受的例外不再相符（…）：…`，後面接下列兩種說明之一：
+  - 跑完了：`基準要重新審查，再用 --update 重新記錄（sh …/selftest_sim.sh --update）`；
+  - 還是中止，只是原因或位置不同：`基準要重新審查：先確認新的中止是上游造成的（例如用 --tree <乾淨的上游檢出> 比對），再用 --update --accept-abort 重新記錄（sh …/selftest_sim.sh --update --accept-abort）`。
+
+  嚴格模式下兩種說明的指令後面都會加上 ` --image-strict`。
+
+### 4.6 負責任地更新基準
+
+基準受版本控制，它是「什麼算退步」的定義。改寫它就是改寫閘門，所以每次都要有人審查。
+
+**用 `--update` 之前**（結果變好，或查明新的失敗來自上游）：
+
+- 執行的人：先不帶選項跑一次，讀完「失敗」與「資訊」行。新的失敗鍵或變少的通過數，要先用 `--tree`
+  確認來自上游（4.4）。不要在設了 `LLM_*` 變數的 shell 裡想辦法繞過（`--keep-env` 不能和 `--update` 合用）。
+- 更新後讀 `git diff llm/scripts/host/selftest_sim.baseline`：`passed`／`failed`、每個 `section` 的數字、
+  每個新增或拿掉的 `fail` 鍵都要說得出原因。
+- 提交說明寫：為什麼改、`--tree` 比對的結果、上游 commit（如果和合併有關）。
+- 審查提交的人：確認 diff 裡沒有說不出原因的新失敗鍵，也沒有不見的區段。
+
+**用 `--update --accept-abort` 之前**（標準更高，因為中止之後的區段都不再檢查）：
+
+- 在同一個上游 commit 的乾淨樹上用 `--tree` 跑一次：必須在同一個區段之後、因同樣的原因中止，失敗鍵也
+  相同。只有 fork 的樹中止，就是 fork 的問題，不能記錄。
+- 讀這次的 `原因：` 行、中止前的區段與新的失敗鍵。
+- 更新後讀 diff：應該只有中止前的區段、新的 `abort` 行與檔頭註解的變化。
+- 提交說明寫：上游 commit、中止的原因、`--tree` 比對的結果、新的失敗鍵。
+- 上游修好之後，記錄會自己失效（4.5），這時重做這一節。
+
+---
+
+## 5. api_lock.sh：穩定 API 的鎖
+
+### 5.1 它鎖什麼
+
+「只新增」的機械定義：五個穩定標頭的公開項目只能增加，不能改動或移除。
+
+| 標頭 | 鎖定檔 | 項目數（fork 的樹） |
+| --- | --- | --- |
+| `kuda/include/kuda.h` | `llm/scripts/host/locks/kuda.h.lock` | 149 |
+| `kuda/include/kuda_sim.h` | `llm/scripts/host/locks/kuda_sim.h.lock` | 14 |
+| `llm/include/llm.h` | `llm/scripts/host/locks/llm.h.lock` | 64 |
+| `llm/include/gguf.h` | `llm/scripts/host/locks/gguf.h.lock` | 86 |
+| `llm/include/tok.h` | `llm/scripts/host/locks/tok.h.lock` | 20 |
+
+每個鎖定項目是一行：
+
+| 項目 | 內容 |
+| --- | --- |
+| `decl <宣告>` | 函式原型、typedef 等；參數名稱不計（改名不算破壞） |
+| `define <名稱> <值>` | 有值的 `#define`；整數字面值一律換成十進位（`0x10` 和 `16` 相同）；沒有值的不鎖 |
+| `enum <名稱> = <值>` | 列舉常數；沒寫值的照 C 規則推算 |
+| `struct <型別> #<序號> <成員>` | 結構成員，帶序號：成員只能加在最後面 |
+| `cond <條件> <項目>` | 在 `#if`／`#ifdef` 等條件裡的項目（include guard 與 `__cplusplus` 區塊不算條件） |
+
+抽取規則的細節（註解、接行、條件編譯、include guard）在 DESIGN 1.7 與腳本開頭。
+
+### 5.2 什麼算破壞
+
+檢查通過的條件：鎖定檔的每一行都還在目前的標頭裡（多出來的不管），而且沒有巨集遮蓋。下列都算失敗
+（結束碼 1）：
+
+- 改了宣告的型別、改了 define 或列舉的值、刪掉項目、在結構中間插入或刪除成員；
+- 把鎖定的項目移進新的條件編譯裡（算「被移除」）；
+- `#undef` 鎖定的 define，或不先 `#undef` 就換值重新 `#define`（用同一個值重新定義沒有影響）；
+- 巨集遮蓋：任何一個鎖定標頭裡的 `#define` 或 `#undef`，名稱和鎖定的宣告、typedef、列舉常數、結構的
+  標籤或成員相同；在別的標頭用不同的內容 `#define` 鎖定的 define；在 guard 那一行以外 `#define` 某個
+  鎖定標頭的 guard 名稱；
+- 標頭存在卻沒有鎖定檔、鎖定檔裡一項都沒有、或標頭不見了但鎖定檔還在。
+
+**只是資訊**：新增的項目不列出；`kuda/libs/kuda/include/kuda_sim.h` 和 `kuda/include/kuda_sim.h` 內容不同時
+印一行「注意」，不算失敗（主機建置只看 `kuda/include` 那份；上游只改了其中一份時，回報上游）。
+
+限制：鎖的是文字形式，不檢查語意；行為由第 4 節的基準把關。
+
+### 5.3 選項與結束碼
+
+| 選項 | 意思 |
+| --- | --- |
+| （不帶選項） | 檢查。通過時最後一行 `結果：通過（只有新增，沒有破壞）` |
+| `--update` | 用目前的標頭改寫全部鎖定檔，這也是建立鎖定檔唯一的方法 |
+| `--root <目錄>` | 到這個目錄底下找標頭（結構同 projects），例如拿上游較新的標頭來檢查；預設是這份檢出。和 `--update` 一起用時，用那裡的標頭寫鎖定檔 |
+| `--locks <目錄>` | 鎖定檔所在的目錄，預設 `llm/scripts/host/locks` |
+| `--print <標頭檔>` | 只印出這個標頭抽取出來的項目（除錯用） |
+| `--selftest` | 在暫存目錄寫自己的小標頭與鎖定檔，跑應該失敗與應該通過的改法（不讀目前的標頭）。結果：`自我測試：通過 95、失敗 0` |
+| `-h`、`--help` | 印出腳本開頭的說明 |
+
+結束碼：0 通過；1 有項目被改動或移除，或自我測試失敗；2 用法錯誤。
+
+每個標頭的結果一行，例如 `  通過  kuda/include/kuda.h（鎖定 149 項，目前 149 項）`。失敗時列出不見的
+鎖定項目，最後一行 `結果：失敗（穩定 API 被改動；刻意的改動請用 --update 更新鎖定檔並說明原因）`。
+
+### 5.4 負責任地更新鎖定檔
+
+fork 的規則是只新增（DESIGN C1、G2）：fork 自己的改動不應該需要 `--update`。會用到它的只有兩種情況：
+
+- **合併上游之後，上游新增了穩定項目**：檢查照樣通過，`--update` 只是把新項目也鎖起來（6.4 的步驟 2）。
+- **上游刻意改了 API**：檢查會失敗。先確認改動真的來自上游（例如 `--root <乾淨的上游檢出>`），而 fork 的
+  程式（實驗層、轉接層）跟著改好了，再 `--update`。
+
+審查：
+
+- 執行的人：讀 `git diff llm/scripts/host/locks/`。只有 `+` 行是新增；每一行 `-` 都是一個被改動或移除的
+  穩定項目，要說得出是哪個上游 commit 改的。
+- 提交說明寫：為什麼更新、上游 commit、diff 裡每一行 `-` 的原因。
+- 審查提交的人：fork 自己的改動帶著鎖定檔的 `-` 行，就是違反只新增的原則，退回。
+- 鎖定檔開頭寫著「請不要手動修改」：一律用 `--update` 產生。
+
+---
+
+## 6. 合併上游之後
+
+fork 會定期合併上游。這一節是合併之後讓閘門重新變綠的步驟，以及上游那一側兩個已知的行為。
+下面的輸出是在這台主機上，把 fork 目前的樹和上游 projects `99504d1`、上游主倉庫 `c2bd271` 合併後
+實際照做看到的；上游再前進之後，細節（檔名、數字）會不同，但步驟一樣。
+
+### 6.1 開始之前
+
+- 先把 fork 這邊要提交的改動提交好，閘門在 fork 的樹上是 `結果：全部通過`。
+- 舊版 `llm/experimental/tests/run.sh` 留下的工作目錄（沒有 `.x_tests_run` 標記檔）會被拒絕（結束碼 2）。
+  手動刪掉一次，或用新的 `CHECK_HOST_OUT`。
+
+### 6.2 合併的順序
+
+兩個倉庫：主倉庫（ewokos，含 `system/`）與它的子模組 projects（這個倉庫）。上游分別是
+`https://github.com/MisaZhu/ewokos.git`（分支 `master`）與 `https://github.com/MisaZhu/ewokos.projects.git`
+（分支 `main`）。
+
+順序：先開始主倉庫的合併（為了拿到合併後的 `system/`），再在 projects 裡合併、檢查、提交，最後回到
+主倉庫，把子模組指標指向合併後的 projects commit，完成主倉庫的合併。
+
+1. 主倉庫，開始合併：
+
+   ```sh
+   git remote add upstream https://github.com/MisaZhu/ewokos.git    # 第一次才需要
+   git fetch upstream
+   git merge upstream/master
+   ```
+
+   唯一的衝突是子模組指標 `projects`（`git status` 顯示 `UU projects`）。`.gitmodules` 會自動合併：上游
+   新加的子模組照收，fork 的 projects 網址不變。先不要解決這個衝突；`system/` 已經是合併後的內容，
+   projects 底下的檔案也沒有被動到。
+
+2. projects（在主倉庫的 `projects/` 目錄裡）：
+
+   ```sh
+   git remote add upstream https://github.com/MisaZhu/ewokos.projects.git    # 第一次才需要
+   git fetch upstream
+   git merge upstream/main
+   ```
+
+   這次試的合併沒有衝突。fork 只改 fork 自己的檔（DESIGN C1），所以通常不會衝突；有衝突的話，上游的
+   檔一律取上游的版本。
+
+3. 在 projects 跑閘門（6.3）、做手動步驟（6.4）、再跑閘門（6.5），然後提交。
+
+4. 回到主倉庫，把指標指向剛才的 projects commit，完成合併：
+
+   ```sh
+   git add projects
+   git commit
+   ```
+
+`system/` 不在預設位置時，閘門要加 `EWOKOS_SYS=<合併後的主倉庫>/system`。這台主機上的試驗是在獨立的
+檢出裡做的（主倉庫的合併停在衝突狀態、projects 另外合併）；在子模組目錄裡直接操作的流程沒有實際跑過。
+
+### 6.3 手動步驟之前的閘門
+
+```sh
+sh llm/scripts/check_host.sh
+sh llm/scripts/check_host.sh --cc clang
+```
+
+預期結束碼 1，兩項失敗，其他通過（gcc 實際看到的）：
+
+```text
+  b1        失敗    30 秒  B1 轉接層自檢：結束碼 1；共 46 項：通過 45、失敗 1；記錄：<輸出目錄>/b1.log
+  selftest  失敗    14 秒  模擬自我測試與基準：自我測試 結束碼 1（這次：通過 ?、失敗 ?（中止前數到：通過 567、失敗 9）；基準：通過 569、失敗 25），比對邏輯 結束碼 0；記錄：<輸出目錄>/selftest.log
+  simimg    通過     3 秒  主機模擬接合層：sim_image: 659 passed, 0 failed
+  api       通過     9 秒  API 鎖：結果：通過（只有新增，沒有破壞）；鎖定邏輯 自我測試：通過 95、失敗 0
+  x         通過    47 秒  實驗層測試：結果：全部通過（10 項，檢查通過 6061、失敗 0）
+  abi       通過     1 秒  實驗核心 ABI：abi_check：全部通過（8 個核心檔，clang sm_90）
+
+結果：有 2 項失敗（記錄在 <輸出目錄>）
+```
+
+- **b1** 只有 [7] 失敗，而且是刻意的：上游加了核心檔，fork 的 manifest 還沒分類它們：
+
+  ```text
+  失敗  kernels.manifest 沒有涵蓋全部核心檔。未分類的檔：gated_delta.cu gelu_mul.cu q5k_row.cu rms_add.cu rms_add_scale.cu rms_add_scale_norm.cu rope_neox_part.cu scale_f32.cu sigmoid_mul.cu ssm_conv.cu
+  ```
+
+  `b1.log` 的 [7] 寫了四個分組（required、optional、other、gpu）的意思與判斷方法。
+- **selftest** 失敗，原因都在上游（6.6）：
+
+  ```text
+  原因：load failed: llm_selftest_qwen35.gguf; kernels not supplied: gdn_step rope_neox_part sigmoid_mul ssm_conv_silu vadd；中止在區段「gemma4 quantized: …」之後
+  ```
+
+  還有：`輸出裡有「load failed」`；`（不見了）llama F32: long sequence …` 與 `llama quantized: long sequence …`
+  兩個區段沒有執行；`qwen2 quantized` 的通過數 36 → 34、`qwen3 quantized` 36 → 30；兩個新的失敗鍵
+  （結尾是 `:: pair==incr pos # col #`，一個 qwen2、一個 qwen3）。
+
+### 6.4 手動步驟
+
+**步驟 1：分類新的核心檔（b1 [7]）。** 在 `kuda/scripts/kernels.manifest` 的 `optional gelu.cu` 下一行加入：
+
+```text
+# q5k_row.cu, scale_f32.cu: gemma4 refuses to load without them (with
+# gelu.cu and rope_neox.cu); both are also in llm.c's optional table.
+optional q5k_row.cu
+optional scale_f32.cu
+# Fused accelerators from llm.c's optional table; each has a fallback
+# through the unfused kernels.
+optional rms_add.cu
+optional rms_add_scale.cu
+optional rms_add_scale_norm.cu
+optional gelu_mul.cu
+# qwen35 refuses to load without these ("qwen35 needs kernel ..."):
+# ssm_conv_silu, gdn_step, rope_neox_part, sigmoid_mul.
+optional ssm_conv.cu
+optional gated_delta.cu
+optional rope_neox_part.cu
+optional sigmoid_mul.cu
+```
+
+再把同樣十行 `optional …`（不含註解，順序相同）加進 `kuda/scripts/build_cubins_sm120.sh` 的
+`FALLBACK_MANIFEST`，也放在 `optional gelu.cu` 下一行；[7] 會逐行比對兩者。這十行要在合併之後才加：
+合併之前那些檔還不存在，`build_cubins_sm120.sh` 對每一行印一則
+`注意：清單列了 <檔名>，但找不到這個檔，略過`（b1 照樣是 46 項全部通過，但清單和樹對不上）。
+
+分類的理由（讀上游 `llm/libs/engine/src/llm.c` 的 `kuda_setup()`）：十個檔的核心都不是用 `CHECK(...)`
+取用的，所以都不是 `required`。`ssm_conv_silu`、`gdn_step`、`rope_neox_part`、`sigmoid_mul` 是 qwen35 載入
+時要的；`q5k_row`、`scale_f32` 在選用表裡，gemma4 載入時要；`rms_add`、`rms_add_scale`、`rms_add_scale_norm`、
+`gelu_mul` 在選用表裡，缺了退回沒有融合的路徑。在 RTX 5090 上，其中任何一個編不過時，它會從 `ops.cubin`
+拿掉（結束碼仍是 0），需要它的模型（qwen35 或 gemma4）就無法從那份 `ops.cubin` 載入（未在 RTX 5090 上驗證）。
+
+做完之後 `sh llm/scripts/check_host.sh --only b1` 是 `共 46 項：通過 46、失敗 0`。
+
+**步驟 2：更新 API 鎖。**
+
+```sh
+sh llm/scripts/host/api_lock.sh --update
+git diff llm/scripts/host/locks/
+```
+
+它改寫全部五個鎖定檔（149、14、71、86、20 項），但只有 `llm.h.lock` 有變化，新增 7 行，都是上游新的穩定項目：
+
+```text
++decl int llm_draft_mtp(void *, const int *, int, int *, int)
++decl int llm_has_mtp(const llm_engine *)
++decl int llm_keep(llm_engine *, int)
++decl int llm_mtp(llm_engine *, int)
++decl int llm_mtp_logits(llm_engine *, int, int, float *)
++decl int llm_ref_mtp(llm_engine *, const int *, int, double *)
++struct llm_stats #009 int prompt_cached
+```
+
+更新前後檢查都通過；這一步不是閘門變綠所必需，但讓鎖保持最新。diff 裡出現 `-` 行時，照 5.4 處理。
+
+**步驟 3：把審查過的中止記進基準。** 普通的 `--update` 會拒絕這次的結果（`--update 不接受（基準檔沒有改動）`），
+因為自我測試沒有跑到摘要行。照 4.6 的要求：
+
+1. 在乾淨的上游樹上確認原因：
+
+   ```sh
+   git worktree add --detach <暫存目錄> upstream/main
+   sh llm/scripts/host/selftest_sim.sh --tree <暫存目錄>
+   git worktree remove <暫存目錄>
+   ```
+
+   必須在同一個區段之後、因同樣的原因中止，並出現同樣兩個新的失敗鍵。這次看到的就是如此
+   （結束碼 1，`原因：` 行與兩個 `pair==incr` 鍵和 fork 的樹相同）。
+2. 讀要記錄的內容：不帶選項跑一次 `sh llm/scripts/host/selftest_sim.sh`，讀它的 `原因：` 行、區段與新的鍵。
+3. 記錄：
+
+   ```sh
+   sh llm/scripts/host/selftest_sim.sh --update --accept-abort
+   ```
+
+   看到的結果（結束碼 0）：
+
+   ```text
+   已更新基準：<…>/selftest_sim.baseline（通過 567、失敗 9、已知失敗鍵 3 個、區段 16 個）
+   ```
+
+4. 讀 `git diff llm/scripts/host/selftest_sim.baseline`。這次的變化：`passed 569` → `567`、`failed 25` → `9`；
+   `qwen2 quantized` 區段 36/0 → 34/2、`qwen3 quantized` 36/0 → 30/6；`gemma4 F32` 23/13 → 36/0、
+   `gemma4 quantized` 24/12 → 35/1（上游修好了大部分 gemma4 的失敗）；兩個 `long sequence` 區段不再記錄
+   （它們在中止之後）；四個舊的 gemma4 鍵換成一個 gemma4 鍵與兩個 `pair==incr` 鍵；新增一行
+   `abort load failed: llm_selftest_qwen35.gguf; kernels not supplied: gdn_step rope_neox_part sigmoid_mul ssm_conv_silu vadd`；
+   檔頭註解的補上的核心從 `vadd` 變成 `（無）`，另加兩行說明中止記錄。
+5. 提交時，說明裡寫上游 commit、中止的原因、步驟 1 的比對結果與兩個新的鍵。
+
+做完三個步驟，projects 裡改了四個檔：`kuda/scripts/kernels.manifest`、`kuda/scripts/build_cubins_sm120.sh`、
+`llm/scripts/host/locks/llm.h.lock`、`llm/scripts/host/selftest_sim.baseline`。
+
+### 6.5 手動步驟之後的閘門
+
+gcc 與 clang 都是結束碼 0：
+
+```text
+  b1        通過    32 秒  B1 轉接層自檢：共 46 項：通過 46、失敗 0
+  selftest  通過    15 秒  模擬自我測試與基準：已接受的例外：load failed: llm_selftest_qwen35.gguf; kernels not supplied: gdn_step rope_neox_part sigmoid_mul ssm_conv_silu vadd（用了基準裡審查過的例外，不是乾淨的通過）；這次：通過 ?、失敗 ?（中止前數到：通過 567、失敗 9）；基準：通過 567、失敗 9（中止前）；比對邏輯 自我測試：通過 46、失敗 0
+  simimg    通過     4 秒  主機模擬接合層：sim_image: 659 passed, 0 failed
+  api       通過     8 秒  API 鎖：結果：通過（只有新增，沒有破壞）；鎖定邏輯 自我測試：通過 95、失敗 0
+  x         通過    47 秒  實驗層測試：結果：全部通過（10 項，檢查通過 6061、失敗 0）
+  abi       通過     1 秒  實驗核心 ABI：abi_check：全部通過（8 個核心檔，clang sm_90）
+
+結果：通過（1 項用了已接受的例外：selftest）
+```
+
+基準是用 gcc 記錄的，clang 的閘門也通過。只要例外還在用，最後一行就不會是 `結果：全部通過`：這提醒
+自我測試不是乾淨的全綠。
+
+沒有 `system/` 時：`結果：通過（1 項略過；2 項部分略過：b1 x）`。合併之後，上游的穩定版 CLI 需要 `system/`
+的標頭 `<ewoksys/vfsc.h>`，所以 x 裡用到它的三個測試（test_ext、test_e2e、smoke）略過，x 是
+`結果：通過（3 項略過）（10 項，檢查通過 5460、失敗 0）`。
+
+### 6.6 上游那一側的兩個行為
+
+這兩件事都在上游的檔裡（`kuda/libs`、`kuda/cubin`、`llm/libs`），fork 依 DESIGN C1 不修改；應該回報上游。
+
+**(a) 核心表滿了：qwen35 在模擬器上無法載入。**
+
+- 是什麼：上游提交的 `kuda/cubin/ops.cubin` 剛好有 64 個核心，也就是模組核心表的上限
+  （`KUDA_MAX_KERNELS`，在 `kuda/libs/kuda/src/internal.h`）。它缺少 `gdn_step rope_neox_part sigmoid_mul
+  ssm_conv_silu vadd`；表已滿，補齊模式補不上，所以 qwen35 的合成模型載入失敗。
+- 怎麼認：`selftest.log` 有
+  `注意  核心檔缺少這些核心，但補不上（核心表已滿：上限 KUDA_MAX_KERNELS＝64，或對應版本的描述不合法）：…`，
+  以及 `原因：load failed: llm_selftest_qwen35.gguf; kernels not supplied: …`。
+- 驗證過的：在模擬器上，fork 的樹與乾淨的上游樹（`--tree`）中止在同一個區段、原因相同。simimg 的測試在
+  這份核心檔上走過「表已滿」的路徑（659 項通過）。
+- 沒驗證的：真顯卡不用這份 sm_87 核心檔，也不經過這張表；RTX 5090 上的 qwen35 是否載入，未在 RTX 5090 上驗證。
+
+**(b) qwen35 的 prefill 會結束行程：`llm: qwen35 verify step of 8 tokens > 4`。**
+
+- 是什麼（讀上游 `llm.c` 得到的）：`q35_forward()` 在 `snap` 為真、而一次的 token 數大於 `Q35_VERIFY_T`（4）
+  時印出這行並結束行程。prefill 的迴圈預設一次送最多 8 個 token（`LLM_PB` 可以改；八欄的 GEMV 核心不齊、
+  只有三欄的時是 3），而 qwen35 的 `stepT()` 一律帶 `snap`，所以在預設設定下，6 個以上 token 的 qwen35
+  提示就會結束行程。
+- 怎麼認：b1 的 [8]（真顯卡版的引擎在假驅動上的煙霧測試）在合併後的樹上會停在這行；它列在
+  `kuda/backends/cuda_driver_b1/tests/run_selfcheck.sh` 的 `SMOKE_ALLOWED_ABORTS` 裡，所以 [8] 仍然通過；
+  `b1.log` 裡 [8] 的通過行寫著 `沒有摘要行（停在允許的中止訊息：llm: qwen35 verify step of 8 tokens > 4）`。
+  自我測試裡它被 (a) 擋在前面，看不到。
+- 預期之後會發生的：上游修好 (a) 而沒修 (b) 時，自我測試會改在這裡中止，原因變成
+  `llm: qwen35 verify step of # tokens > #`，已接受的例外不再相符，selftest 變紅。這是預期的：重做 6.4 的步驟 3。
+- 驗證過的：讀過程式；在假驅動上看到這個中止（b1 [8]）。
+- 沒驗證的：RTX 5090 上預期同樣會結束行程，未在 RTX 5090 上驗證；「修好 (a) 之後」的情況是從程式推論的，
+  沒有實際跑過。
+
+另外，兩個新的 `pair==incr` 失敗鍵是上游新的「兩個 token 一起算」檢查在這台主機上的捨入差異：多欄一起算和
+一欄一欄算的捨入不同（上游 `generate_ids()` 的註解也這麼說）。乾淨的上游樹上也出現同樣的鍵。比對只看鍵的
+次數，不看 `max_diff`（4.2）。
+
+### 6.7 上游改了之後
+
+上游修好 (a) 或 (b) 時，selftest 會以 `已接受的例外不再相符` 變紅。重做 6.4 的步驟 3 的第 1 步（`--tree`
+比對乾淨的上游樹），然後：
+
+- 自我測試跑完了：用 `--update` 記錄一般的基準（會拿掉 `abort` 行），閘門恢復完整比對；
+- 還是中止，只是原因或位置不同：確認原因在上游之後，用 `--update --accept-abort` 重新記錄。

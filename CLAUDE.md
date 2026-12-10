@@ -1,0 +1,96 @@
+# 給接手維護這個 fork 的人
+
+這是 ewokos.projects 的 fork，上游是 `MisaZhu/ewokos.projects`。fork 只在 `kuda/` 與 `llm/` 裡加東西
+（另外就是根目錄的這個檔），其餘目錄和上游相同。下面的路徑都相對於這個目錄（projects 根目錄）；`<主倉庫>` 指包含 `system/` 的
+ewokos 主倉庫檢出。
+
+## fork 加了什麼
+
+- **RTX 5090 路線（路線 B1）**：`kuda/backends/cuda_driver_b1/` 是一層轉接，在連結時取代 libkuda，把 llm
+  用到的 21 個 `ku*` 函式轉給 NVIDIA 官方的 CUDA Driver API。sm_120 核心用
+  `kuda/scripts/build_cubins_sm120.sh` 編，真顯卡版 `llm` 用 `llm/scripts/build_linux_5090.sh` 建置。
+  **未在 RTX 5090 上驗證**：轉接層只在假驅動上測過，這裡沒有產生過任何 cubin。
+- **主機閘門**：`llm/scripts/check_host.sh` 一次跑完六項離線檢查（B1 自檢、模擬自我測試與基準、模擬器
+  映像載入、API 鎖、實驗層測試、實驗核心 ABI）。不需要顯卡，也不需要 CUDA Toolkit。
+- **實驗層**：`llm/experimental/` 與 `kuda/experimental/`。三個訓練用的演算法（RMSNorm 權重折疊、分塊
+  交叉熵、top-K 加尾桶的 KL 蒸餾損失）與它們的實驗核心模組 `ops_x`。只新增，不改穩定版的行為與 API。
+
+## 檔案歸屬
+
+| 類別 | 路徑 | 規則 |
+| --- | --- | --- |
+| 上游的 | `kuda/libs`、`kuda/include`、`kuda/cubin`、`kuda/README.md`、`llm/libs`、`llm/include`、`llm/bin`、`llm/tests`、`llm/README.md`、`llm/docs`、所有 Makefile、`kuda/` 與 `llm/` 以外的一切；`llm/scripts/` 的 `run_sim_selftest.sh`、`build_host_server.sh`、`run_host_tests.sh` 與伺服器 HTTP 介面的測試腳本（那裡唯一的 `test_*.sh`） | 不改、不搬、不改名 |
+| fork 的 | `kuda/backends/**`、`kuda/experimental/**`、`kuda/scripts/kernels.manifest`、`kuda/scripts/build_cubins_sm120.sh`、`llm/experimental/**`、`llm/scripts/check_host.sh`、`llm/scripts/build_linux_5090.sh`、`llm/scripts/host/**`、`llm/scripts/README.md`、這個檔 | 可以改；改完跑閘門 |
+
+唯一的例外：上游的 `llm/libs/engine/src/llm.c` 帶著 fork 原有的 `LLM_REAL_CUDA` 修改，以及照上游原文移植
+的兩個修正（`weights_bind()` 補上 `ALLOC(w_inp_gate); ALLOC(w_proj); ALLOC(w_ple_post_norm); ALLOC(w_layer_scale);`，
+少了它非 gemma4 的模型在主機建置會 SIGSEGV；`generate_ids()` 裡 `tok_is_spm(E.tok)` 前的 `E.tok &&` 空指標防護）。
+不要再往這個檔加東西。細節見 [DESIGN 1.1](llm/experimental/DESIGN.md)。
+
+## 規則 C1–C7
+
+全文與理由在 [llm/experimental/DESIGN.md](llm/experimental/DESIGN.md) 第 0 節。
+
+- **C1** 上游的檔不搬、不改名、不修改（上表）。
+- **C2** 已經寫在文件裡的指令（`build_cubins_sm120.sh`、`build_linux_5090.sh`、`run_selfcheck.sh`）照舊可用：同樣的環境變數、產出、訊息與結束碼。
+- **C3** 需要真顯卡才能確認的事，一律標成「待 RTX 5090 實測」，不當成量測結果。
+- **C4** 建置產物只放在 `llm/build/**` 或呼叫者指定的目錄，不寫進受版本控制的路徑。
+- **C5** C 原始碼註解用英文；fork 腳本的說明、印出的訊息與使用文件用正體中文。
+- **C6** 實驗層只呼叫 B1 轉接層實作的 21 個 `ku*` 函式；`kuModuleLoadData` 只能寫在 `#ifdef KUDA_SIM` 裡。
+- **C7** 需要主倉庫 `system/` 的建置一律用 `SYS=${EWOKOS_SYS:-$(dirname "$PROJS")/system}` 找它；找不到時需要它的項目列為「略過」。
+
+## 每次提交前
+
+```sh
+EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh
+EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --cc clang
+```
+
+- 兩次都要以「通過」結束（結束碼 0）。fork 的樹上應該是 `結果：全部通過`。最後一行是 `結果：通過（…）`
+  時，看括號：略過、部分略過、未執行的項目等於沒有檢查；沒有 `system/` 不算檢查過。
+- 不要用 `--skip` 讓閘門變綠。
+- 改過的 shell 腳本用 `dash -n <腳本>` 檢查語法。
+- `git status` 不應出現建置產物：它們只能在 `llm/build/` 底下（git 不追蹤）。
+
+某一項紅了：看 `llm/build/check_host/<項目>.log`（或 `CHECK_HOST_OUT` 指定的目錄）。各項的意思、常見原因
+與處理方向見 [llm/scripts/README.md](llm/scripts/README.md) 第 2.8 節。原則：先分清楚是 fork 的改動還是上游
+造成的；fork 的退步先修好，不要拿更新基準或鎖定檔來讓它變綠。
+
+## 產生的檔：不手動修改
+
+| 檔案 | 怎麼重新產生 | 什麼時候可以 |
+| --- | --- | --- |
+| `llm/scripts/host/selftest_sim.baseline` | `sh llm/scripts/host/selftest_sim.sh --update`；提早中止的結果用 `--update --accept-abort` | 查明差異來自上游、或結果變好之後；先讀 `git diff`，提交說明寫原因 |
+| `llm/scripts/host/locks/*.lock` | `sh llm/scripts/host/api_lock.sh --update` | 只有上游新增或改了穩定 API 時；diff 裡每一行 `-` 都要說得出原因 |
+
+審查的要求見 [llm/scripts/README.md](llm/scripts/README.md) 第 4.6 與 5.4 節。fork 自己的改動不應該讓
+鎖定檔出現 `-` 行。
+
+## 要加東西時
+
+- 新的實驗演算法：[llm/experimental/README.md](llm/experimental/README.md) 第 6 節（檢查清單）。新的模組目錄
+  `llm/experimental/<模組>/` 靠慣例自動被建置與測試，不必改清單。
+- 新的實驗核心：[kuda/experimental/README.md](kuda/experimental/README.md) 第 5 節（新檔加四個地方）。
+- 兩個主機後端：[kuda/backends/README.md](kuda/backends/README.md)。
+- 在 RTX 5090 上把整套跑起來：[kuda/backends/cuda_driver_b1/README_5090.md](kuda/backends/cuda_driver_b1/README_5090.md)。
+
+## 合併上游之後
+
+步驟在 [llm/scripts/README.md](llm/scripts/README.md) 第 6 節：先合併、跑閘門，再做三個手動步驟（分類新的
+核心檔、更新 API 鎖、把審查過的中止記進基準），再跑閘門。主倉庫那邊只會在子模組指標 `projects` 上衝突。
+
+## 寫結果時的誠實規則
+
+- 這裡沒有 GPU、沒有 nvcc、沒有 CUDA SDK。沒在真顯卡上跑過的事，一律寫「未在 RTX 5090 上驗證」；
+  真顯卡的速度、記憶體、每秒 token 數，在有人實測之前寫「待 RTX 5090 實測」。
+- 只引用量到的數字，並附上產生它的指令。模擬器與假驅動上的數字不是顯卡的結果。
+- 尾桶 KL 是把老師與學生都併成 K+1 個結果（K 個保留的 token 加一個尾桶）之後的精確 KL，是完整詞彙 KL 的
+  **下界**；只有兩個分佈在尾巴裡的形狀相同時才相等。不要稱它為完整的 KL。
+- 不寫沒量過的加速。
+
+## 慣例
+
+- 腳本與工具印出的訊息用正體中文；改既有檔時沿用它原本的註解語言。
+- 腳本是 POSIX sh，要能在 dash 與 mawk 下執行（不用 bash 或 gawk 的擴充）。
+- 建置產物不進檢出：只寫進 `llm/build/` 或指定的輸出目錄。
+- 文件裡的路徑寫成相對於 projects 根目錄；不寫個人的主目錄或暫存路徑。
