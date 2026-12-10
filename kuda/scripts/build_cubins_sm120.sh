@@ -469,9 +469,11 @@ echo
 # ---- 5. 實驗模組 ops_x（不影響結束碼） ----
 # Trial-compile every file of kuda/experimental/ops/manifest, then build one
 # generated aggregate ops_x_all.cu (absolute #include paths, so FAKE_NVCC_FAIL
-# can inject failures) into ops_x.cubin.  If anything fails there is NO
-# ops_x.cubin (the experimental code needs the complete module) and nothing is
-# dropped and retried.  Never changes the exit code.
+# can inject failures) into ops_x.cubin.  If the aggregate does not compile
+# there is NO ops_x.cubin (the experimental code needs the complete module)
+# and nothing is dropped and retried.  A file that fails its own trial compile
+# while the aggregate compiles does not remove ops_x.cubin; it is named in the
+# summary.  Never changes the exit code.
 X_STATE=略過
 X_NOTE=""
 echo "實驗模組 ops_x（編不過不影響結束碼）："
@@ -494,9 +496,16 @@ else
             fi
         done
         rm -f "$X_OUT_DIR/ops_x.cubin"
+        # Files whose name breaks the naming rule (x_a-b.cu) are not kernel
+        # files of the module: dropped with a notice, like their manifest lines.
         for f in "$XOPS"/x_*.cu; do
-            [ -f "$f" ] && echo "${f#"$XOPS"/}"
-        done > "$XL/files.txt"
+            [ -f "$f" ] || continue
+            if printf '%s\n' "${f##*/}" | grep -Eq '^x_[A-Za-z0-9_]+\.cu$'; then
+                echo "${f#"$XOPS"/}"
+            else
+                echo "  注意：$f 不符合命名規則（實驗核心檔要叫 x_<名稱>.cu），不採用（不編進 ops_x.cubin）" >&2
+            fi
+        done 2>&1 > "$XL/files.txt"
         if [ -f "$XOPS/manifest" ]; then
             XMAN="$XOPS/manifest"
         else
@@ -504,6 +513,22 @@ else
             : > "$XMAN"
             echo "  注意：找不到 $XOPS/manifest，改用目錄裡全部的 x_*.cu。"
         fi
+        # Naming rule of the experimental module: kernel files are x_<name>.cu.
+        # Other entries are dropped here with a notice (abi_check.sh fails on
+        # them); the kept lines go to a filtered copy of the manifest.
+        awk -v bad="$XL/manifest.bad" '{
+            line = $0; sub(/#.*/, "", line); n = split(line, w, " ")
+            if (n >= 2 && w[2] !~ /^x_[A-Za-z0-9_]+\.cu$/) {
+                printf "第 %d 行的 %s 不符合命名規則（實驗核心檔要叫 x_<名稱>.cu），不採用\n", FNR, w[2] > bad
+                next
+            }
+            print
+        }' "$XMAN" > "$XL/manifest.checked"
+        if [ -s "$XL/manifest.bad" ]; then
+            sed "s|^|  注意：$XMAN |" "$XL/manifest.bad"
+        fi
+        rm -f "$XL/manifest.bad"
+        XMAN="$XL/manifest.checked"
         classify "$XMAN" "$XL/files.txt" optional "" > "$XL/classes.txt"
         grep "^W$TAB" "$XL/classes.txt" | cut -f2- | sed 's/^/  注意：/'
         XUN=$(awk -F'\t' '$1 == "E" && $5 == "unclassified" { printf "%s ", $3 }' "$XL/classes.txt")
@@ -576,7 +601,22 @@ if [ -n "$NOT_IN_ALL" ]; then
     echo "  只試編、沒有放進 ops.cubin 的檔（ops_all.cu 沒有引入）：$NOT_IN_ALL"
 fi
 case $X_STATE in
-    通過) echo "  實驗模組 ops_x（不影響結束碼）：通過，$X_OUT_DIR/ops_x.cubin" ;;
+    通過)
+        echo "  實驗模組 ops_x（不影響結束碼）：通過，$X_OUT_DIR/ops_x.cubin"
+        # Where llm_x looks for it without --module (llm_x.c x_module_path):
+        # next to the stable cubin, then llm/build/cubin_<arch>/ when the
+        # stable cubin lies in kuda/cubin/<arch>/.  Directories are compared
+        # resolved (same_dir), so a relative OUT_DIR or a trailing slash that
+        # names the default place counts as the default place.
+        if same_dir "$X_OUT_DIR" "$OUT_DIR" ||
+           { same_dir "$X_OUT_DIR" "$PROJS/llm/build/cubin_$CUDA_ARCH" && same_dir "$OUT_DIR" "$KUDA/cubin/$CUDA_ARCH"; }; then
+            echo "    llm_x ce 的 --cubin 指向 $OUT_DIR 時，不給 --module 也會在這裡找到它；"
+        else
+            echo "    它不在 llm_x 預設會找的位置（--cubin 的目錄、或 llm/build/cubin_<架構>/），llm_x ce 要用 --module 指定；"
+        fi
+        echo "    selftest 與 bench 一律要用 --module $X_OUT_DIR/ops_x.cubin 指定。"
+        [ -z "$X_NOTE" ] || echo "    注意：合併編譯通過，但有核心檔$X_NOTE"
+        ;;
     失敗) echo "  實驗模組 ops_x（不影響結束碼）：失敗，沒有產生 ops_x.cubin。$X_NOTE" ;;
     *)    echo "  實驗模組 ops_x（不影響結束碼）：略過（$X_NOTE）" ;;
 esac

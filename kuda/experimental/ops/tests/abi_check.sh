@@ -21,7 +21,11 @@
 #
 # 會檢查：
 #   1. manifest：目錄裡每個 x_*.cu 都要列在 manifest；manifest 列的檔案都要存在，
-#      群組只能是 required/optional/other/gpu，不能重複。
+#      群組只能是 required/optional/other/gpu，不能重複。命名規則：核心檔一律叫
+#      x_<名稱>.cu（<名稱> 只用英數字與底線）；manifest 裡不符合的項目、以及目錄裡
+#      名稱不符合的 .cu 檔都算失敗（模擬、測試與 ops_x.cubin 只認 x_<名稱>.cu）；
+#      名稱不符合的 x_*.cu（例如 x_a-b.cu）不做後面的檢查，build_cubins_sm120.sh
+#      也不會把它編進 ops_x.cubin。
 #   2. 描述表：每一列 nparams 等於 param_size 的個數，每個大小是 4 或 8
 #      （只允許指標、int、float），最多 32 個參數、最多 64 個核心。
 #   3. PTX：每個 x_<名稱>.cu 剛好定義一個入口，名稱就是 x_<名稱>（extern "C"，沒有
@@ -45,6 +49,12 @@ if [ ! -d "$OPS" ]; then
     exit 2
 fi
 OPS=$(cd "$OPS" && pwd)
+# How messages name the kernel directory: repository-relative for the real one.
+if [ "$OPS" = "$PROJS/kuda/experimental/ops" ]; then
+    ODISP=kuda/experimental/ops
+else
+    ODISP=$OPS
+fi
 TABLE="$OPS/sim_xkernels.c"
 MANIFEST="$OPS/manifest"
 for f in "$TABLE" "$MANIFEST"; do
@@ -107,17 +117,25 @@ fi
 FAIL=0
 
 # ---- 1. manifest --------------------------------------------------------------
-# Listed files: "<group> <file>" per non-comment line.
+# Listed files: "<group> <file>" per non-comment line.  Entries that do not
+# follow the naming rule x_<name>.cu are rejected (not used below): the sim
+# build, the tests and this check only know x_*.cu files.
 awk '
     { sub(/#.*/, "") }
     NF == 0 { next }
     NF < 2 { printf "BAD 第 %d 行只有一個欄位：%s\n", FNR, $0; next }
+    { print "LIST", $2 }
     $1 != "required" && $1 != "optional" && $1 != "other" && $1 != "gpu" {
         printf "BAD 第 %d 行的群組「%s」不是 required/optional/other/gpu\n", FNR, $1
+    }
+    $2 !~ /^x_[A-Za-z0-9_]+\.cu$/ {
+        printf "BAD 第 %d 行的 %s 不符合命名規則：實驗核心檔要叫 x_<名稱>.cu（<名稱> 只用英數字與底線，入口函式也叫 x_<名稱>），這一行不採用；請把檔案和這一行都改名\n", FNR, $2
+        next
     }
     seen[$2]++ { printf "BAD %s 在 manifest 裡重複\n", $2; next }
     { print "FILE", $2 }
 ' "$MANIFEST" > "$WORK/manifest.txt"
+NLIST=$(grep -c '^LIST ' "$WORK/manifest.txt")
 if grep -q '^BAD ' "$WORK/manifest.txt"; then
     sed -n 's/^BAD /失敗  manifest：/p' "$WORK/manifest.txt"
     FAIL=1
@@ -128,15 +146,38 @@ for f in $(sed -n 's/^FILE //p' "$WORK/manifest.txt"); do
         FAIL=1
     fi
 done
+# x_*.cu files whose name breaks the rule (x_a-b.cu, x_.cu) are reported once
+# here and left out of the PTX and aggregate steps, as build_cubins_sm120.sh
+# leaves them out of ops_x.cubin; asking for a manifest line would not help,
+# because such a line is rejected above.
+valid_name() { printf '%s\n' "$1" | grep -Eq '^x_[A-Za-z0-9_]+\.cu$'; }
+: > "$WORK/badname.txt"
 NCU=0
 for src in "$OPS"/x_*.cu; do
     [ -f "$src" ] || continue
     NCU=$((NCU + 1))
     base=$(basename "$src")
-    if ! grep -qx "FILE $base" "$WORK/manifest.txt"; then
-        echo "失敗  $base 沒有列在 manifest"
+    if ! valid_name "$base"; then
+        echo "失敗  $base 不符合命名規則：實驗核心檔要叫 x_<名稱>.cu（<名稱> 只用英數字與底線，入口函式也叫 x_<名稱>）；這個檔不採用（不檢查、不編進 ops_x.cubin），請改名（manifest 裡有它的那一行也要一起改）"
+        echo "$base" >> "$WORK/badname.txt"
+        FAIL=1
+    elif ! grep -qx "FILE $base" "$WORK/manifest.txt"; then
+        echo "失敗  $base 沒有列在 manifest（$ODISP/manifest 要加一行「optional $base」）"
         FAIL=1
     fi
+done
+# .cu files outside the naming rule are not kernels to anything that builds
+# ops_x: report them instead of ignoring them silently.
+for src in "$OPS"/*.cu; do
+    [ -f "$src" ] || continue
+    base=$(basename "$src")
+    case $base in
+        x_*.cu) ;;
+        *)
+            echo "失敗  $base 不符合命名規則：實驗核心檔要叫 x_<名稱>.cu，否則模擬、測試與 ops_x.cubin 都不會用到它"
+            FAIL=1
+            ;;
+    esac
 done
 if [ "$NCU" -eq 0 ]; then
     echo "失敗  $OPS 裡沒有任何 x_*.cu"
@@ -168,6 +209,7 @@ awk '
 : > "$WORK/ptx.txt"
 for src in "$OPS"/x_*.cu; do
     [ -f "$src" ] || continue
+    grep -qxF "$(basename "$src")" "$WORK/badname.txt" && continue
     base=$(basename "$src" .cu)
     if ! ptx_compile "$src" "$WORK/$base.ptx" "$WORK/$base.log"; then
         echo "失敗  $base.cu：clang -x cuda 編譯失敗："
@@ -217,7 +259,7 @@ for src in "$OPS"/x_*.cu; do
 done
 
 # ---- compare ------------------------------------------------------------------
-cat "$WORK/table.txt" "$WORK/ptx.txt" | awk '
+cat "$WORK/table.txt" "$WORK/ptx.txt" | awk -v odisp="$ODISP" '
     $1 == "X" { printf "失敗  描述表裡 %s 這一列無法解析（每列要寫在同一行：{ \"名稱\", 個數, { 大小... }, 呼叫函式, 旗標 }）\n", $2; bad++; next }
     $1 == "T" {
         if ($2 in tab) { printf "失敗  描述表裡 %s 重複\n", $2; bad++; next }
@@ -260,7 +302,12 @@ cat "$WORK/table.txt" "$WORK/ptx.txt" | awk '
             else bad++
         }
         for (k in ptx)
-            if (!(k in tab)) { printf "失敗  %s：%s 定義了它，但描述表裡沒有\n", k, ptxfile[k]; bad++ }
+            if (!(k in tab)) {
+                printf "失敗  %s：%s 定義了它，但描述表 %s/sim_xkernels.c 裡沒有。新增核心要改四個地方：" \
+                    "manifest 一行；xkernels.h 的原型；sim_xkernels.c 的呼叫函式 inv_%s 與描述表一列；" \
+                    "tests/test_xkernels.c 的 g_expect[] 一列\n", k, ptxfile[k], odisp, k
+                bad++
+            }
         for (f in nent)
             if (nent[f] > 1) { printf "失敗  %s 定義了 %d 個入口（一個檔案只能有一個核心）\n", f, nent[f]; bad++ }
         exit bad ? 1 : 0
@@ -282,6 +329,7 @@ mkdir -p "$WORK/agg"
     done
     for src in "$OPS"/x_*.cu; do
         [ -f "$src" ] || continue
+        grep -qxF "$(basename "$src")" "$WORK/badname.txt" && continue
         grep -qx "FILE $(basename "$src")" "$WORK/manifest.txt" || echo "#include \"$src\""
     done
 } > "$WORK/agg/ops_x_all.cu"
@@ -304,7 +352,12 @@ else
 fi
 
 if [ "$FAIL" -ne 0 ]; then
-    echo "abi_check：失敗（$NCU 個核心檔）"
+    NOK=$(grep -c '^FILE ' "$WORK/manifest.txt")
+    if [ "$NLIST" -eq "$NCU" ] && [ "$NOK" -eq "$NCU" ]; then
+        echo "abi_check：失敗（$NCU 個核心檔）"
+    else
+        echo "abi_check：失敗（manifest 列了 $NLIST 個檔，其中 $NOK 個可用；目錄裡有 $NCU 個 x_*.cu）"
+    fi
     exit 1
 fi
 echo "abi_check：全部通過（$NCU 個核心檔，clang $X_ABI_ARCH）"

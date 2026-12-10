@@ -332,8 +332,9 @@ static void x_help_selftest(void)
         "llm/experimental/DESIGN.md 3.3 的算例），以及裝置路徑 llmx_dev_ce／llmx_dev_kl_tail\n"
         "和參考實作的差距（損失與梯度，容許誤差同 llm/experimental/DESIGN.md 3.2）。\n"
         "裝置路徑另外跑一組對抗性的小案例：K＝V（老師尾桶是空的）、學生尾桶極小（< 1e-7）、\n"
-        "尾桶比值 r 接近 1、log r > 88、chunk＝1 的 KL，以及 H 有 NaN、W 有 +Inf 時必須回報錯誤\n"
-        "（回傳 -1），之後同一個 handle 仍可使用。自己建立 context，不載入模型。\n"
+        "尾桶比值 r 接近 1、log r > 88、chunk＝1 的 KL，以及 H 有 NaN、W 有 +Inf 或 NaN 時\n"
+        "必須由有限值檢查回報錯誤（回傳 -1），之後同一個 handle 仍可使用。\n"
+        "自己建立 context，不載入模型。\n"
         "\n"
         "  --module <檔>  實驗核心模組 ops_x.cubin（真顯卡版必填；模擬版忽略）\n"
         "\n"
@@ -356,7 +357,7 @@ static void x_help_fold(void)
         "輸出先寫到同一個目錄的暫存檔 <輸出>.tmp.<行程編號>.<n>，檢查無誤後才改名成 <輸出>；\n"
         "折疊被中斷（例如 Ctrl-C，或超過檔案大小限制）時這個暫存檔可能留下來，可以放心刪掉。\n"
         "張量大小、型別、位移與中繼資料都不變；在這個引擎裡解碼速度預期不會變快\n"
-        "（norm 權重本來就融合在 GEMV 核心裡），這是一個精確的轉換工具。\n"
+        "（norm 的核心照樣執行，只是乘上的 g 變成 1.0），這是一個精確的轉換工具。\n"
         "\n"
         "範例：\n"
         "  llm_x fold model.gguf model.folded.gguf\n");
@@ -369,7 +370,8 @@ static void x_help_ce(void)
         "\n"
         "算 token 序列的平均下一個 token 交叉熵：位置 0..n-2 的隱藏狀態由引擎算出\n"
         "（llm_ext_hidden），lm_head 以 F32 上傳，然後用分塊 CE（llmx_dev_ce）計算，\n"
-        "目標是 ids[1..n-1]。不支援最後一層有 softcap 的模型（gemma、gemma2），\n"
+        "目標是 ids[1..n-1]。不支援 lm_head 之後有 softcap 的模型（GGUF 帶有\n"
+        "final_logit_softcapping 的檔，一般的 gemma、gemma2 都是），\n"
         "也不支援 llama、mistral、qwen2、qwen3、gemma、gemma2、phi3 以外的架構。\n"
         "\n"
         "  --cubin <檔或目錄>  穩定版核心檔（和 llm --cubin 相同）\n"
@@ -1520,7 +1522,7 @@ out0:
  * Same tolerances as xs_device.  Constructions as in tests/test_dev.c. */
 static void xs_adversarial(x_own *o)
 {
-    char what[200];
+    char what[320];
 
 #ifndef KUDA_SIM
     printf("  （真顯卡版：這組案例還沒有在 RTX 5090 上實測過。用 B1 假驅動建置時核心什麼都不做，\n"
@@ -1573,16 +1575,31 @@ static void xs_adversarial(x_own *o)
     }
 
     /* tail factor r = p_T(tail) / q_tail close to 1: teacher = student
-     * logits + 0.05 U(-1,1), small K, large V, near-uniform logits */
+     * logits + 0.05 U(-1,1), small K, large V, near-uniform logits; then the
+     * teacher's S logits are shifted per row so that log r = +-log_r[c]
+     * exactly (in double; the sign alternates by row).  The device's
+     * absolute error eps in log q_tail (a few ulp(|lse|) times P_S(S) on the
+     * log1p path of tail_lse_for_host in llmx_dev.c) reaches the tail
+     * gradient (1 - r) as eps / |log r|.  With the data alone deciding,
+     * |log r| fell to 2.5e-8 for some seeds and the strict metric failed
+     * (11 of 200 seeds on the sim); fixing |log r| keeps the case out of that
+     * regime for any data.  Measured on the sim (gcc and clang, -O0 and -O2,
+     * this group's seed varied over 0..249): worst gradient error 3.52e-06
+     * (log_r 2e-4, N=1) and 1.72e-06 (log_r 1e-3, N=4) against 3e-5, i.e.
+     * 8.5x and 17x margin, never a failure.  With log q_tail always taken as
+     * the masked LSE difference (the error tail_lse_for_host avoids) the
+     * N=1 case gives 8.05e-05 at seed 44 and fails, which is why log_r[0]
+     * is not larger.  Not measured on a real card. */
     {
         static const size_t cfg[2][4] = {{1, 1000, 8, 1}, {4, 1000, 64, 2}};
+        static const double log_r[2] = {2e-4, 1e-3};
 
         x_rng_seed(44);
         for (int c = 0; c < 2; c++) {
             size_t N = cfg[c][0], V = cfg[c][1], E = cfg[c][2], K = cfg[c][3];
             xs_prob p;
             double *zT = (double *)malloc(N * V * 8), *tl = (double *)malloc(N * K * 8);
-            double lz[4], lpt[4], rmax = 0.0;
+            double lz[4], lpt[4], rmin = INFINITY, rmax = 0.0;
             int *ids = (int *)malloc(N * K * sizeof(int));
             unsigned char *m = (unsigned char *)malloc(V);
             llmx_topk tk;
@@ -1590,28 +1607,56 @@ static void xs_adversarial(x_own *o)
             if (!zT || !tl || !ids || !m) {
                 xs_check(0, "配置主機記憶體", -1, -1);
             } else if (xs_prob_init(&p, N, V, E, 1.0) == 0) {
+                int bad = 0;
+                double rho = log_r[c];
+
                 for (size_t i = 0; i < N * V; i++)
                     zT[i] = p.z[i] + 0.05 * x_rng_f(1.0f);
-                if (llmx_topk_from_logits(zT, N, V, K, ids, tl, lz, lpt) != 0) {
+                bad = llmx_topk_from_logits(zT, N, V, K, ids, tl, lz, lpt) != 0;
+                for (size_t n = 0; n < N && !bad; n++) {
+                    /* lq = log q_tail; shift S by d so that log p_T(tail) =
+                     * lq + s * rho: exp(lse_S + d) = exp(lse_tail) *
+                     * expm1(-(lq + s * rho)) */
+                    double lq, lt, ls, d, s = (n + (size_t)c) % 2 ? 1.0 : -1.0;
+
+                    memset(m, 0, V);
+                    for (size_t j = 0; j < K; j++)
+                        m[ids[n * K + j]] = 1;
+                    lq = xs_lse(p.z + n * V, V, m) - xs_lse(p.z + n * V, V, NULL);
+                    lt = xs_lse(zT + n * V, V, m);
+                    for (size_t v = 0; v < V; v++)
+                        m[v] = !m[v];
+                    ls = xs_lse(zT + n * V, V, m);
+                    d = lt + log(expm1(-(lq + s * rho))) - ls;
+                    for (size_t j = 0; j < K; j++)
+                        zT[n * V + ids[n * K + j]] += d;
+                }
+                if (!bad)
+                    bad = xs_payload_ids(zT, N, V, K, ids, tl, lz, lpt) != 0;
+                for (size_t n = 0; n < N && !bad; n++) {
+                    double lq, lr;
+
+                    memset(m, 0, V);
+                    for (size_t j = 0; j < K; j++)
+                        m[ids[n * K + j]] = 1;
+                    lq = xs_lse(p.z + n * V, V, m) - xs_lse(p.z + n * V, V, NULL);
+                    lr = fabs(lpt[n] - lq);
+                    if (lr < rmin)
+                        rmin = lr;
+                    if (lr > rmax)
+                        rmax = lr;
+                }
+                if (bad) {
                     xs_check(0, "建立 Top-K 資料", -1, -1);
                 } else {
-                    for (size_t n = 0; n < N; n++) {
-                        double lq;
-
-                        memset(m, 0, V);
-                        for (size_t j = 0; j < K; j++)
-                            m[ids[n * K + j]] = 1;
-                        lq = xs_lse(p.z + n * V, V, m) - xs_lse(p.z + n * V, V, NULL);
-                        if (fabs(lpt[n] - lq) > rmax)
-                            rmax = fabs(lpt[n] - lq);
-                    }
                     tk.K = K;
                     tk.ids = ids;
                     tk.logit = tl;
                     tk.logZ = lz;
                     tk.log_ptail = c == 0 ? lpt : NULL;
-                    snprintf(what, sizeof(what), "KL r 接近 1（max|log r| = %.1e，N=%zu V=%zu K=%zu，%s）",
-                             rmax, N, V, K, c == 0 ? "有 log_ptail" : "log_ptail 為 NULL");
+                    snprintf(what, sizeof(what), "KL r 接近 1：|log r| 在 [%.3g, %.3g]（N=%zu V=%zu K=%zu，%s）",
+                             rmin, rmax, N, V, K, c == 0 ? "有 log_ptail" : "log_ptail 為 NULL");
+                    xs_check(rmin >= 0.99 * rho && rmax <= 1.01 * rho, what, -1, -1);
                     xs_kl_vs_ref(o, &p, &tk, 64, what);
                 }
                 xs_prob_free(&p);
@@ -1649,15 +1694,22 @@ static void xs_adversarial(x_own *o)
         }
     }
 
-    /* NaN in H, +Inf in W: CE and KL must return -1 with a message (the
-     * finite check), and the handle must work again afterwards */
+    /* Non-finite H / W: CE and KL must return -1 with the message of the
+     * finite check (check_finite_rows in llmx_dev.c; the message is compared,
+     * so a later row check that also rejects the data does not count), and
+     * the handle must work again afterwards.  The third case is the one of
+     * tests/test_dev.c that only the finite check catches: chunk = 1 and NaN
+     * in a W row that is neither a target nor in S, so that the NaN logits
+     * fill whole chunks. */
     {
         enum { N = 3, V = 53, E = 8, K = 4 };
+        static const char fin_msg[] = "logits 含非有限值";
         xs_prob p;
         double zT[N * V], tl[N * K], lz[N], lpt[N], L, Lce, Lkl;
         int ids[N * K], y[N] = {3, 30, 52};
+        size_t wrow = 17;
         llmx_topk tk;
-        int rc;
+        int rc, ok;
 
         x_rng_seed(46);
         if (xs_prob_init(&p, N, V, E, 5.0) == 0) {
@@ -1679,13 +1731,25 @@ static void xs_adversarial(x_own *o)
                 xs_prob_free(&p);
                 return;
             }
-            for (int bad = 0; bad < 2; bad++) {
-                float *arr = bad == 0 ? p.Hf : p.Wf;
-                size_t pos = bad == 0 ? 1 * E + 3 : 17 * E + 2;
-                float save = arr[pos];
-                const char *nm = bad == 0 ? "H 有 NaN" : "W 有 +Inf";
+            /* first W row (from 17 on) that is no target and in no row's S */
+            for (; wrow + 1 < V; wrow++) {
+                int used = 0;
 
-                arr[pos] = bad == 0 ? NAN : INFINITY;
+                for (int i = 0; i < N; i++)
+                    used |= y[i] == (int)wrow;
+                for (int i = 0; i < N * K; i++)
+                    used |= ids[i] == (int)wrow;
+                if (!used)
+                    break;
+            }
+            for (int bad = 0; bad < 3; bad++) {
+                float *arr = bad == 0 ? p.Hf : p.Wf;
+                size_t pos = bad == 0 ? 1 * E + 3 : bad == 1 ? 17 * E + 2 : wrow * E + 2;
+                size_t chunk = bad == 2 ? 1 : 7;
+                float save = arr[pos], badv = bad == 1 ? INFINITY : NAN;
+                const char *nm = bad == 0 ? "H 有 NaN" : bad == 1 ? "W 有 +Inf" : "W 有 NaN（整塊，chunk＝1）";
+
+                arr[pos] = badv;
                 if (kuMemcpyHtoD(p.dH, p.Hf, N * E * 4) != KUDA_SUCCESS ||
                     kuMemcpyHtoD(p.dW, p.Wf, V * E * 4) != KUDA_SUCCESS) {
                     xs_check(0, "上傳對抗性案例的資料", -1, -1);
@@ -1694,20 +1758,26 @@ static void xs_adversarial(x_own *o)
                 for (int kl = 0; kl < 2; kl++) {
                     double ref = kl ? Lkl : Lce, tol = 1e-5 * (fabs(ref) > 1 ? fabs(ref) : 1);
 
-                    rc = kl ? llmx_dev_kl_tail(o->d, p.dH, p.dW, &tk, N, V, E, 7, &L, 0, NULL, NULL,
-                                               NULL)
-                            : llmx_dev_ce(o->d, p.dH, p.dW, y, N, V, E, 7, &L, 0, NULL, NULL, NULL);
-                    snprintf(what, sizeof(what), "%s %s：回傳 -1 並留下錯誤訊息", kl ? "KL" : "CE", nm);
-                    xs_check(rc == -1 && llmx_dev_error(o->d)[0] != '\0', what, -1, -1);
+                    rc = kl ? llmx_dev_kl_tail(o->d, p.dH, p.dW, &tk, N, V, E, chunk, &L, 0, NULL,
+                                               NULL, NULL)
+                            : llmx_dev_ce(o->d, p.dH, p.dW, y, N, V, E, chunk, &L, 0, NULL, NULL, NULL);
+                    ok = rc == -1 && strstr(llmx_dev_error(o->d), fin_msg) != NULL;
+                    if (ok)
+                        snprintf(what, sizeof(what), "%s %s：回傳 -1，是有限值檢查的訊息", kl ? "KL" : "CE",
+                                 nm);
+                    else
+                        snprintf(what, sizeof(what), "%s %s：要回傳 -1 與有限值檢查的訊息，實際 rc=%d：%s",
+                                 kl ? "KL" : "CE", nm, rc, llmx_dev_error(o->d));
+                    xs_check(ok, what, -1, -1);
                     arr[pos] = save;
                     if (kuMemcpyHtoD(p.dH, p.Hf, N * E * 4) != KUDA_SUCCESS ||
                         kuMemcpyHtoD(p.dW, p.Wf, V * E * 4) != KUDA_SUCCESS) {
                         xs_check(0, "上傳對抗性案例的資料", -1, -1);
                         break;
                     }
-                    rc = kl ? llmx_dev_kl_tail(o->d, p.dH, p.dW, &tk, N, V, E, 7, &L, 0, NULL, NULL,
-                                               NULL)
-                            : llmx_dev_ce(o->d, p.dH, p.dW, y, N, V, E, 7, &L, 0, NULL, NULL, NULL);
+                    rc = kl ? llmx_dev_kl_tail(o->d, p.dH, p.dW, &tk, N, V, E, chunk, &L, 0, NULL,
+                                               NULL, NULL)
+                            : llmx_dev_ce(o->d, p.dH, p.dW, y, N, V, E, chunk, &L, 0, NULL, NULL, NULL);
                     if (rc != 0) {
                         snprintf(what, sizeof(what), "%s %s 之後同一個 handle 仍可使用：%s",
                                  kl ? "KL" : "CE", nm, llmx_dev_error(o->d));
@@ -1719,7 +1789,7 @@ static void xs_adversarial(x_own *o)
                                  fabs(L - ref), tol);
                     }
                     if (kl == 0) {
-                        arr[pos] = bad == 0 ? NAN : INFINITY;
+                        arr[pos] = badv;
                         if (kuMemcpyHtoD(p.dH, p.Hf, N * E * 4) != KUDA_SUCCESS ||
                             kuMemcpyHtoD(p.dW, p.Wf, V * E * 4) != KUDA_SUCCESS) {
                             xs_check(0, "上傳對抗性案例的資料", -1, -1);

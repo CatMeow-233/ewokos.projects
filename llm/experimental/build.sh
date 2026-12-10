@@ -361,6 +361,14 @@ if [ "$TESTS" = 1 ]; then
         # shellcheck disable=SC2086
         tbuild "$_tn" "$_ts" $O_MODS $O_SPEED $O_ENGINE $O_LIBS $O_BACKEND
     done
+    # A module with sources but no test program is compiled, never tested:
+    # say so (tests/run.sh lists it as a 略過 row).
+    for m in $X_MOD_NAMES; do
+        case " $X_MOD_TESTS " in
+            *" $HOST_LLM/experimental/$m/tests/"*) ;;
+            *) echo "  注意  模組 $m 沒有測試程式（llm/experimental/$m/tests/test_*.c）" ;;
+        esac
+    done
     echo "測試程式：$(grep -c '|ok|' "$STATUS") 個建好，$(grep -c '|skip|' "$STATUS") 個略過，$(grep -c '|fail|' "$STATUS") 個失敗（$STATUS）"
 fi
 

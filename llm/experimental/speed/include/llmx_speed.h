@@ -100,9 +100,9 @@ typedef struct {
     const double *logZ;       /* [N]   teacher log-sum-exp over the FULL vocabulary */
     const double *log_ptail;  /* [N] or NULL: log p_T(tail) (-INFINITY allowed).
                                * NULL: derived as log(max(0, 1 - sum_S p_T)),
-                               * which loses precision for tiny tails; with
+                               * which loses precision for tiny tails.  With
                                * K == V (empty tail) the tail mass is taken
-                               * as 0. */
+                               * as 0, given or not (see below). */
 } llmx_topk;
 /*
  * Payload validation (every function taking an llmx_topk, host reference
@@ -115,9 +115,16 @@ typedef struct {
  *   - some logit[i] - logZ > LLMX_TEACHER_TOL (a bucket clearly above 1);
  *   - log_ptail is given and log_ptail > LLMX_TEACHER_TOL;
  *   - log_ptail is given and |sum_S p_T(i) + exp(log_ptail) - 1| > LLMX_TEACHER_TOL;
- *   - log_ptail is NULL and sum_S p_T(i) > 1 + LLMX_TEACHER_TOL.
+ *   - log_ptail is NULL and sum_S p_T(i) > 1 + LLMX_TEACHER_TOL;
+ *   - K == V, log_ptail is given and exp(log_ptail) > LLMX_TEACHER_TOL.
+ * K == V: the student tail is empty, so the teacher tail term is dropped:
+ * a log_ptail that passes the rules above (tail mass at most
+ * LLMX_TEACHER_TOL, e.g. the rounding residue log(1e-16) of a payload built
+ * by another tool) is treated as zero mass, identically by the host
+ * reference and the device path; the loss and gradients are those of
+ * log_ptail = -INFINITY (or NULL).
  * The teacher is NOT renormalised.  Within the tolerance, the loss is the
- * formula above on the given buckets, and the returned gradient equals
+ * formula above on the given buckets (with K == V: without the tail), and the returned gradient equals
  * d loss / d z only up to that inconsistency: it omits the term
  * p_S(u) (sum_S p_T(i) + p_T(tail) - 1) / N at every vocabulary entry u
  * (rounding level for a payload built by llmx_topk_from_logits).

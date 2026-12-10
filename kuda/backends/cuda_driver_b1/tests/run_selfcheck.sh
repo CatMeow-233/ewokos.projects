@@ -504,6 +504,26 @@ else
     else
         bad "實驗核心編不過的情況不對（結束碼 ${rc}）"
     fi
+    # A copy of the module with a file (and manifest line) that breaks the
+    # naming rule, built from inside $OUT with OUT_DIR and X_OUT_DIR naming
+    # the same directory in two spellings (relative, trailing slash).
+    rm -rf "$OUT/xops_name" "$OUT/cub_xn"
+    cp -R "$XOPS" "$OUT/xops_name"
+    printf 'extern "C" __global__ void x_ab(float *p) { p[0] = 1.0f; }\n' > "$OUT/xops_name/x_a-b.cu"
+    echo 'optional x_a-b.cu' >> "$OUT/xops_name/manifest"
+    rc=$(cd "$OUT" && env NVCC="$FAKE" X_OPS_DIR="$OUT/xops_name" OUT_DIR=cub_xn X_OUT_DIR=./cub_xn/ \
+        sh "$CUB" > "$OUT/cub_xn.log" 2>&1; echo $?)
+    if [ "$rc" = 0 ] && [ -f "$OUT/cub_xn/ops_x.cubin" ] && ! grep -q 'x_a-b' "$OUT/cub_xn/ops_x_all.cu" \
+            && grep -q 'x_a-b.cu 不符合命名規則' "$OUT/cub_xn.log" && ! grep -q '照樣編進模組' "$OUT/cub_xn.log"; then
+        ok "實驗核心檔名不符合命名規則（x_a-b.cu）：提醒後不採用，不編進 ops_x.cubin"
+    else
+        bad "實驗核心檔名不符合命名規則的情況不對（結束碼 ${rc}，見 $OUT/cub_xn.log）"
+    fi
+    if [ "$rc" = 0 ] && grep -q '不給 --module 也會在這裡找到它' "$OUT/cub_xn.log"; then
+        ok "OUT_DIR 與 X_OUT_DIR 用不同寫法指向同一個目錄：摘要照樣說 llm_x 會在那裡找到 ops_x.cubin"
+    else
+        bad "OUT_DIR 與 X_OUT_DIR 用不同寫法指向同一個目錄時，摘要說錯 ops_x.cubin 的位置（見 $OUT/cub_xn.log）"
+    fi
 fi
 
 rc=$(run_cub cub_req FAKE_NVCC_FAIL=q4k_gemv)

@@ -879,6 +879,27 @@ static void test_overlap(void)
     ov_refused("folded norm and its consumer overlapping", &m);
     free_model(&m);
 
+    /* (e) an unpatched tensor starts inside the folded norm: token_embd.weight
+     * at 16 against the norm [0,32) (the later-starting span is the unpatched
+     * one, so only the "unpatched span starts before the largest patched
+     * end" condition of the sweep sees it) */
+    ov_model(&m);
+    ov_add(&m, "output_norm.weight", GGML_TYPE_F32, 1, 8, 0, K_NORM, 0);
+    ov_add(&m, "token_embd.weight", GGML_TYPE_F32, 2, 8, 4, K_W, 16);
+    ov_add(&m, "output.weight", GGML_TYPE_F32, 2, 8, 4, K_W, 160);
+    ov_refused("unpatched tensor starting inside the folded norm", &m);
+    free_model(&m);
+
+    /* (f) an unpatched tensor lies wholly inside the consumer: small.t
+     * [160,192) inside output.weight [128,256) */
+    ov_model(&m);
+    ov_add(&m, "output_norm.weight", GGML_TYPE_F32, 1, 8, 0, K_NORM, 96);
+    ov_add(&m, "output.weight", GGML_TYPE_F32, 2, 8, 4, K_W, 128);
+    ov_add(&m, "small.t", GGML_TYPE_F32, 1, 8, 0, K_W, 160);
+    ov_add(&m, "token_embd.weight", GGML_TYPE_F32, 2, 8, 4, K_W, 512);
+    ov_refused("unpatched tensor wholly inside the folded consumer", &m);
+    free_model(&m);
+
     /* positive: adjacent spans without gaps (end == next start), a
      * zero-length tensor at a patched boundary and inside the consumer,
      * and two unpatched tensors overlapping each other: all foldable */

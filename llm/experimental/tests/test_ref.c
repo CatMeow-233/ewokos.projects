@@ -901,9 +901,9 @@ static void test_kl_kv(void)
 {
     size_t N = 3, V = 17;
     double Lt, Lf, Ln, *gt = dalloc(N * V), *gf = dalloc(N * V);
-    double H[3 * 2], W[17 * 2], gH[6], gW[34], L;
+    double H[3 * 2], W[17 * 2], gH[6], gW[34], L, gH0[6], gW0[34], L0;
     klcase c;
-    int rc, i;
+    int rc, i, k;
 
     printf("== 3.3 K == V and tail edge cases ==\n");
     rng_seed(307);
@@ -919,15 +919,45 @@ static void test_kl_kv(void)
     rc = llmx_ref_kl_tail_logits(c.zS, &c.t, N, V, &Ln, NULL);
     check(rc == 0 && relerr(Ln, Lf) <= 1e-13,
           "K == V, log_ptail NULL: empty tail -> p_T(tail) = 0, KL_tail == KL_full (rel %.1e)", relerr(Ln, Lf));
-    c.t.log_ptail = c.lpt;
-    c.lpt[1] = -30.0;
-    check(llmx_ref_kl_tail_logits(c.zS, &c.t, N, V, &Ln, NULL) == -1,
-          "K == V with p_T(tail) > 0 (log_ptail = -30): KL = +inf -> -1");
     for (i = 0; i < 6; i++)
         H[i] = rng_n();
     for (i = 0; i < 34; i++)
         W[i] = rng_n();
-    check(llmx_ref_kl_tail(H, W, &c.t, N, V, 2, 4, &L, gH, gW) == -1, "same through the (H,W) form -> -1");
+    rc = llmx_ref_kl_tail_logits(c.zS, &c.t, N, V, &Ln, gt);
+    rc |= llmx_ref_kl_tail(H, W, &c.t, N, V, 2, 4, &L0, gH0, gW0);
+    check(rc == 0, "K == V, log_ptail NULL: logits and (H,W) forms -> 0");
+    /* K == V with a given log_ptail of mass <= LLMX_TEACHER_TOL (llmx_speed.h,
+     * llmx_topk): the tail term is dropped, results identical to NULL */
+    c.t.log_ptail = c.lpt;
+    for (k = 0; k < 3; k++) {
+        static const char *const nm[3] = { "log(1.1e-16)", "log(5e-3)", "-30" };
+        char msg[256];
+        int v;
+
+        c.lpt[1] = k == 0 ? log(1.1102230246251565e-16) : k == 1 ? log(5e-3) : -30.0;
+        v = llmx_topk_validate(&c.t, N, V, msg, sizeof(msg));
+        rc = llmx_ref_kl_tail_logits(c.zS, &c.t, N, V, &L, gf);
+        check(v == 0 && rc == 0 && L == Ln && memcmp(gf, gt, N * V * sizeof(double)) == 0,
+              "K == V, log_ptail = %s (tail mass %.2g): accepted, loss and gradient identical to "
+              "NULL (validate %d \"%s\", rc %d, %.17g vs %.17g)", nm[k], exp(c.lpt[1]), v, msg, rc, L, Ln);
+        rc = llmx_ref_kl_tail(H, W, &c.t, N, V, 2, 4, &L, gH, gW);
+        check(rc == 0 && L == L0 && memcmp(gH, gH0, sizeof(gH)) == 0 &&
+                  memcmp(gW, gW0, sizeof(gW)) == 0,
+              "same through the (H,W) form: identical to NULL (rc %d)", rc);
+    }
+    /* tail mass 0.5 with K == V: rejected by validation, with the K == V rule */
+    {
+        char msg[256];
+        int v;
+
+        c.lpt[1] = log(0.5);
+        v = llmx_topk_validate(&c.t, N, V, msg, sizeof(msg));
+        check(v == -1 && strstr(msg, "K == V") != NULL && strstr(msg, "第 1 列") != NULL,
+              "K == V, log_ptail = log(0.5): rejected by validation (\"%s\")", msg);
+        check(llmx_ref_kl_tail_logits(c.zS, &c.t, N, V, &L, NULL) == -1 &&
+                  llmx_ref_kl_tail(H, W, &c.t, N, V, 2, 4, &L, gH, gW) == -1,
+              "K == V, log_ptail = log(0.5): logits and (H,W) forms -> -1");
+    }
     c.lpt[1] = -INFINITY;
     check(llmx_ref_kl_tail(H, W, &c.t, N, V, 2, 4, &L, gH, gW) == 0, "(H,W) form with K == V, tail -inf -> 0");
     free(gt);
@@ -1102,9 +1132,22 @@ static void test_row_host(void)
         check(rc == 0 && isfinite(le) && isfinite(loss) && fabsl(got - want) <= 1e-12L * fabsl(want),
               "log r = %g: tail gradient via lse_eff/coef %.6Lg vs long double %.6Lg", lr, got, want);
     }
-    lpt = -1.0;
-    check(llmx_kl_row_host(lse, -INFINITY, zS, &t, 0, 1, &loss, &le, &cf, val) == -1,
-          "p_T(tail) > 0 with empty student tail -> -1");
+    {
+        /* empty student tail (K == V): the teacher tail term is dropped, a
+         * given log_ptail gives the results of NULL (its mass is bounded by
+         * llmx_topk_validate, which this direct call bypasses) */
+        double loss0, le0, cf0, val0[2];
+        int rc0;
+
+        t.log_ptail = NULL;
+        rc0 = llmx_kl_row_host(lse, -INFINITY, zS, &t, 0, 1, &loss0, &le0, &cf0, val0);
+        t.log_ptail = &lpt;
+        lpt = log(5e-3);
+        rc = llmx_kl_row_host(lse, -INFINITY, zS, &t, 0, 1, &loss, &le, &cf, val);
+        check(rc0 == 0 && rc == 0 && loss == loss0 && le == le0 && cf == cf0 && le == lse &&
+                  memcmp(val, val0, sizeof(val0)) == 0,
+              "empty student tail: log_ptail = log(5e-3) dropped, same as NULL (rc %d/%d)", rc, rc0);
+    }
     check(llmx_kl_row_host(NAN, lse_tail, zS, &t, 0, 1, &loss, &le, &cf, val) == -1 &&
           llmx_kl_row_host(lse, lse_tail, zS, &t, 0, 0, &loss, &le, &cf, val) == -1,
           "non-finite lse / N == 0 -> -1");

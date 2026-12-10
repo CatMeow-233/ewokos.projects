@@ -15,7 +15,10 @@
 #      再加上每個實驗模組的測試程式（llm/experimental/<模組>/tests/test_*.c，照慣例找到，
 #      每個一列）：在自己的空目錄裡執行，唯一的參數是 kuda/cubin 目錄；結束碼 0、最後的
 #      「<名稱>: N passed, M failed」（<名稱>＝檔名去掉 test_ 與 .c）M＝0、N>0，
-#      而且沒有留下暫存檔，才算通過；
+#      而且沒有留下暫存檔，才算通過。有 src/*.c、卻沒有 tests/test_*.c 的模組
+#      列一列「略過」（沒有測試），所以結果不會是「全部通過」；
+#      test_dev 沒有用 --wrap 建置（LLMX_NO_WRAP=1，或連結器不支援）時，它的故障
+#      注入與裝置記憶體帳目檢查沒有執行，另外列一列 test_dev_wrap「略過」；
 #   3. llm_x 煙霧測試：--help、用法錯誤回傳 2、合成的 F32 模型（llama、qwen2）
 #      fold 之後原檔與折疊檔的 ce --check 都一致且 CE 相同、gemma 拒絕、bench 小尺寸；
 #   4. 真顯卡版的離線檢查：CUDA_MOCK=1 sh llm/experimental/build.sh cuda（B1 假驅動，
@@ -194,7 +197,7 @@ run_test() {
         row "$_name" 通過 "$_p" "$_f" "$_dt"
     else
         _why=$(rc_note "$_rc")
-        [ -n "$_s" ] || _why="$_why，沒有摘要行"
+        [ -n "$_s" ] || _why="$_why，沒有摘要行（最後要印出「$_pfx: N passed, M failed」）"
         [ "$_left" -eq 0 ] || _why="$_why，留下 $_left 個暫存檔"
         row "$_name" 失敗 "$_p" "$_f" "$_dt" "$_why（記錄：$_log）"
         grep -E '^(FAIL|  失敗)' "$_log" | head -5 | sed 's/^/      /'
@@ -263,6 +266,17 @@ trun test_xkernels 1 xkernels "$B/test_xkernels" "$CUBIN"
 trun test_ref 0 ref "$B/test_ref"
 trun test_fold 0 fold "$B/test_fold" .
 trun test_dev 0 dev "$B/test_dev" -q
+# test_dev built without --wrap skips its fault-injection and device-memory
+# accounting checks (it prints a 略過 line): make that visible in the table,
+# so the run does not end with 全部通過.
+if [ -f "$W/logs/test_dev.log" ] && grep -q '^略過 fault injection' "$W/logs/test_dev.log"; then
+    if [ "${LLMX_NO_WRAP:-}" = 1 ]; then
+        _nw="設了 LLMX_NO_WRAP=1"
+    else
+        _nw="連結器不支援 --wrap（見 $W/logs/build_sim.log）"
+    fi
+    row test_dev_wrap 略過 - - 0 "$_nw：test_dev 的故障注入與裝置記憶體帳目檢查沒有執行"
+fi
 trun test_ext 1 ext "$B/test_ext" "$CUBIN_DIR"
 trun test_e2e 1 e2e "$B/test_e2e" "$CUBIN_DIR"
 if [ "$BUILT" = 1 ]; then
@@ -274,6 +288,7 @@ fi
 # through targets.sh (X_MOD_TESTS); build.sh builds each as $B/test_<x> and
 # the test must end with "<x>: N passed, M failed".  One row each.
 XMODT=$( (. "$LLM/scripts/host/targets.sh" > /dev/null 2>&1 && echo $X_MOD_TESTS) )
+XMODN=$( (. "$LLM/scripts/host/targets.sh" > /dev/null 2>&1 && echo $X_MOD_NAMES) )
 XSEEN=" "
 for _xs in $XMODT; do
     _xn=${_xs##*/}
@@ -281,6 +296,22 @@ for _xs in $XMODT; do
     case $XSEEN in *" $_xn "*) continue ;; esac
     XSEEN="$XSEEN$_xn "
     trun "$_xn" 0 "${_xn#test_}" "$B/$_xn" "$CUBIN_DIR"
+done
+# A module with sources but no test program: one 略過 row each, so an
+# untested module is visible and the result is not 全部通過.
+for _xm in $XMODN; do
+    _xd=$LLM/experimental/$_xm
+    _xt=0
+    for _xf in "$_xd"/tests/test_*.c; do
+        [ -f "$_xf" ] && _xt=1
+    done
+    [ "$_xt" = 1 ] && continue
+    for _xf in "$_xd"/src/*.c; do
+        if [ -f "$_xf" ]; then
+            row "mod:$_xm" 略過 - - 0 "沒有測試：模組 llm/experimental/$_xm 有 src/*.c，但沒有 tests/test_<名稱>.c（最後要印出「<名稱>: N passed, M failed」）"
+            break
+        fi
+    done
 done
 
 # ---- 3. llm_x 煙霧測試 ------------------------------------------------------------

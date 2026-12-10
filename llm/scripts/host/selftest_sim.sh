@@ -34,6 +34,13 @@
 #   基準裡失敗、這次卻通過的項目只列為「資訊」，並提示可以用 --update 更新基準。
 #   失敗項目的鍵是「<區段標題> :: <檢查名稱>」，兩者裡的數字都換成 #；同名的區段合併計數。
 #   出現新的失敗項目或通過數變少時，會印出怎麼分辨上游造成的差異與 fork 退步的步驟。
+#   這個比對刻意不檢查的兩件事（已知的限制）：
+#   a. 失敗鍵不含位置（數字都換成 #），只比對每個鍵的次數：已知的失敗換到同一個鍵的另一個
+#      位置（例如原本通過的 token pos 3 改成失敗、原本失敗的 token pos 7 改成通過），次數
+#      不變時不會被發現；
+#   b. 不記錄已知失敗項目的數值（max_diff 等）：已知的失敗在數值上變得更糟也不會被發現。
+#   原因：有幾個已知的失敗只差在捨入誤差，會隨編譯器與主機換位置，記錄位置或數值會讓基準
+#   時好時壞；通過的檢查已經由引擎自己的容許誤差判定。
 #
 # 已接受的中止（基準裡最多一行「abort <原因>」，只由 --update --accept-abort 寫入）：
 #   原因是：模型載入失敗時「load failed: <模型檔>; kernels not supplied: <補不上的核心，排序>」
@@ -41,8 +48,9 @@
 #   「llm: ...」診斷（數字換成 #、路徑只留檔名）。中止的位置是基準裡最後一個區段。
 #   有這筆記錄時：這次必須在同一個區段之後、因同樣的原因中止；中止前的區段照規則 3、4、5
 #   比對，摘要行的規則（1、2 與行數核對）不用；通過時印出「已接受的例外：<原因>」。
-#   這次跑完了（有摘要行），或中止的原因、位置不同，都算失敗：已接受的例外不再相符，要審查
-#   之後用 --update 重新記錄基準（上游修好之後，閘門就這樣重新生效）。
+#   這次跑完了（有摘要行），或中止的原因、位置不同，都算失敗：已接受的例外不再相符，要審查。
+#   跑完了的話用 --update 重新記錄基準（上游修好之後，閘門就這樣重新生效）；還是中止、只是
+#   原因或位置不同的話，確認原因在上游之後用 --update --accept-abort 重新記錄。
 #
 # 環境變數 LLM_*：引擎與命令列程式會讀一些 LLM_* 環境變數（例如 LLM_PB、LLM_SPEC_*），
 #   它們會改變自我測試實際執行的內容。執行前會掃描受測那份樹的 llm/libs 與 llm/bin 原始碼
@@ -130,6 +138,7 @@ EOF_LOG
     else
         SFAIL=$((SFAIL + 1)); echo "  失敗  --update 產生基準"; sed 's/^/        /' "$W/out" "$W/baseline" 2>/dev/null
     fi
+    check "--update 在基準開頭寫明比對不會發現的情況（位置、數值）" eval 'grep -q "^# 比對不會發現的情況" "$W/baseline" && grep -q "^#   - 失敗鍵不含位置" "$W/baseline" && grep -q "^#   - 不記錄已知失敗的數值" "$W/baseline"'
     run 0 "和基準相同" "$W/base.log"
     mutate newkey '/greedy generate/ { sub(/PASS/, "FAIL") } /^selftest:/ { $0 = "selftest: 3 passed, 4 failed" } { print }'
     run 1 "新的失敗項目（通過數也少了）" "$W/newkey.log" "基準裡沒有的失敗項目"
@@ -209,13 +218,16 @@ EOF_LOG
     run 0 "已接受的中止：同樣原因、同樣位置" "$W/abort.log" "^已接受的例外：load failed: llm_selftest_famC.gguf; kernels not supplied: k_late k_other$"
     mutate abortk '{ sub(/k_late k_other$/, "k_late k_third") } { print }' "$W/abort.log"
     run 1 "已接受的中止，但原因不同（補不上的核心變了）" "$W/abortk.log" "已接受的例外不再相符（中止的原因不同"
+    check "原因不同：重新記錄要用 --update --accept-abort（先確認是上游造成的）" grep -q '上游造成的.*再用 --update --accept-abort 重新記錄' "$W/out"
     mutate aborte '/^llm: famC/ { print "llm: famC verify step of 8 tokens > 4"; exit } { print }' "$W/abort.log"
     run 1 "已接受的中止，但原因不同（換成引擎中止）" "$W/aborte.log" "已接受的例外不再相符"
     run 1 "已接受的中止，但這次跑完了（上游修好了）" "$W/base.log" "已接受的例外不再相符（這次自我測試跑完了.*--update"
+    check "跑完了：重新記錄只用 --update（不提 --accept-abort）" eval 'grep -q "再用 --update 重新記錄（sh .*selftest_sim.sh --update）" "$W/out" && ! grep -q "accept-abort" "$W/out"'
     mutate abortreg '/greedy generate/ { sub(/PASS/, "FAIL") } { print }' "$W/abort.log"
     run 1 "已接受的中止，但中止前的區段退步了" "$W/abortreg.log" "基準裡沒有的失敗項目"
     mutate abortearly '/^== famB/ { s = 1 } s && /^llm: famC/ { s = 0 } s { next } { print }' "$W/abort.log"
     run 1 "已接受的中止，但中止在別的區段" "$W/abortearly.log" "中止的位置不同"
+    check "位置不同：重新記錄要用 --update --accept-abort" grep -q '中止的位置不同.*再用 --update --accept-abort 重新記錄' "$W/out"
     RB=
     mutate abortn '/^selftest:/ { print "llm: famC verify step of 8 tokens > 4"; exit } { print }'
     cp "$W/baseline" "$W/bn"
@@ -533,7 +545,12 @@ fi
 
 BAD=0
 problem() { BAD=1; echo "  失敗  $1"; }
-REARM="基準要重新審查，再用 --update 重新記錄（sh $HOST_DIR/selftest_sim.sh --update）"
+STRICT_ARG=$( [ "$MODE" = strict ] && printf ' --image-strict' )
+# Re-arm advice: a completed run is recorded with --update; a run that still
+# aborts (other reason or position) is refused by --update and needs a new
+# reviewed --accept-abort record.
+REARM_RUN="基準要重新審查，再用 --update 重新記錄（sh $HOST_DIR/selftest_sim.sh --update$STRICT_ARG）"
+REARM_ABORT="基準要重新審查：先確認新的中止是上游造成的（例如用 --tree <乾淨的上游檢出> 比對），再用 --update --accept-abort 重新記錄（sh $HOST_DIR/selftest_sim.sh --update --accept-abort$STRICT_ARG）"
 
 # ---- 3. 讀基準（比對時）---------------------------------------------------------
 ABORT_REC=
@@ -585,14 +602,14 @@ ABORT_NEW=0
 if [ -n "$ABORT_REC" ] && [ -z "$SUMMARY" ]; then
     # A recorded, reviewed abort: it must happen again, the same way.
     if [ "$REASON" != "$ABORT_REC" ]; then
-        problem "已接受的例外不再相符（中止的原因不同：這次「${REASON}」，基準記錄的是「${ABORT_REC}」）：$REARM"
+        problem "已接受的例外不再相符（中止的原因不同：這次「${REASON}」，基準記錄的是「${ABORT_REC}」）：$REARM_ABORT"
     elif [ "$LASTSEC" != "$BLAST" ]; then
-        problem "已接受的例外不再相符（中止的位置不同：這次停在區段「${LASTSEC:-（沒有區段）}」之後，基準記錄的是「${BLAST:-（沒有區段）}」之後）：$REARM"
+        problem "已接受的例外不再相符（中止的位置不同：這次停在區段「${LASTSEC:-（沒有區段）}」之後，基準記錄的是「${BLAST:-（沒有區段）}」之後）：$REARM_ABORT"
     else
         ACCEPTED=1
     fi
 elif [ -n "$ABORT_REC" ]; then
-    problem "已接受的例外不再相符（這次自我測試跑完了，有摘要行；基準記錄的中止「${ABORT_REC}」沒有再發生）：$REARM"
+    problem "已接受的例外不再相符（這次自我測試跑完了，有摘要行；基準記錄的中止「${ABORT_REC}」沒有再發生）：$REARM_RUN"
 elif [ -z "$SUMMARY" ] && [ "$ACCEPT_ABORT" = 1 ]; then
     ACCEPTED=1
     echo "  注意  自我測試提早中止（--accept-abort）：$REASON；最後一個區段：${LASTSEC:-（沒有區段）}"
@@ -675,6 +692,11 @@ if [ "$UPDATE" = 1 ]; then
         echo "#                  之後的失敗項目必須是這些的子集，次數不得多於 n。依字典序排列。"
         echo "#   abort <原因>   （最多一行）已接受的提早中止，只由 --update --accept-abort 寫入；"
         echo "#                  之後必須在最後一個 section 之後、因同樣的原因中止，否則比對失敗。"
+        echo "# 比對不會發現的情況（刻意的限制）："
+        echo "#   - 失敗鍵不含位置、只比對次數：已知的失敗換到同一個鍵的另一個位置，次數不變時不會被發現；"
+        echo "#   - 不記錄已知失敗的數值（max_diff 等）：已知的失敗在數值上變得更糟不會被發現。"
+        echo "#   原因：有幾個已知的失敗只差在捨入誤差，會隨編譯器與主機換位置；通過的檢查由引擎自己的"
+        echo "#   容許誤差判定。"
         echo "# 產生時的核心檔：$IMG_NOTE"
         echo "# 產生時的模式：$MODE_NOTE"
         echo "# 核心檔缺少、由 C 對應版本補上的核心：${FILLED:-（無）}"
@@ -808,8 +830,8 @@ if [ -z "${SELFTEST_SIM_TREE_RUN:-}" ] && [ "$ABORT_NEW" = 1 ]; then
    2. 原因在上游時，審查中止前各區段的結果，再把這次的中止記錄成已接受的例外（基準最多一筆），
       並在提交說明裡寫明原因與上面比對的結果：
         sh $HOST_DIR/selftest_sim.sh --update --accept-abort$( [ "$MODE" = strict ] && printf ' --image-strict' )
-      之後同樣原因、同樣位置的中止會通過並印出「已接受的例外：…」；上游修好之後（跑完了，或原因、
-      位置改變）比對會失敗，提醒重新審查並用 --update 記錄基準。
+      之後同樣原因、同樣位置的中止會通過並印出「已接受的例外：…」；跑完了，或原因、位置改變時
+      比對會失敗，提醒重新審查：跑完了用 --update 記錄基準，還是中止就再用 --update --accept-abort。
 EOF_ABORT
 fi
 echo "結果：失敗（和基準相比有退步$ENV_NOTE）"

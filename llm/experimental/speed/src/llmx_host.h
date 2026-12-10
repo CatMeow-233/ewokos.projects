@@ -107,8 +107,10 @@ static inline int llmx_ce_row_host(double lse, double zy, size_t N, double *loss
  *   teacher logits not NaN and not +inf (-inf = zero probability allowed),
  *   logZ finite, log_ptail (if given) not NaN and not +inf,
  *   and the buckets of every row form a distribution within
- *   LLMX_TEACHER_TOL (the four rules documented at llmx_topk in
- *   llmx_speed.h; computed in double, -inf entries count as 0).
+ *   LLMX_TEACHER_TOL (the rules documented at llmx_topk in llmx_speed.h;
+ *   computed in double, -inf entries count as 0), including: with K == V a
+ *   given log_ptail has exp(log_ptail) <= LLMX_TEACHER_TOL (there is no
+ *   tail; llmx_kl_row_host then drops it).
  * Returns 0 or -1 (also on allocation failure).  msg (optional, cap bytes)
  * receives a one-line zh-TW reason naming the row; "" on success.
  */
@@ -164,6 +166,9 @@ static inline int llmx_topk_validate(const llmx_topk *t, size_t N, size_t V,
             if (lpt > LLMX_TEACHER_TOL)
                 LLMX_TV_FAIL("第 %zu 列的 log_ptail = %g > %g（tail 機率大於 1）",
                              n, lpt, LLMX_TEACHER_TOL);
+            if (K == V && exp(lpt) > LLMX_TEACHER_TOL)
+                LLMX_TV_FAIL("第 %zu 列 K == V（沒有 tail），但 tail 機率 exp(log_ptail) = %.6g > %g",
+                             n, exp(lpt), LLMX_TEACHER_TOL);
             if (fabs(sum + exp(lpt) - 1.0) > LLMX_TEACHER_TOL)
                 LLMX_TV_FAIL("第 %zu 列的老師機率總和不是 1（K 個 id %.6g + tail %.6g = %.6g，"
                              "容許誤差 %g）", n, sum, exp(lpt), sum + exp(lpt), LLMX_TEACHER_TOL);
@@ -198,10 +203,12 @@ bad:
  * Definitions
  *   log p_T(i) = zT_i - logZ,  log p_S(i) = zS_i - lse     (log domain, no
  *   exp/log round trip),   log q_tail = lse_tail - lse   (never 1 - sum p_S).
- *   p_T(tail): exp(log_ptail) if given; otherwise derived as
- *   max(0, 1 - sum_i p_T(i)), except that an empty tail (lse_tail == -inf)
- *   has p_T(tail) = 0 by definition (avoids rounding noise ~1e-16 turning
- *   K == V into an error).
+ *   p_T(tail): an empty tail (lse_tail == -inf, K == V) has p_T(tail) = 0
+ *   by definition, also when log_ptail is given: the tail term is dropped
+ *   (llmx_topk_validate has bounded its mass by LLMX_TEACHER_TOL; this keeps
+ *   rounding noise such as log(1e-16) from turning K == V into an error).
+ *   Otherwise exp(log_ptail) if given, else derived as
+ *   max(0, 1 - sum_i p_T(i)).
  *
  * Outputs
  *   loss_n  = ( sum_i p_T(i) (log p_T(i) - log p_S(i))
@@ -224,8 +231,7 @@ bad:
  * llmx_topk_validate bounds that inconsistency by LLMX_TEACHER_TOL (public
  * contract at llmx_topk in llmx_speed.h).
  *
- * Returns 0, or -1 when p_T(tail) > 0 while the student tail is empty
- * (KL = +inf), or when an input is not finite where it must be.
+ * Returns 0, or -1 when an input is not finite where it must be.
  */
 static inline int llmx_kl_row_host(double lse, double lse_tail, const double *zS,
                                    const llmx_topk *t, size_t n, size_t N,
@@ -250,12 +256,12 @@ static inline int llmx_kl_row_host(double lse, double lse_tail, const double *zS
         val[i] = (exp(lpS) - pT) / (double)N;
     }
 
-    if (t->log_ptail) {
-        lpTt = t->log_ptail[n];
-        pTt = exp(lpTt);
-    } else if (lse_tail == -INFINITY) {
+    if (lse_tail == -INFINITY) {    /* K == V: no tail bucket (see above) */
         pTt = 0.0;
         lpTt = -INFINITY;
+    } else if (t->log_ptail) {
+        lpTt = t->log_ptail[n];
+        pTt = exp(lpTt);
     } else {
         pTt = 1.0 - sum_pT;
         if (pTt > 0.0) {
@@ -270,8 +276,6 @@ static inline int llmx_kl_row_host(double lse, double lse_tail, const double *zS
     *coef = 1.0 / (double)N;        /* r = 0: tail gradient p_S(u)/N */
     if (pTt > 0.0) {
         double logq, lr, l1r;
-        if (lse_tail == -INFINITY)
-            return -1;              /* teacher tail mass, empty student tail */
         logq = lse_tail - lse;
         lr = lpTt - logq;           /* log r */
         loss += pTt * lr;

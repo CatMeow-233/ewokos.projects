@@ -14,7 +14,7 @@
 # 項目（依序執行）：
 #   b1        路線 B1 轉接層自檢     kuda/backends/cuda_driver_b1/tests/run_selfcheck.sh
 #   selftest  CPU 模擬自我測試與基準比對  llm/scripts/host/selftest_sim.sh（含 --selftest）
-#   simimg    主機模擬接合層的測試    kuda/backends/sim_host/tests/run.sh（沒有這個檔時略過）
+#   simimg    主機模擬接合層的測試    kuda/backends/sim_host/tests/run.sh（整個 sim_host 目錄不存在時略過）
 #   api       穩定版標頭的 API 鎖     llm/scripts/host/api_lock.sh（含 --selftest）
 #   x         實驗層全部測試          llm/experimental/tests/run.sh
 #   abi       實驗核心的參數版面檢查  kuda/experimental/ops/tests/abi_check.sh
@@ -25,21 +25,29 @@
 # 缺少前置條件的項目列為「略過」：例如沒有主倉庫的 system/ 目錄時，模擬自我測試略過，
 # B1 自檢裡需要它的小項也會各自略過；clang 不支援 CUDA 時 ABI 檢查略過；沒有實驗層
 # （llm/experimental 或 kuda/experimental 整個目錄不存在）時 x 或 abi 略過，但目錄還在、
-# 裡面的測試腳本不見了算失敗。
+# 裡面的測試腳本不見了算失敗。simimg 也一樣：kuda/backends/sim_host 整個不存在才略過，
+# 它還在、tests/run.sh 卻不見了算失敗（那個腳本自己回報缺少前置條件時才略過）。
+# 項目本身通過、但裡面有小項略過的（b1 的記錄裡有略過訊息、x 的結果是「通過（N 項略過）」），
+# 算「部分略過」：最後一行不是「全部通過」，而是「結果：通過（…；N 項部分略過：<項目>）」
+# （結束碼 0）。最後一行括號裡依序是：略過、部分略過、未執行、已接受的例外。
 # 模擬自我測試用了基準裡審查過的例外（selftest_sim.sh 印出「已接受的例外：…」）時，
 # 那一列仍是「通過」，但說明裡會帶著那段文字，最後一行也不是「全部通過」，而是
 # 「結果：通過（…；N 項用了已接受的例外：selftest）」（結束碼 0）。
 #
 # system/ 目錄（tinyjson、mstr）的位置：EWOKOS_SYS，預設是 projects 旁邊的 system/
 # （projects 是主倉庫子模組時就是 ../system）。相對路徑以執行時所在的目錄為準，
-# 傳給各項之前會換成絕對路徑。projects 與 system 的路徑不能含空白（結束碼 2）。
+# 傳給各項之前會換成絕對路徑。projects、system 與輸出目錄（CHECK_HOST_OUT，換成
+# 絕對路徑後）的路徑不能含空白（結束碼 2）。
+#
+# 環境變數 LLMX_NO_WRAP：實驗層的建置會讀它（設成 1 時 test_dev 不用 --wrap，少跑錯誤注入
+# 與記憶體帳目的檢查）。檢查一律跑完整的測試，所以跑 x 之前有設定就清掉，並印一行「注意」。
 #
 # 時間上限：有 timeout 指令時，每一項最多跑 CHECK_HOST_STEP_TIMEOUT 秒（預設 3600；
 # 0 表示不設上限），超過的項目列為失敗。沒有 timeout 指令時不設上限。
 #
-# 輸出目錄：CHECK_HOST_OUT，預設 projects/llm/build/check_host（git 不追蹤）。所有記錄與
-# 建置、執行用的目錄都在它底下（各項的暫存檔另外只用 mktemp 產生的目錄），所以同一份
-# 檢出可以同時跑兩次，只要給不同的 CHECK_HOST_OUT，例如：
+# 輸出目錄：CHECK_HOST_OUT，預設 projects/llm/build/check_host（git 不追蹤；無法建立時
+# 結束碼 2）。所有記錄與建置、執行用的目錄都在它底下（各項的暫存檔另外只用 mktemp
+# 產生的目錄），所以同一份檢出可以同時跑兩次，只要給不同的 CHECK_HOST_OUT，例如：
 #   CHECK_HOST_OUT=<目錄 A> sh llm/scripts/check_host.sh &
 #   CHECK_HOST_OUT=<目錄 B> sh llm/scripts/check_host.sh --cc clang
 
@@ -120,11 +128,17 @@ if [ ! -d "$PROJS/llm" ] || [ ! -d "$PROJS/kuda" ]; then
     exit 2
 fi
 [ -d "$SYS" ] && SYS=$(cd "$SYS" && pwd)
-for _p in "$PROJS" "$SYS"; do
+# The output dir goes into the steps' build command lines too; check its
+# absolute form before anything is created.
+case $CH in
+    /*) ;;
+    *) CH=$(pwd)/$CH ;;
+esac
+for _p in "$PROJS" "$SYS" "$CH"; do
     case $_p in
         *" "*|*"	"*)
             echo "路徑含空白，不支援：「$_p」" >&2
-            echo "請把 projects 檢出與 system 目錄放在不含空白的路徑底下（或用 EWOKOS_SYS 指定另一個位置）。" >&2
+            echo "請把 projects 檢出、system 目錄與輸出目錄放在不含空白的路徑底下（或用 EWOKOS_SYS、CHECK_HOST_OUT 指定另一個位置）。" >&2
             exit 2
             ;;
     esac
@@ -167,8 +181,10 @@ if [ -z "$SELECTED" ]; then
     exit 2
 fi
 
-mkdir -p "$CH" || { echo "無法建立 $CH" >&2; exit 1; }
-CH=$(cd "$CH" && pwd)
+mkdir -p "$CH" && CH=$(cd "$CH" && pwd) || {
+    echo "無法建立輸出目錄：「$CH」（CHECK_HOST_OUT）" >&2
+    exit 2
+}
 TABLE=$CH/table.txt
 : > "$TABLE"
 N_FAIL=0
@@ -176,6 +192,8 @@ N_SKIP=0
 N_EXCL=0
 N_ACC=0
 ACC_NAMES=
+N_PART=0
+PART_NAMES=
 EXCL_NAMES=
 T_ALL=$(date +%s)
 
@@ -208,6 +226,12 @@ row() {
 
 elapsed() {
     echo $(($(date +%s) - STEP_T0))
+}
+
+# partly <step>: the step passed, but some of its sub-items were skipped
+partly() {
+    N_PART=$((N_PART + 1))
+    PART_NAMES="${PART_NAMES:+$PART_NAMES }$1"
 }
 
 rc_note() {
@@ -261,6 +285,7 @@ step_b1() {
         note=$tot
         [ "$nsk" -eq 0 ] || note="$note（其中有 $nsk 行略過訊息，見記錄）"
         row b1 通過 "$(elapsed)" "$note"
+        [ "$nsk" -eq 0 ] || partly b1
         rm -rf "$CH/b1_work"
     else
         row b1 失敗 "$(elapsed)" "$(rc_note "$rc")；${tot:-沒有總計行}；記錄：$log"
@@ -308,8 +333,12 @@ step_simimg() {
     log=$CH/simimg.log
     : > "$log"
     sc=$KUDA/backends/sim_host/tests/run.sh
+    if [ ! -d "$KUDA/backends/sim_host" ]; then
+        row simimg 略過 "$(elapsed)" "沒有主機模擬接合層（kuda/backends/sim_host 不存在）"
+        return
+    fi
     if [ ! -f "$sc" ]; then
-        row simimg 略過 "$(elapsed)" "沒有 kuda/backends/sim_host/tests/run.sh"
+        row simimg 失敗 "$(elapsed)" "kuda/backends/sim_host 還在，但 kuda/backends/sim_host/tests/run.sh 不見了"
         return
     fi
     rm -rf "$CH/simimg_work"
@@ -363,6 +392,11 @@ step_x() {
         row x 失敗 "$(elapsed)" "llm/experimental 還在，但 llm/experimental/tests/run.sh 不見了"
         return
     fi
+    # The gate always runs the full test_dev (with --wrap): drop the opt-out.
+    if [ -n "${LLMX_NO_WRAP+set}" ]; then
+        echo "  注意  已清掉環境變數 LLMX_NO_WRAP（原本是「$LLMX_NO_WRAP」）：它會讓 test_dev 少跑錯誤注入與記憶體帳目的檢查"
+        unset LLMX_NO_WRAP
+    fi
     X_TESTS_OUT=$CH/x_work run_log "$log" sh "$LLM/experimental/tests/run.sh" --cc "$CC"
     rc=$?
     timed_out x "$log" && return
@@ -370,9 +404,12 @@ step_x() {
     cnts=$(grep '^合計：' "$log" | tail -1 | sed 's/^合計：//')
     if [ "$rc" -eq 0 ]; then
         row x 通過 "$(elapsed)" "$res（$cnts）"
+        case $res in 結果：通過（*) partly x ;; esac
     else
         row x 失敗 "$(elapsed)" "$(rc_note "$rc")；${res:-沒有結果行}；記錄：$log（建置與執行目錄 $CH/x_work）"
         sed -n '/^== 實驗測試總表/,$p' "$log" | grep '失敗' | head -12 | sed 's/^/      /'
+        # the detail lines run.sh prints before its table (they carry the hints)
+        sed '/^== 實驗測試總表/,$d' "$log" | grep -E '^      (  )?(FAIL|失敗)' | head -10 | sed 's/^/  /'
     fi
 }
 
@@ -434,6 +471,7 @@ echo
 if [ "$N_FAIL" -eq 0 ]; then
     res=
     [ "$N_SKIP" -eq 0 ] || res="$N_SKIP 項略過"
+    [ "$N_PART" -eq 0 ] || res="${res:+$res；}$N_PART 項部分略過：$PART_NAMES"
     [ "$N_EXCL" -eq 0 ] || res="${res:+$res；}$N_EXCL 項未執行：$EXCL_NAMES"
     [ "$N_ACC" -eq 0 ] || res="${res:+$res；}$N_ACC 項用了已接受的例外：$ACC_NAMES"
     if [ -n "$res" ]; then

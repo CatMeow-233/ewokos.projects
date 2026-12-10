@@ -17,7 +17,11 @@
 #   -h, --help        顯示這段說明
 #
 # 抽取規則（DESIGN 1.7）：去掉註解；#ifdef __cplusplus 區塊與 extern "C" 當成不存在，
-# 其他前置處理行只取 #define；在大括號深度 0 以分號切出宣告，空白正規化。每一項是一行：
+# 其他前置處理行只取 #define 與 #undef（#undef 會取消同一個標頭裡前面所有同名的 #define，
+# 所以 #undef 掉鎖定的 define 算「被移除」，#undef 之後換值重新 #define 算「被改動」；
+# 沒有 #undef 就直接換值重新 #define，也算「被改動」，只有後面那一個算數）；
+# 行尾的反斜線接行和 C 一樣先處理、整個拿掉（不留空白），然後才去掉註解；
+# 在大括號深度 0 以分號切出宣告，空白正規化。每一項是一行：
 #   decl <宣告>                  函式原型、typedef 等（參數名稱不計，改名不算破壞）
 #   define <名稱> <值>           #define（整數字面值一律換成十進位；沒有值的不鎖）
 #   enum <名稱> = <值>           列舉常數（沒寫值的照 C 規則推算）
@@ -26,8 +30,13 @@
 # 不算條件；其他 #if／#ifdef／#ifndef／#elif／#else 裡的項目前面加上
 #   cond <條件> <項目>           例如 cond defined(FLAG) decl int f(int)
 # 所以鎖定的項目被移進新的條件裡，會當成「被移除」。
-# 巨集遮蓋：任何一個標頭裡的 #define（含沒有值的、函式式的；include guard 除外）的名稱，
-# 不能和鎖定的宣告、typedef 或列舉常數的名稱相同（鎖定檔裡本來就有的同名 define 除外）。
+# include guard：第一個條件是 #ifndef X、#if !defined(X) 或 #if !defined X，下一個非空行是
+# #define X（後面可以有值）；guard 前面可以有註解、空行、#pragma once 與 #if 0 … #endif。
+# 巨集遮蓋：任何一個標頭裡的 #define（含沒有值的、函式式的；include guard 自己那一行除外）
+# 或 #undef 的名稱，不能和鎖定的宣告、typedef、列舉常數、結構／union 的標籤或成員的名稱相同
+# （#define 的名稱若是鎖定檔裡本來就有的 define 則除外）；也不能 #undef 別的標頭鎖定的 define，
+# 也不能在別的標頭用不同的內容 #define 它（內容完全相同則可以），
+# 也不能在 guard 自己那一行以外的地方 #define 任何一個鎖定標頭的 guard 名稱（標頭會整個變空）。
 # 檢查通過的條件：鎖定檔的每一行都還在（多出來的不管），而且沒有上面那種巨集。
 # 另外，kuda/libs/kuda/include/kuda_sim.h 存在而且和 kuda/include/kuda_sim.h 不同時，
 # 印一行「注意」（不算失敗）。
@@ -252,7 +261,8 @@ function canon_cond(e,    out, nm) {
     e = out e; gsub(/[ \t]+/, "", e)
     return e
 }
-function directive(line, ln,    kw, arg, nm, body, P, np, c) {
+function directive(line, ln,    kw, arg, nm, body, P, np, c, k, v) {
+    if (ln == guard_def) return       # the include guard own #define line
     sub(/^[ \t]*#[ \t]*/, "", line)
     kw = line; sub(/[ \t(].*$/, "", kw)
     arg = substr(line, length(kw) + 1); sub(/^[ \t]+/, "", arg); sub(/[ \t]+$/, "", arg)
@@ -282,15 +292,36 @@ function directive(line, ln,    kw, arg, nm, body, P, np, c) {
         return
     }
     if (kw == "endif") { if (sp > 0) sp--; return }
-    if (kw != "define" || skipping()) return
+    if ((kw != "define" && kw != "undef") || skipping()) return
     if (!match(arg, /^[A-Za-z_][A-Za-z0-9_]*/)) return
     nm = substr(arg, 1, RLENGTH); body = substr(arg, RLENGTH + 1)
-    if (nm != guard_name) print "macro " nm
+    if (kw == "undef") {
+        # cancels every earlier define of nm in this header (whatever its
+        # condition), so only the finally active definition is emitted
+        for (k = 1; k <= ndr; k++) if (DN[k] == nm) DR[k] = ""
+        print "undef " nm
+        return
+    }
+    print "macro " nm
     if (substr(body, 1, 1) != "(") sub(/^[ \t]+/, "", body)
-    if (body == "") return            # include guards and flags without a value
     np = tokenize(body, P)
     c = cur_cond()
-    print (c == "" ? "" : "cond " c " ") "define " nm " " canon_plain(P, 1, np)
+    v = "define " nm (body == "" ? "" : " " canon_plain(P, 1, np))
+    print "mdef " v
+    # A second #define of nm without #undef replaces every earlier definition
+    # that is still in force where this one stands: one without a condition,
+    # or one whose condition is this condition or encloses it (the compiler
+    # only warns, and consumers see the new value).  Definitions in other
+    # branches (#else) stay.  The same text again is not a change.
+    for (k = 1; k <= ndr; k++) {
+        if (DN[k] != nm || DR[k] == "") continue
+        if (DC[k] != "" && DC[k] != c && index(c, DC[k] "&&") != 1) continue
+        if (DV[k] == v) return
+        DR[k] = ""
+    }
+    if (body == "") return            # flags without a value
+    DN[++ndr] = nm; DC[ndr] = c; DV[ndr] = v
+    DR[ndr] = (c == "" ? "" : "cond " c " ") v
 }
 # Condition prefix of the tokens a..b (TC[] is the condition of each token);
 # several distinct conditions are joined with "&&".
@@ -390,21 +421,48 @@ function item(a, b,    k, fb, cb, kind, tag, tdef, key, TL, nt, t, pf) {
 }
 
 END {
-    s = strip_comments(src)
-    gsub(/\\\n/, " ", s)
+    # Line splicing first (C translation phase 2, before comments): a
+    # backslash-newline disappears, so "KUDA_\<nl>VERSION" is one token and
+    # "#un\<nl>def" is #undef.  The removed newlines are appended after the
+    # joined line, so later lines keep their numbers.
+    n = split(src, L, "\n"); s = ""; acc = ""; extra = ""
+    for (i = 1; i < n; i++) {
+        if (L[i] ~ /\\$/) { acc = acc substr(L[i], 1, length(L[i]) - 1); extra = extra "\n"; continue }
+        s = s acc L[i] "\n" extra; acc = ""; extra = ""
+    }
+    if (acc != "") s = s acc "\n" extra
+    s = strip_comments(s)
     n = split(s, L, "\n"); sp = 0; nt = 0
-    # Include guard: the first conditional is "#ifndef X" and the next
-    # non-blank line is "#define X" (nothing after X).
-    guard_line = 0; guard_name = ""
+    # Include guard: the first conditional (leading "#if 0 ... #endif" blocks
+    # without an #else/#elif are skipped) is "#ifndef X", "#if !defined(X)" or
+    # "#if !defined X", and the next non-blank line is "#define X" (a value
+    # after X is allowed).  guard_def is that #define line.
+    guard_line = 0; guard_def = 0; guard_name = ""; zd = 0; ndr = 0
     for (i = 1; i <= n; i++) {
+        if (L[i] ~ /^[ \t]*$/) continue
+        if (zd > 0) {
+            if (L[i] ~ /^[ \t]*#[ \t]*if/) zd++
+            else if (L[i] ~ /^[ \t]*#[ \t]*endif/) zd--
+            else if (zd == 1 && L[i] ~ /^[ \t]*#[ \t]*(else|elif)/) break
+            continue
+        }
         if (L[i] !~ /^[ \t]*#[ \t]*if/) continue
+        if (L[i] ~ /^[ \t]*#[ \t]*if[ \t(][ \t(]*0[ \t)]*$/) { zd = 1; continue }
+        g = ""
         if (L[i] ~ /^[ \t]*#[ \t]*ifndef[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*$/) {
-            g = L[i]; sub(/^[ \t]*#[ \t]*ifndef[ \t]+/, "", g); sub(/[ \t]+$/, "", g)
+            g = L[i]; sub(/^[ \t]*#[ \t]*ifndef[ \t]+/, "", g)
+        } else if (L[i] ~ /^[ \t]*#[ \t]*if[ \t]*![ \t]*defined[ \t]*\([ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*\)[ \t]*$/ ||
+                   L[i] ~ /^[ \t]*#[ \t]*if[ \t]*![ \t]*defined[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*$/) {
+            g = L[i]; sub(/^[ \t]*#[ \t]*if[ \t]*![ \t]*defined[ \t(]*/, "", g); sub(/[ \t)]*$/, "", g)
+        }
+        if (g != "") {
+            sub(/[ \t]+$/, "", g)
             for (j = i + 1; j <= n && L[j] ~ /^[ \t]*$/; j++) ;
-            if (j <= n && L[j] ~ ("^[ \t]*#[ \t]*define[ \t]+" g "[ \t]*$")) { guard_line = i; guard_name = g }
+            if (j <= n && L[j] ~ ("^[ \t]*#[ \t]*define[ \t]+" g "([ \t]|$)")) { guard_line = i; guard_def = j; guard_name = g }
         }
         break
     }
+    if (guard_name != "") print "guard " guard_name
     # Tokens line by line so that every token knows its condition (TC[]).
     for (i = 1; i <= n; i++) {
         if (L[i] ~ /^[ \t]*#/) { directive(L[i], i); continue }
@@ -426,6 +484,7 @@ END {
         if (t == ";" && depth == 0) { item(start, i - 1); start = i + 1; fbr = 0 }
     }
     item(start, nt)
+    for (k = 1; k <= ndr; k++) if (DR[k] != "") print DR[k]
 }' "$1" | LC_ALL=C sort -u
 }
 
@@ -435,13 +494,15 @@ write_lock() { # <rel header> <header file> <lock file>
         echo "# $(basename "$1") 的 API 鎖定清單（$1）"
         echo "# 由 llm/scripts/host/api_lock.sh --update 產生，請不要手動修改。"
         echo "# 每一行都必須在標頭裡找得到（允許新增）。格式見 api_lock.sh 開頭的說明。"
-        extract "$2" | grep -v '^macro '
+        extract "$2" | grep -Ev '^(macro|mdef|undef|guard) '
     } > "$3.tmp.$$" && mv "$3.tmp.$$" "$3"
 }
 
 # check_one <rel header> <header file> <lock file>: sets BROKEN; appends
-# "<rel> <name>" for every macro of the header to $WORK/macros and the locked
-# lines to $WORK/all_locked (for the macro shadowing check in check_shadow).
+# "<rel> <macro|undef|guard> <name>" for every #define, #undef and the include
+# guard of the header to $WORK/macros, "<rel> <name>" for every locked define
+# to $WORK/locked_defs and the locked lines to $WORK/all_locked (for the
+# checks in check_shadow).
 check_one() {
     if [ ! -f "$3" ]; then
         if [ -f "$2" ]; then
@@ -457,10 +518,11 @@ check_one() {
         return 0
     fi
     extract "$2" > "$WORK/cur_all"
-    grep '^macro ' "$WORK/cur_all" | sed "s|^macro |$1 |" >> "$WORK/macros"
-    grep -v '^macro ' "$WORK/cur_all" > "$WORK/cur"
+    grep -E '^(macro|mdef|undef|guard) ' "$WORK/cur_all" | sed "s|^|$1 |" >> "$WORK/macros"
+    grep -Ev '^(macro|mdef|undef|guard) ' "$WORK/cur_all" > "$WORK/cur"
     grep -v '^#' "$3" | grep -v '^[ 	]*$' | LC_ALL=C sort -u > "$WORK/locked"
     cat "$WORK/locked" >> "$WORK/all_locked"
+    sed 's/^cond [^ ]* //' "$WORK/locked" | awk -v rel="$1" '$1 == "define" { print rel, $2 }' >> "$WORK/locked_defs"
     if [ ! -s "$WORK/locked" ]; then
         echo "  失敗  $1：鎖定檔裡一項都沒有（$3），等於沒有檢查。鎖定檔只能用 --update 重新產生"
         BROKEN=1
@@ -476,20 +538,75 @@ check_one() {
     fi
 }
 
-# check_shadow: a #define in any checked header must not carry the name of a
-# locked declaration, typedef or enum constant (a function-like or object-like
-# macro would silently change what every consumer compiles).  Names that the
-# locks themselves record as "define NAME ..." are exempt.  Sets BROKEN.
+# check_shadow: a #define or #undef in any checked header must not carry the
+# name of a locked declaration, typedef, enum constant, struct/union tag or
+# struct/union member (a function-like or object-like macro would silently
+# change what every consumer compiles).  Names that the locks themselves
+# record as "define NAME ..." are exempt for #define, but an #undef of a define
+# locked in another header is not, and neither is a #define of it in another
+# header with a different text ("mdef" lines carry the text).  A #define of the include-guard name of
+# any checked header (other than that header's own guard line) empties the
+# header for consumers.  Sets BROKEN.
 check_shadow() {
     [ -s "$WORK/macros" ] && [ -s "$WORK/all_locked" ] || return 0
-    awk '
-        FNR == NR { mac[$2] = mac[$2] (mac[$2] == "" ? "" : "、") $1; next }
+    {
+        sed 's/^/M /' "$WORK/macros"
+        sed 's/^/D /' "$WORK/locked_defs"
+        sed 's/^/L /' "$WORK/all_locked"
+    } | awk '
+        function add(nm) { if (nm != "" && nm != "{}" && nm !~ /^(struct|union|enum)$/) ids[nm] = 1 }
+        function ins(lst, x) { return lst (lst == "" ? "" : "、") x }
+        # member name of one declarator text: "(*name" of a function pointer,
+        # else the last identifier after dropping a bit-field width and [..]
+        function memname(d,    r) {
+            if (match(d, /\(\*[ ]*[A-Za-z_][A-Za-z0-9_]*/)) {
+                r = substr(d, RSTART, RLENGTH); sub(/^\(\*[ ]*/, "", r); return r
+            }
+            sub(/[ ]*:[^:]*$/, "", d)
+            while (d ~ /\][ ]*$/) if (!sub(/[ ]*\[[^][]*\][ ]*$/, "", d)) break
+            sub(/[ ]+$/, "", d)
+            if (match(d, /[A-Za-z_][A-Za-z0-9_]*$/)) return substr(d, RSTART, RLENGTH)
+            return ""
+        }
+        # every member name of a member line, including the members of nested
+        # (anonymous or named) struct/union bodies
+        function members(d,    inner, np, P, k, a, b) {
+            while (match(d, /\{[^{}]*\}/)) {
+                a = RSTART; b = RLENGTH
+                inner = substr(d, a + 1, b - 2)
+                d = substr(d, 1, a - 1) "@" substr(d, a + b)
+                np = split(inner, P, ";")
+                for (k = 1; k <= np; k++) add(memname(P[k]))
+            }
+            add(memname(d))
+        }
+        $1 == "M" {
+            if ($3 == "guard") grd[$4] = ins(grd[$4], $2)
+            else if ($3 == "macro") mac[$4] = ins(mac[$4], $2)
+            else if ($3 == "mdef") {
+                t = $0; sub(/^M [^ ]+ mdef /, "", t)
+                nmd++; mdn[nmd] = $5; mdr[nmd] = $2; mdt[nmd] = t
+            }
+            else { und[$4] = ins(und[$4], $2); urel[$4, $2] = 1 }
+            next
+        }
+        $1 == "D" { def[$3] = 1; drel[$3, $2] = 1; next }
         {
-            s = $0
+            s = substr($0, 3)
             sub(/^cond [^ ]* /, "", s)
-            if (s ~ /^define /) { split(s, w, " "); def[w[2]] = 1; next }
+            if (s ~ /^define /) { split(s, w, " "); ltxt[w[2], s] = 1; next }
+            # tags: every identifier after struct/union/enum (struct keys too)
+            r = s
+            while (match(r, /(struct|union|enum) [A-Za-z_][A-Za-z0-9_]*/)) {
+                t = substr(r, RSTART, RLENGTH); sub(/^[a-z]+ /, "", t); add(t)
+                r = substr(r, RSTART + RLENGTH)
+            }
             nm = ""
-            if (s ~ /^enum [A-Za-z_][A-Za-z0-9_]* = /) { split(s, w, " "); nm = w[2] }
+            if (s ~ /^struct .* #[0-9]+ /) {
+                match(s, / #[0-9]+ /)
+                key = substr(s, 8, RSTART - 8); sub(/^.* /, "", key); add(key)
+                members(substr(s, RSTART + RLENGTH))
+            } else if (s ~ /^enum [A-Za-z_][A-Za-z0-9_]* = /) { split(s, w, " "); nm = w[2] }
             else if (s ~ /^decl /) {
                 s = substr(s, 6)
                 p = index(s, "(")
@@ -507,14 +624,40 @@ check_shadow() {
                     if (match(s, /[A-Za-z_][A-Za-z0-9_]*$/)) nm = substr(s, RSTART, RLENGTH)
                 }
             }
-            if (nm != "" && nm != "{}") ids[nm] = 1
+            add(nm)
         }
         END {
-            for (nm in ids) if ((nm in mac) && !(nm in def)) print nm "（#define 在 " mac[nm] "）"
-        }' "$WORK/macros" "$WORK/all_locked" | LC_ALL=C sort > "$WORK/shadow"
-    if [ -s "$WORK/shadow" ]; then
-        echo "  失敗  有 #define 和鎖定的宣告、typedef 或列舉常數同名（巨集會蓋掉它們，等於改了 API）："
-        sed 's/^/          /' "$WORK/shadow"
+            for (nm in ids) {
+                if ((nm in mac) && !(nm in def)) print "S " nm "（#define 在 " mac[nm] "）"
+                if (nm in und) print "S " nm "（#undef 在 " und[nm] "）"
+            }
+            for (k in urel) {
+                split(k, w, SUBSEP)
+                if ((w[1] in def) && !((w[1], w[2]) in drel)) print "U " w[1] "（#undef 在 " w[2] "，鎖定的 define 在別的標頭）"
+            }
+            for (k = 1; k <= nmd; k++)
+                if ((mdn[k] in def) && !((mdn[k], mdr[k]) in drel) && !((mdn[k], mdt[k]) in ltxt))
+                    print "R " mdn[k] "（" mdr[k] " 裡是「" mdt[k] "」，鎖定的 define 在別的標頭）"
+            for (nm in grd) if (nm in mac) print "G " nm "（" grd[nm] " 的 include guard；#define 在 " mac[nm] "）"
+        }' | LC_ALL=C sort > "$WORK/shadow"
+    if grep -q '^S ' "$WORK/shadow"; then
+        echo "  失敗  有 #define 或 #undef 和鎖定的宣告、typedef、列舉常數、結構標籤或成員同名（巨集會蓋掉它們，等於改了 API）："
+        sed -n 's/^S /          /p' "$WORK/shadow"
+        BROKEN=1
+    fi
+    if grep -q '^U ' "$WORK/shadow"; then
+        echo "  失敗  有 #undef 取消了別的標頭鎖定的 define（等於移除了 API）："
+        sed -n 's/^U /          /p' "$WORK/shadow"
+        BROKEN=1
+    fi
+    if grep -q '^R ' "$WORK/shadow"; then
+        echo "  失敗  有標頭用不同的內容重新 #define 了別的標頭鎖定的 define（使用端看到的值變了，等於改了 API）："
+        sed -n 's/^R /          /p' "$WORK/shadow"
+        BROKEN=1
+    fi
+    if grep -q '^G ' "$WORK/shadow"; then
+        echo "  失敗  有鎖定標頭的 include guard 名稱在 guard 自己那一行以外被 #define（使用端看到的標頭會整個變空）："
+        sed -n 's/^G /          /p' "$WORK/shadow"
         BROKEN=1
     fi
 }
@@ -824,6 +967,24 @@ selftest() {
     case_ fail "物件式巨集蓋掉 typedef（CUdeviceptr）" $K '#define KUDA_VERSION 12000' '#define KUDA_VERSION 12000\n#define CUdeviceptr unsigned int'
     case_ fail "別的標頭裡的巨集蓋掉列舉常數（KUDA_SUCCESS）" $T 'int tok_encode(' '#define KUDA_SUCCESS 1\nint tok_encode('
     case_ fail "改 kuda_sim.h 的結構成員順序（invoke 與 flags）" kuda/include/kuda_sim.h '    void (*invoke)(const void *packed_params);' '    unsigned flags0;'
+    case_ fail "#undef 鎖定的 #define（KUDA_VERSION）" $K '#define KUDA_VERSION 12000' '#define KUDA_VERSION 12000\n#undef KUDA_VERSION'
+    case_ fail "#undef 之後換值重新 #define（KUDA_VERSION）" $K '#define KUDA_VERSION 12000' '#define KUDA_VERSION 12000\n#undef KUDA_VERSION\n#define KUDA_VERSION 13000'
+    case_ fail "別的標頭 #undef 鎖定的 #define（GGUF_MAGIC）" $T 'int tok_encode(' '#undef GGUF_MAGIC\nint tok_encode('
+    case_ fail "#undef 鎖定的 typedef 名稱（CUdevice）" $K '#define kuMemAlloc       kuMemAlloc_v2' '#define kuMemAlloc       kuMemAlloc_v2\n#undef CUdevice'
+    case_ fail "#undef 鎖定的列舉常數名稱（KUDA_SUCCESS）" $K '#define kuMemAlloc       kuMemAlloc_v2' '#define kuMemAlloc       kuMemAlloc_v2\n#undef KUDA_SUCCESS'
+    case_ fail "巨集把結構成員改名（放在結構後面：n_vocab → n_layers）" $H 'struct llm_params {' '#define n_vocab n_layers\nstruct llm_params {'
+    case_ fail "巨集把結構成員改名（放在結構前面：n_vocab → n_layers）" $H 'typedef struct llm_engine llm_engine;' 'typedef struct llm_engine llm_engine;\n#define n_vocab n_layers'
+    case_ fail "巨集蓋掉巢狀 union 的成員（gguf_kv.v.u8）" $G '#define GGUF_MAGIC 0x46554747' '#define GGUF_MAGIC 0x46554747\n#define u8 f32'
+    case_ fail "巨集蓋掉結構標籤（llm_stats）" $H 'int llm_ctx(' '#define llm_stats llm_stats2\nint llm_ctx('
+    case_ fail "在 guard 之前先 #define guard 名稱（KUDA_H，整個標頭變空）" $K '#ifndef KUDA_H' '#define KUDA_H\n#ifndef KUDA_H'
+    case_ fail "別的標頭 #define 鎖定標頭的 guard 名稱（GGUF_H）" $T '#define TOK_H' '#define TOK_H\n#define GGUF_H'
+    case_ fail "不經 #undef 直接換值重新 #define（KUDA_VERSION）" $K '#define KUDA_VERSION 12000' '#define KUDA_VERSION 12000\n#define KUDA_VERSION 13000'
+    case_ fail "在 #ifdef 裡換值重新 #define（KUDA_VERSION）" $K '#define KUDA_VERSION 12000' '#define KUDA_VERSION 12000\n#ifdef KUDA_NEXT\n#define KUDA_VERSION 13000\n#endif'
+    case_ fail "別的標頭換值 #define 鎖定的 define（GGUF_MAGIC）" $T 'int tok_encode(' '#define GGUF_MAGIC 0x12345678\nint tok_encode('
+    case_ fail "別的標頭 #define 鎖定的 define 成沒有值（GGUF_MAGIC）" $T 'int tok_encode(' '#define GGUF_MAGIC\nint tok_encode('
+    case_ fail "#undef 的名稱用反斜線接行拆開（KUDA_\\ VERSION）" $K '#define KUDA_VERSION 12000' '#define KUDA_VERSION 12000\n#undef KUDA_\\\nVERSION'
+    case_ fail "#undef 關鍵字用反斜線接行拆開，再換值重新 #define" $K '#define KUDA_VERSION 12000' '#define KUDA_VERSION 12000\n#un\\\ndef KUDA_VERSION\n#define KUDA_VERSION 13000'
+    case_ fail "#define 的名稱用反斜線接行拆開（kuIn\\ it 蓋掉 kuInit）" $K '#define KUDA_VERSION 12000' '#define KUDA_VERSION 12000\n#define kuIn\\\nit kuInit_v9'
     echo "-- 必須通過的改法"
     case_ pass "追加函式" $H 'int llm_ref_forward(' 'int llm_new_api(llm_engine *e, int x);\nint llm_ref_forward('
     case_ pass "在結構最後追加成員（llm_stats）" $H 'int spec_drafts, spec_accepted;' 'int spec_drafts, spec_accepted;\n\tint appended_member;'
@@ -843,6 +1004,16 @@ selftest() {
     case_ pass "#if 0 的 #else 那一段照常鎖定" $H 'int llm_step(llm_engine *e, int tok, int pos, float *logits);' '#if 0\nint llm_step(void);\n#else\nint llm_step(llm_engine *e, int tok, int pos, float *logits);\n#endif'
     case_ pass "在新的 #ifdef 區塊裡追加宣告與 #define" $H 'int llm_ref_forward(' '#ifdef LLM_NEW_FEATURE\nint llm_new_feature(int x);\n#define LLM_NEW_LIMIT 8\n#endif\nint llm_ref_forward('
     case_ pass "新增沒有值的 #define 與函式式巨集（名稱不同）" $K '#define KUDA_VERSION 12000' '#define KUDA_VERSION 12000\n#define KUDA_HAS_NEW\n#define KUDA_MIN(a, b) ((a) < (b) ? (a) : (b))'
+    case_ pass "新增名稱沒有鎖定的巨集（放在結構前面）" $H 'typedef struct llm_engine llm_engine;' 'typedef struct llm_engine llm_engine;\n#define LLM_CFG_HAS_ARCH 1'
+    case_ pass "#undef 之後用同一個值重新 #define（KUDA_VERSION）" $K '#define KUDA_VERSION 12000' '#define KUDA_VERSION 12000\n#undef KUDA_VERSION\n#define KUDA_VERSION 12000'
+    case_ pass "不經 #undef 用同一個值重新 #define（KUDA_VERSION）" $K '#define KUDA_VERSION 12000' '#define KUDA_VERSION 12000\n#define KUDA_VERSION 12000'
+    case_ pass "別的標頭用同一個值 #define 鎖定的 define（GGUF_MAGIC，寫法不同）" $T 'int tok_encode(' '#ifndef GGUF_MAGIC\n#define GGUF_MAGIC 1179993927\n#endif\nint tok_encode('
+    case_ pass "#ifdef／#else 兩段各 #define 新名稱的不同值" $K '#define KUDA_VERSION 12000' '#define KUDA_VERSION 12000\n#ifdef KUDA_WIDE\n#define KUDA_NEW_WIDTH 64\n#else\n#define KUDA_NEW_WIDTH 32\n#endif'
+    case_ pass "宣告中間用反斜線接行（同一個識別字拆成兩行）" $K 'CUresult kuInit(unsigned int Flags);' 'CUresult ku\\\nInit(unsigned int Flags);'
+    case_ pass "include guard 改成 #if !defined(X)" $K '#ifndef KUDA_H' '#if !defined(KUDA_H)'
+    case_ pass "include guard 改成 #if !defined X" $K '#ifndef KUDA_H' '#if !defined KUDA_H'
+    case_ pass "include guard 的 #define 加上值（#define KUDA_H 1）" $K '#define KUDA_H' '#define KUDA_H 1'
+    case_ pass "include guard 前面加上 #if 0 … #endif 與 #pragma once" $K '#ifndef KUDA_H' '#if 0\nnotes: #define KUDA_VERSION 1\n#endif\n#pragma once\n\n#ifndef KUDA_H'
 
     # Lock files themselves (DESIGN 1.7: a header that exists is always locked).
     echo "-- 鎖定檔本身"
@@ -961,6 +1132,7 @@ echo "== API 鎖定檢查（標頭：$ROOT；鎖定檔：$LOCKS）"
 BROKEN=0
 : > "$WORK/macros"
 : > "$WORK/all_locked"
+: > "$WORK/locked_defs"
 for rel in $HEADERS; do
     check_one "$rel" "$ROOT/$rel" "$LOCKS/$(basename "$rel").lock"
 done

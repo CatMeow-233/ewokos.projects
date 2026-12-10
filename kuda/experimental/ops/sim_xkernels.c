@@ -10,6 +10,9 @@
  * int/float 4).  tests/abi_check.sh compares this table with the .param
  * widths of the PTX that clang emits for every x_*.cu, so keep each table
  * row on one line in the form { "name", nparams, { sizes }, invoker, flags }.
+ * A new kernel also needs its prototype in xkernels.h, its line in the
+ * manifest and its g_expect[] row in tests/test_xkernels.c (checklist in the
+ * manifest header).
  *
  * Sim builds load it with kuModuleLoadData(&mod, &kuda_sim_module_ops_x).
  */
@@ -32,8 +35,13 @@ static uint32_t rd32(const uint8_t *p)
     return v;
 }
 
+/* Unpack one parameter at byte offset off of the window b: PTR for pointers
+ * (8 bytes), INT for int and FLT for float (4 bytes each).  FLT copies the
+ * bytes into a float object (a C99 compound literal) with memcpy, so no
+ * pointer cast reads the window through another type. */
 #define PTR(b, off, T) ((T)(uintptr_t)rd64((b) + (off)))
 #define INT(b, off)    ((int)rd32((b) + (off)))
+#define FLT(b, off)    (*(float *)memcpy(&(float){ 0.0f }, (b) + (off), 4))
 
 /* x_gemm_nt / x_gemm_nn_acc / x_gemm_tn (A@0, B@8, C@16, M@24, N@28, K@32) */
 #define INV_GEMM(fn)                                                    \

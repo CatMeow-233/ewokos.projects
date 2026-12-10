@@ -25,8 +25,9 @@
  *     callback; callback abort; stats fields and launch counts;
  *   - every error path: bad arguments, y out of range, bad payloads
  *     (duplicate ids, ids out of range, NaN/+inf teacher values, bad logZ /
- *     log_ptail, K out of range), student tail empty while the teacher tail
- *     has mass, non-finite H / W and f32 overflow of the logits; after an
+ *     log_ptail, K out of range), K == V with a teacher tail mass above
+ *     LLMX_TEACHER_TOL (a smaller one is dropped: same results as NULL),
+ *     non-finite H / W and f32 overflow of the logits; after an
  *     error the handle keeps working and llmx_dev_error is cleared.
  *
  * Tolerances (DESIGN 3.2): |dL| <= 1e-5 * max(1, |L|); gradients norm-wise,
@@ -1600,8 +1601,10 @@ static void errors(llmx_dev *d)
         expect_err(d, rc_, ms_, "kl gH overlaps H");
     }
 
-    /* K == V: valid with an empty teacher tail (log_ptail NULL or -inf),
-     * error when the teacher tail has mass (KL = +inf) */
+    /* K == V: valid with an empty teacher tail (log_ptail NULL or -inf).  A
+     * given log_ptail of mass <= LLMX_TEACHER_TOL is dropped (llmx_speed.h,
+     * llmx_topk): device and reference give exactly the results of NULL; a
+     * larger tail mass is rejected by validation */
     payload_make(&pv, zT, N, V, V, NULL, 1);
     ms = mem_before();
     rc = llmx_dev_kl_tail(d, p.H, p.W, &pv.t, N, V, E, 7, &L, gHd, NULL, NULL, NULL);
@@ -1610,13 +1613,53 @@ static void errors(llmx_dev *d)
     pv.t.log_ptail = NULL;
     rc = llmx_dev_kl_tail(d, p.H, p.W, &pv.t, N, V, E, 7, &L, gHd, NULL, NULL, NULL);
     check(rc == 0, "kl K == V with log_ptail NULL is valid (rc=%d)", rc);
-    for (n = 0; n < N; n++)
-        lpt_bad[n] = n == 1 ? log(1e-3) : -INFINITY;
-    pv.t.log_ptail = lpt_bad;
-    ERR_KL("kl K == V, teacher tail 1e-3 > 0, student tail empty", &pv.t, N, V, 7);
     {
-        int ref_ok = llmx_ref_kl_tail(p.Hd, p.Wd, &pv.t, N, V, E, 7, &L, NULL, NULL) == -1;
-        check(ref_ok, "reference agrees: K == V with teacher tail mass -> -1");
+        double *gH0 = (double *)xmalloc(N * E * 8), *gW0 = (double *)xmalloc(V * E * 8);
+        double *gH1 = (double *)xmalloc(N * E * 8), *gW1 = (double *)xmalloc(V * E * 8);
+        float *d0 = (float *)xmalloc(N * E * 4), *d1 = (float *)xmalloc(N * E * 4);
+        double L0, L1, Ld0, Ld1;
+        int rr, k;
+        char why[400];
+        runres r;
+
+        rr = llmx_ref_kl_tail(p.Hd, p.Wd, &pv.t, N, V, E, 7, &L0, gH0, gW0);
+        rc = llmx_dev_kl_tail(d, p.H, p.W, &pv.t, N, V, E, 7, &Ld0, gHd, NULL, NULL, NULL);
+        CK(kuMemcpyDtoH(d0, gHd, N * E * 4));
+        check(rr == 0 && rc == 0, "kl K == V, log_ptail NULL: reference and device (rr=%d rc=%d)", rr, rc);
+        for (k = 0; k < 3; k++) {
+            static const char *const nm[3] = { "log(1.1e-16)", "log(5e-3)", "log(1e-3)" };
+
+            for (n = 0; n < N; n++)
+                lpt_bad[n] = n != 1 ? -INFINITY
+                             : k == 0 ? log(1.1102230246251565e-16) : k == 1 ? log(5e-3) : log(1e-3);
+            pv.t.log_ptail = lpt_bad;
+            rr = llmx_ref_kl_tail(p.Hd, p.Wd, &pv.t, N, V, E, 7, &L1, gH1, gW1);
+            r = run_dev(d, &p, NULL, &pv.t, 7, MODE_BOTH, L1, gH1, gW1, maxabs_d(gH1, N * E),
+                        maxabs_d(gW1, V * E), why, sizeof(why));
+            rc = llmx_dev_kl_tail(d, p.H, p.W, &pv.t, N, V, E, 7, &Ld1, gHd, NULL, NULL, NULL);
+            CK(kuMemcpyDtoH(d1, gHd, N * E * 4));
+            check(rr == 0 && L1 == L0 && memcmp(gH1, gH0, N * E * 8) == 0 &&
+                      memcmp(gW1, gW0, V * E * 8) == 0 && r.ok && rc == 0 && Ld1 == Ld0 &&
+                      memcmp(d1, d0, N * E * 4) == 0,
+                  "kl K == V, log_ptail = %s in row 1: accepted, tail dropped; reference and device "
+                  "identical to NULL, device vs reference ok (rr=%d rc=%d %s)", nm[k], rr, rc, why);
+        }
+        for (n = 0; n < N; n++)
+            lpt_bad[n] = n == 1 ? log(0.5) : -INFINITY;
+        ms = mem_before();
+        rc = llmx_dev_kl_tail(d, p.H, p.W, &pv.t, N, V, E, 7, &L, gHd, NULL, NULL, NULL);
+        check(rc == -1 && strstr(llmx_dev_error(d), "K == V") != NULL &&
+                  strstr(llmx_dev_error(d), "第 1 列") != NULL && mem_leak_free(ms),
+              "error: kl K == V, log_ptail = log(0.5): rejected by validation -> rc=%d \"%s\"", rc,
+              llmx_dev_error(d));
+        rr = llmx_ref_kl_tail(p.Hd, p.Wd, &pv.t, N, V, E, 7, &L, NULL, NULL);
+        check(rr == -1, "reference agrees: K == V, log_ptail = log(0.5) -> -1");
+        free(gH0);
+        free(gW0);
+        free(gH1);
+        free(gW1);
+        free(d0);
+        free(d1);
     }
     payload_free(&pv);
 

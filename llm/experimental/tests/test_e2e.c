@@ -801,6 +801,21 @@ static int leftovers(void)
     return n;
 }
 
+/* x_stable_head_ok: the head types the stable llm_step path handles
+ * (F32 0, BF16 30, Q8_0 8, Q4_K 12, Q6_K 14) and a few it does not. */
+static void section_heads(void)
+{
+    static const uint32_t ok_t[] = {0, 30, 8, 12, 14};
+    static const uint32_t bad_t[] = {1, 2, 6, 13};
+
+    for (size_t i = 0; i < sizeof(ok_t) / sizeof(ok_t[0]); i++)
+        check(x_stable_head_ok(ok_t[i]) == 1, "head type %u accepted for the stable CE path",
+              (unsigned)ok_t[i]);
+    for (size_t i = 0; i < sizeof(bad_t) / sizeof(bad_t[0]); i++)
+        check(x_stable_head_ok(bad_t[i]) == 0, "head type %u refused for the stable CE path",
+              (unsigned)bad_t[i]);
+}
+
 int main(int argc, char **argv)
 {
     char *cubin_buf = NULL;
@@ -821,6 +836,8 @@ int main(int argc, char **argv)
     section_d();
     printf("== (e) refusals of the CE path ==\n");
     section_e();
+    printf("== (f) head types the stable CE path accepts ==\n");
+    section_heads();
     check(leftovers() == 0, "no temporary GGUF left in the working directory");
 
     printf("e2e: %d passed, %d failed\n", n_pass, n_fail);

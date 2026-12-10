@@ -23,7 +23,7 @@
 #
 # 需要完整的 ewokos 檢出：會編譯主倉庫 system/ 底下的 tinyjson 與 mstr。
 #   system/ 的位置可用 EWOKOS_SYS 指定（預設是 projects 旁邊的 system/；相對路徑以執行時的目前目錄為準）。
-# 執行前要先有 sm_120 的核心檔：projects/kuda/scripts/build_cubins_sm120.sh
+# 建置本身不需要核心檔；執行 llm 之前要先有 sm_120 的核心檔：projects/kuda/scripts/build_cubins_sm120.sh
 #
 # 實際的原始檔清單與編譯參數在 scripts/host/targets.sh（主機建置唯一的清單），
 # 編譯由 scripts/host/build.sh cuda 執行；這支腳本只保留原本的檢查、預設值與訊息，

@@ -8,6 +8,22 @@
 # One kernel per file; x_common.h is a header included by every file, not a
 # kernel file, so it is not listed.  tests/abi_check.sh fails when an x_*.cu
 # in this directory is missing here.
+#
+# Naming rule: a kernel file is x_<name>.cu (<name>: letters, digits and '_')
+# and defines exactly one extern "C" __global__ entry named x_<name>.  Entries
+# here that do not match x_*.cu are rejected (abi_check fails,
+# build_cubins_sm120.sh ignores them with a notice), and a .cu file of this
+# directory that is not named x_*.cu is reported by abi_check.
+#
+# Adding a kernel x_<name> takes the new file plus four edits:
+#   1. this manifest: one line "optional x_<name>.cu";
+#   2. xkernels.h: the C prototype (with its param sizes in the comment);
+#   3. sim_xkernels.c: an invoker inv_x_<name> (unpack with PTR/INT/FLT at
+#      the natural-alignment offsets) and one descriptor table row;
+#   4. tests/test_xkernels.c: one g_expect[] row (name, nparams, sizes) and
+#      a test of the kernel itself.
+# Then run tests/abi_check.sh and llm/experimental/tests/run.sh.  The
+# walkthrough is in kuda/experimental/README.md.
 optional x_gemm_nt.cu
 optional x_gemm_nn_acc.cu
 optional x_gemm_tn.cu

@@ -786,9 +786,6 @@ int llmx_dev_kl_tail(llmx_dev *d, CUdeviceptr H, CUdeviceptr W, const llmx_topk 
             !isfinite((float)lse_eff)) {
             if (!isfinite(lse))
                 set_err(d, "%s：第 %zu 列的學生 LSE 不是有限值（%g）", fn, n, lse);
-            else if (lse_tail == -INFINITY)
-                set_err(d, "%s：第 %zu 列的學生 tail 是空的（K == V），但老師 tail 機率 > 0"
-                        "（KL = +inf）", fn, n);
             else
                 set_err(d, "%s：第 %zu 列的數值不是有限值（學生 logit 或 lse_eff 溢位）", fn, n);
             goto fail;
