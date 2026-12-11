@@ -93,9 +93,11 @@
  *   phi_log                             error <= 3 eps * max(1, |phi_log|);
  *                                       relative error <= 3 eps near the
  *                                       unit circle u^2 + delta^2 = 1
- *                                       (q - 1 is formed from exact products
- *                                       with error-free sums; checked with
- *                                       full-width significands)
+ *                                       (q - 1 is formed from exact products,
+ *                                       the low parts added one at a time;
+ *                                       TwoSum error terms kept as a
+ *                                       safeguard; checked with full-width
+ *                                       significands)
  *   d2/du2 phi_inv                      error <= 8 eps * 2|u|(u^2 + 3 delta^2)/q^3
  *                                       (the factor u^2 - 3 delta^2 cancels
  *                                       near |u| = sqrt(3) delta).  _f32

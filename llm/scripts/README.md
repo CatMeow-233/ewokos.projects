@@ -68,7 +68,7 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --cc clang
 ```
 
 腳本可以從任何目錄執行，它從自己的位置找到 projects 目錄。這台主機上 fork 的樹一次完整的執行約 100 秒
-（gcc 與 clang 量到 101 到 103 秒；合併上游之後 114 到 125 秒）。
+（gcc 與 clang 量到 104 到 108 秒；合併上游之後 114 到 125 秒）。
 
 ### 2.1 六個項目
 
@@ -159,13 +159,13 @@ numpy、C++ 編譯器或 `clang` 時，最後一行也不會是 `結果：全部
 fork 的樹、有 `system/`、gcc（`EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh`，結束碼 0）：
 
 ```text
-== 主機離線檢查總表（編譯器 cc，共 103 秒）==
+== 主機離線檢查總表（編譯器 cc，共 108 秒）==
   b1        通過    20 秒  B1 轉接層自檢：共 46 項：通過 46、失敗 0
   selftest  通過    15 秒  模擬自我測試與基準：這次：通過 569、失敗 25；基準：通過 569、失敗 25；核心檔缺少、已補上的核心：vadd；比對邏輯 自我測試：通過 46、失敗 0
-  simimg    通過     2 秒  主機模擬接合層：sim_image: 689 passed, 0 failed
-  api       通過     8 秒  API 鎖：結果：通過（只有新增，沒有破壞）；鎖定邏輯 自我測試：通過 95、失敗 0
-  x         通過    58 秒  實驗層測試：結果：全部通過（12 項，檢查通過 6470、失敗 0）
-  abi       通過     0 秒  實驗核心 ABI：abi_check：全部通過（8 個核心檔，clang sm_90）
+  simimg    通過     3 秒  主機模擬接合層：sim_image: 689 passed, 0 failed
+  api       通過     9 秒  API 鎖：結果：通過（只有新增，沒有破壞）；鎖定邏輯 自我測試：通過 95、失敗 0
+  x         通過    60 秒  實驗層測試：結果：全部通過（12 項，檢查通過 6492、失敗 0）
+  abi       通過     1 秒  實驗核心 ABI：abi_check：全部通過（8 個核心檔，clang sm_90）
 
 結果：全部通過
 ```
@@ -173,13 +173,14 @@ fork 的樹、有 `system/`、gcc（`EWOKOS_SYS=<主倉庫>/system sh llm/script
 `selftest` 那一列的 `失敗 25` 不是退步：那是上游的引擎在這台主機上本來就失敗的 25 個檢查，記錄在基準裡
 （第 4 節）。`核心檔缺少、已補上的核心：vadd` 表示上游提交的核心檔沒有 `vadd`，補齊模式用 C 對應版本補上。
 
-`--cc clang` 各列的狀態與檢查數和上面相同（x 也是 12 項、6470），共 101 秒。
+`--cc clang` 各列的狀態與檢查數和上面相同（x 也是 12 項、6492），共 104 秒。
 
 x 的 12 列是 `build_sim` 1、`test_xkernels` 124、`test_ref` 143、`test_fold` 114、`test_dev` 5014、`test_ext` 249、
-`test_e2e` 311、`llm_x_selftest` 59、`test_ceql` 84、`test_formula` 325、`smoke` 39、`cuda_mock` 7（`x.log` 的總表）。
+`test_e2e` 311、`llm_x_selftest` 59、`test_ceql` 85、`test_formula` 346、`smoke` 39、`cuda_mock` 7（`x.log` 的總表）。
 
 沒有 `system/` 時，b1 是 `共 41 項：通過 41、失敗 0（其中有 4 行略過訊息，見記錄）`，selftest 是 `略過`，
-x 照樣是 `結果：全部通過（12 項，檢查通過 6470、失敗 0）`（fork 目前的穩定版 CLI 不需要 `system/`）。
+x 照樣是 `結果：全部通過（12 項，檢查通過 6492、失敗 0）`（fork 目前的穩定版 CLI 不需要 `system/`），最後一行是
+`結果：通過（1 項略過；1 項部分略過：b1）`、結束碼 0。
 
 ### 2.7 記錄放在哪裡
 
@@ -218,7 +219,7 @@ CHECK_HOST_OUT=llm/build/check_clang sh llm/scripts/check_host.sh --cc clang
 
 | 列 | 狀態 | 什麼時候出現 | 怎麼處理 |
 | --- | --- | --- | --- |
-| `tool:<名稱>` | 失敗 | 模組工具 `llm/experimental/<模組>/bin/<名稱>.c` 編譯或連結失敗。說明欄指向記錄（編譯失敗時是 `x_work/sim/obj/tool_<名稱>.cc.log`）。同一次裡 `build_sim` 也失敗；`cuda_mock` 也失敗，因為 `CUDA_MOCK=1 build.sh cuda` 同樣會編譯工具；用到這個工具的模組測試（例如 `test_formula` 用 `fnetc`）也有失敗的小檢查 | 先修好工具，其他幾列跟著恢復。在一份副本裡故意讓 `fnetc.c` 編不過時，看到 `build_sim` 0/1、`test_formula` 297/3、`tool:fnetc`、`cuda_mock` 0/1，`結果：有 4 項失敗` |
+| `tool:<名稱>` | 失敗 | 模組工具 `llm/experimental/<模組>/bin/<名稱>.c` 編譯或連結失敗。說明欄指向記錄（編譯失敗時是 `x_work/sim/obj/tool_<名稱>.cc.log`）。同一次裡 `build_sim` 也失敗；`cuda_mock` 也失敗，因為 `CUDA_MOCK=1 build.sh cuda` 同樣會編譯工具；用到這個工具的模組測試（例如 `test_formula` 用 `fnetc`）也有失敗的小檢查 | 先修好工具，其他幾列跟著恢復。在一份副本裡故意讓 `fnetc.c` 編不過時，看到 `build_sim` 0/1、`test_formula` 319/2、`tool:fnetc`、`cuda_mock` 0/1，`結果：有 4 項失敗` |
 | `mod:<名稱>` | 略過 | 模組有 `src/*.c` 或 `bin/*.c`，卻沒有 `tests/test_*.c`；說明是 `沒有測試：模組 llm/experimental/<名稱> 有 src/*.c，但沒有 tests/test_<名稱>.c（…）` | 補上測試程式，見 [llm/experimental/README.md](../experimental/README.md) 第 6 節 |
 | `<測試>_skips` | 略過 | 模組測試印了以「略過 」開頭的行：這台主機缺少某個條件，那些小檢查沒有做（不算通過）。執行時在這一列下面印出前 10 行；超過 10 行時另印一行 `…另外 N 行沒有印出：見 <記錄>（…）` | 看印出的原因，在主機上補齊後重跑；補不齊時，提交前換一台有這些東西的主機跑閘門 |
 | `test_dev_wrap` | 略過 | `test_dev` 沒有用 `--wrap` 建置（連結器不支援；閘門會清掉 `LLMX_NO_WRAP`） | 換支援 `--wrap` 的連結器 |
@@ -227,10 +228,10 @@ CHECK_HOST_OUT=llm/build/check_clang sh llm/scripts/check_host.sh --cc clang
 
 | 缺少的東西 | `略過` 行 | x 與閘門的結果 |
 | --- | --- | --- |
-| PATH 上沒有 `python3` | `略過 fnetpy（Python 橋接）：PATH 上找不到 python3` | `test_formula` 320；`結果：通過（1 項略過）（13 項，檢查通過 6465、失敗 0）`；閘門 `結果：通過（1 項部分略過：x）` |
+| PATH 上沒有 `python3` | `略過 fnetpy（Python 橋接）：PATH 上找不到 python3` | `test_formula` 340；`結果：通過（1 項略過）（13 項，檢查通過 6486、失敗 0）`；閘門 `結果：通過（1 項部分略過：x）` |
 | `python3` 不能執行，或比 3.8 舊 | `略過 fnetpy（Python 橋接）：python3 無法執行（結束碼 N，沒有印出版本）` 或 `…：python3 比 3.8 舊（X.Y）` | 這台主機沒有重現（訊息取自 `test_formula.c`）；只少了 Python 橋接的小檢查，應該和上一列相同 |
-| `python3` 找不到 numpy | `略過 fnetpy：numpy 部分（eval_f32 分開乘加、bucket 分開乘加、npz、from-npz）：這個 Python 找不到 numpy` | `test_formula` 325（其餘部分照跑）；`tests/run.sh` 是 `結果：通過（1 項略過）`（13 項，6470） |
-| 沒有 `python3`、C++ 編譯器與 `clang` | 第一列那一行，加上：`略過 產生的程式碼以 C++ 編譯：找不到 C++ 編譯器`、`略過 組語檢查（AArch64）：找不到 clang` | `test_formula` 266；x `結果：通過（1 項略過）（13 項，檢查通過 6411、失敗 0）`；abi 也略過；閘門 `結果：通過（1 項略過；1 項部分略過：x）` |
+| `python3` 找不到 numpy | `略過 fnetpy：numpy 部分（eval_f32 分開乘加、bucket 分開乘加、npz、from-npz）：這個 Python 找不到 numpy` | `test_formula` 346（其餘部分照跑）；`tests/run.sh` 是 `結果：通過（1 項略過）`（13 項，6492） |
+| 沒有 `python3`、C++ 編譯器與 `clang` | 第一列那一行，加上：`略過 產生的程式碼以 C++ 編譯：找不到 C++ 編譯器`、`略過 組語檢查（AArch64）：找不到 clang` | `test_formula` 278；x `結果：通過（1 項略過）（13 項，檢查通過 6424、失敗 0）`；abi 也略過；閘門 `結果：通過（1 項略過；1 項部分略過：x）` |
 
 `clang` 在、卻不能產生 aarch64 或 arm64-apple-macos 組語時，略過行是 `組語檢查（AArch64）：clang 不能產生 aarch64 組語`
 或 `組語檢查（Mach-O AArch64）：clang 不能產生 arm64-apple-macos 組語`。原始碼目錄 `llm/experimental/formula/py`
@@ -605,11 +606,13 @@ sh llm/scripts/check_host.sh --cc clang
   selftest  失敗    14 秒  模擬自我測試與基準：自我測試 結束碼 1（這次：通過 ?、失敗 ?（中止前數到：通過 567、失敗 9）；基準：通過 569、失敗 25），比對邏輯 結束碼 0；記錄：<輸出目錄>/selftest.log
   simimg    通過     3 秒  主機模擬接合層：sim_image: 659 passed, 0 failed
   api       通過     8 秒  API 鎖：結果：通過（只有新增，沒有破壞）；鎖定邏輯 自我測試：通過 95、失敗 0
-  x         通過    61 秒  實驗層測試：結果：全部通過（12 項，檢查通過 6470、失敗 0）
+  x         通過    62 秒  實驗層測試：結果：全部通過（12 項，檢查通過 6492、失敗 0）
   abi       通過     1 秒  實驗核心 ABI：abi_check：全部通過（8 個核心檔，clang sm_90）
 
 結果：有 2 項失敗（記錄在 <輸出目錄>）
 ```
+
+（`x` 那一列是實驗模組最後一次修改之後，在同樣合併的樹上用 `--only x` 重新量的；其他各列是較早那一次完整執行的。）
 
 - **b1** 只有 [7] 失敗，而且是刻意的：上游加了核心檔，fork 的 manifest 還沒分類它們：
 
@@ -731,19 +734,21 @@ gcc 與 clang 都是結束碼 0（gcc 實際看到的，共 125 秒；clang 共 
   selftest  通過    16 秒  模擬自我測試與基準：已接受的例外：load failed: llm_selftest_qwen35.gguf; kernels not supplied: gdn_step rope_neox_part sigmoid_mul ssm_conv_silu vadd（用了基準裡審查過的例外，不是乾淨的通過）；這次：通過 ?、失敗 ?（中止前數到：通過 567、失敗 9）；基準：通過 567、失敗 9（中止前）；比對邏輯 自我測試：通過 46、失敗 0
   simimg    通過     4 秒  主機模擬接合層：sim_image: 659 passed, 0 failed
   api       通過     8 秒  API 鎖：結果：通過（只有新增，沒有破壞）；鎖定邏輯 自我測試：通過 95、失敗 0
-  x         通過    66 秒  實驗層測試：結果：全部通過（12 項，檢查通過 6470、失敗 0）
+  x         通過    66 秒  實驗層測試：結果：全部通過（12 項，檢查通過 6492、失敗 0）
   abi       通過     1 秒  實驗核心 ABI：abi_check：全部通過（8 個核心檔，clang sm_90）
 
 結果：通過（1 項用了已接受的例外：selftest）
 ```
+
+（`x` 的檢查數是實驗模組最後一次修改之後重量的；手動步驟不影響 `x`。）
 
 基準是用 gcc 記錄的；clang 的閘門也實際跑過，同樣是 `結果：通過（1 項用了已接受的例外：selftest）`。只要例外還在用，最後一行就不會是 `結果：全部通過`：這提醒
 自我測試不是乾淨的全綠。
 
 沒有 `system/` 時：`結果：通過（1 項略過；2 項部分略過：b1 x）`。合併之後，上游的穩定版 CLI 需要 `system/`
 的標頭 `<ewoksys/vfsc.h>`，所以 x 裡用到它的三個測試（test_ext、test_e2e、smoke）略過，x 是
-`結果：通過（3 項略過）（12 項，檢查通過 5869、失敗 0）`（`cuda_mock` 裡要用 mksyn 的一小項也略過，是 5 項；
-兩個實驗模組的測試 `test_ceql`、`test_formula` 不需要 `system/`，照跑）。
+`結果：通過（3 項略過）（12 項，檢查通過 5891、失敗 0）`（`cuda_mock` 裡要用 mksyn 的一小項也略過，是 5 項；
+兩個實驗模組的測試 `test_ceql`、`test_formula` 不需要 `system/`，照跑；這個 x 的結果是在合併後的樹上用 `--only x` 量的）。
 
 ### 6.6 上游那一側的兩個行為
 

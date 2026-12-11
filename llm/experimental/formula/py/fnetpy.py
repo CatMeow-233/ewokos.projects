@@ -176,7 +176,9 @@ separate mode without numpy only the reference is printed.  "selftest"
 needs no files; with --fnetc it cross-checks the C tool; its last line is
 "fnetpy: N passed, M failed" (lines starting with "略過 " name the parts
 that could not run, e.g. without numpy).  The selftest removes its work
-directory also when it is stopped with SIGINT or SIGTERM (not SIGKILL).
+directory also when it is stopped with SIGINT or SIGTERM (not SIGKILL);
+the exit status is then 143 for SIGTERM, and SIGINT ends it as Python
+does on SIGINT.  FNETPY_TEST_KILL is a test hook (see _test_kill).
 A failed write to standard output (closed, full disk) is reported as
 "fnetpy：寫入標準輸出失敗（...）" with exit status 1.
 """
@@ -997,6 +999,17 @@ def load_npz(path):
         with np.load(path, allow_pickle=False) as zf:
             if not hasattr(zf, "files"):
                 raise FnetError("%s：不是 npz 檔" % path)
+            # two members with one name ("a.npy" twice, or "a" and "a.npy"):
+            # numpy would silently take one of them
+            seen = set()
+            dup = set()
+            for k in zf.files:
+                if k in seen:
+                    dup.add(k)
+                seen.add(k)
+            dup = sorted(dup)
+            if dup:
+                raise FnetError("%s：成員名稱重複：%s" % (path, "、".join(dup)))
             z = {k: zf[k] for k in zf.files}
     except FnetError:
         raise
@@ -1622,12 +1635,15 @@ def _selftest(fnetc, work, out):
         except FnetError:
             pass
     ck.append((ok, "round_f32 拒絕 Decimal 的 NaN、無限大與超出範圍的 Fraction"))
-    # a long hexadecimal token costs linear time (it was quadratic)
-    t0 = time.monotonic()
+    # a long hexadecimal token costs linear time (it was quadratic).  The
+    # bound is on the CPU time of this process (time.process_time), not on
+    # the wall clock, which a busy or low-priority host stretches by any
+    # factor without the code being slower
+    t0 = time.process_time()
     nz = 400000
     hv = parse_float("0x1" + "0" * nz + "p-%d" % (4 * nz))
-    dt = time.monotonic() - t0
-    ck.append((hv == 1.0 and dt < 5.0, "%d 個 0 的十六進位數字在 5 秒內讀完（%.2f 秒）" % (nz, dt)))
+    dt = time.process_time() - t0
+    ck.append((hv == 1.0 and dt < 5.0, "%d 個 0 的十六進位數字在 5 秒 CPU 時間內讀完（%.2f 秒）" % (nz, dt)))
     try:
         loads("")
         ck.append((False, "空的文字應該被拒絕"))
@@ -1635,6 +1651,7 @@ def _selftest(fnetc, work, out):
         ck.append((e.line == 0 and str(e).startswith("檔案是空的"),
                    "空的文字：line 0，訊息不提行號（%s）" % e))
     T.group("binary32 捨入與數字格式", ck)
+    _test_kill("run")
 
     # 2. models: direct and from_dense; dumps -> loads is the identity
     models = []
@@ -1833,6 +1850,21 @@ def _selftest(fnetc, work, out):
         except FnetError as e:
             ck.append(("不是 .npy 陣列" in str(e), "npz 含非 .npy 成員：訊息「%s」" % e))
         os.remove(pth)
+        # duplicate member names: "n_in.npy" twice, and "n_in" next to "n_in.npy"
+        import warnings
+        for second in ("n_in.npy", "n_in"):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")      # zipfile warns about the duplicate
+                with zipfile.ZipFile(pth, "w") as zw:
+                    for nm, a in (("n_in.npy", 2), ("n_out.npy", 1), ("n_tables.npy", 0), (second, 99)):
+                        with zw.open(nm, "w") as f:
+                            np.save(f, np.int64(a))
+            try:
+                load_npz(pth)
+                ck.append((False, "npz 的成員 %s 重複出現應該被拒絕" % second))
+            except FnetError as e:
+                ck.append(("成員名稱重複：n_in" in str(e), "npz 的成員 %s 重複出現：訊息「%s」" % (second, e)))
+            os.remove(pth)
         T.group("npz 往返（save_npz 與稠密 npz，經過 from-npz）", ck)
 
     # 7. the C tool
@@ -1942,8 +1974,73 @@ def _read_cli(path, err):
     return None
 
 
-def _on_sigterm(signum, frame):
-    sys.exit(128 + signum)
+class _Stop(object):
+    """SIGTERM / SIGINT during "selftest": the run ends (SystemExit(143) for
+    SIGTERM, KeyboardInterrupt for SIGINT) and the work directory is still
+    removed.  Python runs a handler in the main thread at the next bytecode
+    boundary, wherever that is, so: the handler is one-shot (it raises at
+    most once; later signals are ignored, so they cannot cut the cleanup
+    short); while "hold" is set (the directory is being created and its name
+    recorded) the signal is only recorded and release() raises it; and the
+    cleanup runs twice (see _rmtrees).  Blocking the signals with
+    pthread_sigmask would not do: numpy starts threads of its own, the
+    kernel can deliver a process-directed signal to one of them, and the
+    handler then still runs in the main thread."""
+
+    def __init__(self):
+        self.sig = None
+        self.hold = False
+        self.old = []
+
+    def install(self):
+        if threading.current_thread() is not threading.main_thread():
+            return
+        for s, dfl in ((signal.SIGTERM, signal.SIG_DFL), (signal.SIGINT, signal.default_int_handler)):
+            if signal.getsignal(s) is dfl:
+                self.old.append((s, signal.signal(s, self._handler)))
+
+    def _handler(self, signum, frame):
+        if self.sig is not None:
+            return
+        self.sig = signum
+        if not self.hold:
+            self._raise()
+
+    def _raise(self):
+        if self.sig == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise SystemExit(128 + self.sig)
+
+    def release(self):
+        self.hold = False
+        if self.sig is not None:
+            self._raise()
+
+    def restore(self):
+        for s, h in self.old:
+            signal.signal(s, h)
+        self.old = []
+
+
+def _test_kill(point):
+    """Test hook (tests/test_formula.c): FNETPY_TEST_KILL lists points
+    ("made", "run", "clean", comma separated) where the selftest sends
+    itself FNETPY_TEST_SIGNAL ("TERM", the default, or "INT"), so that the
+    cleanup is tested at fixed points instead of after a delay."""
+    if point in os.environ.get("FNETPY_TEST_KILL", "").split(","):
+        name = os.environ.get("FNETPY_TEST_SIGNAL", "TERM")
+        os.kill(os.getpid(), signal.SIGINT if name == "INT" else signal.SIGTERM)
+
+
+def _rmtrees(dirs):
+    """One removal pass over dirs.  The selftest makes two passes, the
+    second in a finally of the first: a signal can interrupt the first pass
+    anywhere (also inside shutil.rmtree, whose ignore_errors does not catch
+    SystemExit), and the one-shot handler of _Stop cannot interrupt the
+    second one."""
+    _test_kill("clean")
+    for d in dirs:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def _stdout():
@@ -1970,7 +2067,8 @@ def main(argv=None, quiet=False):
     def usage(why):
         if why:
             err(why)
-        sys.stderr.write(_USAGE)
+        if sys.stderr is not None:   # None when started with stderr closed
+            sys.stderr.write(_USAGE)
         return 2
 
     if not argv:
@@ -2062,31 +2160,33 @@ def main(argv=None, quiet=False):
             if fnetc is not None and not os.path.isfile(fnetc):
                 err("找不到 fnetc：%s" % fnetc)
                 return 1
-            # SIGTERM ends the process without unwinding by default: turn it
-            # into SystemExit(143) so the finally blocks below remove the
-            # work directory (SIGKILL cannot be handled)
-            old_term = None
-            if threading.current_thread() is threading.main_thread() and \
-                    signal.getsignal(signal.SIGTERM) is signal.SIG_DFL:
-                old_term = signal.signal(signal.SIGTERM, _on_sigterm)
+            # SIGTERM ends the process without unwinding by default: _Stop
+            # turns it (and SIGINT) into an exception that cannot land
+            # between creating the work directory and recording it, nor cut
+            # its removal short (SIGKILL cannot be handled)
+            stop = _Stop()
+            stop.install()
+            made = []
             try:
+                stop.hold = True
                 if work is None:
-                    tmp = tempfile.mkdtemp(prefix="fnetpy_")
-                    try:
-                        return _selftest(fnetc, tmp, out)
-                    finally:
-                        shutil.rmtree(tmp, ignore_errors=True)
-                made = not os.path.isdir(work)
-                if made:
+                    d = tempfile.mkdtemp(prefix="fnetpy_")
+                    _test_kill("made")
+                    made.append(d)
+                elif not os.path.isdir(work):
                     os.makedirs(work)
-                try:
-                    return _selftest(fnetc, work, out)
-                finally:
-                    if made:
-                        shutil.rmtree(work, ignore_errors=True)
+                    _test_kill("made")
+                    made.append(work)
+                stop.release()
+                return _selftest(fnetc, made[0] if work is None else work, out)
             finally:
-                if old_term is not None:
-                    signal.signal(signal.SIGTERM, old_term)
+                try:
+                    _rmtrees(made)
+                finally:
+                    try:
+                        _rmtrees(made)
+                    finally:
+                        stop.restore()
         return usage("不認得的子命令 %s" % cmd)
     except FnetError as e:
         err(str(e))

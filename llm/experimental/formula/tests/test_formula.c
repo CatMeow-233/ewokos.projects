@@ -21,12 +21,16 @@
  *     distinct include guards; an assembly check that the function body
  *     has no conditional branch, call, indirect jump or division (host
  *     compiler at -O0, -Og and -O2, and AArch64 through clang at -O2 when
- *     present), with a negative control for each defect;
+ *     present), with a negative control for each defect, and the count of
+ *     fused instructions (FMA mode: present when the model has a product;
+ *     separate mode: none), vector fmla included on AArch64;
  *   - the fnetc tool from $X_MOD_BIN (gen, check, emit, eval agree with the
  *     library; exit codes, also when standard output cannot be written);
  *   - the Python bridge $X_MOD_SRC/formula/py/fnetpy.py: its selftest with
  *     --fnetc (when python3 >= 3.8 is on PATH; the parts it skips, e.g.
- *     without numpy, are forwarded as "略過" lines), and the source
+ *     without numpy, are forwarded as "略過" lines); usage errors exit 2
+ *     also with standard error closed; SIGTERM / SIGINT sent at fixed
+ *     points (FNETPY_TEST_KILL) leave no work directory; and the source
  *     directory stays free of bytecode caches.
  *
  * Run in an empty directory with one argument (the kuda/cubin directory,
@@ -1186,6 +1190,25 @@ static int a64_pac_branch(const char *mn)
            (mn[strlen(mn) - 1] == 'a' || mn[strlen(mn) - 1] == 'b' || mn[strlen(mn) - 1] == 'z');
 }
 
+/* AArch64 fused multiply-add: scalar (fmadd, fmsub, fnmadd, fnmsub),
+ * vector and by-element (fmla, fmls, the widening fmlal/fmlsl, bfmla...),
+ * and the SVE destructive forms (fmad, fmsb, fnmad, fnmsb, fnmla, fnmls).
+ * clang vectorises small generated functions into "fmla v.2s" */
+static int a64_fused(const char *mn)
+{
+    static const char *const pfx[] = {"fmla", "fmls", "fnmla", "fnmls", "bfmla", "bfmls", NULL};
+    static const char *const ex[] = {"fmadd", "fmsub", "fnmadd", "fnmsub", "fmad", "fmsb", "fnmad", "fnmsb", NULL};
+    int j;
+
+    for (j = 0; pfx[j]; j++)
+        if (!strncmp(mn, pfx[j], strlen(pfx[j])))
+            return 1;
+    for (j = 0; ex[j]; j++)
+        if (!strcmp(mn, ex[j]))
+            return 1;
+    return 0;
+}
+
 static int asm_ident(int c)
 {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
@@ -1204,7 +1227,10 @@ static int asm_ident(int c)
  * {disp32}, ...) are skipped before the mnemonic is read: gcc with
  * -fcf-protection writes a jump-table dispatch as "notrack jmp *%rax".
  * With ASM_MACHO the function label is "_fn:", local labels start with
- * "L" and the function ends at the next non-local label.  Not covered:
+ * "L" and the function ends at the next non-local label.  A non-local
+ * label also ends it on ELF, so a cold part that a compiler places inside
+ * the function ("fm.cold:") would end the scan early; gcc places it after
+ * the hot part, and the branch that reaches it is counted.  Not covered:
  * rep-prefixed string instructions (a run time that depends on a count
  * register), which the generator does not produce. */
 static int scan_asm(const char *path, const char *fn, int arch, int *nbr, int *ncall, int *ndiv,
@@ -1225,8 +1251,21 @@ static int scan_asm(const char *path, const char *fn, int arch, int *nbr, int *n
 
         line[strcspn(line, "\r\n")] = 0;
         if (arch == ARCH_X86) {
-            if ((q = strchr(line, '#')))
-                *q = 0;
+            /* "#" starts a comment, except in a character constant
+             * ("$'#'") or a string */
+            for (q = line; *q && *q != '#'; q++) {
+                if (*q == '\'' && q[1]) {
+                    q++;
+                    if (q[1] == '\'')
+                        q++;
+                } else if (*q == '"') {
+                    while (q[1] && q[1] != '"')
+                        q++;
+                    if (q[1])
+                        q++;
+                }
+            }
+            *q = 0;
         } else {
             if ((q = strstr(line, "//")))
                 *q = 0;
@@ -1234,9 +1273,10 @@ static int scan_asm(const char *path, const char *fn, int arch, int *nbr, int *n
                 *q = 0;
         }
         if (!in) {
-            if (!strncmp(line, lab, strlen(lab)))
-                in = 1;
-            continue;
+            if (strncmp(line, lab, strlen(lab)))
+                continue;
+            in = 1;              /* a statement after the label is read too */
+            memmove(line, line + strlen(lab), strlen(line + strlen(lab)) + 1);
         }
         for (st = line; st && !done; st = nx) {
             char *p = st, mn[64], op[512];
@@ -1299,7 +1339,9 @@ static int scan_asm(const char *path, const char *fn, int arch, int *nbr, int *n
                     !strncmp(mn, "vfnmsub", 7))
                     (*nfused)++;
             } else {
-                if (!strncmp(mn, "b.", 2) || !strcmp(mn, "cbz") || !strcmp(mn, "cbnz") ||
+                /* b.cond, bc.cond (FEAT_HBC), cbz, cbnz and the compare-and-
+                 * branch forms cb<cc>, cbb<cc>, cbh<cc> (FEAT_CMPBR), tbz, tbnz */
+                if (!strncmp(mn, "b.", 2) || !strncmp(mn, "bc.", 3) || !strncmp(mn, "cb", 2) ||
                     !strcmp(mn, "tbz") || !strcmp(mn, "tbnz"))
                     (*nbr)++;
                 else if (!strcmp(mn, "bl") || !strcmp(mn, "blr") || !strcmp(mn, "br") || a64_pac_branch(mn) ||
@@ -1307,7 +1349,7 @@ static int scan_asm(const char *path, const char *fn, int arch, int *nbr, int *n
                     (*ncall)++;
                 if (strstr(mn, "div"))
                     (*ndiv)++;
-                if (!strcmp(mn, "fmadd") || !strcmp(mn, "fmsub") || !strcmp(mn, "fnmadd") || !strcmp(mn, "fnmsub"))
+                if (a64_fused(mn))
                     (*nfused)++;
             }
         }
@@ -1363,6 +1405,13 @@ static const char *PROBE_SRC =
     "float (*fnet_keep1)(const float *) = fm_scalar;\n"
     "#endif\n";
 
+/* Shapes for the assembly check only (same columns as emit_shapes): no
+ * gates and several outputs, which clang -O2 vectorises for AArch64 into
+ * "fmla v.2s" in the FMA mode, so the scanner must count vector fused
+ * instructions. */
+static const int asm_shapes[][6] = {{8, 2, 2, 0, 2, 0}, {8, 16, 2, 0, 2, 0}};
+#define N_ASM_SHAPES ((int)(sizeof asm_shapes / sizeof asm_shapes[0]))
+
 /* opts: the optimisation levels the generated code is compiled at (the
  * negative controls use -O2).  gcc at -O0 / -Og keeps a comparison inside
  * a larger expression as a conditional jump, hence the low levels. */
@@ -1399,8 +1448,8 @@ static void asm_one(const char *label, const char *cc, const char *flags, int ar
                   neg[k].want == 0 ? "條件分支" : neg[k].want == 1 ? "呼叫或間接跳躍" : "除法指令", got[neg[k].want]);
     }
     rng_state = 77;
-    for (s = 0; s < N_EMIT_SHAPES; s++) {
-        const int *sh = emit_shapes[s];
+    for (s = 0; s < N_EMIT_SHAPES + N_ASM_SHAPES; s++) {
+        const int *sh = s < N_EMIT_SHAPES ? emit_shapes[s] : asm_shapes[s - N_EMIT_SHAPES];
         fnet_model *m = rand_model(sh[0], sh[1], sh[2], sh[3], sh[4], sh[5], 300u + (unsigned)s);
         char *txt;
         size_t n;
@@ -1468,6 +1517,12 @@ static void t_scan_asm(void)
         {ARCH_X86, "fm", "fm:\n\tmovss (%rdi), %xmm0 # jne .L9\n\tjmp .L2\n.L2:\n\tret\n\t.size fm, .-fm\n"
                          "other:\n\tjne .L9\n", 0},
         {ARCH_X86, "fm", "fm:\n\tret\nother:\n\tcall abort\n", 0},
+        {ARCH_X86, "fm", "fm:\n\tmovb $'#', %al; jne .L3\n.L3:\n\tret\n\t.size fm, .-fm\n", 1},
+        {ARCH_X86, "fm", "fm:\n\tmovb $'#, %al\n\t.ascii \"#\"; jne .L3\n.L3:\n\tret\n\t.size fm, .-fm\n", 1},
+        {ARCH_X86, "fm", "fm:\tjne .L1\n.L1:\n\tret\n\t.size fm, .-fm\n", 1},
+        {ARCH_A64, "fm", "fm:\n\tbc.eq .L1\n.L1:\n\tret\n.Lfunc_end0:\n", 1},
+        {ARCH_A64, "fm", "fm:\n\tcbgt w0, #3, .L1\n.L1:\n\tret\n.Lfunc_end0:\n", 1},
+        {ARCH_A64, "fm", "fm:\n\tcbbne w0, w1, .L1\n.L1:\n\tret\n.Lfunc_end0:\n", 1},
         {ARCH_A64, "fm", "fm:\n\tbraaz x1\n\tret\n.Lfunc_end0:\n", 1},
         {ARCH_A64, "fm", "fm:\n\tblraa x1, x2\n\tretaa\n.Lfunc_end0:\n", 1},
         {ARCH_A64, "fm", "fm:\n\tsdivr z0.s, p0/m, z0.s, z1.s\n\tret\n.Lfunc_end0:\n", 1},
@@ -1481,8 +1536,33 @@ static void t_scan_asm(void)
                                      "LBB0_1:\n\tret\n_next:\n\tbl _abort\n", 0},
         {ARCH_A64, "fm", "_fm:\n\tret\n", -1},
     };
-    int i, bad = 0, n = (int)(sizeof C / sizeof C[0]);
+    /* fused multiply-add count (nf) */
+    static const struct { int arch; const char *txt; int nf; } F[] = {
+        {ARCH_X86, "fm:\n\tvfmadd231ps %xmm2, %xmm1, %xmm0\n\tvfnmsub132ss %xmm2, %xmm1, %xmm0\n\tret\n"
+                   "\t.size fm, .-fm\n", 2},
+        {ARCH_X86, "fm:\n\tvmulss %xmm2, %xmm1, %xmm0\n\tvaddss %xmm3, %xmm0, %xmm0\n\tret\n\t.size fm, .-fm\n", 0},
+        {ARCH_A64, "fm:\n\tfmadd s0, s1, s2, s0\n\tfmla v2.2s, v1.2s, v0.s[0]\n\tfmls v0.4s, v1.4s, v2.4s\n"
+                   "\tret\n.Lfunc_end0:\n", 3},
+        {ARCH_A64, "fm:\n\tfmad z0.s, p0/m, z1.s, z2.s\n\tfnmla z0.s, p0/m, z1.s, z2.s\n\tfmlal v0.4s, v1.4h, v2.4h\n"
+                   "\tret\n.Lfunc_end0:\n", 3},
+        {ARCH_A64, "fm:\n\tfmul v0.2s, v1.2s, v2.2s\n\tfadd v0.2s, v0.2s, v3.2s\n\tfmax s0, s0, s1\n\tret\n"
+                   ".Lfunc_end0:\n", 0},
+        {ARCH_A64 | ASM_MACHO, "_fm:                ; @fm\n\tfmla.4s v4, v2, v0\n\tfmul.4s v1, v1, v2\n\tret\n"
+                               "\t.cfi_endproc\n", 1},
+    };
+    int i, bad = 0, n = (int)(sizeof C / sizeof C[0]), nfc = (int)(sizeof F / sizeof F[0]);
 
+    for (i = 0; i < nfc; i++) {
+        int nb, nc, nd, nf, ni;
+
+        write_file("scan.s", F[i].txt, strlen(F[i].txt));
+        ni = scan_asm("scan.s", "fm", F[i].arch, &nb, &nc, &nd, &nf);
+        if (ni < 0 || nb || nc || nd || nf != F[i].nf) {
+            printf("     | 組語掃描融合乘加例子 %d：應該是 %d 個，得到 %d（%d 個指令，分支 %d、呼叫 %d、除法 %d）\n", i,
+                   F[i].nf, nf, ni, nb, nc, nd);
+            bad++;
+        }
+    }
     for (i = 0; i < n; i++) {
         int nb, nc, nd, nf, ni, res;
 
@@ -1497,7 +1577,8 @@ static void t_scan_asm(void)
     }
     remove("scan.s");
     check(bad == 0, "組語掃描器（手寫組語 %d 例：「;」分隔、標籤後的指令、x86 前綴與 {disp32}、AArch64 PAC 分支、"
-          "SVE 除法、Mach-O 語法；直線程式碼通過）：%d 例不對", n, bad);
+          "SVE 除法、Mach-O 語法；直線程式碼通過；另 %d 例融合乘加計數，含 AArch64 向量 fmla 與 SVE）：%d 例不對",
+          n, nfc, bad);
 }
 
 static void t_asm(void)
@@ -1853,10 +1934,70 @@ static void t_tool(void)
 
 /* ---------------- 8. the Python bridge (formula/py/fnetpy.py) ---------------- */
 
+/* A signal during the selftest: its work directory is removed and the
+ * status is that of the signal.  The selftest sends the signal to itself
+ * at fixed points (FNETPY_TEST_KILL, fnetpy.py _test_kill), so no delay
+ * decides the outcome: "made" right after the directory was created and
+ * before its name is recorded, "run" in the middle of the run, "clean" at
+ * the start of each of the two removal passes (with "run": three signals).
+ * Both the temporary directory (TMPDIR) and --work are covered.  A signal
+ * that is ignored where this test runs cannot be tested (a skip line). */
+static void t_python_signals(const char *qs)
+{
+    static const struct { const char *sig, *points; int work; } C[] = {
+        {"TERM", "made", 0}, {"TERM", "made", 1}, {"TERM", "run", 0}, {"TERM", "run,clean", 0},
+        {"TERM", "clean", 0}, {"TERM", "clean", 1}, {"INT", "made", 0}, {"INT", "run,clean", 1},
+        {"INT", "clean", 0}};
+    char cmd[9000];
+    char *got;
+    int i, r, st, bad = 0, n = 0, ign[2] = {0, 0};
+
+    /* SIG_IGN is inherited: the selftest then keeps it (no handler) */
+    r = run("python3 -B -c 'import signal; print(\"IGN %d %d\" % (signal.getsignal(signal.SIGTERM) is signal.SIG_IGN, "
+            "signal.getsignal(signal.SIGINT) is signal.SIG_IGN))' > py.txt 2>&1");
+    got = read_file("py.txt", NULL);
+    if (r != 0 || !got || !strstr(got, "IGN ") || sscanf(strstr(got, "IGN "), "IGN %d %d", &ign[0], &ign[1]) != 2) {
+        check(0, "fnetpy：無法查詢 SIGTERM／SIGINT 是否被忽略（結束碼 %d）", r);
+        free(got);
+        return;
+    }
+    free(got);
+    for (i = 0; i < (int)(sizeof C / sizeof C[0]); i++) {
+        int want = !strcmp(C[i].sig, "TERM") ? 143 : 130;
+
+        if (ign[want == 130]) {
+            skip("fnetpy selftest 收到 SIG%s（%s）：這裡的 SIG%s 被忽略，無法測試", C[i].sig, C[i].points, C[i].sig);
+            continue;
+        }
+        n++;
+        snprintf(cmd, sizeof cmd,
+                 "rm -rf py_tmp && mkdir py_tmp && "
+                 "{ TMPDIR=\"$PWD/py_tmp\" FNETPY_TEST_SIGNAL=%s FNETPY_TEST_KILL=%s python3 -B %s selftest%s "
+                 "> py_sig.txt 2>&1; echo $? > py.txt; } && test -z \"$(ls -A py_tmp)\"",
+                 C[i].sig, C[i].points, qs, C[i].work ? " --work py_tmp/w" : "");
+        r = run(cmd);
+        got = read_file("py.txt", NULL);
+        st = got ? atoi(got) : -1;
+        free(got);
+        if (r != 0 || st != want) {
+            printf("     | SIG%s 在 %s（%s）：結束碼 %d（應為 %d），%s\n", C[i].sig, C[i].points,
+                   C[i].work ? "--work" : "TMPDIR", st, want, r ? "工作目錄沒有刪除" : "工作目錄已刪除");
+            bad++;
+        }
+    }
+    if (n)
+        check(bad == 0,
+              "fnetpy selftest 收到 SIGTERM 或 SIGINT（在固定的位置自己送出：目錄剛建立、執行中、兩次清理的開頭，"
+              "%d 種情況）：結束碼 143／130，暫存目錄與 --work 目錄都已刪除（%d 種不對）", n, bad);
+    run("rm -rf py_tmp");
+    remove("py_sig.txt");
+    remove("py.txt");
+}
+
 static void t_python(void)
 {
     const char *src = getenv("X_MOD_SRC"), *bin = getenv("X_MOD_BIN");
-    char path[1024], qs[4200], qt[4200], qd[4200], cmd[13000], hyg[9000];
+    char path[1024], qs[4200], qt[4200], qd[4200], cmd[13000], hyg[9000], sum[64];
     char *got, *p, *last = NULL;
     int r, np = -1, nf = -1, ok, clean;
 
@@ -1929,9 +2070,12 @@ static void t_python(void)
         p = nl ? nl + 1 : p + strlen(p);
     }
     ok = last && sscanf(last, "fnetpy: %d passed, %d failed", &np, &nf) == 2;
+    if (ok)
+        snprintf(sum, sizeof sum, "%d passed, %d failed", np, nf);
+    else
+        snprintf(sum, sizeof sum, "沒有找到這一行");
     check(r == 0 && ok && np > 0 && nf == 0,
-          "fnetpy selftest --fnetc：結束碼 0（得到 %d），最後一行「fnetpy: N passed, 0 failed」且 N > 0（%d passed, %d failed）",
-          r, np, nf);
+          "fnetpy selftest --fnetc：結束碼 0（得到 %d），最後一行「fnetpy: N passed, 0 failed」且 N > 0（%s）", r, sum);
     if (!(r == 0 && ok && np > 0 && nf == 0)) {
         /* show the script's output; "|" keeps its 略過 lines from being
          * counted again */
@@ -1963,21 +2107,18 @@ static void t_python(void)
           "fnetpy --help（標準輸出已關閉）：結束碼 1（得到 %d），印出寫入失敗的訊息而不是 Traceback", r);
     free(got);
 
-    /* SIGTERM during the selftest: its temporary directory is removed.
-     * TMPDIR points into this test's directory; a selftest that ends
-     * before the signal (status 0) leaves nothing either. */
-    snprintf(cmd, sizeof cmd,
-             "rm -rf py_tmp && mkdir py_tmp && "
-             "{ TMPDIR=\"$PWD/py_tmp\" python3 -B %s selftest --fnetc %s > /dev/null 2>&1 & p=$!; "
-             "sleep 1; kill -TERM $p 2> /dev/null; wait $p; echo $? > py.txt; } && "
-             "test -z \"$(ls -A py_tmp)\"", qs, qt);
-    r = run(cmd);
+    /* standard error closed: a usage error still ends with status 2 */
+    snprintf(cmd, sizeof cmd, "python3 -B %s bogus 2>&-; echo $? > py.txt; python3 -B %s 2>&-; echo $? >> py.txt", qs, qs);
+    run(cmd);
     got = read_file("py.txt", NULL);
-    check(r == 0 && got && (atoi(got) == 143 || atoi(got) == 0),
-          "fnetpy selftest 收到 SIGTERM：結束碼 143（或在信號前已結束：0；得到 %s），暫存目錄已刪除",
-          got ? strtok(got, "\n") : "?");
+    ok = got && !strcmp(got, "2\n2\n");
+    for (p = got; p && *p; p++)
+        if (*p == '\n')
+            *p = ' ';
+    check(ok, "fnetpy 用法錯誤（不認得的子命令、沒有參數；標準錯誤已關閉）：結束碼都是 2（得到 %s）", got ? got : "?");
     free(got);
-    run("rm -rf py_tmp");
+
+    t_python_signals(qs);
 
     if (clean)
         check(run(hyg) == 0, "fnetpy：這次測試沒有在原始碼目錄留下 __pycache__ 或 .pyc");

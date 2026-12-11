@@ -759,7 +759,7 @@ llm_x bench [--n N] [--v V] [--e E] [--k K] [--chunk C] [--iters I] [--module <o
   多起點搜尋與訓練器沒有足夠精確的描述，沒有實作，也不應該猜著補上。
 
 兩個模組都是照公式寫的參考實作，不是原始研究的程式碼；這裡沒有任何訓練好的模型、訓練器，或把現有模型檔轉成
-`.fnet` 的轉換器（`formula` 的函數形式出自擁有者研究裡的「Piecewise FormulaNet V5」，只是形式的出處）。其他機器上的
+`.fnet` 的轉換器（`formula` 的函數形式出自這個 fork 的作者的研究裡的「Piecewise FormulaNet V5」，只是形式的出處）。其他機器上的
 量測沒有在這裡重現，也不寫進文件。
 
 **`formula` 的 Python 橋接 `formula/py/fnetpy.py`。** 一個不必建置的 Python 檔（3.8 以上、只用標準函式庫，numpy 可有

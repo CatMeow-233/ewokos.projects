@@ -57,9 +57,9 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --cc clang
   提交前要在東西齊全的主機上看到 `結果：全部通過`。細節見 [llm/experimental/README.md](llm/experimental/README.md) 3.3。
 - 不要用 `--skip` 讓閘門變綠。
 - 改過的 shell 腳本用 `dash -n <腳本>` 檢查語法。
-- `git status` 不應出現建置產物：它們只能在 `llm/build/` 底下（git 不追蹤）。也不應出現 `__pycache__` 或 `.pyc`：
-  `fnetpy.py` 一律用 `python3 -B` 執行（import 時設 `PYTHONDONTWRITEBYTECODE=1`）；`formula/py` 裡已經有位元組碼時
-  `test_formula` 會改印略過，刪掉就好。
+- `git status` 不應出現建置產物：它們只能在 `llm/build/` 底下（git 不追蹤）。`fnetpy.py` 一律用 `python3 -B` 執行
+  （import 時設 `PYTHONDONTWRITEBYTECODE=1`）。`llm/experimental/formula/py/.gitignore` 讓 `git status` 看不到那裡的
+  `__pycache__` 與 `.pyc`，但 `test_formula` 看得到：`formula/py` 裡已經有位元組碼時它改印略過，刪掉就好。
 
 某一項紅了：看 `llm/build/check_host/<項目>.log`（或 `CHECK_HOST_OUT` 指定的目錄）。各項的意思、常見原因
 與處理方向見 [llm/scripts/README.md](llm/scripts/README.md) 第 2.8 節。原則：先分清楚是 fork 的改動還是上游

@@ -9,7 +9,9 @@
  * ceql.h; the singular point / NaN / infinity contract (delta = -0.0
  * included); the neuron backward pass against finite differences of the
  * forward, its accumulation (f64 and f32) and the dot product order; float
- * against double.
+ * against double; ceql.c refusing -ffast-math and -ffinite-math-only
+ * (compiled with -fsyntax-only by X_TEST_CC; without X_TEST_CC and
+ * X_MOD_SRC, as when built and run alone, a "略過 " line instead).
  * Lines starting with "info" report measured worst errors and are not
  * checks; a group of checks that cannot run on this host (long double not
  * wider than double) prints a line starting with "略過 " and is not counted
@@ -1517,6 +1519,69 @@ static void t_neuron(void)
     t_neuron_order();
 }
 
+/* Single-quotes s for /bin/sh ("'" becomes '\''); 0 ok, -1 too long. */
+static int sh_quote(const char *s, char *out, size_t cap)
+{
+    size_t o = 0;
+
+    if (cap < 3)
+        return -1;
+    out[o++] = '\'';
+    for (; *s; s++) {
+        if (o + 5 >= cap)
+            return -1;
+        if (*s == '\'') {
+            memcpy(out + o, "'\\''", 4);
+            o += 4;
+        } else
+            out[o++] = *s;
+    }
+    out[o++] = '\'';
+    out[o] = 0;
+    return 0;
+}
+
+/* ceql.c refuses the options that break its contract and that the compiler
+ * announces with a macro: -ffast-math (gcc and clang) and
+ * -ffinite-math-only (gcc and clang define __FINITE_MATH_ONLY__); the
+ * plain build is the control.  -fsyntax-only writes no file.  Needs the
+ * compiler and the source tree (X_TEST_CC, X_MOD_SRC from tests/run.sh). */
+static void t_unsafe_math_refused(void)
+{
+    static const char *const flags[] = {"-ffast-math", "-ffinite-math-only", NULL};
+    const char *cc = getenv("X_TEST_CC"), *src = getenv("X_MOD_SRC");
+    char qi[2100], qc[2100], path[2048], cmd[4600];
+    int i, ok, rc;
+
+    if (!cc || !*cc || !src || !*src) {
+        printf("略過 ceql.c 拒絕不安全的浮點選項：沒有設定 X_TEST_CC 或 X_MOD_SRC（由 tests/run.sh 提供）\n");
+        return;
+    }
+    snprintf(path, sizeof path, "%s/ceql/include", src);
+    if (sh_quote(path, qi, sizeof qi)) {
+        check(0, "ceql 原始碼的路徑太長：%s", src);
+        return;
+    }
+    snprintf(path, sizeof path, "%s/ceql/src/ceql.c", src);
+    if (sh_quote(path, qc, sizeof qc)) {
+        check(0, "ceql 原始碼的路徑太長：%s", src);
+        return;
+    }
+    snprintf(cmd, sizeof cmd, "%s -std=gnu99 -fsyntax-only -I%s %s > /dev/null 2>&1", cc, qi, qc);
+    rc = system(cmd);
+    ok = rc == 0;
+    for (i = 0; flags[i]; i++) {
+        snprintf(cmd, sizeof cmd, "%s -std=gnu99 %s -fsyntax-only -I%s %s 2>&1 | grep -q 'needs IEEE arithmetic'",
+                 cc, flags[i], qi, qc);
+        if (system(cmd) != 0) {
+            printf("     | %s：沒有被拒絕\n", flags[i]);
+            ok = 0;
+        }
+    }
+    check(ok, "ceql.c 以 %s -fsyntax-only 編譯通過（結束碼 %d），加上 -ffast-math 或 -ffinite-math-only 時以 #error 拒絕",
+          cc, rc);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -1538,6 +1603,7 @@ int main(int argc, char **argv)
     t_neg_zero_delta();
     t_duu_band_f32();
     t_neuron();
+    t_unsafe_math_refused();
 
     printf("ceql: %d passed, %d failed\n", n_pass, n_fail);
     return n_fail ? 1 : 0;

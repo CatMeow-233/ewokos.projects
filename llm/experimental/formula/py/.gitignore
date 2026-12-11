@@ -1,0 +1,3 @@
+# bytecode that an import without "python3 -B" leaves next to fnetpy.py
+__pycache__/
+*.py[co]

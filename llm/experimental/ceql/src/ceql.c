@@ -23,8 +23,9 @@
  *     two rounded squares near |u| = delta).
  *   - phi_log near the unit circle (q in [0.5, 2]) uses log1p(q - 1) with
  *     q - 1 = (u^2 - c1) + (delta^2 - c2) + l_u + l_d assembled from the
- *     exact products (fma gives the low parts l) and error-free sums, so it
- *     keeps its relative accuracy where log q is small (log_near1_*).
+ *     exact products (fma gives the low parts l), the low parts added one
+ *     at a time (TwoSum error terms kept as a safeguard), so it keeps its
+ *     relative accuracy where log q is small (log_near1_*).
  *   - d2/du2 phi_inv in float forms u^2 - 3 delta^2 in double, where it is
  *     exact whenever the exponents of u and delta differ by at most one
  *     (this includes the cancellation band |u| ~ sqrt(3) delta), so its
@@ -41,12 +42,21 @@
  * clang -ffp-contract=fast (also implied by -ffast-math) ignores it and
  * fuses on FMA targets, so do not build this file that way (there is no
  * macro to detect it; test_ceql checks a fused dot product and fails).
- * The file must not be built with -ffast-math (refused below) or with x87
- * excess precision (FLT_EVAL_METHOD must be 0, as on x86-64 SSE and
- * AArch64).
+ * The file must not be built with -ffast-math or the single unsafe-math
+ * options whose macros the compiler defines (refused below: gcc defines
+ * __FINITE_MATH_ONLY__ = 1, __NO_SIGNED_ZEROS__ and __ASSOCIATIVE_MATH__
+ * for -ffinite-math-only, -fno-signed-zeros and -fassociative-math, and
+ * -funsafe-math-optimizations implies the last two; clang defines only
+ * __FINITE_MATH_ONLY__, so there the other options are caught by
+ * test_ceql alone), or with x87 excess precision (FLT_EVAL_METHOD must be
+ * 0, as on x86-64 SSE and AArch64).
  */
 #if defined(__FAST_MATH__)
 #error "ceql.c needs IEEE arithmetic: do not build it with -ffast-math"
+#endif
+#if (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__) || defined(__NO_SIGNED_ZEROS__) || \
+    defined(__ASSOCIATIVE_MATH__)
+#error "ceql.c needs IEEE arithmetic: do not build it with -ffinite-math-only, -fno-signed-zeros, -fassociative-math or -funsafe-math-optimizations"
 #endif
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC optimize("fp-contract=off")
