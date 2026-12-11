@@ -6,8 +6,10 @@
  * Checks: agreement with C99 complex arithmetic; a long double reference
  * for values and derivatives (also at extreme magnitudes); central finite
  * differences; identities, symmetries, bounds and the delta -> 0 limits of
- * ceql.h; the singular point / NaN / infinity contract; the neuron backward
- * pass against finite differences of the forward; float against double.
+ * ceql.h; the singular point / NaN / infinity contract (delta = -0.0
+ * included); the neuron backward pass against finite differences of the
+ * forward, its accumulation (f64 and f32) and the dot product order; float
+ * against double.
  * Lines starting with "info" report measured worst errors and are not
  * checks; a group of checks that cannot run on this host (long double not
  * wider than double) prints a line starting with "略過 " and is not counted
@@ -990,6 +992,42 @@ static void t_contract(void)
           "d/du phi_inv(0; delta) = 1/delta^2 overflows only when the true value does");
 }
 
+/* delta = -0.0 gives the same bits as delta = +0.0 (ceql.h domain
+ * contract), including the sign of a zero result, for every scalar
+ * function and u over the whole range (zero, subnormal, regular, huge,
+ * infinite, NaN) */
+static void t_neg_zero_delta(void)
+{
+    typedef double (*fd_t)(double, double);
+    typedef float (*ff_t)(float, float);
+    static const fd_t FD[8] = { ceql_inv_f64, ceql_inv_du_f64, ceql_inv_dd_f64,
+                                ceql_inv_duu_f64, ceql_log_f64, ceql_log_du_f64,
+                                ceql_log_dd_f64, ceql_log_duu_f64 };
+    static const ff_t FF[8] = { ceql_inv_f32, ceql_inv_du_f32, ceql_inv_dd_f32,
+                                ceql_inv_duu_f32, ceql_log_f32, ceql_log_du_f32,
+                                ceql_log_dd_f32, ceql_log_duu_f32 };
+    static const double U[] = { 0.0, 1.5, 0x1p-1074, 0x1p-1022, 1e-300, 1e-20, 0.75,
+                                3.0, 1e20, 1e300, DBL_MAX, INFINITY, NAN };
+    long bad = 0, n = 0;
+    int i, k, sg;
+
+    for (k = 0; k < 8; k++)
+        for (i = 0; i < (int)(sizeof U / sizeof U[0]); i++)
+            for (sg = -1; sg <= 1; sg += 2) {
+                double u = sg * U[i];
+                float uf = (float)u;
+                double p = FD[k](u, 0.0), m = FD[k](u, -0.0);
+                float pf = FF[k](uf, 0.0f), mf = FF[k](uf, -0.0f);
+
+                /* NaN payloads are not part of the contract */
+                bad += !(same_d(p, m) || (isnan(p) && isnan(m)));
+                bad += !(same_f(pf, mf) || (isnan(pf) && isnan(mf)));
+                n += 2;
+            }
+    check(bad == 0, "delta = -0.0 gives the same bits as +0.0 (sign of zero results "
+          "included), all functions, f64 and f32: %ld of %ld off", bad, n);
+}
+
 /* d2/du2 phi_inv in float inside the cancellation band |u| ~ sqrt(3) delta
  * at magnitudes where the true value overflows float: the infinity must
  * have the true sign.  For float inputs the double function forms
@@ -1040,17 +1078,18 @@ static void t_duu_band_f32(void)
  * over [u0 - du, u0 + du] (their spread bounds the effect), plus the stated
  * relative error of phi_u / phi_d and the roundings of gy * phi' and of
  * the products with x[j] and w[j]. */
-static int bwd_f32_ok(int kind, int n, const float *wf, const float *xf, float bf, float df,
-                      float gyf)
+/* Reference for one f32 backward call: *c = gy phi_u and *g = gy phi_d in
+ * double at the exact u0 of the float inputs, with the tolerances *tc, *tg
+ * of the f32 results (dw[j], dx[j] use *c, *tc scaled by x[j], w[j]). */
+static void bwd_f32_ref(int kind, int n, const float *wf, const float *xf, float bf, float df,
+                        float gyf, double *c, double *tc, double *g, double *tg)
 {
-    float dwf[16], dxf[16], dbf = 0, ddf = 0;
-    double u0 = bf, sw = fabs((double)bf), du, pu, pd, su = 0, sd = 0, tc, td, c, e;
-    int j, sg, ok = 1;
+    double u0 = bf, sw = fabs((double)bf), du, pu, pd, su = 0, sd = 0;
+    int j, sg;
 
     for (j = 0; j < n; j++) {
         u0 += (double)wf[j] * xf[j];
         sw += fabs((double)wf[j] * xf[j]);
-        dwf[j] = dxf[j] = 0;
     }
     du = (n + 1) * FLT_EPSILON * sw;
     pu = ceql_phi_du_f64(kind, u0, df);
@@ -1059,13 +1098,27 @@ static int bwd_f32_ok(int kind, int n, const float *wf, const float *xf, float b
         su = fmax(su, fabs(ceql_phi_du_f64(kind, u0 + sg * du, df) - pu));
         sd = fmax(sd, fabs(ceql_phi_dd_f64(kind, u0 + sg * du, df) - pd));
     }
-    c = (double)gyf * pu;
-    tc = fabs((double)gyf) * (1.01 * su + T_DU * FLT_EPSILON * fabs(pu)) + FLT_EPSILON * fabs(c);
-    td = fabs((double)gyf) * (1.01 * sd + T_DD * FLT_EPSILON * fabs(pd)) +
-         FLT_EPSILON * fabs((double)gyf * pd);
+    *c = (double)gyf * pu;
+    *tc = fabs((double)gyf) * (1.01 * su + T_DU * FLT_EPSILON * fabs(pu)) +
+          FLT_EPSILON * fabs(*c);
+    *g = (double)gyf * pd;
+    *tg = fabs((double)gyf) * (1.01 * sd + T_DD * FLT_EPSILON * fabs(pd)) +
+          FLT_EPSILON * fabs(*g);
+}
+
+static int bwd_f32_ok(int kind, int n, const float *wf, const float *xf, float bf, float df,
+                      float gyf)
+{
+    float dwf[16], dxf[16], dbf = 0, ddf = 0;
+    double tc, td, c, g, e;
+    int j, ok = 1;
+
+    for (j = 0; j < n; j++)
+        dwf[j] = dxf[j] = 0;
+    bwd_f32_ref(kind, n, wf, xf, bf, df, gyf, &c, &tc, &g, &td);
     ceql_neuron_bwd_f32(kind, (size_t)n, wf, xf, bf, df, gyf, dwf, dxf, &dbf, &ddf);
     ok &= fabs((double)dbf - c) <= tc;
-    ok &= fabs((double)ddf - (double)gyf * pd) <= td;
+    ok &= fabs((double)ddf - g) <= td;
     for (j = 0; j < n; j++) {
         e = tc * fabs((double)xf[j]) + FLT_EPSILON * fabs(c * xf[j]);
         ok &= fabs((double)dwf[j] - c * xf[j]) <= e;
@@ -1073,6 +1126,97 @@ static int bwd_f32_ok(int kind, int n, const float *wf, const float *xf, float b
         ok &= fabs((double)dxf[j] - c * wf[j]) <= e;
     }
     return ok;
+}
+
+/* The f32 backward ADDS (ceql.h).  (1) Outputs prefilled with nonzero
+ * values receive the amounts a call from zero gives, within one float
+ * rounding of the add.  (2) The f32 batch backward's sums of dw, db and
+ * ddelta over the rows agree with an independent double sum of the per-row
+ * references of bwd_f32_ref, within the summed per-row tolerances plus the
+ * roundings of the float accumulation.  Neither compares the function with
+ * itself, so a backward that overwrites instead of adding fails both. */
+static void t_neuron_f32_accum(void)
+{
+    enum { NI = 5, NR = 6 };
+    float w[NI], X[NR * NI], GY[NR];
+    int j, r, kind, it, bad_p = 0, bad_s = 0, n_p = 0, n_s = 0;
+
+    rng_seed(4242);
+    for (kind = CEQL_INV; kind <= CEQL_LOG; kind++)
+        for (it = 0; it < 20; it++) {
+            float b = (float)(rng_sign() * rng_unit()), d = (float)(0.2 + rng_unit());
+            float dw0[NI], dx0[NI], db0 = 0, dd0 = 0, dw1[NI], dx1[NI], db1, dd1;
+            float sdw[NI], sdb, sdd, p;
+            double rw[NI], tw[NI], rb = 0, tb = 0, rd = 0, td = 0, aw[NI], ab = 0, ad = 0;
+            double c, tc, g, tg;
+
+            for (j = 0; j < NI; j++)
+                w[j] = (float)(rng_sign() * rng_unit());
+            for (j = 0; j < NR * NI; j++)
+                X[j] = (float)(rng_sign() * rng_unit());
+            for (r = 0; r < NR; r++)
+                GY[r] = (float)(rng_sign() * (0.5 + rng_unit()));
+
+            /* (1) prefilled outputs: out == prefill + (amount from zero) */
+            for (j = 0; j < NI; j++) {
+                dw0[j] = dx0[j] = 0;
+                dw1[j] = 0.75f + (float)j;
+                dx1[j] = -1.25f - (float)j;
+            }
+            db1 = 2.5f;
+            dd1 = -3.5f;
+            ceql_neuron_bwd_f32(kind, NI, w, X, b, d, GY[0], dw0, dx0, &db0, &dd0);
+            ceql_neuron_bwd_f32(kind, NI, w, X, b, d, GY[0], dw1, dx1, &db1, &dd1);
+            for (j = 0; j < NI; j++) {
+                p = 0.75f + (float)j;
+                bad_p += !(fabs((double)dw1[j] - ((double)p + dw0[j])) <=
+                           FLT_EPSILON * (fabs((double)p) + fabs((double)dw0[j])));
+                p = -1.25f - (float)j;
+                bad_p += !(fabs((double)dx1[j] - ((double)p + dx0[j])) <=
+                           FLT_EPSILON * (fabs((double)p) + fabs((double)dx0[j])));
+                n_p += 2;
+            }
+            bad_p += !(fabs((double)db1 - (2.5 + db0)) <= FLT_EPSILON * (2.5 + fabs((double)db0)));
+            bad_p += !(fabs((double)dd1 - (-3.5 + dd0)) <= FLT_EPSILON * (3.5 + fabs((double)dd0)));
+            n_p += 2;
+
+            /* (2) batch sums against the double sum of the row references */
+            for (j = 0; j < NI; j++) {
+                sdw[j] = 0;
+                rw[j] = tw[j] = aw[j] = 0;
+            }
+            sdb = sdd = 0;
+            ceql_neuron_batch_bwd_f32(kind, NR, NI, w, X, b, d, GY, sdw, NULL, &sdb, &sdd);
+            for (r = 0; r < NR; r++) {
+                const float *x = X + r * NI;
+
+                bwd_f32_ref(kind, NI, w, x, b, d, GY[r], &c, &tc, &g, &tg);
+                for (j = 0; j < NI; j++) {
+                    double e = tc * fabs((double)x[j]) + FLT_EPSILON * fabs(c * x[j]);
+
+                    rw[j] += c * x[j];
+                    tw[j] += e;
+                    aw[j] += fabs(c * x[j]) + e;
+                }
+                rb += c;
+                tb += tc;
+                ab += fabs(c) + tc;
+                rd += g;
+                td += tg;
+                ad += fabs(g) + tg;
+            }
+            /* each of the NR float additions rounds by <= eps/2 of a partial
+             * sum, and every partial sum is <= the sum of the magnitudes */
+            for (j = 0; j < NI; j++)
+                bad_s += !(fabs((double)sdw[j] - rw[j]) <= tw[j] + NR * FLT_EPSILON * aw[j]);
+            bad_s += !(fabs((double)sdb - rb) <= tb + NR * FLT_EPSILON * ab);
+            bad_s += !(fabs((double)sdd - rd) <= td + NR * FLT_EPSILON * ad);
+            n_s += NI + 2;
+        }
+    check(bad_p == 0, "neuron backward f32 accumulates: prefilled dw, dx, db, ddelta get the "
+          "amounts of a call from zero, within one float rounding (%d of %d off)", bad_p, n_p);
+    check(bad_s == 0, "f32 batch backward sums dw, db, ddelta over the rows: within the summed "
+          "f32 tolerances of a double sum of per-row references (%d of %d off)", bad_s, n_s);
 }
 
 /* The f32 kind-generic forms against the named functions; the f32 batch
@@ -1154,6 +1298,43 @@ static void t_neuron_f32_extra(void)
               "gy = 0 at u = 0, delta = 0 gives NaN exactly where ceql.h says (INV: db; LOG: "
               "ddelta)");
     }
+}
+
+/* The dot product order of ceql.h (index order 0..n-1, then b) on inputs
+ * where the order decides the result: with x = 1 every product is exact,
+ * ((1 + 2^p) - 2^p) + 1/2 = 1/2 in this order, while the reverse order
+ * gives 3/2 and adding b first gives 2.  Forward and backward both use
+ * that u; the results are compared bit for bit.  Then each product must be
+ * rounded before it is added (ceql.c pins contraction off): with
+ * w = (-1, 1 + 2^-k), x = (1, 1 + 2^-k) the rounded product drops the
+ * 2^-2k term and u = 2^-(k-1), while a fused multiply-add keeps it. */
+static void t_neuron_order(void)
+{
+    const double wd[3] = { 1.0, 0x1p53, -0x1p53 }, xd[3] = { 1.0, 1.0, 1.0 };
+    const float wf[3] = { 1.0f, 0x1p24f, -0x1p24f }, xf[3] = { 1.0f, 1.0f, 1.0f };
+    const double wc[2] = { -1.0, 1.0 + 0x1p-27 }, xc[2] = { 1.0, 1.0 + 0x1p-27 };
+    const float wcf[2] = { -1.0f, 1.0f + 0x1p-13f }, xcf[2] = { 1.0f, 1.0f + 0x1p-13f };
+    int kind, bad = 0;
+
+    for (kind = CEQL_INV; kind <= CEQL_LOG; kind++) {
+        double db = 0, dd = 0;
+        float fb = 0, fd = 0;
+
+        bad += !same_d(ceql_neuron_f64(kind, 3, wd, xd, 0.5, 0.25), ceql_phi_f64(kind, 0.5, 0.25));
+        bad += !same_f(ceql_neuron_f32(kind, 3, wf, xf, 0.5f, 0.25f),
+                       ceql_phi_f32(kind, 0.5f, 0.25f));
+        ceql_neuron_bwd_f64(kind, 3, wd, xd, 0.5, 0.25, 1.0, NULL, NULL, &db, &dd);
+        ceql_neuron_bwd_f32(kind, 3, wf, xf, 0.5f, 0.25f, 1.0f, NULL, NULL, &fb, &fd);
+        bad += !same_d(db, ceql_phi_du_f64(kind, 0.5, 0.25)) +
+               !same_d(dd, ceql_phi_dd_f64(kind, 0.5, 0.25)) +
+               !same_f(fb, ceql_phi_du_f32(kind, 0.5f, 0.25f)) +
+               !same_f(fd, ceql_phi_dd_f32(kind, 0.5f, 0.25f));
+        bad += !same_d(ceql_neuron_f64(kind, 2, wc, xc, 0.0, 1.0), ceql_phi_f64(kind, 0x1p-26, 1.0));
+        bad += !same_f(ceql_neuron_f32(kind, 2, wcf, xcf, 0.0f, 1.0f),
+                       ceql_phi_f32(kind, 0x1p-12f, 1.0f));
+    }
+    check(bad == 0, "neuron dot product in index order 0..n-1, then b, each product rounded "
+          "before it is added (f64 and f32, forward and backward, bit for bit; %d off)", bad);
 }
 
 static void t_neuron(void)
@@ -1332,6 +1513,8 @@ static void t_neuron(void)
     check(bad_fb == 0, "neuron backward f32 (dw, dx, db, ddelta) vs the f64 phi', phi_d on the "
           "same inputs, both kinds: %d of 400 off", bad_fb);
     t_neuron_f32_extra();
+    t_neuron_f32_accum();
+    t_neuron_order();
 }
 
 int main(int argc, char **argv)
@@ -1352,6 +1535,7 @@ int main(int argc, char **argv)
     t_extreme_f32();
     t_f32_vs_f64();
     t_contract();
+    t_neg_zero_delta();
     t_duu_band_f32();
     t_neuron();
 

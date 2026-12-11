@@ -53,9 +53,11 @@
  * ---------------------------------------------------------------------------
  * Domain contract (every scalar function, f64 and f32)
  *
- *   - delta >= 0 is the domain.  delta = -0.0 counts as 0.  delta < 0
- *     returns NaN (the functions are even in delta, but a negative delta is
- *     treated as a caller error, not silently folded).
+ *   - delta >= 0 is the domain.  delta = -0.0 counts as +0.0: every
+ *     result is the same, bit for bit (also the sign of a zero result), as
+ *     for delta = +0.0.  delta < 0 returns NaN (the functions are even in
+ *     delta, but a negative delta is treated as a caller error, not
+ *     silently folded).
  *   - Any NaN input returns NaN.
  *   - (u, delta) = (0, 0) is the only singular point.  There every function
  *     returns its limit along the line u = 0, delta -> 0+ (the values of the
@@ -97,9 +99,14 @@
  *   d2/du2 phi_inv                      error <= 8 eps * 2|u|(u^2 + 3 delta^2)/q^3
  *                                       (the factor u^2 - 3 delta^2 cancels
  *                                       near |u| = sqrt(3) delta).  _f32
- *                                       forms that factor exactly (in
- *                                       double), so its sign is always
- *                                       right; _f64 rounds it, so where it is
+ *                                       forms that factor in double:
+ *                                       exactly where the exponents of u
+ *                                       and delta differ by at most one
+ *                                       (this includes the cancellation
+ *                                       band), elsewhere rounded once,
+ *                                       which cannot change its sign; so
+ *                                       its sign is always right.  _f64
+ *                                       rounds it, so where it is
  *                                       below about eps (u^2 + 3 delta^2) the
  *                                       sign may be wrong: still within the
  *                                       bound, but an overflowing result may

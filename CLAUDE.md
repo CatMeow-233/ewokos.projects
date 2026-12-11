@@ -14,8 +14,9 @@ ewokos 主倉庫檢出。
   映像載入、API 鎖、實驗層測試、實驗核心 ABI）。不需要顯卡，也不需要 CUDA Toolkit。
 - **實驗層**：`llm/experimental/` 與 `kuda/experimental/`。三個訓練用的演算法（RMSNorm 權重折疊、分塊
   交叉熵、top-K 加尾桶的 KL 蒸餾損失）與它們的實驗核心模組 `ops_x`。只新增，不改穩定版的行為與 API。
-  另有兩個只用 C 標準函式庫的自足模組：`llm/experimental/formula/`（無分支分段稀疏公式網路，工具 `fnetc`）與
-  `llm/experimental/ceql/`（CEQL 基底，只有基底，沒有樹狀執行器與訓練器）；見 [llm/experimental/README.md](llm/experimental/README.md) 4.5、4.6。
+  另有兩個只用 C 標準函式庫的自足模組：`llm/experimental/formula/`（無分支分段稀疏公式網路，工具 `fnetc`，
+  Python 橋接 `formula/py/fnetpy.py`）與 `llm/experimental/ceql/`（CEQL 基底，只有基底，沒有樹狀執行器與訓練器）。
+  兩個都是照公式寫的參考實作，沒有附訓練好的模型、訓練器或模型轉換器；見 [llm/experimental/README.md](llm/experimental/README.md) 4.5、4.6。
   模組的命令列工具放在 `llm/experimental/<模組>/bin/<工具>.c`，同樣靠慣例建置。
 
 ## 檔案歸屬
@@ -51,9 +52,14 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --cc clang
 
 - 兩次都要以「通過」結束（結束碼 0）。fork 的樹上應該是 `結果：全部通過`。最後一行是 `結果：通過（…）`
   時，看括號：略過、部分略過、未執行的項目等於沒有檢查；沒有 `system/` 不算檢查過。
+- `x` 的「部分略過」通常是一列 `test_<模組>_skips`：模組測試有小項因為主機缺東西沒跑（`formula` 要 3.8 以上的
+  `python3` 與 numpy、C++ 編譯器、能產生 AArch64 組語的 clang 等）。在缺這些的主機上這是預期的，但那些項目沒檢查到；
+  提交前要在東西齊全的主機上看到 `結果：全部通過`。細節見 [llm/experimental/README.md](llm/experimental/README.md) 3.3。
 - 不要用 `--skip` 讓閘門變綠。
 - 改過的 shell 腳本用 `dash -n <腳本>` 檢查語法。
-- `git status` 不應出現建置產物：它們只能在 `llm/build/` 底下（git 不追蹤）。
+- `git status` 不應出現建置產物：它們只能在 `llm/build/` 底下（git 不追蹤）。也不應出現 `__pycache__` 或 `.pyc`：
+  `fnetpy.py` 一律用 `python3 -B` 執行（import 時設 `PYTHONDONTWRITEBYTECODE=1`）；`formula/py` 裡已經有位元組碼時
+  `test_formula` 會改印略過，刪掉就好。
 
 某一項紅了：看 `llm/build/check_host/<項目>.log`（或 `CHECK_HOST_OUT` 指定的目錄）。各項的意思、常見原因
 與處理方向見 [llm/scripts/README.md](llm/scripts/README.md) 第 2.8 節。原則：先分清楚是 fork 的改動還是上游

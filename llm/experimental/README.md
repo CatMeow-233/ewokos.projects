@@ -97,6 +97,7 @@ llm/experimental/
   formula/include/fnet.h      formula 模組的介面（FNET_API_VERSION；運算順序與 .fnet 格式的規範）
   formula/src/fnet_*.c        模型、讀寫、求值器、C 程式碼產生器（只用 C 標準函式庫）
   formula/bin/fnetc.c         formula 模組的命令列工具 fnetc（見 4.5）
+  formula/py/fnetpy.py        formula 模組的 Python 橋接：寫出、讀入、檢查、求值 .fnet 模型（見 4.5；不必建置）
   formula/tests/test_formula.c  formula 模組的測試
   formula/bench.sh            量 fnet_eval 與產生的程式碼在這台主機上的求值時間
   ceql/include/ceql.h         ceql 模組的介面（CEQL_API_VERSION；導數、定義域、精度）
@@ -159,9 +160,11 @@ sh llm/experimental/tests/run.sh --keep          # 通過了也保留建置與�
 它做四件事：`build.sh sim --tests`；在各自的空目錄裡執行每個測試程式；`llm_x` 的煙霧測試；
 真顯卡版的假驅動檢查。結束碼：0 全部通過（可能有「略過」）；1 有失敗；2 用法錯誤。
 
-每個測試程式（以及煙霧測試與假驅動檢查的命令）都拿到兩個環境變數：
+每個測試程式（以及煙霧測試與假驅動檢查的命令）都拿到三個環境變數：
 
 - `X_MOD_BIN`：放模擬版建好的模組工具的目錄（絕對路徑）；工具 `<名稱>` 就是 `$X_MOD_BIN/<名稱>`。
+- `X_MOD_SRC`：受測這棵樹的 `llm/experimental` 目錄（絕對路徑）。測試程式用它找模組裡不必建置的檔案
+  （例如 `$X_MOD_SRC/formula/py/fnetpy.py`）；只能讀，不能往裡面寫東西。
 - `X_TEST_CC`：這次用的 C 編譯器（等於 `CC`）。它可能含參數（例如 `gcc -pipe`），使用時要照 shell 的規則
   拆成多個字，不要當成一個字加引號，例如不加引號地交給 `system()`。
 
@@ -197,16 +200,27 @@ sh llm/experimental/tests/run.sh
 | `test_ext` | 249 | 引擎擴充介面：lm_head 列 × 隱藏狀態＝`llm_step` 的 logits、拒絕條件、KV 記帳不受影響、貪婪解碼的黏滯狀態。需要 `kuda/cubin/ops.cubin` |
 | `test_e2e` | 311 | 三個演算法接上穩定引擎（見第 4 節各小節），以及 `ce --check` 接受的 lm_head 型別。需要 `kuda/cubin/ops.cubin` |
 | `llm_x_selftest` | 59 | `llm_x selftest` |
-| `test_ceql` | 80 | `ceql` 模組：CEQL 基底的數值、導數、定義域、神經元前向與反向（4.6） |
-| `test_formula` | 292 | `formula` 模組：求值器對 double 參考、邊界語意、讀寫、產生的程式碼逐位元相同與組合語言檢查、`fnetc`（4.5）。需要 `X_MOD_BIN` 裡的 `fnetc` |
+| `test_ceql` | 84 | `ceql` 模組：CEQL 基底的數值、導數、定義域、神經元前向與反向（4.6） |
+| `test_formula` | 325 | `formula` 模組：求值器對 double 參考、邊界語意、讀寫、產生的程式碼逐位元相同與組合語言檢查、`fnetc`、Python 橋接 `fnetpy.py`（4.5）。需要 `X_MOD_BIN` 裡的 `fnetc`；Python 橋接的 5 項需要 `X_MOD_SRC` 與 3.8 以上的 `python3` |
 | `smoke` | 39 | `llm_x` 的用法錯誤、`fold`→`ce --check` 的一致性、`gemma` 拒絕、`bench` 小尺寸。需要 `kuda/cubin/ops.cubin` 與 `mksyn` |
 | `cuda_mock` | 7 | `CUDA_MOCK=1 build.sh cuda` 能編譯連結；假驅動的嚴格模式回報 `named symbol not found`、寬鬆模式跑完不當掉（結果沒有意義） |
 
-最後兩行是 `合計：12 項，檢查通過 6433、失敗 0` 與 `結果：全部通過`；在這台主機上一次約 50 到 60 秒（總檢查的 `x` 步驟量到 52 到 62 秒）。
+最後兩行是 `合計：12 項，檢查通過 6470、失敗 0` 與 `結果：全部通過`；在這台主機上一次約 56 到 57 秒（總檢查的 `x` 步驟量到 56 到 58 秒）。
 `test_ceql` 與 `test_formula` 是兩個實驗模組的測試（依模組名稱排序，排在 `llm_x_selftest` 之後）。
 另外可能出現的列：`test_dev_wrap`（見 3.2）、之後新增的實驗模組的 `test_<名稱>`、沒建好的模組工具
 `tool:<名稱>`（失敗，見 3.2）、有原始碼或工具卻沒有測試的模組 `mod:<名稱> 略過`（見第 6 節），以及模組測試
-有小項因為主機缺少條件而略過時的 `test_<名稱>_skips 略過`（例如沒有 C++ 編譯器或 clang 時的 `test_formula_skips`）。缺少前置條件（例如 `kuda/cubin/ops.cubin`）的列為「略過」，不算失敗。
+有小項因為主機缺少條件而略過時的 `test_<名稱>_skips 略過`（例如沒有 C++ 編譯器、clang、`python3` 或 numpy 時的
+`test_formula_skips`）。`_skips` 列的備註寫著幾行，執行時在這一列下面印出前 10 行；超過 10 行時再印一行
+`…另外 N 行沒有印出：見 <X_TESTS_OUT>/logs/<測試>.log（…）`（沒有失敗時這個記錄會被刪掉，要保留請加 `--keep`）。
+有 `_skips` 列時結果是 `結果：通過（1 項略過）`，不是「全部通過」，但結束碼仍是 0。
+缺少前置條件（例如 `kuda/cubin/ops.cubin`）的列為「略過」，不算失敗。
+
+**沒有 `python3` 或 numpy 的主機。** 在這台主機上把 `python3` 從 `PATH` 拿掉再跑 `tests/run.sh`：`test_formula` 是
+320 通過（少了 Python 橋接的 5 項），多一列 `test_formula_skips 略過`，合計 13 項、檢查通過 6465，結果
+`結果：通過（1 項略過）`，結束碼 0；同樣的主機上總檢查的 `x` 列是 `部分略過`，最後一行是 `結果：通過（1 項部分略過：x）`。有 `python3` 但沒有 numpy 時：`test_formula` 仍是 325，`test_formula_skips`
+那一列轉印橋接自我測試的 `略過 fnetpy：numpy 部分（…）`，結果同樣是 `結果：通過（1 項略過）`。所以要得到
+「全部通過」，主機上要有 3.8 以上的 `python3` 與 numpy、C++ 編譯器、能產生 AArch64 組合語言的 clang、FMA 指令與
+`/dev/full`（見 4.5 與第 7 節）；少了其中一樣，結果是「通過（1 項略過）」，這是預期的，不是失敗。
 
 ### 3.4 總檢查的 `x` 步驟
 
@@ -219,7 +233,7 @@ EWOKOS_SYS=<主倉庫>/system CHECK_HOST_OUT=llm/build/check_host sh llm/scripts
 EWOKOS_SYS=<主倉庫>/system CHECK_HOST_OUT=llm/build/check_host sh llm/scripts/check_host.sh --only x,abi
 ```
 
-`x` 那一列在目前的樹上是 `實驗層測試：結果：全部通過（12 項，檢查通過 6433、失敗 0）`。
+`x` 那一列在目前的樹上是 `實驗層測試：結果：全部通過（12 項，檢查通過 6470、失敗 0）`（gcc 與 clang 相同）。
 總檢查的選項、狀態與結束碼見 [llm/scripts/README.md](../scripts/README.md)。
 
 ---
@@ -518,10 +532,15 @@ k_m(x) = Σ_{d<D_m} 2^d · 1[ <a[m][d], x> + c[m][d] > 0 ]      ∈ {0, …, 2^D
 支撐集 S_m，以及 2^D_m 個桶，每個桶是支撐集上的仿射函數。K > 1 時同一個子表的全部輸出共用同一個桶編號。
 求值不需要依資料而走的分支、除法或超越函數：閘是比較轉成位元，桶是查表，其餘是乘加。
 
+**出處與範圍。** 這個模組算的是擁有者的研究裡分段公式網路的函數形式（形式的出處是「Piecewise FormulaNet V5」）。
+它是照上面的公式寫的參考實作，不是原始研究的程式碼。這裡**沒有**附任何訓練好的模型、訓練器，也沒有把現有模型檔
+轉成 `.fnet` 的轉換器；要用時，模型由呼叫端自己的程式產生（例如用下面的 Python 橋接寫出）。其他機器上的量測
+都沒有在這裡重現，這份文件也沒有引用；本節的數字全部是這台主機上量的。
+
 **介面**（[formula/include/fnet.h](formula/include/fnet.h)，以它為準）：
 
 - 模型容器：`fnet_model_new`／`fnet_model_free`／`fnet_model_validate`；決定性的隨機模型 `fnet_model_random`。
-- `.fnet` 文字格式的讀寫：`fnet_load_mem`／`fnet_load_file`（全部驗證；錯誤回報行號與正體中文原因）、
+- `.fnet` 文字格式的讀寫：`fnet_load_mem`／`fnet_load_file`（全部驗證；錯誤回報行號與正體中文原因，空的文字沒有行號：`檔案是空的（第一行應該是「fnet 1」）`）、
   `fnet_write_mem`／`fnet_save_file`（十六進位浮點數，寫出再讀回逐位元相同）。格式與上限在 fnet.h 第 3 節。
 - 求值：`fnet_eval`（float，照 fnet.h 第 2 節規定的運算順序；`FNET_MODE_SEPARATE` 分開乘加或 `FNET_MODE_FMA`
   融合乘加）、`fnet_bucket`（某個子表的桶編號）、`fnet_eval_ref`（double 參考）。
@@ -592,6 +611,202 @@ y[1] = 1.37043619 (0x1.5ed4e8p+0)
 
 輸出和 `fnetc eval` 的 float 結果逐位元相同（gcc 與 clang 都一樣）。
 
+**從 Python 帶入模型（`formula/py/fnetpy.py`）。** 訓練程式手上有模型的陣列時，用這個檔把它寫成 `fnetc` 接受的
+`.fnet`，也可以用它讀、檢查、求值，和 C 工具互相比對。它是一個檔，不必建置；Python 3.8 以上，只用標準函式庫，
+numpy 可有可無（見下面）。完整的說明在檔案開頭的英文 docstring（以它為準）。用 `python3 -B` 執行，或在 import
+它之前設 `PYTHONDONTWRITEBYTECODE=1`，這樣原始碼目錄裡不會出現 `__pycache__`。
+
+匯出的程式必須遵守的約定（和 fnet.h 第 1、2 節相同）：
+
+- 閘是 `c + Σ a_i·x_i > 0`，**嚴格**大於：閘的值剛好是 0（+0 或 −0）或 NaN 時那一位是 0。
+- 桶編號的第 d 位是第 d 個閘：第 0 個閘是**最低**位。
+- `bias` 的索引是 [桶][輸出]；`weight` 的索引是 [桶][輸出][支撐集裡的位置]（不是輸入編號）。
+- 閘的各項照列出的順序相加，順序是模型的一部分；係數為 0 而有列出的項照樣保留、照樣計算。
+- 每個值都是 IEEE binary32：讀進來時捨入到 binary32（最近偶數）；非有限值或超出 binary32 範圍是錯誤。
+- 上限同 fnet.h 第 3 節（輸入 65536、輸出 1024、子表 65536、depth 16、存放的浮點數總數 2^24、文字 2^30 位元組）。
+
+模型是一般的 Python 資料：
+
+```text
+{"n_in": n, "n_out": K,
+ "tables": [{"gates": [(c, [(i, a), ...]), ...],   # D = len(gates)
+             "support": [i0, i1, ...],             # 嚴格遞增
+             "bias": B,                            # B[2^D][K]
+             "weight": W}, ...]}                   # W[2^D][K][len(support)]
+```
+
+不認得或缺少的鍵都是錯誤；索引要是整數（bool 與 float 拒絕）；值可以是 int、float、numpy 的純量或陣列、
+`fractions.Fraction`、`decimal.Decimal`（每一個都從它的值精確地捨入一次）。介面（細節見 docstring）：
+
+- `FnetError`（`ValueError` 的子類別；文字錯誤時 `.line` 是行號，否則 0）。
+- `normalize`／`validate`：檢查 fnet.h 第 3 節的每一條規則，錯誤訊息用正體中文指出子表、閘、項、列（桶）與輸出。
+- `dumps`／`write`：寫出和 `fnet_write_mem` 對同一個模型完全相同的位元組；`loads`／`read`：讀入 fnet.h 第 3 節的完整語法，
+  錯誤訊息和 C 讀入器相同（`第 N 行：…`）。
+- `from_dense(n_in, n_out, tables)`：從稠密陣列建模型。每個子表是 `gate_c` c[D]、`gate_a` A[D][n]（D = 0 時可省略）、
+  `bias` B[2^D][K]、`weight` W[2^D][K][n]（對全部輸入的稠密陣列），可選 `support`。閘的項是捨入後係數不為 0 的輸入
+  （依編號遞增）；沒給 `support` 時，支撐集是在任何桶、任何輸出有非零權重的輸入；給了 `support` 而它外面有非零權重
+  是錯誤，不會悄悄丟掉。
+- `eval_ref(model, x)`：binary64，順序同 `fnet_eval_ref`；`eval_f32(model, x, fma=False)`：fnet.h 第 2 節的 binary32
+  順序（x 先捨入到 binary32）；`bucket(model, t, x, mode)`，mode 是 `"separate"`、`"fma"` 或 `"ref"`。
+- `load_npz`／`save_npz`：下面的 npz 版面。
+- `round_f32`、`format_hex`、`parse_float`、`count_coefs`、`main`。
+
+**npz 版面**是這個模組自己的約定（不是任何現有模型檔的格式），訓練程式可以直接用 `numpy.savez` 存成這樣。
+陣列名稱（m 是子表編號，十進位、不加前導零；其他名稱一律是錯誤；用 `allow_pickle=False` 讀，object 陣列拒絕）：
+
+| 名稱 | 形狀 | 內容 |
+|---|---|---|
+| `n_in`、`n_out`、`n_tables` | `()` 或 `(1,)` | 整數純量 |
+| `t<m>_gate_c` | [D] | 閘的常數（D 可以是 0） |
+| `t<m>_gate_a` | [D][n_in] | 稠密的閘：係數為 0 的丟掉，其餘依輸入編號遞增相加 |
+| `t<m>_gate_nnz`、`t<m>_gate_idx`、`t<m>_gate_coef` | [D]、[Σnnz]、[Σnnz] | 稀疏的閘（三個一起給）：每個閘的項數、輸入編號、係數；照列出的順序保留（含 0）與相加 |
+| `t<m>_support` | [s] | 可選；嚴格遞增 |
+| `t<m>_bias` | [2^D][n_out] | 偏差 |
+| `t<m>_weight` | [2^D][n_out][n_in] 或 [2^D][n_out][s] | 稠密（沒給 `t<m>_support` 時支撐集是有非零權重的輸入）；有 `t<m>_support` 時也可以是緊湊的 [s]，或支撐集外都是 0 的稠密形狀 |
+
+D > 0 時閘要剛好用一種形式給（D = 0 時不用給）。浮點陣列可以是任何實數浮點或整數 dtype，整數陣列可以是任何整數
+dtype；bool、複數、字串與 object 陣列拒絕。`save_npz` 寫稀疏的閘、有 `t<m>_support` 與緊湊的權重。
+
+命令列（訊息是正體中文；結束碼 0 成功、1 失敗、2 用法錯誤）：
+
+```sh
+python3 -B llm/experimental/formula/py/fnetpy.py check <模型.fnet>              # 同 fnetc check 的摘要行
+python3 -B llm/experimental/formula/py/fnetpy.py eval <模型.fnet> [--fma] <x0> ...  # 同 fnetc eval 的格式
+python3 -B llm/experimental/formula/py/fnetpy.py from-npz <輸入.npz> -o <輸出.fnet>
+python3 -B llm/experimental/formula/py/fnetpy.py selftest [--fnetc <路徑>] [--work <目錄>]
+python3 -B llm/experimental/formula/py/fnetpy.py --help
+```
+
+一個算例（在這台主機上實際執行；先照上面建好 `fnetc` 並建立 `llm/build/fnet_demo`）。`llm/build/fnet_demo/export.py`：
+
+```python
+import sys
+sys.path.insert(0, "llm/experimental/formula/py")
+import fnetpy
+
+# 3 inputs, 2 outputs; table 0 has one gate (2 buckets), table 1 none
+m = fnetpy.from_dense(3, 2, [
+    {"gate_c": [-0.5], "gate_a": [[1.0, 0.0, 0.25]],
+     "bias": [[0.0, 1.0], [2.0, -1.0]],
+     "weight": [[[0.5, 0.0, 0.0], [0.0, 0.0, -1.0]],
+                [[1.5, 0.0, 0.0], [0.0, 0.0, 2.0]]]},
+    {"gate_c": [], "bias": [[0.1, 0.0]],
+     "weight": [[[0.0, 3.0, 0.0], [0.0, 0.0, 0.0]]]},
+])
+fnetpy.write(m, "llm/build/fnet_demo/ex.fnet")
+x = [1.0, 2.0, -1.0]
+print(fnetpy.bucket(m, 0, x, mode="fma"))
+print(fnetpy.eval_ref(m, x))
+print(fnetpy.eval_f32(m, x, fma=True))
+```
+
+```sh
+python3 -B llm/build/fnet_demo/export.py
+```
+
+```text
+1
+[9.600000001490116, -3.0]
+[9.600000381469727, -3.0]
+```
+
+x = (1, 2, −1) 時第 0 個子表的閘是 −0.5 + 1 − 0.25 = 0.25 > 0，所以是桶 1。寫出的 `ex.fnet`：
+
+```text
+fnet 1
+inputs 3
+outputs 2
+tables 2
+table 0 depth 1 support 2
+gate 0 -0x1p-1 2 0 0x1p+0 2 0x1p-2
+support 0 2
+row 0 0x0p+0 0x1p+0 0x1p-1 0x0p+0 0x0p+0 -0x1p+0
+row 1 0x1p+1 -0x1p+0 0x1.8p+0 0x0p+0 0x0p+0 0x1p+1
+table 1 depth 0 support 1
+support 1
+row 0 0x1.99999ap-4 0x0p+0 0x1.8p+1 0x0p+0
+end
+```
+
+`from_dense` 丟掉了係數為 0 的閘項（輸入 1），支撐集是 {0, 2} 與 {1}。C 工具與 Python 讀到的是同一個模型：
+
+```sh
+llm/build/x_sim/fnetc check llm/build/fnet_demo/ex.fnet
+python3 -B llm/experimental/formula/py/fnetpy.py check llm/build/fnet_demo/ex.fnet
+```
+
+```text
+格式正確：inputs 3、outputs 2、tables 2、係數 19 個、depth 0 到 1、support 最多 2 個
+格式正確：inputs 3、outputs 2、tables 2、係數 19 個、depth 0 到 1、support 最多 2 個
+```
+
+`llm/build/x_sim/fnetc eval llm/build/fnet_demo/ex.fnet 1 2 -1` 與
+`python3 -B llm/experimental/formula/py/fnetpy.py eval llm/build/fnet_demo/ex.fnet 1 2 -1` 印出相同的三行：
+
+```text
+# 模式：分開乘加；每行：輸出編號、float 求值器（十進位與十六進位）、double 參考
+y[0] = 9.60000038 (0x1.333334p+3)  ref = 9.6000000014901161
+y[1] = -3 (-0x1.8p+1)  ref = -3
+```
+
+（加 `--fma` 時兩邊的數值也相同，標題寫「融合乘加」。）同一個模型用 npz 交換，`llm/build/fnet_demo/save_npz.py`：
+
+```python
+import numpy as np
+
+np.savez("llm/build/fnet_demo/ex.npz",
+         n_in=3, n_out=2, n_tables=2,
+         t0_gate_c=[-0.5], t0_gate_a=[[1.0, 0.0, 0.25]],
+         t0_bias=[[0.0, 1.0], [2.0, -1.0]],
+         t0_weight=[[[0.5, 0.0, 0.0], [0.0, 0.0, -1.0]],
+                    [[1.5, 0.0, 0.0], [0.0, 0.0, 2.0]]],
+         t1_gate_c=np.zeros(0), t1_bias=[[0.1, 0.0]],
+         t1_weight=[[[0.0, 3.0, 0.0], [0.0, 0.0, 0.0]]])
+```
+
+```sh
+python3 -B llm/build/fnet_demo/save_npz.py
+python3 -B llm/experimental/formula/py/fnetpy.py from-npz llm/build/fnet_demo/ex.npz -o llm/build/fnet_demo/ex2.fnet
+cmp llm/build/fnet_demo/ex.fnet llm/build/fnet_demo/ex2.fnet
+```
+
+```text
+已寫出 llm/build/fnet_demo/ex2.fnet：inputs 3、outputs 2、tables 2、係數 19 個
+```
+
+`cmp` 沒有輸出：兩個檔逐位元組相同。錯誤的例子：支撐集的索引超出範圍時兩邊的訊息相同（只差前綴），結束碼都是 1：
+
+```sh
+printf 'fnet 1\ninputs 3\noutputs 1\ntables 1\ntable 0 depth 0 support 3\nsupport 0 1 5\n' > llm/build/fnet_demo/bad.fnet
+python3 -B llm/experimental/formula/py/fnetpy.py check llm/build/fnet_demo/bad.fnet
+llm/build/x_sim/fnetc check llm/build/fnet_demo/bad.fnet
+```
+
+```text
+fnetpy：llm/build/fnet_demo/bad.fnet：第 6 行：support 的索引 5 超出範圍（0 到 2）
+fnetc：llm/build/fnet_demo/bad.fnet：第 6 行：support 的索引 5 超出範圍（0 到 2）
+```
+
+**numpy 與 Python 版本。** 只有三件事需要 numpy：`eval_f32`／`bucket` 的分開乘加模式（用 `numpy.float32`）、
+`load_npz`／`save_npz`，以及 `from-npz`。融合乘加模式不需要 numpy：每一步 fmaf 用有理數精確算出、只捨入一次。
+沒有 numpy 時 `eval` 的分開乘加只印 double 參考（`y[0] = -  ref = 9.6000000014901161`，標題註明「沒有 numpy」），
+`from-npz` 印 `fnetpy：讀 npz 需要 numpy，但這個 Python 找不到 numpy`、結束碼 1。這裡實際跑過的是 Python 3.11、3.12
+與 3.13（3.13 有 numpy 2.5.3）；3.8 只用語法檢查確認過，沒有實際執行。
+
+**它不接受什麼。** 讀入器只接受 fnet.h 第 3 節的語法：`nan`／`inf`、有正負號的整數、寫在其他東西後面的 `#`、
+垂直定位字元、換頁字元、行中間的 CR、缺少 `support` 行、順序錯亂的列／閘／子表、超過上限、NUL 位元組都是錯誤
+（附行號）。模型描述裡不認得的鍵、非整數的索引、非有限值或超出 binary32 範圍的值、重複的閘項、支撐集外的非零權重
+都是錯誤。npz 裡不認得的陣列名稱、object／bool／複數／字串陣列、不是 `.npy` 的成員都是錯誤。這個橋接不讀任何其他
+框架的模型檔，也不訓練。
+
+**自我測試。** `python3 -B llm/experimental/formula/py/fnetpy.py selftest --fnetc llm/build/x_sim/fnetc` 不需要任何
+檔案，最後一行是 `fnetpy: 7672 passed, 0 failed`（這台主機、Python 3.13 加 numpy；約 1.5 到 1.8 秒）；不給 `--fnetc`
+時多一行 `略過 與 fnetc 的比對：沒有指定 --fnetc`，最後是 `fnetpy: 7139 passed, 0 failed`（約 0.8 秒）。它比對
+binary32 捨入與數字格式、`dumps`→`loads` 的恆等、`from_dense`、35 種不合規則的描述與 70 段文字、`eval_f32` 對
+`eval_ref`、npz 往返，給了 `--fnetc` 時再拿 217 組模型與輸入和 `fnetc check`／`eval`（兩種模式）逐位元比對，並確認
+`fnetc gen` 寫的檔重新寫出逐位元組相同、70 段文字的接受與否和 `fnetc check` 相同。這是正確性檢查，不是速度量測。
+暫存檔放在 `--work` 指定的目錄，或一個用完就刪的暫存目錄；收到 SIGINT 或 SIGTERM 時也會刪（SIGKILL 不會）。
+
 **量時間**（只代表執行它的主機）：`fnetc bench <模型> [--iters N] [--fma]` 量 `fnet_eval`；
 `sh llm/experimental/formula/bench.sh [--cc <編譯器>]` 對三種形狀（每個閘 4 項）量 `fnet_eval` 與產生的程式碼，
 分開乘加與融合乘加各一列（融合乘加列的程式加 `-mfma` 編譯，主機沒有 FMA 時略過；建置目錄預設
@@ -617,9 +832,11 @@ llm/build/x_sim/fnetc bench llm/build/fnet_demo/m16.fnet          # 三次：每
 llm/build/x_sim/fnetc bench llm/build/fnet_demo/m16.fnet --fma    # 一次：每次 316.9 ns
 ```
 
-這些數字不是任何其他機器的結果，也不能用來推論其他機器。
+這些數字不是任何其他機器的結果，也不能用來推論其他機器。這張表與上面三行是在目前的求值器與程式碼產生器
+（`fnet_eval.c`、`fnet_emit.c`、`fnet.h`）上量的；之後這幾個檔與 `bench.sh` 都沒有改過，`fnetc.c` 只改了整數選項的解析，
+所以沒有重量。
 
-**測試實際檢查的條件**（`test_formula`，292 項；這台主機上 gcc 與 clang 都是 292 通過、0 失敗）：
+**測試實際檢查的條件**（`test_formula`，325 項；這台主機上 gcc 與 clang 都是 325 通過、0 失敗）：
 
 - 手算的小模型；分開乘加與融合乘加只在 fnet.h 第 2 節說的地方不同。
 - 隨機模型上 `fnet_eval`（兩種模式）對 `fnet_eval_ref`：某個閘的 double 值離 0 在 1e-5 ×（|c| + Σ|a·x|）以內的
@@ -632,24 +849,37 @@ llm/build/x_sim/fnetc bench llm/build/fnet_demo/m16.fnet --fma    # 一次：每
 - 名稱規則：C／C++ 關鍵字、`main`、保留的名稱（`__…`、`_` 加大寫字母）拒絕；include guard 保留名稱的大小寫，
   `net` 與 `NET` 的標頭可以一起 include。
 - 組合語言檢查：產生的函式本體沒有條件分支、函式呼叫、間接跳躍或除法（主機的編譯器在 `-O0`、`-Og`、`-O2`；
-  有 clang 時另外檢查 AArch64 在 `-O2` 的組合語言，只看組合語言、沒有在 AArch64 上執行）；每種錯誤各有一個反例
-  必須被抓到，包括 gcc 用 `notrack jmp *%rax` 分派的跳躍表。gcc 在 `-O0`／`-Og` 會把寫在大運算式裡的比較編成
+  有 clang 時另外用 `--target=aarch64-linux-gnu` 與 `--target=arm64-apple-macos11` 在 `-O2` 各檢查一次，各 25 項，
+  只看 clang 產生的組合語言，沒有在 AArch64 或 Mac 上執行）；每種錯誤各有一個反例必須被抓到，包括 gcc 用
+  `notrack jmp *%rax` 分派的跳躍表。掃描器本身另有 20 個手寫的例子（`;` 分隔的多個指令、標籤後面的指令、x86 前綴、
+  AArch64 的 PAC 分支與 SVE 除法、Mach-O 語法）。已知的漏洞：帶 `rep` 前綴的字串指令不會被當成迴圈抓出來
+  （產生器不會產生它們）。gcc 在 `-O0`／`-Og` 會把寫在大運算式裡的比較編成
   條件跳躍，所以產生的程式碼把每個閘的比較寫成獨立的一行 `b = (g > 0.0f);`。
 - `$X_MOD_BIN/fnetc` 的 gen、check、emit、eval 和程式庫一致，以及結束碼（用法錯誤要印出用法，工具路徑含單引號
-  也能執行；標準輸出寫入失敗時，例如導到 `/dev/full`，結束碼 1）。
+  也能執行；標準輸出寫入失敗時，例如導到 `/dev/full`，結束碼 1）。整數選項只收十進位數字（前面的空白、`+`、`-` 是
+  用法錯誤）；`--seed` 開頭的 0 仍是十進位（`010` = 10），`0x` 開頭是十六進位。
+- Python 橋接（5 項）：`python3 -B $X_MOD_SRC/formula/py/fnetpy.py selftest --fnetc $X_MOD_BIN/fnetc` 結束碼 0、
+  最後一行 `fnetpy: N passed, 0 failed`；`fnetpy` 能用 `python3 -B` 當模組 import；標準輸出關閉時 `--help` 結束碼 1
+  而且沒有 Traceback；自我測試收到 SIGTERM 時結束碼 143、暫存目錄已刪；這次測試沒有在 `formula/py` 留下
+  `__pycache__` 或 `.pyc`。自我測試印的每一行 `略過 …` 轉印成 `略過 fnetpy：…`。
 
-主機上缺少某個條件（沒有 `X_MOD_BIN`、沒有 FMA 指令、沒有 C++ 編譯器、沒有 clang、沒有 `/dev/full`）時，那個小項
-印一行以「略過」開頭的訊息，不算通過，所以通過數可能比 292 少；`tests/run.sh` 這時另外列一列
-`test_formula_skips 略過`，結果不會是「全部通過」。
+主機上缺少某個條件（沒有 `X_MOD_BIN` 或 `X_MOD_SRC`、沒有 FMA 指令、沒有 C++ 編譯器、沒有 clang 或它不能產生
+AArch64／arm64-apple-macos 組合語言、沒有 `/dev/full`、`PATH` 上沒有 `python3`、`python3` 無法執行或比 3.8 舊、
+`python3` 沒有 numpy）時，那個小項印一行以「略過」開頭的訊息，不算通過，所以通過數可能比 325 少（沒有 numpy 時
+通過數不變，因為缺的部分在橋接的自我測試裡面）；`tests/run.sh` 這時另外列一列 `test_formula_skips 略過`，結果不會是
+「全部通過」。`formula/py` 在測試前就有 `__pycache__` 或 `.pyc`（例如有人沒加 `-B` 跑過它）時也一樣：那一項改印一行
+略過，指出目錄；刪掉那些檔就好。
 
 **限制。** 位元相同的前提是 `FLT_EVAL_METHOD == 0`（x86-64 SSE、AArch64）；這裡只在 x86-64 上執行過，AArch64 只檢查了
 clang 產生的組合語言。產生的程式碼在 gcc 的 GNU 模式下要加 `-ffp-contract=off`（文件寫明，沒有強制）；clang 的
 `-ffp-contract=fast` 會無視 `fnet_eval.c` 裡關掉合併的 pragma。K 大時產生的程式碼也大（沒有大小上限，只有模型的上限）。
-沒有訓練或蒸餾、沒有 SIMD 版本、沒有把其他格式的模型轉成 `.fnet` 的轉換器。
+沒有訓練或蒸餾、沒有 SIMD 版本、沒有把其他格式的模型轉成 `.fnet` 的轉換器（Python 橋接只讀自己約定的 npz 版面
+與 Python 資料）。Python 橋接每次求值都重新檢查整個模型（O(模型大小)），適合檢查，不適合對大模型大量求值；它的
+`selftest` 被 SIGKILL 中斷時可能留下暫存目錄。
 
 ### 4.6 CEQL 基底（`ceql` 模組）
 
-**算什麼。** 方程式學習器的基底函數，經複數平面正則化：令 u = w·x + b、δ > 0、z = u + iδ，
+**算什麼。** 方程式學習器的基底函數，經複數平面正則化：令 u = w·x + b、δ ≥ 0、z = u + iδ，
 
 ```
 phi_inv(u; δ) = Re( 1 / (u + iδ) ) = u / (u² + δ²)
@@ -659,28 +889,41 @@ phi_log(u; δ) = log | u + iδ |    = ½ · log(u² + δ²)
 δ > 0 時兩者處處平滑；δ → 0 時（u ≠ 0）趨近 1/u 與 log|u|。**只放基底**（數值、精確的導數、神經元的前向與反向）；
 原始研究裡的樹狀執行器、多起點搜尋與訓練器沒有實作。
 
+**出處與範圍。** 這個模組算的是擁有者的研究裡 CEQL 基底的函數形式。它是照上面的公式寫的參考實作，不是原始研究的
+程式碼；這裡**沒有**附任何訓練好的模型或訓練器。其他機器上的量測都沒有在這裡重現，這份文件也沒有引用。
+
 **介面**（[ceql/include/ceql.h](ceql/include/ceql.h)，以它為準；導數的推導、定義域、極限與誤差界都寫在裡面）：
 
 - 純量：`ceql_inv_*`、`ceql_inv_du_*`、`ceql_inv_dd_*`、`ceql_inv_duu_*`、`ceql_log_*`、`ceql_log_du_*`、
   `ceql_log_dd_*`、`ceql_log_duu_*`，各有 `_f64` 與 `_f32`（f32 是原生 float 運算，不是 double 算完再捨入；唯一的例外是 d²/du² phi_inv 的因子
-  u² − 3δ²，它在 double 裡精確算出，所以抵消區裡的正負號一定對）；
+  u² − 3δ²：它在 double 裡算，u 與 δ 的指數相差不超過 1 時（包括抵消區）是精確的，其他地方捨入一次，而那一次捨入
+  改變不了它的正負號，所以 `_f32` 的正負號一定對；`_f64` 的這個因子有捨入，見 ceql.h 的 Accuracy）；
   依種類分派的 `ceql_phi_*`、`ceql_phi_du_*`、`ceql_phi_dd_*`（`CEQL_INV`、`CEQL_LOG`）。
-- 神經元 y = phi(w·x + b; δ)：`ceql_neuron_*`、反向 `ceql_neuron_bwd_*`（累加到輸出，不覆寫；任何一個梯度輸出可以是
+- 神經元 y = phi(w·x + b; δ)：內積以函式本身的精度（`_f64` 用 double、`_f32` 用 float）依索引 0..n−1 的順序累加，
+  每個乘積先捨入再相加，最後才加 b。`ceql_neuron_*`、反向 `ceql_neuron_bwd_*`（累加到輸出，不覆寫；任何一個梯度輸出可以是
   NULL），以及批次版本 `ceql_neuron_batch_*`、`ceql_neuron_batch_bwd_*`。奇異點 u = 0、δ = 0 上有一個導數是 +inf，
   這時 gy = 0 會得到 NaN（0 × inf），批次的總和也跟著變 NaN：要遮掉的列請不要放進批次，不要用 gy = 0。
-- 定義域：δ < 0 回 NaN；任何 NaN 輸入回 NaN；(0, 0) 回沿 u = 0、δ → 0+ 的極限；無限大輸入回極限值。
+- 定義域：δ ≥ 0；δ = −0.0 當成 +0.0，結果和 δ = +0.0 逐位元相同（包括零結果的正負號）；δ < 0 回 NaN；任何 NaN 輸入回 NaN；
+  (0, 0) 回沿 u = 0、δ → 0+ 的極限；無限大輸入回極限值。
   輸入先以 2 的冪次縮放，所以只要數學上的結果能表示，就不會有多餘的上溢或下溢。
 
-**測試實際檢查的條件**（`test_ceql`，80 項；這台主機上 gcc 與 clang 都是 80 通過、0 失敗）：f64 對 long double
+**測試實際檢查的條件**（`test_ceql`，84 項；這台主機上 gcc 與 clang 都是 84 通過、0 失敗）：f64 對 long double
 參考、f32 對 f64 函式，誤差在 ceql.h 寫的容許範圍內（例如 phi_inv 相對誤差 ≤ 3 eps）；單位圓附近 phi_log 的相對誤差，
 包括 u = fl(√(1−δ²)) 與它前後 3 個 ulp 這種有效位數全滿的輸入（參考值用 long double 的精確展開算 q − 1）；
 d²/du² phi_inv（f32）在 |u| ≈ √3 δ 的抵消區、結果超出 float 範圍時的正負號；對 C99 複數運算的比對；有限差分；
 對稱性（逐位元，包括 ±0）、上下界與 δ → 0 的極限；定義域的每一條；神經元反向（f64 對有限差分，f32 對同一組輸入的
-f64 導數，批次版含 dX）、累加與 NULL 輸出、不合法的種類、奇異點上 gy = 0 的 NaN。long double 不比 double 寬的平台上，
+f64 導數，批次版含 dX）、累加與 NULL 輸出（f32 反向另外檢查：預先填了值的 dw、dx、db、dδ 加上的量等於從 0 開始時的量，
+誤差在一次 float 捨入內；批次反向的 dw、db、dδ 總和和逐列參考值的 double 總和一致）、內積的順序（依索引、每個乘積先捨入、
+最後加 b，逐位元；融合乘加會改變結果的輸入也在內）、δ = −0.0 與 +0.0 的結果逐位元相同（8 個函式、f64 與 f32，416 個比較）、
+不合法的種類、奇異點上 gy = 0 的 NaN。long double 不比 double 寬的平台上，
 對 long double 的比對印一行以「略過」開頭的訊息，總表多一列 `test_ceql_skips 略過`。
 
 **限制。** x86-64 沒有 `-mfma` 時，phi_log 在單位圓附近用的 `fma`／`fmaf` 是 libm 的軟體呼叫（正確，但沒有量過時間，
 也不宣稱任何速度）。只在 x86-64 上執行過；沒有產生 AArch64 的組合語言（`ceql.c` 需要 libc 的 `math.h`）。
+`ceql.c` 不能用 `-ffast-math` 編譯（`#error` 擋下）。它用 pragma 關掉乘加合併：gcc 在任何 `-ffp-contract` 下都遵守，
+clang 在預設與 `-ffp-contract=fast-honor-pragmas` 下遵守，但 clang 的 `-ffp-contract=fast` 會無視它、在有 FMA 的目標上
+合併；沒有巨集能在編譯時偵測，只有 `test_ceql` 的內積順序檢查會失敗（這台主機上 `clang -O2 -march=x86-64-v3
+-ffp-contract=fast` 是 83 通過、1 失敗），所以不要那樣編。
 
 ---
 
@@ -752,11 +995,14 @@ f64 導數，批次版含 dX）、累加與 NULL 輸出、不合法的種類、�
 ## 6. 新增一個實驗演算法（檢查清單）
 
 實驗模組是 `llm/experimental/<名稱>/` 這樣的一個目錄，照慣例被找到，不必改任何清單。
-下面的步驟在樹的副本上實際走過：一個小模組 `toy`（呼叫新加的玩具核心 `x_toy_scale`，核心照
-[kuda/experimental/README.md](../../kuda/experimental/README.md) 的步驟加入）加一個測試 `test_toy`。
-結果：`tests/run.sh` 用 gcc 與 clang 都是 `合計：11 項，檢查通過 6071、失敗 0`、`結果：全部通過`
-（多了 `test_toy 通過 4 0`，`test_xkernels` 從 124 變成 130）；總檢查（gcc）最後一行是 `結果：全部通過`，
-`b1` 第 [2] 段的使用端清單裡有 `X_MODS`（模組有工具時還有 `X_MOD_TOOLS`）。
+下面的步驟在目前這棵樹的一份副本上照字面走過一次：一個小模組 `toy`，有標頭 `include/toy.h`、
+`src/toy.c`（照步驟 3 載入 `ops_x`，呼叫新加的玩具核心 `x_toy_scale`；核心照
+[kuda/experimental/README.md](../../kuda/experimental/README.md) 的步驟加入，`test_xkernels.c` 裡加了 3 項數值測試）、
+一個工具 `bin/toyc.c`，以及一個測試 `tests/test_toy.c`（自己建 context 呼叫模組，再從 `$X_MOD_BIN/toyc` 執行工具）。
+結果：`tests/run.sh` 用 gcc 與 clang 都是 `合計：13 項，檢查通過 6480、失敗 0`、`結果：全部通過`
+（多了 `test_toy 通過 4 0`，`test_xkernels` 從 124 變成 130）；總檢查（gcc）的 `x` 是 `13 項，檢查通過 6480`、`abi` 是
+`9 個核心檔`，最後一行是 `結果：全部通過`；`b1` 第 [2] 段的使用端清單裡有 `X_MODS` 與 `X_MOD_TOOLS`。
+同一個測試多印一行 `略過 …` 時，總表多一列 `test_toy_skips 略過`，結果變成 `結果：通過（1 項略過）`。
 現有的兩個模組 `formula`（有工具 `fnetc`）與 `ceql` 也是照這份清單加入的，見 4.5 與 4.6。
 
 1. **開目錄。** `<名稱>` 不能是 `engine`、`bin`、`include`、`tests`（`speed`、`formula`、`ceql` 是現有的模組）。
@@ -812,8 +1058,9 @@ f64 導數，批次版含 dX）、累加與 NULL 輸出、不合法的種類、�
    - 檔名不能和現有的測試程式同名（`test_xkernels test_ref test_fold test_dev test_ext test_e2e test_formula test_ceql mksyn llm_x`）。
    - 有 `src/*.c` 或 `bin/*.c` 卻沒有測試的模組在總表列一列 `mod:<名稱> 略過`，結果不會是「全部通過」。
    - 因為主機缺少條件（例如沒有某個編譯器）而沒有執行的小項，不算通過，要各印一行以 `略過 `（「略過」加一個空白）
-     開頭的訊息；記錄裡有這種行時，總表另外列一列 `test_<x>_skips 略過`，結果不會是「全部通過」。
-   - 要用模組工具時，從 `$X_MOD_BIN/<工具>` 執行；要編譯東西時用 `$X_TEST_CC`（可能含參數，要拆字，見 3.2）。
+     開頭的訊息；記錄裡有這種行時，總表另外列一列 `test_<x>_skips 略過`（執行時在下面印出前 10 行），結果不會是「全部通過」。
+   - 要用模組工具時，從 `$X_MOD_BIN/<工具>` 執行；要編譯東西時用 `$X_TEST_CC`（可能含參數，要拆字，見 3.2）；要讀模組裡
+     不必建置的檔案（例如腳本）時，從 `$X_MOD_SRC/<名稱>/…` 讀，不要往那裡寫東西（暫存檔放在測試自己的目錄）。
 
    - **工具（可以沒有）。** `bin/<工具>.c` 是一個命令列工具，名稱就是檔名去掉 `.c`：
      - `build.sh sim` 把它和模組測試連結的同一組東西（不含測試本身）連結成 `<OUT_DIR>/<工具>`；
@@ -842,7 +1089,9 @@ f64 導數，批次版含 dX）、累加與 NULL 輸出、不合法的種類、�
    EWOKOS_SYS=<主倉庫>/system CHECK_HOST_OUT=llm/build/check_host sh llm/scripts/check_host.sh --cc clang
    ```
 
-   改到 shell 腳本時再跑 `dash -n <腳本>`。總檢查的最後一行要是 `結果：全部通過`。
+   改到 shell 腳本時再跑 `dash -n <腳本>`。總檢查的最後一行要是 `結果：全部通過`。主機缺少 `python3`（3.8 以上）、
+   numpy、C++ 編譯器或 clang 時，`formula` 的對應小項只能略過，最後一行會是 `結果：通過（1 項部分略過：x）`：
+   這不是你的模組造成的，但也表示那些項目沒有檢查過（見 3.3 與第 7 節）。
 
 8. **遵守設計規則**（全文見 [DESIGN.md](DESIGN.md)）：
    - C1：不移動、不改名、不修改上游擁有的檔案；新東西放在 fork 自有的目錄。
@@ -878,5 +1127,20 @@ f64 導數，批次版含 dX）、累加與 NULL 輸出、不合法的種類、�
   這是穩定引擎的問題，這裡沒有修。`ce` 不加 `--check` 時照樣可以算（lm_head 由實驗層自己反量化）。
 - **真顯卡上的行為未驗證。** 所有數值與正確性結果都來自 CPU 模擬器；真顯卡版只用 B1 假驅動檢查過編譯、連結與
   不當掉。實驗核心沒有調校，效能數字要等 RTX 5090 實測。
+- **一個模組連結不起來，全部模組測試與工具都失敗。** 每個模組測試與工具都連結「全部編譯成功的模組」的目的檔
+  （步驟 5）。所以某個模組的 `src/*.c` 編得過、卻用了沒有定義的符號時，總表裡**每一個**模組測試與每一個工具都是
+  `連結失敗`（在樹的副本裡給 `toy` 加一個呼叫未定義函式的檔：`test_ceql`、`test_formula`、`test_toy`、`tool:fnetc`、
+  `tool:toyc` 全部失敗，`build_sim` 也失敗），列的備註不指出是哪個模組；要看 `<X_TESTS_OUT>/logs/build_sim.log` 裡的
+  `undefined reference`。
+- **「全部通過」需要主機上的幾樣東西。** `test_formula` 有些小項只在主機有條件時才跑，缺了就印「略過」、多一列
+  `test_formula_skips`，總檢查的最後一行變成 `結果：通過（1 項部分略過：x）`：`PATH` 上 3.8 以上的 `python3`（Python 橋接
+  的 5 項）與 numpy（橋接自我測試裡的分開乘加與 npz 部分）、C++ 編譯器（產生的標頭以 C++ 編譯）、clang 而且能產生
+  `aarch64-linux-gnu` 與 `arm64-apple-macos11` 組合語言（各 25 項的組語檢查）、主機有 FMA 指令、`/dev/full`。
+  `test_ceql` 在 long double 不比 double 寬的平台上同樣會列 `test_ceql_skips`。
+- **Python 橋接只在這台主機的 Python 上跑過。** 實際執行過的是 Python 3.11、3.12（沒有 numpy）與 3.13（numpy 2.5.3），
+  都在 x86-64 Linux；3.8 只做了語法檢查。它求值時每次都重新檢查整個模型，不適合對大模型大量求值。
+- **`ceql.c` 與 `-ffp-contract=fast`。** clang 的 `-ffp-contract=fast` 會無視 `ceql.c` 關掉乘加合併的 pragma，沒有辦法在
+  編譯時擋下；只有 `test_ceql` 會失敗（4.6）。`-ffast-math` 由 `#error` 擋下。
+- **組語掃描器的已知漏洞。** `test_formula` 的組語檢查不會把帶 `rep` 前綴的字串指令當成迴圈抓出來；產生器不會產生它們（4.5）。
 - **其他。** 折疊只支援固定的架構清單與 F32 消費者；`ce` 不支援 softcap 與清單外的架構（含 gemma4）；
   KL 需要同一套詞彙，而且是全詞彙 KL 的下界；模擬器上的 `bench` 耗時只反映模擬器本身。

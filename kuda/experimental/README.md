@@ -330,7 +330,7 @@ sh kuda/experimental/ops/tests/abi_check.sh <核心目錄>  # 檢查一份改過
 
 ## 相關文件
 
-- [llm/experimental/README.md](../../llm/experimental/README.md)：實驗層的入口、三個演算法、怎麼加一個演算法。
+- [llm/experimental/README.md](../../llm/experimental/README.md)：實驗層的入口、三個演算法、兩個只在 CPU 上執行、不用 `ops_x` 的實驗模組（`formula`、`ceql`）、怎麼加一個演算法。
 - [llm/experimental/DESIGN.md](../../llm/experimental/DESIGN.md)：設計約定（規則 C1–C7，2.2、3.4 節）。
 - [kuda/backends/README.md](../backends/README.md)：兩個主機後端（B1 轉接層與模擬器的映像載入）。
 - [kuda/backends/cuda_driver_b1/README_5090.md](../backends/cuda_driver_b1/README_5090.md)：RTX 5090 上機指南。

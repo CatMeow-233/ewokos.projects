@@ -247,7 +247,11 @@ static void perr(psr *P, const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(tmp, sizeof tmp, fmt, ap);
     va_end(ap);
-    fnet_seterr_(P->err, P->line, "第 %d 行：%s", P->line, tmp);
+    /* line 0: no line was read (an empty text); the message names none */
+    if (P->line > 0)
+        fnet_seterr_(P->err, P->line, "第 %d 行：%s", P->line, tmp);
+    else
+        fnet_seterr_(P->err, 0, "%s", tmp);
 }
 
 /* Printable excerpt of a token for messages. */

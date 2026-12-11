@@ -32,6 +32,8 @@ static const char *usage_text =
     "            [--gate-nnz Z] [--seed U] [-o <模型.fnet>]\n"
     "                                               寫出一個決定性的隨機模型（預設寫到標準輸出；\n"
     "                                               Z 預設 min(N, 4)，U 預設 1）\n"
+    "                                               整數選項只能是十進位數字（開頭的 0 不代表八進位；\n"
+    "                                               --seed 另外可以寫成 0x 開頭的十六進位）\n"
     "  fnetc bench <模型.fnet> [--iters N] [--fma]   量 fnet_eval 每次求值的時間（只代表這台主機）\n"
     "  fnetc --help\n"
     "數字可以寫成十進位或十六進位浮點數（eval 另外接受 nan、inf、-inf）。\n"
@@ -46,14 +48,24 @@ static int usage(const char *why)
     return 2;
 }
 
+/* Every numeric option is plain decimal digits: no blanks, no sign, and
+ * a leading 0 is still decimal (strtol alone would skip blanks and take a
+ * sign; base 0 would read "010" as octal). */
+static int all_digits(const char *s, const char *digits)
+{
+    return *s && strspn(s, digits) == strlen(s);
+}
+
 static int get_int_arg(const char *s, int lo, int hi, int *out)
 {
     char *end;
     long v;
 
+    if (!all_digits(s, "0123456789"))
+        return -1;
     errno = 0;
     v = strtol(s, &end, 10);
-    if (!*s || *end || errno || v < lo || v > hi)
+    if (*end || errno || v < lo || v > hi)
         return -1;
     *out = (int)v;
     return 0;
@@ -251,17 +263,21 @@ static int cmd_gen(int argc, char **argv)
             outp = argv[++i];
             continue;
         } else if (!strcmp(a, "--seed")) {
+            const char *s = argv[++i];
             char *end;
+            int base = 10;
 
-            /* strtoull would skip leading blanks and accept a sign:
-             * require a digit first ("0x..." is fine) */
+            /* decimal digits, or 0x / 0X and hexadecimal digits */
+            if ((s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))) {
+                s += 2;
+                base = 16;
+            }
+            if (!all_digits(s, base == 16 ? "0123456789abcdefABCDEF" : "0123456789"))
+                return usage("--seed 要是非負整數（十進位，或 0x 開頭的十六進位）");
             errno = 0;
-            i++;
-            if (argv[i][0] < '0' || argv[i][0] > '9')
-                return usage("--seed 要是非負整數");
-            seed = strtoull(argv[i], &end, 0);
+            seed = strtoull(s, &end, base);
             if (*end || errno)
-                return usage("--seed 要是非負整數");
+                return usage("--seed 要是非負整數（十進位，或 0x 開頭的十六進位）");
             continue;
         } else
             return usage("gen 不認得這個參數");

@@ -155,6 +155,11 @@ llm/build/x_cuda/llm_x ce <模型.gguf> --cubin kuda/cubin/sm_120/ops.cubin --id
   `--check` 只接受 lm_head 型別 F32、BF16、Q8_0、Q4_K、Q6_K。細節見 llm/experimental/README.md。
 - 結束碼：0 成功、1 失敗、2 用法錯誤。
 
+實驗層另外有兩個只在 CPU 上執行的模組：`formula`（公式網路與工具 `fnetc`）與 `ceql`。它們不呼叫任何 `ku*`
+函式、不用 `ops_x.cubin`，上機時沒有要為它們做的步驟；它們的測試在主機閘門的 `x` 步驟裡跑。
+`build.sh cuda` 照樣會編譯它們的原始檔，並編譯（不連結）`fnetc`：其中任何一個編不過時結束碼是 1，
+訊息是「有實驗模組編譯失敗：…」或「有工具建置失敗：…」（工具編不過時 `llm_x` 仍會產生）。
+
 ### 步驟 5：兩台主機各跑一個服務
 
 `llm_server` 提供 HTTP 介面（`/v1/chat/completions`、`/v1/completions`、`/v1/models`），但一次只處理一個請求。兩台主機各跑一個，就是兩路並行：
@@ -201,7 +206,7 @@ server {
 | 8 | 自檢 | `llm --selftest kuda/cubin/sm_120/ops.cubin` | 通過／失敗數，失敗屬於哪一類 | |
 | 9 | 速度 | `llm --gen …` | 每秒 token 數（和現成推論程式對照） | |
 | 10 | 服務 | `llm_server … --port 8080` | 能回應 HTTP 請求 | |
-| 11 | 實驗層建置 | `sh llm/experimental/build.sh cuda` | 產生 `llm/build/x_cuda/llm_x` | |
+| 11 | 實驗層建置 | `sh llm/experimental/build.sh cuda` | 結束碼 0；產生 `llm/build/x_cuda/llm_x` | |
 | 12 | 實驗層自檢 | `llm_x selftest --module llm/build/cubin_sm_120/ops_x.cubin` | `llm_x selftest: N passed, 0 failed` | |
 | 13 | 實驗層對照 | `llm_x ce … --check` | 和穩定版的差距在容許值內 | |
 
@@ -321,7 +326,9 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
 
 這些數字的來源：
 
-- [2]：`轉接層定義 21 個 ku* 符號，都是 kuda.h 宣告的函式（共 46 個）；使用端（ENGINE TOK GGUF CLI SERVER X_CLI X_ENGINE X_SPEED）用到的 21 個都有提供`。
+- [2]：`轉接層定義 21 個 ku* 符號，都是 kuda.h 宣告的函式（共 46 個）；使用端（ENGINE TOK GGUF CLI SERVER X_CLI X_ENGINE X_MODS X_MOD_TOOLS X_SPEED）用到的 21 個都有提供`。
+  `X_MODS` 與 `X_MOD_TOOLS` 目前是 `formula`、`ceql` 兩個模組與工具 `fnetc`，它們不呼叫任何 `ku*` 函式，
+  所以個數仍是 21。
 - [3]：`單元測試全部通過（共 143 項檢查，失敗 0 項）`。
 
 **[7] 的內容。** 預期值都從樹上算出來，不寫死：

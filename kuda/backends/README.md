@@ -42,6 +42,9 @@ sh llm/experimental/build.sh cuda                  # 實驗層的 llm_x，真顯
 CUDA_MOCK=1 sh llm/experimental/build.sh cuda      # 同上，但連結假驅動（沒有 CUDA Toolkit 時檢查編譯與連結）
 ```
 
+實驗層的 `formula`、`ceql` 兩個模組（與工具 `fnetc`）只在 CPU 上執行，不呼叫任何 `ku*` 函式，
+不需要這個轉接層；它們的測試在主機閘門的 `x` 步驟裡跑。
+
 ### 在這裡怎麼測
 
 這台主機沒有顯卡、沒有 nvcc、沒有 CUDA SDK。轉接層只對**假驅動**（`tests/mock_cuda/`）測過，

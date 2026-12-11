@@ -31,13 +31,23 @@
  *     sign is right.  The double version rounds it (see ceql.h).
  * Only the C standard library and libm are used.
  *
- * FP contraction is pinned off for this file: the error-free
- * transformations (h = x * x, l = fma(x, x, -h); TwoSum) need every
- * product and sum rounded exactly as written, and gcc in its GNU modes
- * would otherwise fuse "x * x - c" on FMA targets.  The file must not be
- * built with -ffast-math or with x87 excess precision (FLT_EVAL_METHOD
- * must be 0, as on x86-64 SSE and AArch64).
+ * FP contraction is pinned off for this file with a pragma: the
+ * error-free transformations (h = x * x, l = fma(x, x, -h); TwoSum) and
+ * the documented order of the dot product and of q = u^2 + delta^2 need
+ * every product and sum rounded exactly as written, and gcc in its GNU
+ * modes would otherwise fuse "x * x - c" on FMA targets.  gcc honours the
+ * pragma under any -ffp-contract option, and clang honours it under its
+ * default (-ffp-contract=on) and under -ffp-contract=fast-honor-pragmas;
+ * clang -ffp-contract=fast (also implied by -ffast-math) ignores it and
+ * fuses on FMA targets, so do not build this file that way (there is no
+ * macro to detect it; test_ceql checks a fused dot product and fails).
+ * The file must not be built with -ffast-math (refused below) or with x87
+ * excess precision (FLT_EVAL_METHOD must be 0, as on x86-64 SSE and
+ * AArch64).
  */
+#if defined(__FAST_MATH__)
+#error "ceql.c needs IEEE arithmetic: do not build it with -ffast-math"
+#endif
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC optimize("fp-contract=off")
 #endif
@@ -102,8 +112,13 @@ static double nan_f64(double u, double d)
 static int scale_f64(double u, double d, double lo, double hi, double *us,
                      double *ds)
 {
-    double s = fabs(u) > d ? fabs(u) : d;
+    double s;
     int e = 0;
+
+    /* delta = -0.0 counts as +0.0 (ceql.h): d + 0 is +0 for either zero
+     * and d otherwise, so no result carries the sign of a zero delta */
+    d = d + 0.0;
+    s = fabs(u) > d ? fabs(u) : d;
 
     if (s >= lo && s <= hi) {
         *us = u;
@@ -217,9 +232,16 @@ static double two_sum_f64(double a, double b, double *e)
  * (h1 - 1) + h2.  Near the circle (|q - 1| small, so h1 >= 0.5 and the two
  * terms of a nearly cancel) a is exact (Sterbenz).  Elsewhere a may round
  * once, and h1 - 1 is inexact when h1 < 0.5, but then |q - 1| >= 1/4 and
- * no cancellation follows.  The low parts are added with error-free sums,
- * t = s2 + (e1 + e2): the error of t is a few units of t's last place,
- * never of the order eps^2 that a plain (l1 + l2) would leave. */
+ * no cancellation follows.  The low parts are added to a one at a time,
+ * ((a + l1) + l2), never rounded together first: a plain a + (l1 + l2)
+ * leaves an absolute error of order eps^2, which is large relative to a
+ * tiny t.  That order is what the near-circle bound needs; the error of t
+ * is then a few units of t's last place.  The steps are TwoSum (Knuth)
+ * and their error terms e1, e2 are added back, t = s2 + (e1 + e2), as a
+ * safeguard only: where s1 + l2 could cancel, s1 = a + l1 is already
+ * exact (a and l1 lie on a common grid there), so the error terms change
+ * at most the last bits of t, within the same bound.  The tests cannot
+ * tell them from (a + l1) + l2 and do not rely on them. */
 static double log_near1_f64(double big, double sm)
 {
     double h1 = big * big, l1 = fma(big, big, -h1);
@@ -352,8 +374,13 @@ static float nan_f32(float u, float d)
 static int scale_f32(float u, float d, float lo, float hi, float *us,
                      float *ds)
 {
-    float s = fabsf(u) > d ? fabsf(u) : d;
+    float s;
     int e = 0;
+
+    /* delta = -0.0 counts as +0.0 (ceql.h): d + 0 is +0 for either zero
+     * and d otherwise, so no result carries the sign of a zero delta */
+    d = d + 0.0f;
+    s = fabsf(u) > d ? fabsf(u) : d;
 
     if (s >= lo && s <= hi) {
         *us = u;

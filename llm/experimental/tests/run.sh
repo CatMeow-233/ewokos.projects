@@ -17,11 +17,15 @@
 #      「<名稱>: N passed, M failed」（<名稱>＝檔名去掉 test_ 與 .c）M＝0、N>0，
 #      而且沒有留下暫存檔，才算通過。模組測試程式因為主機缺少條件而略過的小項，要各印
 #      一行以「略過 」開頭的訊息（不算通過）；記錄裡有這種行時另外列一列
-#      「<名稱>_skips」略過（附行數），所以結果不會是「全部通過」。有 src/*.c 或
+#      「<名稱>_skips」略過（附行數；執行時在這一列下面印出前 10 行，超過時再印一行
+#      說明還有幾行、記錄在哪裡；比對以位元組為準，不受語系影響），所以結果不會是
+#      「全部通過」。有 src/*.c 或
 #      bin/*.c、卻沒有 tests/test_*.c 的模組列一列「略過」（沒有測試），理由相同；
-#      每個測試程式（上面的與模組的）執行時都有兩個環境變數：
+#      每個測試程式（上面的與模組的）執行時都有三個環境變數：
 #        X_MOD_BIN   放模組工具（llm/experimental/<模組>/bin/*.c）建好的執行檔的目錄（絕對路徑），
 #                    工具 <名稱> 就是 $X_MOD_BIN/<名稱>
+#        X_MOD_SRC   受測這棵樹的 llm/experimental 目錄（絕對路徑），測試程式用它找模組裡
+#                    不必建置的檔案（例如 $X_MOD_SRC/formula/py/fnetpy.py）；只能讀，不能寫進去
 #        X_TEST_CC   這次用的 C 編譯器（等於 CC，可能含參數，例如「gcc -pipe」；使用時要
 #                    按空白拆開，不要加引號當成一個字）
 #      建置失敗的工具各列一列「tool:<名稱>」失敗（建好的工具不另外列）；
@@ -269,11 +273,13 @@ trun() {
 HAVE_CUBIN=0
 [ -f "$CUBIN" ] && HAVE_CUBIN=1
 
-# Environment of every test program: where the module tools are and which C
-# compiler is in use (it may carry arguments: tests word-split it).
+# Environment of every test program: where the module tools are, where the
+# module sources are (read only) and which C compiler is in use (it may
+# carry arguments: tests word-split it).
 X_MOD_BIN=$B
+X_MOD_SRC=$LLM/experimental
 X_TEST_CC=$CC
-export X_MOD_BIN X_TEST_CC
+export X_MOD_BIN X_MOD_SRC X_TEST_CC
 
 # ---- 2. 測試程式 --------------------------------------------------------------
 trun test_xkernels 1 xkernels "$B/test_xkernels" "$CUBIN"
@@ -313,11 +319,17 @@ for _xs in $XMODT; do
     # Sub-checks the test skipped for lack of something on this host (each
     # printed as a line starting with "略過 "): not checked, so one 略過 row
     # and the run does not end with 全部通過 (as for test_dev_wrap).
+    # LC_ALL=C and -a: the match is on bytes, so a log line that is not
+    # valid UTF-8 is still counted and shown (in a UTF-8 locale GNU grep
+    # would call the log binary and stop showing lines).
     if [ -f "$W/logs/$_xn.log" ]; then
-        _xk=$(grep -c '^略過 ' "$W/logs/$_xn.log")
+        _xk=$(LC_ALL=C grep -a -c '^略過 ' "$W/logs/$_xn.log")
         if [ "$_xk" -gt 0 ]; then
-            row "${_xn}_skips" 略過 - - 0 "$_xn 有 $_xk 項小檢查因為這台主機缺少條件而略過（各行以「略過」開頭，執行時印在這一列的下面）"
-            grep '^略過 ' "$W/logs/$_xn.log" | head -10 | sed 's/^/      /'
+            row "${_xn}_skips" 略過 - - 0 "$_xn 有 $_xk 項小檢查因為這台主機缺少條件而略過（各行以「略過」開頭，執行時印在這一列的下面，最多 10 行）"
+            LC_ALL=C grep -a '^略過 ' "$W/logs/$_xn.log" | head -10 | sed 's/^/      /'
+            if [ "$_xk" -gt 10 ]; then
+                echo "      …另外 $((_xk - 10)) 行沒有印出：見 $W/logs/$_xn.log（沒有失敗時這個記錄會被刪掉；要保留請加 --keep）"
+            fi
         fi
     fi
 done

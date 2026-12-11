@@ -385,7 +385,7 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --cc clang
 - **穩定**：`kuda.h`、`kuda_sim.h`、`llm.h`、`gguf.h`、`tok.h`，穩定核心模組 `ops.cubin`，既有的命令列
   程式與文件裡的腳本。只能新增，由 1.7 與 1.4 把關。
 - **實驗**：`kuda/experimental/` 與 `llm/experimental/` 底下的一切：自己的版本化標頭
-  （`LLM_EXT_API_VERSION`、`LLMX_SPEED_API_VERSION`）、自己的核心模組 `ops_x`、自己的執行檔
+  （`LLM_EXT_API_VERSION`、`LLMX_SPEED_API_VERSION`，以及模組的 `FNET_API_VERSION`、`CEQL_API_VERSION`）、自己的核心模組 `ops_x`、自己的執行檔
   `llm_x`、自己的測試。可以在 commit 之間改變或消失；絕不連結進 `llm`、`llm_server` 或開發板的建置
   （上游的 Makefile 不會進這些目錄）。升格成穩定版是另一個刻意的改動。
 
@@ -472,15 +472,18 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --cc clang
   | --- | --- |
   | `llm/experimental/<模組>/src/*.c` | sim 與 cuda 兩種建置都用和 speed 一樣的旗標編譯（`SRC_X_MODS`）；編不過就是建置失敗 |
   | `llm/experimental/<模組>/include/` | 自動加進 include 路徑 |
-  | `llm/experimental/<模組>/tests/test_*.c` | 每個檔建成一個測試程式，在自己的空目錄裡執行，唯一的參數是 `kuda/cubin` 目錄；結束碼 0、最後一行 `<名稱>: N passed, M failed`（名稱＝檔名去掉 `test_` 與 `.c`）且 M＝0、N>0、沒有留下暫存檔，才算通過。`tests/run.sh` 給每個測試程式環境變數 `X_MOD_BIN`（模擬版模組工具所在目錄的絕對路徑）與 `X_TEST_CC`（這次的 C 編譯器，可能含參數） |
+  | `llm/experimental/<模組>/tests/test_*.c` | 每個檔建成一個測試程式，在自己的空目錄裡執行，唯一的參數是 `kuda/cubin` 目錄；結束碼 0、最後一行 `<名稱>: N passed, M failed`（名稱＝檔名去掉 `test_` 與 `.c`）且 M＝0、N>0、沒有留下暫存檔，才算通過。`tests/run.sh` 給每個測試程式環境變數 `X_MOD_BIN`（模擬版模組工具所在目錄的絕對路徑）、`X_MOD_SRC`（受測這棵樹的 `llm/experimental`，絕對路徑，只能讀；給測試找模組裡不必建置的檔案，例如 Python 橋接）與 `X_TEST_CC`（這次的 C 編譯器，可能含參數） |
   | `llm/experimental/<模組>/bin/<工具>.c` | 每個檔是一個命令列工具：sim 建置（有沒有 `--tests` 都一樣）把它和模組測試連結的同一組東西連結成 `<OUT_DIR>/<工具>`；cuda 建置只編譯它（`SRC_X_MOD_TOOLS`、`X_MOD_TOOL_NAMES`）。建不起來時總表列一列失敗的 `tool:<工具>` |
 
-  `<模組>` 不能叫 `engine`、`bin`、`include`、`tests`（`speed` 是既有的模組）；測試程式不能和既有的
+  `<模組>` 不能叫 `engine`、`bin`、`include`、`tests`（`speed`、`formula`、`ceql` 是既有的模組）；測試程式不能和既有的
   測試同名；工具不能和別的工具、`llm_x`、`mksyn`、測試程式、`obj`、`targets.status` 同名。只有 `bin/` 的目錄
   也算模組。有 `src/*.c` 或 `bin/*.c` 卻沒有測試的模組，總表列一列「略過」；模組測試因為主機缺少條件而略過的小項
-  各印一行以「略過 」開頭的訊息，總表另外列一列 `test_<名稱>_skips`「略過」。B1 自檢 [2] 會用 `X_MODS` 與 `X_MOD_TOOLS`
+  各印一行以「略過 」開頭的訊息，總表另外列一列 `test_<名稱>_skips`「略過」（備註寫行數，執行時在下面印出前 10 行，
+  其餘的只在記錄裡）。B1 自檢 [2] 會用 `X_MODS` 與 `X_MOD_TOOLS`
   元件檢查模組與工具只用了 C6 的函式。模組的程式只透過 `llm.h`、`llm_ext.h`、`llmx_speed.h`、`kuda.h` 使用引擎與裝置；
   需要新核心時照 2.2 加進 `ops_x`。
+  模組測試與工具都連結「全部編譯成功的模組」的目的檔（一個模組不必知道別的模組在不在），代價是：某個模組編得過、
+  卻有沒定義的符號時，每一個模組測試與工具都會連結失敗，總表不指出是哪個模組（README 第 7 節）。
 
 ---
 
@@ -754,6 +757,27 @@ llm_x bench [--n N] [--v V] [--e E] [--k K] [--chunk C] [--iters I] [--module <o
 - `ceql`（[ceql/include/ceql.h](ceql/include/ceql.h)）：CEQL 基底 phi_inv(u; δ) = u / (u² + δ²) 與
   phi_log(u; δ) = ½ log(u² + δ²)，它們的精確導數與神經元的前向／反向。**只放基底**：原始研究裡的樹狀執行器、
   多起點搜尋與訓練器沒有足夠精確的描述，沒有實作，也不應該猜著補上。
+
+兩個模組都是照公式寫的參考實作，不是原始研究的程式碼；這裡沒有任何訓練好的模型、訓練器，或把現有模型檔轉成
+`.fnet` 的轉換器（`formula` 的函數形式出自擁有者研究裡的「Piecewise FormulaNet V5」，只是形式的出處）。其他機器上的
+量測沒有在這裡重現，也不寫進文件。
+
+**`formula` 的 Python 橋接 `formula/py/fnetpy.py`。** 一個不必建置的 Python 檔（3.8 以上、只用標準函式庫，numpy 可有
+可無），把呼叫端的模型陣列寫成 `.fnet`，也能讀、檢查、求值，並和 `fnetc` 逐位元比對。設計上的理由：
+
+- **給一個寫明的交換版面，而不是轉換器。** 這裡沒有任何現有的模型檔或訓練框架的格式可以照著轉；猜一個轉換器只會
+  變成沒有人用過、也驗證不了的程式。所以橋接只定義兩種有文件、可以機械檢查的輸入：一般的 Python 資料（索引規則、
+  閘的位元順序、嚴格比較、binary32 值都寫在 docstring 與 README 4.5），以及這個模組自己約定的 npz 版面（訓練程式
+  可以直接 `numpy.savez`）。規則的權威是 fnet.h 第 3 節；Python 的讀入器逐步照 C 讀入器寫，接受與否、錯誤訊息都和
+  `fnetc check` 對照過，寫出的位元組和 `fnet_write_mem` 相同。不認得的鍵或陣列名稱一律是錯誤，打錯字不會被悄悄忽略。
+- **binary32 的值在進來時就捨入一次。** 模型裡存的就是 C 求值器用的 float；十進位文字、`Fraction`、`Decimal`、大整數都從
+  它的精確值捨入一次，不經過 binary64 再捨入，所以 Python 寫出的檔與 C 讀到的值沒有第二次捨入的差別。融合乘加模式用
+  有理數算每一步再捨入一次，所以不需要 numpy，也不依賴主機的 `fma`。
+- **閘門把 `python3` 當成可有可無。** 主機閘門的其他部分只需要 C 工具鏈；在沒有 Python 的機器（例如只裝了建置工具的
+  容器）上，讓整個 `x` 步驟失敗會把一個選用的附件變成必要條件。所以 `test_formula` 找不到 `python3`（或版本太舊、
+  跑不起來、沒有 numpy）時印 `略過` 行，`tests/run.sh` 列 `test_formula_skips`，結果是 `結果：通過（1 項略過）`：
+  不算失敗，但也不是「全部通過」，維護者看得到少檢查了什麼。測試用 `python3 -B` 執行，並檢查原始碼目錄裡沒有留下
+  `__pycache__`／`.pyc`（C4：建置產物不進檢出）。
 
 使用方式、測試實際檢查的條件與限制見 [README.md](README.md) 4.5 與 4.6。
 

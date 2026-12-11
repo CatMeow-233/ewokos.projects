@@ -23,7 +23,11 @@
  *     compiler at -O0, -Og and -O2, and AArch64 through clang at -O2 when
  *     present), with a negative control for each defect;
  *   - the fnetc tool from $X_MOD_BIN (gen, check, emit, eval agree with the
- *     library; exit codes, also when standard output cannot be written).
+ *     library; exit codes, also when standard output cannot be written);
+ *   - the Python bridge $X_MOD_SRC/formula/py/fnetpy.py: its selftest with
+ *     --fnetc (when python3 >= 3.8 is on PATH; the parts it skips, e.g.
+ *     without numpy, are forwarded as "略過" lines), and the source
+ *     directory stays free of bytecode caches.
  *
  * Run in an empty directory with one argument (the kuda/cubin directory,
  * unused here); everything the test creates is removed before it exits.
@@ -701,7 +705,11 @@ static void t_loader_errors(void)
             for (p = bad[i].txt, line = 0; *p; p++)
                 line += *p == '\n';
         }
-        snprintf(want, sizeof want, "第 %d 行：", line);
+        /* no line read (empty text): line 0 and no "第 N 行：" prefix */
+        if (line > 0)
+            snprintf(want, sizeof want, "第 %d 行：", line);
+        else
+            snprintf(want, sizeof want, "%s", bad[i].why);
         check(!m && err.line == line && strstr(err.msg, bad[i].why) && strncmp(err.msg, want, strlen(want)) == 0,
               "拒絕 #%d：第 %d 行「%s」（得到：第 %d 行，%s）", i, line, bad[i].why, err.line, err.msg);
         fnet_model_free(m);
@@ -1153,85 +1161,155 @@ static void t_emit(void)
 /* ---------------- 6. assembly check ---------------- */
 
 enum { ARCH_X86, ARCH_A64 };
+#define ASM_MACHO 0x100 /* or'ed into arch: Mach-O syntax (Apple) */
+
+/* x86 instruction prefixes and pseudo-prefixes ("{disp32}", "rex.W") */
+static int x86_prefix(const char *mn)
+{
+    static const char *const pfx[] = {"notrack", "bnd", "rep", "repe", "repz", "repne", "repnz",
+                                      "lock", "ds", "cs", "es", "ss", "fs", "gs", "addr16", "addr32",
+                                      "data16", "data32", "rex", "rex64", "xacquire", "xrelease", NULL};
+    int j;
+
+    if (mn[0] == '{' || !strncmp(mn, "rex.", 4))
+        return 1;
+    for (j = 0; pfx[j]; j++)
+        if (!strcmp(mn, pfx[j]))
+            return 1;
+    return 0;
+}
+
+/* AArch64 pointer-authentication branches (braa, braaz, blraa, ...) */
+static int a64_pac_branch(const char *mn)
+{
+    return (!strncmp(mn, "bra", 3) || !strncmp(mn, "blra", 4)) &&
+           (mn[strlen(mn) - 1] == 'a' || mn[strlen(mn) - 1] == 'b' || mn[strlen(mn) - 1] == 'z');
+}
+
+static int asm_ident(int c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+           c == '.' || c == '$';
+}
 
 /* Scans the assembly of function fn in file path: counts conditional
  * branches, calls and other transfers out of the straight line (tail jumps
  * to other symbols, indirect jumps and calls such as a jump-table dispatch)
  * and divisions; returns the instruction count, or -1 when fn is not
- * found.  x86 instruction prefixes (notrack, bnd, rep, lock, segment) are
- * skipped before the mnemonic is read: gcc with -fcf-protection writes a
- * jump-table dispatch as "notrack jmp *%rax". */
+ * found.  The scan reads every statement: comments are dropped ("#" on
+ * x86, "//" on AArch64, ";" in Mach-O AArch64), ";" otherwise separates
+ * statements on one line, and labels ("name:") in front of a statement are
+ * dropped, not the statement.  x86 instruction prefixes and pseudo-prefixes
+ * (notrack, bnd, rep, lock, segment, addr32, data16, rex64, rex.W,
+ * {disp32}, ...) are skipped before the mnemonic is read: gcc with
+ * -fcf-protection writes a jump-table dispatch as "notrack jmp *%rax".
+ * With ASM_MACHO the function label is "_fn:", local labels start with
+ * "L" and the function ends at the next non-local label.  Not covered:
+ * rep-prefixed string instructions (a run time that depends on a count
+ * register), which the generator does not produce. */
 static int scan_asm(const char *path, const char *fn, int arch, int *nbr, int *ncall, int *ndiv,
                     int *nfused)
 {
     FILE *f = fopen(path, "r");
     char line[512], lab[160];
-    int in = 0, ninsn = 0;
+    int in = 0, ninsn = 0, macho = (arch & ASM_MACHO) != 0, done = 0;
+    const char *loc = macho ? "L" : ".L";
 
+    arch &= ~ASM_MACHO;
     *nbr = *ncall = *ndiv = *nfused = 0;
     if (!f)
         return -1;
-    snprintf(lab, sizeof lab, "%s:", fn);
-    while (fgets(line, sizeof line, f)) {
-        char *p = line, mn[64], op[512];
-        int k = 0;
+    snprintf(lab, sizeof lab, "%s%s:", macho ? "_" : "", fn);
+    while (!done && fgets(line, sizeof line, f)) {
+        char *st, *nx, *q;
 
-        while (*p == ' ' || *p == '\t')
-            p++;
+        line[strcspn(line, "\r\n")] = 0;
+        if (arch == ARCH_X86) {
+            if ((q = strchr(line, '#')))
+                *q = 0;
+        } else {
+            if ((q = strstr(line, "//")))
+                *q = 0;
+            if (macho && (q = strchr(line, ';')))
+                *q = 0;
+        }
         if (!in) {
             if (!strncmp(line, lab, strlen(lab)))
                 in = 1;
             continue;
         }
-        if (!strncmp(p, ".Lfunc_end", 10) || !strncmp(p, ".size", 5) || !strncmp(p, ".cfi_endproc", 12))
-            break;
-        if (!*p || *p == '\n' || *p == '.' || *p == '#' || (p[0] == '/' && p[1] == '/') || *p == ';')
-            continue;
-        if (strchr(p, ':') && !strchr(p, ' ') && !strchr(p, '\t'))
-            continue;                    /* label */
-        for (;;) {
-            static const char *const pfx[] = {"notrack", "bnd", "rep", "repe", "repz", "repne", "repnz",
-                                              "lock", "ds", "cs", "es", "ss", "fs", "gs", NULL};
-            int j, is_pfx = 0;
+        for (st = line; st && !done; st = nx) {
+            char *p = st, mn[64], op[512];
+            int k, local;
 
-            k = 0;
-            while (*p && *p != ' ' && *p != '\t' && *p != '\n' && k < 63)
-                mn[k++] = *p++;
-            mn[k] = 0;
+            if ((nx = strchr(st, ';')))
+                *nx++ = 0;
             while (*p == ' ' || *p == '\t')
                 p++;
-            for (j = 0; arch == ARCH_X86 && pfx[j]; j++)
-                is_pfx |= !strcmp(mn, pfx[j]);
-            if (!is_pfx || !*p || *p == '\n')
+            /* labels in front of the statement; a non-local label (the next
+             * function or object) or the end-of-function label ends fn */
+            for (;;) {
+                char *e = p;
+
+                while (asm_ident((unsigned char)*e))
+                    e++;
+                if (e == p || *e != ':')
+                    break;
+                local = macho ? (p[0] == 'L' || p[0] == 'l') : !strncmp(p, ".L", 2);
+                if (!local || !strncmp(p + (p[0] == '.'), "Lfunc_end", 9)) {
+                    done = 1;
+                    break;
+                }
+                p = e + 1;
+                while (*p == ' ' || *p == '\t')
+                    p++;
+            }
+            if (done)
                 break;
-        }
-        snprintf(op, sizeof op, "%s", p);
-        ninsn++;
-        if (arch == ARCH_X86) {
-            if (mn[0] == 'j' && strcmp(mn, "jmp") && strcmp(mn, "jmpq"))
-                (*nbr)++;
-            else if (!strncmp(mn, "loop", 4))
-                (*nbr)++;
-            else if (!strncmp(mn, "call", 4))
-                (*ncall)++;
-            else if ((!strcmp(mn, "jmp") || !strcmp(mn, "jmpq")) && strncmp(op, ".L", 2))
-                (*ncall)++;              /* tail call or indirect jump ("*%rax") */
-            if (strstr(mn, "div"))
-                (*ndiv)++;
-            if (!strncmp(mn, "vfmadd", 6) || !strncmp(mn, "vfmsub", 6) || !strncmp(mn, "vfnmadd", 7) ||
-                !strncmp(mn, "vfnmsub", 7))
-                (*nfused)++;
-        } else {
-            if (!strncmp(mn, "b.", 2) || !strcmp(mn, "cbz") || !strcmp(mn, "cbnz") ||
-                !strcmp(mn, "tbz") || !strcmp(mn, "tbnz"))
-                (*nbr)++;
-            else if (!strcmp(mn, "bl") || !strcmp(mn, "blr") || !strcmp(mn, "br") ||
-                     (!strcmp(mn, "b") && strncmp(op, ".L", 2)))
-                (*ncall)++;
-            if (!strcmp(mn, "sdiv") || !strcmp(mn, "udiv") || !strcmp(mn, "fdiv"))
-                (*ndiv)++;
-            if (!strcmp(mn, "fmadd") || !strcmp(mn, "fmsub") || !strcmp(mn, "fnmadd") || !strcmp(mn, "fnmsub"))
-                (*nfused)++;
+            if (!strncmp(p, ".size", 5) || !strncmp(p, ".cfi_endproc", 12)) {
+                done = 1;
+                break;
+            }
+            if (!*p || *p == '.')
+                continue;                /* empty or a directive */
+            for (;;) {
+                k = 0;
+                while (*p && *p != ' ' && *p != '\t' && k < 63)
+                    mn[k++] = *p++;
+                mn[k] = 0;
+                while (*p == ' ' || *p == '\t')
+                    p++;
+                if (arch != ARCH_X86 || !x86_prefix(mn) || !*p)
+                    break;
+            }
+            snprintf(op, sizeof op, "%s", p);
+            ninsn++;
+            if (arch == ARCH_X86) {
+                if (mn[0] == 'j' && strcmp(mn, "jmp") && strcmp(mn, "jmpq"))
+                    (*nbr)++;
+                else if (!strncmp(mn, "loop", 4))
+                    (*nbr)++;
+                else if (!strncmp(mn, "call", 4))
+                    (*ncall)++;
+                else if ((!strcmp(mn, "jmp") || !strcmp(mn, "jmpq")) && strncmp(op, loc, strlen(loc)))
+                    (*ncall)++;          /* tail call or indirect jump ("*%rax") */
+                if (strstr(mn, "div"))
+                    (*ndiv)++;
+                if (!strncmp(mn, "vfmadd", 6) || !strncmp(mn, "vfmsub", 6) || !strncmp(mn, "vfnmadd", 7) ||
+                    !strncmp(mn, "vfnmsub", 7))
+                    (*nfused)++;
+            } else {
+                if (!strncmp(mn, "b.", 2) || !strcmp(mn, "cbz") || !strcmp(mn, "cbnz") ||
+                    !strcmp(mn, "tbz") || !strcmp(mn, "tbnz"))
+                    (*nbr)++;
+                else if (!strcmp(mn, "bl") || !strcmp(mn, "blr") || !strcmp(mn, "br") || a64_pac_branch(mn) ||
+                         (!strcmp(mn, "b") && strncmp(op, loc, strlen(loc))))
+                    (*ncall)++;
+                if (strstr(mn, "div"))
+                    (*ndiv)++;
+                if (!strcmp(mn, "fmadd") || !strcmp(mn, "fmsub") || !strcmp(mn, "fnmadd") || !strcmp(mn, "fnmsub"))
+                    (*nfused)++;
+            }
         }
     }
     fclose(f);
@@ -1372,16 +1450,73 @@ static void asm_one(const char *label, const char *cc, const char *flags, int ar
     }
 }
 
+/* The scanner itself on hand-written assembly: forms that leave the
+ * straight line must be found (want 1), straight-line code must pass
+ * (want 0) and a missing function gives -1 (want -1). */
+static void t_scan_asm(void)
+{
+    static const struct { int arch; const char *fn, *txt; int want; } C[] = {
+        {ARCH_X86, "fm", "fm:\n\tmovl %eax, %ebx; jne .L3\n\tret\n.L3:\n\tret\n\t.size fm, .-fm\n", 1},
+        {ARCH_X86, "fm", "fm:\n.L2:\tjne .L3\n\tret\n.L3:\n\tret\n\t.size fm, .-fm\n", 1},
+        {ARCH_X86, "fm", "fm:\n\taddr32 call foo\n\tret\n\t.size fm, .-fm\n", 1},
+        {ARCH_X86, "fm", "fm:\n\trex64 jmp *%rax\n\t.size fm, .-fm\n", 1},
+        {ARCH_X86, "fm", "fm:\n\tdata16 jmp *%rax\n\t.size fm, .-fm\n", 1},
+        {ARCH_X86, "fm", "fm:\n\t{disp32} jne .L1\n.L1:\n\tret\n\t.size fm, .-fm\n", 1},
+        {ARCH_X86, "fm", "fm:\n\tnotrack jmp *%rax\n\t.size fm, .-fm\n", 1},
+        {ARCH_X86, "fm", "fm:\n\tjrcxz .L1\n.L1:\tloop .L1\n\t.size fm, .-fm\n", 1},
+        {ARCH_X86, "fm", "fm:\n\tdivss %xmm1, %xmm0 # x / y\n\tret\n\t.size fm, .-fm\n", 1},
+        {ARCH_X86, "fm", "fm:\n\tmovss (%rdi), %xmm0 # jne .L9\n\tjmp .L2\n.L2:\n\tret\n\t.size fm, .-fm\n"
+                         "other:\n\tjne .L9\n", 0},
+        {ARCH_X86, "fm", "fm:\n\tret\nother:\n\tcall abort\n", 0},
+        {ARCH_A64, "fm", "fm:\n\tbraaz x1\n\tret\n.Lfunc_end0:\n", 1},
+        {ARCH_A64, "fm", "fm:\n\tblraa x1, x2\n\tretaa\n.Lfunc_end0:\n", 1},
+        {ARCH_A64, "fm", "fm:\n\tsdivr z0.s, p0/m, z0.s, z1.s\n\tret\n.Lfunc_end0:\n", 1},
+        {ARCH_A64, "fm", "fm:\n\tfmov s0, #1.0; cbz w8, .L1\n.L1:\n\tret\n.Lfunc_end0:\n", 1},
+        {ARCH_A64, "fm", "fm:\n\tfcmp s0, #0.0\n\tfcsel s0, s1, s0, gt // b.gt .L9\n\tb .L2\n.L2:\n\tret\n"
+                         ".Lfunc_end0:\n", 0},
+        {ARCH_A64 | ASM_MACHO, "fm", "_fm:                ; @fm\n\tcmp w8, #3\n\tb.gt LBB0_4\nLBB0_4:\n\tret\n"
+                                     "\t.cfi_endproc\n", 1},
+        {ARCH_A64 | ASM_MACHO, "fm", "_fm:                ; @fm\n\tb _sink\n", 1},
+        {ARCH_A64 | ASM_MACHO, "fm", "_fm:                ; @fm\n\tfmov s0, #1.0 ; b.gt LBB9\n\tb LBB0_1\n"
+                                     "LBB0_1:\n\tret\n_next:\n\tbl _abort\n", 0},
+        {ARCH_A64, "fm", "_fm:\n\tret\n", -1},
+    };
+    int i, bad = 0, n = (int)(sizeof C / sizeof C[0]);
+
+    for (i = 0; i < n; i++) {
+        int nb, nc, nd, nf, ni, res;
+
+        write_file("scan.s", C[i].txt, strlen(C[i].txt));
+        ni = scan_asm("scan.s", C[i].fn, C[i].arch, &nb, &nc, &nd, &nf);
+        res = ni < 0 ? -1 : (nb || nc || nd) ? 1 : 0;
+        if (res != C[i].want) {
+            printf("     | 組語掃描例子 %d：應該是 %d，得到 %d（%d 個指令，分支 %d、呼叫 %d、除法 %d）\n", i, C[i].want,
+                   res, ni, nb, nc, nd);
+            bad++;
+        }
+    }
+    remove("scan.s");
+    check(bad == 0, "組語掃描器（手寫組語 %d 例：「;」分隔、標籤後的指令、x86 前綴與 {disp32}、AArch64 PAC 分支、"
+          "SVE 除法、Mach-O 語法；直線程式碼通過）：%d 例不對", n, bad);
+}
+
 static void t_asm(void)
 {
     static const char *const host_opts[] = {"-O0", "-Og", "-O2", NULL};
     static const char *const cross_opts[] = {"-O2", NULL};
     const char *cc = cc_cmd(), *fma = host_fma_flag();
 
+    t_scan_asm();
+
+#if defined(__APPLE__)
+#define HOST_OBJ ASM_MACHO
+#else
+#define HOST_OBJ 0
+#endif
 #if defined(__x86_64__)
-    asm_one("主機 x86-64", cc, "", ARCH_X86, fma, host_opts);
+    asm_one("主機 x86-64", cc, "", ARCH_X86 | HOST_OBJ, fma, host_opts);
 #elif defined(__aarch64__)
-    asm_one("主機 AArch64", cc, "", ARCH_A64, fma, host_opts);
+    asm_one("主機 AArch64", cc, "", ARCH_A64 | HOST_OBJ, fma, host_opts);
 #else
     skip("組語檢查（主機）：這個架構沒有指令分類表");
 #endif
@@ -1395,6 +1530,14 @@ static void t_asm(void)
             asm_one("clang --target=aarch64-linux-gnu", "clang", "--target=aarch64-linux-gnu", ARCH_A64, "", cross_opts);
         else
             skip("組語檢查（AArch64）：clang 不能產生 aarch64 組語");
+        /* Mach-O syntax ("_fm:", "LBB0_2", ";" comments), as on an Apple
+         * host: checks the scanner on that syntax without a Mac */
+        snprintf(probe, sizeof probe, "clang --target=arm64-apple-macos11 -std=c99 -O2 -S -o bad.s -x c /dev/null > cc.log 2>&1");
+        if (run(probe) == 0)
+            asm_one("clang --target=arm64-apple-macos11", "clang", "--target=arm64-apple-macos11", ARCH_A64 | ASM_MACHO, "",
+                    cross_opts);
+        else
+            skip("組語檢查（Mach-O AArch64）：clang 不能產生 arm64-apple-macos 組語");
     } else
         skip("組語檢查（AArch64）：找不到 clang");
 }
@@ -1465,7 +1608,7 @@ static void t_tool(void)
     {
         FILE *f = fopen(tool, "rb");
 
-        check(f != NULL, "fnetc 工具存在：%s", qt);
+        check(f != NULL, "fnetc 工具存在：%s", tool);
         if (!f)
             return;
         fclose(f);
@@ -1601,6 +1744,78 @@ static void t_tool(void)
     snprintf(cmd, sizeof cmd, "%s gen --inputs 2 --outputs 1 --tables 1 --gates 1 --support 1 --seed ' -5' > o.txt 2>&1",
              qt);
     check(usage_error(cmd), "fnetc gen --seed ' -5'（前面有空白的負數）：結束碼 2，印出用法");
+    {
+        /* every numeric option: decimal digits only (no blank, no sign) */
+        static const char *const badn[] = {
+            "--inputs ' 3'", "--inputs '+3'", "--inputs '3 '", "--tables '-0'", "--tables '+0'",
+            "--gates ''", "--seed '+5'", "--seed 0x", "--seed 0xg", "--seed 08x", NULL};
+        static const char *const G = "--inputs 3 --outputs 1 --tables 1 --gates 1 --support 1";
+        int bad = 0, i;
+
+        for (i = 0; badn[i]; i++) {
+            /* the bad option comes last, so it overrides a good one */
+            snprintf(cmd, sizeof cmd, "%s gen %s %s > o.txt 2>&1", qt, G, badn[i]);
+            if (!usage_error(cmd)) {
+                printf("     | gen %s：不是用法錯誤\n", badn[i]);
+                bad++;
+            }
+        }
+        snprintf(cmd, sizeof cmd, "%s bench g.fnet --iters ' 5' > o.txt 2>&1", qt);
+        if (!usage_error(cmd)) {
+            printf("     | bench --iters ' 5'：不是用法錯誤\n");
+            bad++;
+        }
+        check(bad == 0, "fnetc 的整數選項只收十進位數字（前面的空白、+、- 都是用法錯誤；%d 個例外）", bad);
+    }
+    {
+        /* a leading 0 is decimal: 010 is 10 (not octal 8), 08 is 8;
+         * 0x10 is 16 */
+        static const char *const pair[][2] = {{"010", "10"}, {"08", "8"}, {"0x10", "16"}, {"0X1f", "31"}};
+        static const char *const G = "--inputs 3 --outputs 2 --tables 2 --gates 2 --support 2";
+        int bad = 0, i;
+
+        for (i = 0; i < 4; i++) {
+            char *a, *b;
+            size_t la = 0, lb = 0;
+
+            snprintf(cmd, sizeof cmd, "%s gen %s --seed %s -o sa.fnet > o.txt 2>&1", qt, G, pair[i][0]);
+            r = run(cmd);
+            snprintf(cmd, sizeof cmd, "%s gen %s --seed %s -o sb.fnet > o.txt 2>&1", qt, G, pair[i][1]);
+            r |= run(cmd);
+            a = read_file("sa.fnet", &la);
+            b = read_file("sb.fnet", &lb);
+            if (r || !a || !b || la != lb || memcmp(a, b, la)) {
+                printf("     | --seed %s 與 --seed %s 的模型不同（或失敗）\n", pair[i][0], pair[i][1]);
+                bad++;
+            }
+            free(a);
+            free(b);
+            remove("sa.fnet");
+            remove("sb.fnet");
+        }
+        {
+            /* 011 is not octal 9 */
+            char *a, *b;
+            size_t la = 0, lb = 0;
+
+            snprintf(cmd, sizeof cmd, "%s gen %s --seed 9 -o sa.fnet > o.txt 2>&1", qt, G);
+            r = run(cmd);
+            snprintf(cmd, sizeof cmd, "%s gen %s --seed 011 -o sb.fnet > o.txt 2>&1", qt, G);
+            r |= run(cmd);
+            a = read_file("sa.fnet", &la);
+            b = read_file("sb.fnet", &lb);
+            if (r || !a || !b || (la == lb && !memcmp(a, b, la))) {
+                printf("     | --seed 011 和 --seed 9（八進位的 011）給了相同的模型（或失敗）\n");
+                bad++;
+            }
+            free(a);
+            free(b);
+            remove("sa.fnet");
+            remove("sb.fnet");
+        }
+        check(bad == 0, "fnetc gen --seed：開頭的 0 仍是十進位（010 = 10、08 = 8），0x 開頭是十六進位（%d 個例外）",
+              bad);
+    }
     snprintf(cmd, sizeof cmd, "%s emit g.fnet -o g2.h --name int > o.txt 2>&1", qt);
     check(run(cmd) == 1, "fnetc emit --name int（關鍵字）：結束碼 1");
 
@@ -1636,6 +1851,143 @@ static void t_tool(void)
     fnet_model_free(ref);
 }
 
+/* ---------------- 8. the Python bridge (formula/py/fnetpy.py) ---------------- */
+
+static void t_python(void)
+{
+    const char *src = getenv("X_MOD_SRC"), *bin = getenv("X_MOD_BIN");
+    char path[1024], qs[4200], qt[4200], qd[4200], cmd[13000], hyg[9000];
+    char *got, *p, *last = NULL;
+    int r, np = -1, nf = -1, ok, clean;
+
+    if (!src || !*src) {
+        skip("fnetpy（Python 橋接）：沒有設定 X_MOD_SRC（由 tests/run.sh 提供）");
+        return;
+    }
+    if (!bin || !*bin) {
+        skip("fnetpy（Python 橋接）：沒有設定 X_MOD_BIN（由 tests/run.sh 提供）");
+        return;
+    }
+    if (run("command -v python3 > /dev/null 2>&1") != 0) {
+        skip("fnetpy（Python 橋接）：PATH 上找不到 python3");
+        return;
+    }
+    {
+        /* the version is printed, so a python3 that cannot run at all is
+         * told apart from an old one */
+        int maj = 0, mnr = 0;
+
+        r = run("python3 -B -c 'import sys; print(\"PYVER %d %d\" % sys.version_info[:2])' > py.txt 2>&1");
+        got = read_file("py.txt", NULL);
+        p = got ? strstr(got, "PYVER ") : NULL;
+        ok = r == 0 && p && sscanf(p, "PYVER %d %d", &maj, &mnr) == 2;
+        free(got);
+        remove("py.txt");
+        if (!ok) {
+            skip("fnetpy（Python 橋接）：python3 無法執行（結束碼 %d，沒有印出版本）", r);
+            return;
+        }
+        if (maj < 3 || (maj == 3 && mnr < 8)) {
+            skip("fnetpy（Python 橋接）：python3 比 3.8 舊（%d.%d）", maj, mnr);
+            return;
+        }
+    }
+    snprintf(path, sizeof path, "%s/formula/py/fnetpy.py", src);
+    if (shell_quote(path, qs, sizeof qs)) {
+        check(0, "fnetpy 的路徑太長：%s", path);
+        return;
+    }
+    snprintf(path, sizeof path, "%s/fnetc", bin);
+    if (shell_quote(path, qt, sizeof qt)) {
+        check(0, "fnetc 工具的路徑太長：%s", path);
+        return;
+    }
+    snprintf(path, sizeof path, "%s/formula/py", src);
+    if (shell_quote(path, qd, sizeof qd)) {
+        check(0, "fnetpy 目錄的路徑太長：%s", path);
+        return;
+    }
+    /* Bytecode in the source directory before this run was not made by
+     * it: the after-run check below would blame this test for it. */
+    snprintf(hyg, sizeof hyg, "test ! -e %s/__pycache__ && test -z \"$(find %s -name '*.py[co]' 2>/dev/null)\"", qd, qd);
+    clean = run(hyg) == 0;
+    /* Everything it writes goes under py_work (inside this test's own
+     * directory); the selftest creates and removes it, and so does this
+     * function in case the script stopped half way. */
+    snprintf(cmd, sizeof cmd, "python3 -B %s selftest --fnetc %s --work py_work > py.txt 2>&1", qs, qt);
+    r = run(cmd);
+    got = read_file("py.txt", NULL);
+    for (p = got; p && *p;) {
+        char *nl = strchr(p, '\n');
+
+        if (nl)
+            *nl = 0;
+        if (!strncmp(p, "略過 ", strlen("略過 ")))
+            skip("fnetpy：%s", p + strlen("略過 "));
+        if (*p)
+            last = p;
+        p = nl ? nl + 1 : p + strlen(p);
+    }
+    ok = last && sscanf(last, "fnetpy: %d passed, %d failed", &np, &nf) == 2;
+    check(r == 0 && ok && np > 0 && nf == 0,
+          "fnetpy selftest --fnetc：結束碼 0（得到 %d），最後一行「fnetpy: N passed, 0 failed」且 N > 0（%d passed, %d failed）",
+          r, np, nf);
+    if (!(r == 0 && ok && np > 0 && nf == 0)) {
+        /* show the script's output; "|" keeps its 略過 lines from being
+         * counted again */
+        free(got);
+        got = read_file("py.txt", NULL);
+        for (p = got; p && *p;) {
+            char *nl = strchr(p, '\n');
+
+            if (nl)
+                *nl = 0;
+            printf("     | %s\n", p);
+            p = nl ? nl + 1 : p + strlen(p);
+        }
+    }
+    free(got);
+
+    /* imported as a module (python3 -B, as fnetpy.py section 0 says): the
+     * import is what would write bytecode without -B */
+    snprintf(cmd, sizeof cmd,
+             "python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import fnetpy; "
+             "sys.exit(0 if fnetpy.parse_float(\"0x1.8p1\") == 3.0 else 1)' %s > py.txt 2>&1", qd);
+    check(run(cmd) == 0, "fnetpy 可以當模組 import（python3 -B）");
+
+    /* standard output closed: the zh-TW write-failure message, status 1 */
+    snprintf(cmd, sizeof cmd, "python3 -B %s --help >&- 2> py.txt", qs);
+    r = run(cmd);
+    got = read_file("py.txt", NULL);
+    check(r == 1 && got && strstr(got, "寫入標準輸出失敗") && !strstr(got, "Traceback"),
+          "fnetpy --help（標準輸出已關閉）：結束碼 1（得到 %d），印出寫入失敗的訊息而不是 Traceback", r);
+    free(got);
+
+    /* SIGTERM during the selftest: its temporary directory is removed.
+     * TMPDIR points into this test's directory; a selftest that ends
+     * before the signal (status 0) leaves nothing either. */
+    snprintf(cmd, sizeof cmd,
+             "rm -rf py_tmp && mkdir py_tmp && "
+             "{ TMPDIR=\"$PWD/py_tmp\" python3 -B %s selftest --fnetc %s > /dev/null 2>&1 & p=$!; "
+             "sleep 1; kill -TERM $p 2> /dev/null; wait $p; echo $? > py.txt; } && "
+             "test -z \"$(ls -A py_tmp)\"", qs, qt);
+    r = run(cmd);
+    got = read_file("py.txt", NULL);
+    check(r == 0 && got && (atoi(got) == 143 || atoi(got) == 0),
+          "fnetpy selftest 收到 SIGTERM：結束碼 143（或在信號前已結束：0；得到 %s），暫存目錄已刪除",
+          got ? strtok(got, "\n") : "?");
+    free(got);
+    run("rm -rf py_tmp");
+
+    if (clean)
+        check(run(hyg) == 0, "fnetpy：這次測試沒有在原始碼目錄留下 __pycache__ 或 .pyc");
+    else
+        skip("fnetpy：原始碼目錄 %s 在測試前就有 __pycache__ 或 .pyc（不是這次測試產生的；"
+             "刪掉之後才能檢查這次有沒有留下）", path);
+    run("rm -rf py_work");
+    remove("py.txt");
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -1651,6 +2003,7 @@ int main(int argc, char **argv)
     t_emit();
     t_asm();
     t_tool();
+    t_python();
     cleanup();
     if (n_skip)
         printf("（%d 項因為這台主機缺少條件而略過，不算通過）\n", n_skip);
