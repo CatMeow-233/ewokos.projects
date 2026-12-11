@@ -14,6 +14,9 @@ ewokos 主倉庫檢出。
   映像載入、API 鎖、實驗層測試、實驗核心 ABI）。不需要顯卡，也不需要 CUDA Toolkit。
 - **實驗層**：`llm/experimental/` 與 `kuda/experimental/`。三個訓練用的演算法（RMSNorm 權重折疊、分塊
   交叉熵、top-K 加尾桶的 KL 蒸餾損失）與它們的實驗核心模組 `ops_x`。只新增，不改穩定版的行為與 API。
+  另有兩個只用 C 標準函式庫的自足模組：`llm/experimental/formula/`（無分支分段稀疏公式網路，工具 `fnetc`）與
+  `llm/experimental/ceql/`（CEQL 基底，只有基底，沒有樹狀執行器與訓練器）；見 [llm/experimental/README.md](llm/experimental/README.md) 4.5、4.6。
+  模組的命令列工具放在 `llm/experimental/<模組>/bin/<工具>.c`，同樣靠慣例建置。
 
 ## 檔案歸屬
 

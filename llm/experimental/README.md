@@ -1,7 +1,7 @@
 # llm 實驗層（`llm/experimental/`）
 
-這份文件是 llm 實驗層的入口：它是什麼、承諾什麼、怎麼建置與測試、目前有的三個演算法、
-怎麼新增一個演算法，以及已知的限制。
+這份文件是 llm 實驗層的入口：它是什麼、承諾什麼、怎麼建置與測試、目前有的三個演算法與兩個
+自足的實驗模組（`formula`、`ceql`）、怎麼新增一個演算法，以及已知的限制。
 
 相關文件：
 
@@ -56,9 +56,11 @@
 |---|---|---|---|
 | `llm/experimental/speed/include/llmx_speed.h` | `LLMX_SPEED_API_VERSION`（目前 1） | `llmx_speed_api_version()` | 三個演算法的主機參考實作與裝置路徑 |
 | `llm/experimental/include/llm_ext.h` | `LLM_EXT_API_VERSION`（目前 1） | `llm_ext_api_version()` | 引擎擴充介面：借用引擎的 context／stream、讀 lm_head、取隱藏狀態 |
+| `llm/experimental/formula/include/fnet.h` | `FNET_API_VERSION`（目前 1） | `fnet_api_version()` | 無分支分段稀疏公式網路：模型容器、`.fnet` 讀寫、求值器、C 程式碼產生器（4.5） |
+| `llm/experimental/ceql/include/ceql.h` | `CEQL_API_VERSION`（目前 1） | `ceql_api_version()` | CEQL 基底 phi_inv／phi_log、它們的導數與神經元形式（4.6） |
 
-`llm_x selftest` 檢查兩個版本號和實作一致；`llm_x ce` 在引擎擴充介面版本不符時拒絕執行。
-這兩個標頭**不在** API 鎖的範圍裡。
+`llm_x selftest` 檢查前兩個版本號和實作一致；`llm_x ce` 在引擎擴充介面版本不符時拒絕執行。
+後兩個由各自模組的測試（`test_formula`、`test_ceql`）檢查。這四個標頭都**不在** API 鎖的範圍裡。
 
 ### 1.4 「實驗」承諾什麼、不承諾什麼
 
@@ -92,6 +94,14 @@ llm/experimental/
   speed/src/llmx_dev.c        裝置路徑（f32，用 ops_x 模組）
   speed/src/llmx_host.h       參考實作與裝置路徑共用的逐列計算
   bin/llm_x/llm_x.c           實驗命令列工具 llm_x
+  formula/include/fnet.h      formula 模組的介面（FNET_API_VERSION；運算順序與 .fnet 格式的規範）
+  formula/src/fnet_*.c        模型、讀寫、求值器、C 程式碼產生器（只用 C 標準函式庫）
+  formula/bin/fnetc.c         formula 模組的命令列工具 fnetc（見 4.5）
+  formula/tests/test_formula.c  formula 模組的測試
+  formula/bench.sh            量 fnet_eval 與產生的程式碼在這台主機上的求值時間
+  ceql/include/ceql.h         ceql 模組的介面（CEQL_API_VERSION；導數、定義域、精度）
+  ceql/src/ceql.c             CEQL 基底（只用 C 標準函式庫與 libm）
+  ceql/tests/test_ceql.c      ceql 模組的測試
   tests/run.sh                建置並執行全部實驗測試
   tests/test_*.c              測試程式（見 3.3）
   tests/mksyn.c               寫出合成模型的小工具（測試與範例用）
@@ -117,7 +127,7 @@ kuda/experimental/ops/
 ### 3.1 建置：`build.sh`
 
 ```sh
-sh llm/experimental/build.sh sim            # CPU 模擬版 llm_x → llm/build/x_sim/llm_x
+sh llm/experimental/build.sh sim            # CPU 模擬版 llm_x → llm/build/x_sim/llm_x，模組工具 → llm/build/x_sim/<工具>
 sh llm/experimental/build.sh sim --tests    # 再加上全部測試程式與 mksyn（只限 sim）
 sh llm/experimental/build.sh cuda           # 真顯卡版（路線 B1，需要 CUDA Toolkit）→ llm/build/x_cuda/llm_x
 CUDA_MOCK=1 sh llm/experimental/build.sh cuda   # 沒有 CUDA Toolkit：用 B1 假驅動，只檢查編譯與連結 → llm/build/x_cuda_mock/
@@ -129,6 +139,10 @@ CUDA_MOCK=1 sh llm/experimental/build.sh cuda   # 沒有 CUDA Toolkit：用 B1 �
   `CUDA_INC`、`CUDA_LINK`（設成空字串＝不連結 libcuda）、`CUDA_MOCK=1`；`LLMX_NO_WRAP=1`（見 3.2）。
   細節在 `llm/scripts/host/targets.sh` 的開頭。
 - 所有產出都在 git 不追蹤的 `llm/build/` 底下（`OUT_DIR` 可以改）。
+- 實驗模組的命令列工具（`llm/experimental/<模組>/bin/<工具>.c`，見第 6 節）：`sim`（有沒有 `--tests` 都一樣）
+  把每個工具建成 `<OUT_DIR>/<工具>`，連結的東西和模組測試相同；`cuda` 只編譯、不連結。每次 sim 建置都會重寫
+  `<OUT_DIR>/targets.status`，工具的結果記成 `tool:<工具>|ok|` 或 `tool:<工具>|fail|<原因>`。一個工具失敗時印
+  `工具 <工具>：建置失敗（<原因>）`，其他目標照建，結束碼 1。
 - 結束碼：0 成功；1 建置失敗；2 用法錯誤。
 - 主倉庫的 `system/` 目錄：`llm_x` 與大部分測試程式不需要。`test_ext`、`test_e2e`、`mksyn` 會編進穩定版 CLI
   `llm/bin/llm/llm.c` 的合成模型產生器；fork 目前的 CLI 不需要 `system/`，上游較新的 CLI 需要
@@ -144,6 +158,14 @@ sh llm/experimental/tests/run.sh --keep          # 通過了也保留建置與�
 
 它做四件事：`build.sh sim --tests`；在各自的空目錄裡執行每個測試程式；`llm_x` 的煙霧測試；
 真顯卡版的假驅動檢查。結束碼：0 全部通過（可能有「略過」）；1 有失敗；2 用法錯誤。
+
+每個測試程式（以及煙霧測試與假驅動檢查的命令）都拿到兩個環境變數：
+
+- `X_MOD_BIN`：放模擬版建好的模組工具的目錄（絕對路徑）；工具 `<名稱>` 就是 `$X_MOD_BIN/<名稱>`。
+- `X_TEST_CC`：這次用的 C 編譯器（等於 `CC`）。它可能含參數（例如 `gcc -pipe`），使用時要照 shell 的規則
+  拆成多個字，不要當成一個字加引號，例如不加引號地交給 `system()`。
+
+沒建好的工具在總表各列一列失敗的 `tool:<名稱>`；建好的工具不另外列。
 
 | 選項／環境變數 | 預設 | 作用 |
 |---|---|---|
@@ -175,12 +197,16 @@ sh llm/experimental/tests/run.sh
 | `test_ext` | 249 | 引擎擴充介面：lm_head 列 × 隱藏狀態＝`llm_step` 的 logits、拒絕條件、KV 記帳不受影響、貪婪解碼的黏滯狀態。需要 `kuda/cubin/ops.cubin` |
 | `test_e2e` | 311 | 三個演算法接上穩定引擎（見第 4 節各小節），以及 `ce --check` 接受的 lm_head 型別。需要 `kuda/cubin/ops.cubin` |
 | `llm_x_selftest` | 59 | `llm_x selftest` |
+| `test_ceql` | 80 | `ceql` 模組：CEQL 基底的數值、導數、定義域、神經元前向與反向（4.6） |
+| `test_formula` | 292 | `formula` 模組：求值器對 double 參考、邊界語意、讀寫、產生的程式碼逐位元相同與組合語言檢查、`fnetc`（4.5）。需要 `X_MOD_BIN` 裡的 `fnetc` |
 | `smoke` | 39 | `llm_x` 的用法錯誤、`fold`→`ce --check` 的一致性、`gemma` 拒絕、`bench` 小尺寸。需要 `kuda/cubin/ops.cubin` 與 `mksyn` |
 | `cuda_mock` | 7 | `CUDA_MOCK=1 build.sh cuda` 能編譯連結；假驅動的嚴格模式回報 `named symbol not found`、寬鬆模式跑完不當掉（結果沒有意義） |
 
-最後兩行是 `合計：10 項，檢查通過 6061、失敗 0` 與 `結果：全部通過`；在這台主機上一次約 45 到 50 秒。
-另外可能出現的列：`test_dev_wrap`（見 3.2）、每個實驗模組的 `test_<名稱>`，以及有原始碼卻沒有測試的模組
-`mod:<名稱> 略過`（見第 6 節）。缺少前置條件（例如 `kuda/cubin/ops.cubin`）的列為「略過」，不算失敗。
+最後兩行是 `合計：12 項，檢查通過 6433、失敗 0` 與 `結果：全部通過`；在這台主機上一次約 50 到 60 秒（總檢查的 `x` 步驟量到 52 到 62 秒）。
+`test_ceql` 與 `test_formula` 是兩個實驗模組的測試（依模組名稱排序，排在 `llm_x_selftest` 之後）。
+另外可能出現的列：`test_dev_wrap`（見 3.2）、之後新增的實驗模組的 `test_<名稱>`、沒建好的模組工具
+`tool:<名稱>`（失敗，見 3.2）、有原始碼或工具卻沒有測試的模組 `mod:<名稱> 略過`（見第 6 節），以及模組測試
+有小項因為主機缺少條件而略過時的 `test_<名稱>_skips 略過`（例如沒有 C++ 編譯器或 clang 時的 `test_formula_skips`）。缺少前置條件（例如 `kuda/cubin/ops.cubin`）的列為「略過」，不算失敗。
 
 ### 3.4 總檢查的 `x` 步驟
 
@@ -193,12 +219,14 @@ EWOKOS_SYS=<主倉庫>/system CHECK_HOST_OUT=llm/build/check_host sh llm/scripts
 EWOKOS_SYS=<主倉庫>/system CHECK_HOST_OUT=llm/build/check_host sh llm/scripts/check_host.sh --only x,abi
 ```
 
-`x` 那一列在目前的樹上是 `實驗層測試：結果：全部通過（10 項，檢查通過 6061、失敗 0）`。
+`x` 那一列在目前的樹上是 `實驗層測試：結果：全部通過（12 項，檢查通過 6433、失敗 0）`。
 總檢查的選項、狀態與結束碼見 [llm/scripts/README.md](../scripts/README.md)。
 
 ---
 
-## 4. 三個演算法
+## 4. 演算法與實驗模組
+
+4.1–4.4 是 `speed` 的三個訓練用演算法；4.5 與 4.6 是兩個自足的實驗模組（只用 C 標準函式庫，不用引擎與裝置）。
 
 符號：N 個位置、詞彙量 V、隱藏維度 E；H[N×E]、W[V×E] 都是逐列存放（row-major）；
 第 n 個位置的 logits 是 z_n = W · h_n；`chunk`（C）是每一步處理的 W 列數。
@@ -477,6 +505,183 @@ KL_tail = KL_full = 1.2645648698（尾桶只有一個 token，所以兩者相等
 測試資料用固定種子，所以這些數字對同一個建置是固定的；精度退步會表現成次數變多或誤差變大。
 量測命令：`sh llm/experimental/tests/run.sh --keep`，再看 `<X_TESTS_OUT>/logs/test_dev.log` 最後的段落。
 
+### 4.5 無分支分段稀疏公式網路（`formula` 模組）
+
+**算什麼。** 一個小網路（例如控制、價值或策略的頭）寫成 M 個子表的和；輸入 x[0..n-1]，輸出 o = 0..K-1：
+
+```
+f_o(x) = Σ_m ( b[m][k_m(x)][o] + Σ_{j∈S_m} w[m][k_m(x)][o][j] · x[j] )
+k_m(x) = Σ_{d<D_m} 2^d · 1[ <a[m][d], x> + c[m][d] > 0 ]      ∈ {0, …, 2^D_m − 1}
+```
+
+子表 m 有 D_m 個共用的超平面閘（「oblivious」：每個閘都一定會算，D_m 個符號位元組成桶的編號）、一個稀疏的
+支撐集 S_m，以及 2^D_m 個桶，每個桶是支撐集上的仿射函數。K > 1 時同一個子表的全部輸出共用同一個桶編號。
+求值不需要依資料而走的分支、除法或超越函數：閘是比較轉成位元，桶是查表，其餘是乘加。
+
+**介面**（[formula/include/fnet.h](formula/include/fnet.h)，以它為準）：
+
+- 模型容器：`fnet_model_new`／`fnet_model_free`／`fnet_model_validate`；決定性的隨機模型 `fnet_model_random`。
+- `.fnet` 文字格式的讀寫：`fnet_load_mem`／`fnet_load_file`（全部驗證；錯誤回報行號與正體中文原因）、
+  `fnet_write_mem`／`fnet_save_file`（十六進位浮點數，寫出再讀回逐位元相同）。格式與上限在 fnet.h 第 3 節。
+- 求值：`fnet_eval`（float，照 fnet.h 第 2 節規定的運算順序；`FNET_MODE_SEPARATE` 分開乘加或 `FNET_MODE_FMA`
+  融合乘加）、`fnet_bucket`（某個子表的桶編號）、`fnet_eval_ref`（double 參考）。
+- `fnet_emit_c`：產生一個自足的 C 標頭，定義 `static inline void NAME(const float *x, float *y)`（K = 1 時另有
+  `NAME_scalar`），常數都寫死在裡面，做的運算和 `fnet_eval` 同一模式完全相同。函式本體沒有 if、?:、&&、||、
+  迴圈、除法或函式呼叫。用 `-ffp-contract=off` 編譯才保證和 `fnet_eval` 逐位元相同（gcc 的 GNU 模式預設會在
+  有 FMA 的目標上合併乘加）。
+
+**工具 `fnetc`**（`build.sh sim` 建成 `llm/build/x_sim/fnetc`；子命令 `check`、`emit`、`eval`、`gen`、`bench`，
+`fnetc --help` 印用法；結束碼 0 成功、1 失敗、2 用法錯誤）。在這台主機上實際執行的結果：
+
+```sh
+sh llm/experimental/build.sh sim
+mkdir -p llm/build/fnet_demo
+llm/build/x_sim/fnetc gen --inputs 4 --outputs 2 --tables 2 --gates 2 --support 2 --seed 7 -o llm/build/fnet_demo/small.fnet
+llm/build/x_sim/fnetc check llm/build/fnet_demo/small.fnet
+```
+
+```text
+格式正確：inputs 4、outputs 2、tables 2、係數 68 個、depth 2 到 2、support 最多 2 個
+```
+
+```sh
+llm/build/x_sim/fnetc eval llm/build/fnet_demo/small.fnet 0.5 -1 0.25 2
+```
+
+```text
+# 模式：分開乘加；每行：輸出編號、float 求值器（十進位與十六進位）、double 參考
+y[0] = 3.175704 (0x1.967d78p+1)  ref = 3.1757040023803711
+y[1] = 1.37043619 (0x1.5ed4e8p+0)  ref = 1.3704361915588379
+```
+
+產生 C 標頭，再用一個小程式呼叫它：
+
+```sh
+llm/build/x_sim/fnetc emit llm/build/fnet_demo/small.fnet -o llm/build/fnet_demo/small.h --name small
+```
+
+```text
+已寫出 llm/build/fnet_demo/small.h：函式 small（分開乘加）
+```
+
+```c
+/* llm/build/fnet_demo/demo.c */
+#include <stdio.h>
+#include "small.h"
+
+int main(void)
+{
+    const float x[4] = { 0.5f, -1.0f, 0.25f, 2.0f };
+    float y[2];
+
+    small(x, y);
+    printf("y[0] = %.9g (%a)\ny[1] = %.9g (%a)\n", y[0], y[0], y[1], y[1]);
+    return 0;
+}
+```
+
+```sh
+cc -std=c99 -O2 -Wall -Wextra -ffp-contract=off -I llm/build/fnet_demo llm/build/fnet_demo/demo.c -o llm/build/fnet_demo/demo
+llm/build/fnet_demo/demo
+```
+
+```text
+y[0] = 3.175704 (0x1.967d78p+1)
+y[1] = 1.37043619 (0x1.5ed4e8p+0)
+```
+
+輸出和 `fnetc eval` 的 float 結果逐位元相同（gcc 與 clang 都一樣）。
+
+**量時間**（只代表執行它的主機）：`fnetc bench <模型> [--iters N] [--fma]` 量 `fnet_eval`；
+`sh llm/experimental/formula/bench.sh [--cc <編譯器>]` 對三種形狀（每個閘 4 項）量 `fnet_eval` 與產生的程式碼，
+分開乘加與融合乘加各一列（融合乘加列的程式加 `-mfma` 編譯，主機沒有 FMA 時略過；建置目錄預設
+`llm/build/formula_bench`）。這台主機（x86-64，4 個虛擬 CPU，Intel Xeon 2.30GHz）上 gcc 與 clang 各跑兩次
+`sh llm/experimental/formula/bench.sh --cc <gcc|clang> --out llm/build/formula_bench_<gcc|clang>`，每次求值的 ns
+（範圍是兩次之間的差；這台主機的計時起伏很大，只引用範圍）：
+
+| 形狀 | 算術 | gcc：`fnet_eval` | gcc：產生的程式 | clang：`fnet_eval` | clang：產生的程式 |
+|---|---|---|---|---|---|
+| 16→1（M=8 D=4 S=4） | 分開乘加 | 95.8–96.2 | 43.0–44.3 | 90.6–93.8 | 44.2–45.4 |
+| 16→1 | 融合乘加 | 108.6–109.5 | 37.0–39.6 | 92.3–92.4 | 30.9–31.6 |
+| 16→9（M=8 D=4 S=4） | 分開乘加 | 271.5–277.8 | 105.1–106.0 | 202.3–207.8 | 91.1–95.2 |
+| 16→9 | 融合乘加 | 234.0–237.5 | 139.1–139.4 | 215.5–217.6 | 79.2–80.0 |
+| 64→3（M=16 D=6 S=8） | 分開乘加 | 430.8–431.1 | 317.4–320.6 | 402.2–405.4 | 182.0–182.4 |
+| 64→3 | 融合乘加 | 439.2–443.9 | 231.0–235.6 | 421.6–431.3 | 164.9–165.2 |
+
+`build.sh` 建的 `fnetc` 沒有加 `-mfma`，在 x86-64 上它的融合乘加模式每一項都是 libm 的 `fmaf` 呼叫（結果正確，
+但慢）。同一台主機上：
+
+```sh
+llm/build/x_sim/fnetc gen --inputs 16 --outputs 1 --tables 8 --gates 4 --support 4 --seed 1 -o llm/build/fnet_demo/m16.fnet
+llm/build/x_sim/fnetc bench llm/build/fnet_demo/m16.fnet          # 三次：每次 97.1–99.1 ns
+llm/build/x_sim/fnetc bench llm/build/fnet_demo/m16.fnet --fma    # 一次：每次 316.9 ns
+```
+
+這些數字不是任何其他機器的結果，也不能用來推論其他機器。
+
+**測試實際檢查的條件**（`test_formula`，292 項；這台主機上 gcc 與 clang 都是 292 通過、0 失敗）：
+
+- 手算的小模型；分開乘加與融合乘加只在 fnet.h 第 2 節說的地方不同。
+- 隨機模型上 `fnet_eval`（兩種模式）對 `fnet_eval_ref`：某個閘的 double 值離 0 在 1e-5 ×（|c| + Σ|a·x|）以內的
+  輸入排除並計數；其餘輸入的桶編號必須相同，每個輸出的誤差在 1e-5 ×（各子表 |b| + Σ|w·x| 的和）以內。
+- 邊界語意（+0、−0、NaN、±Inf；D = 0、空支撐集、K > 1、n = 1、M = 0）與上限。
+- 寫出→讀回逐位元相同；數字語法（fnet.h 第 3 節，包括 `+`、只有一邊有數字的小數點、整數的前導零、十進位數字
+  最多 64 個字元）；讀入器對格式錯誤的文字回報正確的行號與原因。
+- 產生的程式碼用 `$X_TEST_CC -ffp-contract=off` 編譯，對多個輸入、多種形狀、兩種模式（融合乘加只在主機有 FMA 時）
+  和 `fnet_eval` 逐位元相同（NaN 只要求兩邊都是 NaN）；找得到 C++ 編譯器時另外以 C++ 編譯一次。
+- 名稱規則：C／C++ 關鍵字、`main`、保留的名稱（`__…`、`_` 加大寫字母）拒絕；include guard 保留名稱的大小寫，
+  `net` 與 `NET` 的標頭可以一起 include。
+- 組合語言檢查：產生的函式本體沒有條件分支、函式呼叫、間接跳躍或除法（主機的編譯器在 `-O0`、`-Og`、`-O2`；
+  有 clang 時另外檢查 AArch64 在 `-O2` 的組合語言，只看組合語言、沒有在 AArch64 上執行）；每種錯誤各有一個反例
+  必須被抓到，包括 gcc 用 `notrack jmp *%rax` 分派的跳躍表。gcc 在 `-O0`／`-Og` 會把寫在大運算式裡的比較編成
+  條件跳躍，所以產生的程式碼把每個閘的比較寫成獨立的一行 `b = (g > 0.0f);`。
+- `$X_MOD_BIN/fnetc` 的 gen、check、emit、eval 和程式庫一致，以及結束碼（用法錯誤要印出用法，工具路徑含單引號
+  也能執行；標準輸出寫入失敗時，例如導到 `/dev/full`，結束碼 1）。
+
+主機上缺少某個條件（沒有 `X_MOD_BIN`、沒有 FMA 指令、沒有 C++ 編譯器、沒有 clang、沒有 `/dev/full`）時，那個小項
+印一行以「略過」開頭的訊息，不算通過，所以通過數可能比 292 少；`tests/run.sh` 這時另外列一列
+`test_formula_skips 略過`，結果不會是「全部通過」。
+
+**限制。** 位元相同的前提是 `FLT_EVAL_METHOD == 0`（x86-64 SSE、AArch64）；這裡只在 x86-64 上執行過，AArch64 只檢查了
+clang 產生的組合語言。產生的程式碼在 gcc 的 GNU 模式下要加 `-ffp-contract=off`（文件寫明，沒有強制）；clang 的
+`-ffp-contract=fast` 會無視 `fnet_eval.c` 裡關掉合併的 pragma。K 大時產生的程式碼也大（沒有大小上限，只有模型的上限）。
+沒有訓練或蒸餾、沒有 SIMD 版本、沒有把其他格式的模型轉成 `.fnet` 的轉換器。
+
+### 4.6 CEQL 基底（`ceql` 模組）
+
+**算什麼。** 方程式學習器的基底函數，經複數平面正則化：令 u = w·x + b、δ > 0、z = u + iδ，
+
+```
+phi_inv(u; δ) = Re( 1 / (u + iδ) ) = u / (u² + δ²)
+phi_log(u; δ) = log | u + iδ |    = ½ · log(u² + δ²)
+```
+
+δ > 0 時兩者處處平滑；δ → 0 時（u ≠ 0）趨近 1/u 與 log|u|。**只放基底**（數值、精確的導數、神經元的前向與反向）；
+原始研究裡的樹狀執行器、多起點搜尋與訓練器沒有實作。
+
+**介面**（[ceql/include/ceql.h](ceql/include/ceql.h)，以它為準；導數的推導、定義域、極限與誤差界都寫在裡面）：
+
+- 純量：`ceql_inv_*`、`ceql_inv_du_*`、`ceql_inv_dd_*`、`ceql_inv_duu_*`、`ceql_log_*`、`ceql_log_du_*`、
+  `ceql_log_dd_*`、`ceql_log_duu_*`，各有 `_f64` 與 `_f32`（f32 是原生 float 運算，不是 double 算完再捨入；唯一的例外是 d²/du² phi_inv 的因子
+  u² − 3δ²，它在 double 裡精確算出，所以抵消區裡的正負號一定對）；
+  依種類分派的 `ceql_phi_*`、`ceql_phi_du_*`、`ceql_phi_dd_*`（`CEQL_INV`、`CEQL_LOG`）。
+- 神經元 y = phi(w·x + b; δ)：`ceql_neuron_*`、反向 `ceql_neuron_bwd_*`（累加到輸出，不覆寫；任何一個梯度輸出可以是
+  NULL），以及批次版本 `ceql_neuron_batch_*`、`ceql_neuron_batch_bwd_*`。奇異點 u = 0、δ = 0 上有一個導數是 +inf，
+  這時 gy = 0 會得到 NaN（0 × inf），批次的總和也跟著變 NaN：要遮掉的列請不要放進批次，不要用 gy = 0。
+- 定義域：δ < 0 回 NaN；任何 NaN 輸入回 NaN；(0, 0) 回沿 u = 0、δ → 0+ 的極限；無限大輸入回極限值。
+  輸入先以 2 的冪次縮放，所以只要數學上的結果能表示，就不會有多餘的上溢或下溢。
+
+**測試實際檢查的條件**（`test_ceql`，80 項；這台主機上 gcc 與 clang 都是 80 通過、0 失敗）：f64 對 long double
+參考、f32 對 f64 函式，誤差在 ceql.h 寫的容許範圍內（例如 phi_inv 相對誤差 ≤ 3 eps）；單位圓附近 phi_log 的相對誤差，
+包括 u = fl(√(1−δ²)) 與它前後 3 個 ulp 這種有效位數全滿的輸入（參考值用 long double 的精確展開算 q − 1）；
+d²/du² phi_inv（f32）在 |u| ≈ √3 δ 的抵消區、結果超出 float 範圍時的正負號；對 C99 複數運算的比對；有限差分；
+對稱性（逐位元，包括 ±0）、上下界與 δ → 0 的極限；定義域的每一條；神經元反向（f64 對有限差分，f32 對同一組輸入的
+f64 導數，批次版含 dX）、累加與 NULL 輸出、不合法的種類、奇異點上 gy = 0 的 NaN。long double 不比 double 寬的平台上，
+對 long double 的比對印一行以「略過」開頭的訊息，總表多一列 `test_ceql_skips 略過`。
+
+**限制。** x86-64 沒有 `-mfma` 時，phi_log 在單位圓附近用的 `fma`／`fmaf` 是 libm 的軟體呼叫（正確，但沒有量過時間，
+也不宣稱任何速度）。只在 x86-64 上執行過；沒有產生 AArch64 的組合語言（`ceql.c` 需要 libc 的 `math.h`）。
+
 ---
 
 ## 5. 真顯卡檢查清單（RTX 5090）
@@ -551,15 +756,19 @@ KL_tail = KL_full = 1.2645648698（尾桶只有一個 token，所以兩者相等
 [kuda/experimental/README.md](../../kuda/experimental/README.md) 的步驟加入）加一個測試 `test_toy`。
 結果：`tests/run.sh` 用 gcc 與 clang 都是 `合計：11 項，檢查通過 6071、失敗 0`、`結果：全部通過`
 （多了 `test_toy 通過 4 0`，`test_xkernels` 從 124 變成 130）；總檢查（gcc）最後一行是 `結果：全部通過`，
-`b1` 第 [2] 段的使用端清單裡有 `X_MODS`。
+`b1` 第 [2] 段的使用端清單裡有 `X_MODS`（模組有工具時還有 `X_MOD_TOOLS`）。
+現有的兩個模組 `formula`（有工具 `fnetc`）與 `ceql` 也是照這份清單加入的，見 4.5 與 4.6。
 
-1. **開目錄。** `<名稱>` 不能是 `engine`、`bin`、`include`、`tests`（`speed` 是現有的模組）。
+1. **開目錄。** `<名稱>` 不能是 `engine`、`bin`、`include`、`tests`（`speed`、`formula`、`ceql` 是現有的模組）。
 
    ```
    llm/experimental/<名稱>/include/<名稱>.h   自動加進 include 路徑
    llm/experimental/<名稱>/src/*.c            sim 與 cuda 兩種建置都用 speed 的旗標編譯
    llm/experimental/<名稱>/tests/test_*.c     每個檔是一個測試程式
+   llm/experimental/<名稱>/bin/<工具>.c       每個檔是一個命令列工具（可以沒有）
    ```
+
+   只有 `bin/` 的目錄也算一個模組。
 
    `src/*.c` 編不過就是建置失敗（`build.sh` 結束碼 1）。模組**不會**連結進 `llm_x`；要加子命令就得改
    `bin/llm_x/llm_x.c` 與 `build.sh` 的連結行。
@@ -568,8 +777,9 @@ KL_tail = KL_full = 1.2645648698（尾桶只有一個 token，所以兩者相等
    唯一的例外是步驟 3 的 `#ifdef KUDA_SIM` 分支，那裡另外引入 `kuda_sim.h` 與 `xkernels.h`。include 路徑不會擋住
    別的標頭，這是規則，不是編譯器的限制。
    `ku*` 只能用真顯卡轉接層提供的 21 個（清單在 [DESIGN.md](DESIGN.md) 的 C6），`kuModuleLoadData` 只能寫在
-   `#ifdef KUDA_SIM` 裡。只有總檢查的 `b1` 步驟（第 [2] 段，使用端清單裡的 `X_MODS`）會檢查每個模組用到的 `ku*`：
-   `build.sh cuda` 只編譯模組、不連結它，所以 `tests/run.sh` 的 `cuda_mock` 列抓不到這種錯。
+   `#ifdef KUDA_SIM` 裡。只有總檢查的 `b1` 步驟（第 [2] 段，使用端清單裡的 `X_MODS` 與模組工具的 `X_MOD_TOOLS`）
+   會檢查每個模組與工具用到的 `ku*`：`build.sh cuda` 只編譯模組與工具、不連結它們，所以 `tests/run.sh` 的
+   `cuda_mock` 列抓不到這種錯。不需要引擎與裝置的模組（例如 `formula`、`ceql`）可以只用 C 標準函式庫。
 
 3. **載入實驗核心模組。** 只需要 CE 或 KL 時直接用 `llmx_dev_open`。要自己呼叫 `ops_x` 的核心時照
    `speed/src/llmx_dev.c` 的寫法：
@@ -592,15 +802,26 @@ KL_tail = KL_full = 1.2645648698（尾桶只有一個 token，所以兩者相等
    不要銷毀借來的 stream。不載入引擎的測試可以自己 `kuInit`／`kuCtxCreate`／`kuStreamCreate`，
    但在同一個行程裡 `llm_load` 之前要先銷毀。引擎是單例：模型一次載入一個。
 
-5. **寫測試。** `tests/test_<x>.c` 建成測試程式 `test_<x>`：
+5. **寫測試（與工具）。** `tests/test_<x>.c` 建成測試程式 `test_<x>`：
    - 最後一行要印 `<x>: N passed, M failed`（`<x>` 是檔名去掉 `test_` 與 `.c`）；結束碼 0、M = 0、N > 0 才算通過；
      沒有這一行時那一列失敗，備註裡有 `沒有摘要行（最後要印出「<x>: N passed, M failed」）`。
    - 在自己的空目錄裡執行，唯一的參數是 `kuda/cubin` 目錄的路徑；結束時目錄要是空的（暫存檔自己刪），否則失敗。
    - 連結的東西：這個測試、全部編譯成功的模組、speed、實驗引擎單元、tok、gguf、模擬器後端與實驗核心的 C 對應版本。
      不含穩定版 CLI，所以拿不到 `mksyn` 的合成模型產生器，也不需要 `system/`。
    - 只在模擬器上執行（`build.sh --tests` 只限 sim）。
-   - 檔名不能和現有的測試程式同名（`test_xkernels test_ref test_fold test_dev test_ext test_e2e mksyn llm_x`）。
-   - 有 `src/*.c` 卻沒有測試的模組在總表列一列 `mod:<名稱> 略過`，結果不會是「全部通過」。
+   - 檔名不能和現有的測試程式同名（`test_xkernels test_ref test_fold test_dev test_ext test_e2e test_formula test_ceql mksyn llm_x`）。
+   - 有 `src/*.c` 或 `bin/*.c` 卻沒有測試的模組在總表列一列 `mod:<名稱> 略過`，結果不會是「全部通過」。
+   - 因為主機缺少條件（例如沒有某個編譯器）而沒有執行的小項，不算通過，要各印一行以 `略過 `（「略過」加一個空白）
+     開頭的訊息；記錄裡有這種行時，總表另外列一列 `test_<x>_skips 略過`，結果不會是「全部通過」。
+   - 要用模組工具時，從 `$X_MOD_BIN/<工具>` 執行；要編譯東西時用 `$X_TEST_CC`（可能含參數，要拆字，見 3.2）。
+
+   - **工具（可以沒有）。** `bin/<工具>.c` 是一個命令列工具，名稱就是檔名去掉 `.c`：
+     - `build.sh sim` 把它和模組測試連結的同一組東西（不含測試本身）連結成 `<OUT_DIR>/<工具>`；
+       `build.sh cuda` 只編譯它。`targets.sh` 把原始檔列在 `SRC_X_MOD_TOOLS`、名稱列在 `X_MOD_TOOL_NAMES`（同樣順序）。
+     - 名稱不能和別的工具、`llm_x`、`mksyn`、任何測試程式、`obj`、`targets.status` 相同；撞名時訊息指出兩邊，
+       那個工具建置失敗（`llm_x` 與測試程式照建、不會被蓋掉）。
+     - 建不起來的工具在 `tests/run.sh` 的總表列一列失敗的 `tool:<名稱>`。
+       編譯不過的工具也會讓 `cuda_mock` 那一列失敗（cuda 也編譯工具）。
 
 6. **需要新的核心時**，照 [kuda/experimental/README.md](../../kuda/experimental/README.md) 做：
    新檔 `kuda/experimental/ops/x_<名稱>.cu`，再改四個地方（`manifest`、`xkernels.h`、`sim_xkernels.c`、
@@ -633,7 +854,8 @@ KL_tail = KL_full = 1.2645648698（尾桶只有一個 token，所以兩者相等
    - C7：主倉庫的 `system/` 目錄用 `EWOKOS_SYS` 指定。
 
 9. **寫文件。** 在這份 README 的第 4 節加一小節（算什麼、介面、命令、測試實際檢查的條件、限制），
-   在第 5 節的結果表加列（格子寫「待 RTX 5090 實測」）。如果改了實驗介面，調版本號。
+   在第 5 節的結果表加列（格子寫「待 RTX 5090 實測」；只在 CPU 上跑的模組，例如 `formula`、`ceql`，不用加）。
+   如果改了實驗介面，調版本號。
 
 ---
 

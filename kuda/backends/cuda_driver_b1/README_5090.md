@@ -311,7 +311,7 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
 | 段落 | 檢查 | 沒有 `system/` 時 |
 |---|---|---|
 | [1] 編譯 | `kuda_cuda.c`、`cuda_bridge.c`、`mock_cuda.c`、`test_kuda_cuda.c` 在 `-Wall -Wextra -Werror` 下無警告 | 照跑 |
-| [2] 符號 | 「使用端」＝`llm/scripts/host/targets.sh` 的原始檔清單：`ENGINE TOK GGUF CLI SERVER`，加上 targets.sh 定義的每個實驗元件 `SRC_X_*`（目前 `X_CLI X_ENGINE X_SPEED`，以及照慣例找到的實驗模組 `X_MODS`；只給模擬器的 `X_KERNELS_SIM` 除外），以真顯卡設定編譯後的未定義 `ku*` 符號。通過條件：用到的都由轉接層提供，轉接層提供的都是 `kuda.h` 宣告的函式。不寫死個數。另有兩個反向驗證與一個正向驗證 | `CLI`、`SERVER` 略過（各一行「略過」），其他照跑 |
+| [2] 符號 | 「使用端」＝`llm/scripts/host/targets.sh` 的原始檔清單：`ENGINE TOK GGUF CLI SERVER`，加上 targets.sh 定義的每個實驗元件 `SRC_X_*`（目前 `X_CLI X_ENGINE X_SPEED`，以及照慣例找到的實驗模組 `X_MODS` 與模組工具 `X_MOD_TOOLS`；只給模擬器的 `X_KERNELS_SIM` 除外），以真顯卡設定編譯後的未定義 `ku*` 符號。通過條件：用到的都由轉接層提供，轉接層提供的都是 `kuda.h` 宣告的函式。不寫死個數。另有兩個反向驗證與一個正向驗證 | `CLI`、`SERVER` 略過（各一行「略過」），其他照跑 |
 | [3] 單元測試 | 對假驅動的單元測試，含跨執行緒自動綁定 context、重建 context、讀回順序 | 照跑 |
 | [4] 反向驗證 | 故意拿掉跨執行緒綁定、故意把發射排到別條 stream，測試都必須失敗 | 照跑 |
 | [5] `llm.c` 的開關 | 模擬建置預設「裝置指標即主機指標」；真顯卡建置編進去的引擎程式碼與板端相同；`k_scale` 與 gemma4 檢查的分支；兩個巨集同時定義會報錯；真顯卡模式下 `-Werror` 無警告 | 照跑 |

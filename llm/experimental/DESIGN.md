@@ -222,7 +222,7 @@ libkuda 的核心透過 BSP 掛鉤 `kuda_sim_module_load_image` 載入二進位�
 行為符合設計」，不能證明和真的 CUDA 完全相容。對新增友善的幾個部分：
 
 - **[2] 符號**：不寫死「21」。「用到的」＝以真顯卡設定編譯的每個使用端物件（`ENGINE TOK GGUF CLI
-  SERVER` 與 targets.sh 的每個 `SRC_X_*` 元件，含 `X_MODS`；只用於模擬器的 `X_KERNELS_SIM` 除外）的未定義
+  SERVER` 與 targets.sh 的每個 `SRC_X_*` 元件，含 `X_MODS` 與模組工具的 `X_MOD_TOOLS`；只用於模擬器的 `X_KERNELS_SIM` 除外）的未定義
   `ku*` 符號；「提供的」＝轉接層
   物件定義的 `ku*` 符號。通過條件：用到的是提供的子集，而且提供的都是 `kuda/include/kuda.h` 宣告的
   函式（經過它的 `#define ku... ku..._v2` 別名）。沒有 `system/` 時 `CLI`、`SERVER` 略過。
@@ -472,11 +472,14 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --cc clang
   | --- | --- |
   | `llm/experimental/<模組>/src/*.c` | sim 與 cuda 兩種建置都用和 speed 一樣的旗標編譯（`SRC_X_MODS`）；編不過就是建置失敗 |
   | `llm/experimental/<模組>/include/` | 自動加進 include 路徑 |
-  | `llm/experimental/<模組>/tests/test_*.c` | 每個檔建成一個測試程式，在自己的空目錄裡執行，唯一的參數是 `kuda/cubin` 目錄；結束碼 0、最後一行 `<名稱>: N passed, M failed`（名稱＝檔名去掉 `test_` 與 `.c`）且 M＝0、N>0、沒有留下暫存檔，才算通過 |
+  | `llm/experimental/<模組>/tests/test_*.c` | 每個檔建成一個測試程式，在自己的空目錄裡執行，唯一的參數是 `kuda/cubin` 目錄；結束碼 0、最後一行 `<名稱>: N passed, M failed`（名稱＝檔名去掉 `test_` 與 `.c`）且 M＝0、N>0、沒有留下暫存檔，才算通過。`tests/run.sh` 給每個測試程式環境變數 `X_MOD_BIN`（模擬版模組工具所在目錄的絕對路徑）與 `X_TEST_CC`（這次的 C 編譯器，可能含參數） |
+  | `llm/experimental/<模組>/bin/<工具>.c` | 每個檔是一個命令列工具：sim 建置（有沒有 `--tests` 都一樣）把它和模組測試連結的同一組東西連結成 `<OUT_DIR>/<工具>`；cuda 建置只編譯它（`SRC_X_MOD_TOOLS`、`X_MOD_TOOL_NAMES`）。建不起來時總表列一列失敗的 `tool:<工具>` |
 
   `<模組>` 不能叫 `engine`、`bin`、`include`、`tests`（`speed` 是既有的模組）；測試程式不能和既有的
-  測試同名。有 `src/*.c` 卻沒有測試的模組，總表列一列「略過」。B1 自檢 [2] 會用 `X_MODS` 元件檢查模組
-  只用了 C6 的函式。模組的程式只透過 `llm.h`、`llm_ext.h`、`llmx_speed.h`、`kuda.h` 使用引擎與裝置；
+  測試同名；工具不能和別的工具、`llm_x`、`mksyn`、測試程式、`obj`、`targets.status` 同名。只有 `bin/` 的目錄
+  也算模組。有 `src/*.c` 或 `bin/*.c` 卻沒有測試的模組，總表列一列「略過」；模組測試因為主機缺少條件而略過的小項
+  各印一行以「略過 」開頭的訊息，總表另外列一列 `test_<名稱>_skips`「略過」。B1 自檢 [2] 會用 `X_MODS` 與 `X_MOD_TOOLS`
+  元件檢查模組與工具只用了 C6 的函式。模組的程式只透過 `llm.h`、`llm_ext.h`、`llmx_speed.h`、`kuda.h` 使用引擎與裝置；
   需要新核心時照 2.2 加進 `ops_x`。
 
 ---
@@ -738,13 +741,29 @@ llm_x bench [--n N] [--v V] [--e E] [--k K] [--chunk C] [--iters I] [--module <o
   另外確認 F16、Q4_0、Q5_0、Q5_K 拒絕。在 test_e2e (f)。test_ext (g) 另外把 F16、BF16、Q8_0 的 head
   手動寫進檔案，確認 `llm_ext_head_rows_f32` 和測試自己對同一批位元組的參考反量化完全相同。
 
+### 3.7 自足的實驗模組：`formula` 與 `ceql`
+
+這兩個模組照 2.4 的慣例加入，只用 C 標準函式庫（`ceql` 另用 libm），不引用引擎或 KUDA 的任何標頭，
+不呼叫任何 `ku*` 函式，也不需要 `ops_x` 的核心；`src/` 與 `include/` 可以原樣搬到別的專案。它們是依照數學定義
+寫的參考實作，介面與規範寫在各自的標頭裡（以標頭為準）：
+
+- `formula`（[formula/include/fnet.h](formula/include/fnet.h)）：無分支（C 原始碼裡沒有依輸入而定的分支；
+  機器碼由測試在 `-O0`、`-Og`、`-O2` 檢查）的分段稀疏公式網路。標頭第 2 節是
+  float 運算順序的規範（分開乘加與融合乘加兩種模式），第 3 節是 `.fnet` 文字格式與上限。產生的 C 程式碼和
+  `fnet_eval` 做完全相同的運算。
+- `ceql`（[ceql/include/ceql.h](ceql/include/ceql.h)）：CEQL 基底 phi_inv(u; δ) = u / (u² + δ²) 與
+  phi_log(u; δ) = ½ log(u² + δ²)，它們的精確導數與神經元的前向／反向。**只放基底**：原始研究裡的樹狀執行器、
+  多起點搜尋與訓練器沒有足夠精確的描述，沒有實作，也不應該猜著補上。
+
+使用方式、測試實際檢查的條件與限制見 [README.md](README.md) 4.5 與 4.6。
+
 ---
 
 ## 4. 文件與維護
 
 ### 4.1 實驗層的文件
 
-[README.md](README.md)：這一層是什麼、承諾什麼、目錄結構、建置與測試、三個演算法、怎麼加一個新演算法、
+[README.md](README.md)：這一層是什麼、承諾什麼、目錄結構、建置與測試、三個演算法與兩個自足模組、怎麼加一個新演算法、
 已知限制、RTX 5090 結果表（格子都是「待 RTX 5090 實測」）。核心的規則在
 [kuda/experimental/README.md](../../kuda/experimental/README.md)。數字只寫在這台主機量到的，並附上
 重現的指令。
@@ -774,3 +793,5 @@ llm_x bench [--n N] [--v V] [--e E] [--k K] [--chunk C] [--iters I] [--module <o
 - 在真卡上的任何量測（速度、記憶體、每秒 token 數）：待 RTX 5090 實測。
 - 依 RTX 5090 的 SM 數重新調校 GEMV 的發射形狀。
 - 上游的檔（例如上游提交的測試執行檔）：依 C1 不動。
+- `formula` 模組的訓練或蒸餾、把其他格式的模型轉成 `.fnet` 的轉換器、SIMD 版本的求值器；`ceql` 模組的樹狀
+  執行器、多起點搜尋與訓練器（3.7）。

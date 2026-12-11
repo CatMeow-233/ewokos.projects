@@ -18,9 +18,17 @@
 #                                         （speed/tests 也算），連結全部模組、speed、
 #                                         實驗引擎、tok、gguf、實驗核心模組（sim）與 sim 後端；
 #                                         不需要主倉庫的 system/ 目錄。
-#   <模組> 不能叫 engine、bin、include、tests；測試程式不能跟上面的測試同名。
+#   llm/experimental/<模組>/bin/*.c        每個檔是一個命令列工具，名稱＝檔名去掉 .c（speed/bin 也算）。
+#                                         sim：建成 $OUT_DIR/<工具>，連結的東西跟模組測試程式相同
+#                                         （不必加 --tests）；cuda：只編譯、不連結。
+#                                         編譯或連結失敗印出「工具 <名稱>：建置失敗」，其他項目照常
+#                                         建置，最後結束碼 1。
+#   只有 bin/（沒有 src、tests）的目錄也算一個模組。
+#   <模組> 不能叫 engine、bin、include、tests；測試程式不能跟上面的測試同名。工具不能跟另一個
+#   工具、llm_x、mksyn、任何測試程式同名，也不能叫 obj 或 targets.status（建置目錄裡已有的
+#   名稱）：同名是建置錯誤，訊息會列出兩邊的檔案，這個工具不會建置（sim 與 cuda 都一樣）。
 #
-# 產出：$OUT_DIR/llm_x（測試程式也在 $OUT_DIR）；中間檔在 $OUT_DIR/obj。
+# 產出：$OUT_DIR/llm_x（模組的工具與測試程式也在 $OUT_DIR）；中間檔在 $OUT_DIR/obj。
 #   OUT_DIR 預設 projects/llm/build/x_sim、x_cuda，假驅動建置是 x_cuda_mock
 #   （都在 git 不追蹤的 llm/build/ 底下）。
 #
@@ -43,6 +51,8 @@
 # 會列為「略過」（不算失敗），其他的照常建置。
 # --tests 的每個測試程式各自建置：一個失敗不影響其他的；結果寫在 $OUT_DIR/targets.status
 # （每行「名稱|ok|」、「名稱|fail|原因」或「名稱|skip|原因」），有失敗時結束碼 1。
+# sim 建置（不論有沒有 --tests）每次都重寫 targets.status，工具的結果也記在裡面，
+# 名稱寫成「tool:<工具>」（tests/run.sh 把失敗的工具列成一列「tool:<工具>」失敗）。
 
 X_DIR=$(cd "$(dirname "$0")" && pwd)
 PROJS=$(cd "$X_DIR/../.." && pwd)
@@ -191,14 +201,106 @@ for m in $X_MOD_NAMES; do
     fi
 done
 
+# ---- module tools (llm/experimental/<mod>/bin/*.c, found by convention) ----
+# One program per source, named after the file.  sim: linked like a module
+# test (all module objects that compiled, speed, the experimental engine
+# unit, tok, gguf, the sim backend with the experimental sim kernels);
+# cuda: compiled only.  Each tool is built on its own; a failure is printed
+# as "工具 <name>：建置失敗" and ends the build with exit 1.  For sim builds
+# the result of every tool goes to $OUT_DIR/targets.status as
+# "tool:<name>|ok|" or "tool:<name>|fail|<reason>" (read by tests/run.sh);
+# the file is rewritten by every sim build, --tests or not.
+STATUS=$OUT_DIR/targets.status
+[ "$FLAVOUR" != sim ] || : > "$STATUS"
+LSTATUS=0
+TOOL_BAD=
+# lst <name> <ok|fail> [reason]: records one tool result
+lst() {
+    [ "$FLAVOUR" != sim ] || printf 'tool:%s|%s|%s\n' "$1" "$2" "${3:-}" >> "$STATUS"
+    if [ "$2" = fail ]; then
+        LSTATUS=1
+        case " $TOOL_BAD " in *" $1 "*) ;; *) TOOL_BAD="$TOOL_BAD $1" ;; esac
+        echo "  工具 $1：建置失敗（$3）"
+    fi
+}
+# rel <path>: path relative to the projects dir (for messages)
+rel() {
+    printf '%s\n' "${1#"$HOST_PROJS"/}"
+}
+# tool_clash <src> <name>: prints what else owns <name> in $OUT_DIR, if anything
+tool_clash() {
+    case $2 in
+        llm_x) echo "實驗命令列工具 $(rel "$SRC_X_CLI")"; return ;;
+        mksyn) echo "產生合成模型的小工具 llm/experimental/tests/mksyn.c"; return ;;
+        test_xkernels) echo "測試程式 kuda/experimental/ops/tests/test_xkernels.c"; return ;;
+        test_ref|test_fold|test_dev|test_ext|test_e2e)
+            echo "測試程式 llm/experimental/tests/$2.c"; return ;;
+        obj) echo "建置目錄裡的中間檔目錄 $OUT_DIR/obj"; return ;;
+        targets.status) echo "建置結果檔 $OUT_DIR/targets.status"; return ;;
+    esac
+    for _cs in $X_MOD_TESTS; do
+        _cn=${_cs##*/}
+        if [ "${_cn%.c}" = "$2" ]; then
+            echo "測試程式 $(rel "$_cs")"
+            return
+        fi
+    done
+    for _cs in $SRC_X_MOD_TOOLS; do
+        [ "$_cs" != "$1" ] || continue
+        _cn=${_cs##*/}
+        if [ "${_cn%.c}" = "$2" ]; then
+            echo "工具 $(rel "$_cs")"
+            return
+        fi
+    done
+}
+NTOOL=0
+for _ls in $SRC_X_MOD_TOOLS; do
+    NTOOL=$((NTOOL + 1))
+    _ln=${_ls##*/}
+    _ln=${_ln%.c}
+    _lm=${_ls#"$HOST_LLM/experimental/"}
+    _lm=${_lm%%/*}
+    _lc=$(tool_clash "$_ls" "$_ln")
+    if [ -n "$_lc" ]; then
+        lst "$_ln" fail "名稱重複：工具 $(rel "$_ls") 跟$_lc 同名（每個工具要有不同的檔名）"
+        continue
+    fi
+    case " $MOD_BAD " in
+        *" $_lm "*) lst "$_ln" fail "模組 $_lm 編譯失敗，記錄：$OBJ/mod_$_lm.cc.log"; continue ;;
+    esac
+    _ll=$OBJ/tool_$_ln.cc.log
+    if ! host_compile_objs "$OBJ" "$FLAGS" "$_ls" > "$_ll" 2>&1; then
+        sed 's/^/      /' "$_ll" | tail -20
+        lst "$_ln" fail "編譯 $(rel "$_ls") 失敗，記錄：$_ll"
+        continue
+    fi
+    if [ "$FLAVOUR" != sim ]; then
+        echo "  工具 $_ln：編譯完成（$FLAVOUR 只編譯、不連結）"
+        continue
+    fi
+    _ll=$OBJ/tool_$_ln.link.log
+    # shellcheck disable=SC2086
+    if $CC $CFLAGS_EXTRA "$(objs "$_ls")" $O_MODS $O_SPEED $O_ENGINE $O_LIBS $O_BACKEND $HOST_LINK \
+            -o "$OUT_DIR/$_ln" > "$_ll" 2>&1; then
+        echo "  $OUT_DIR/$_ln"
+        lst "$_ln" ok
+    else
+        sed 's/^/      /' "$_ll" | tail -20
+        rm -f "$OUT_DIR/$_ln"
+        lst "$_ln" fail "連結失敗，記錄：$_ll"
+    fi
+done
+if [ "$NTOOL" -gt 0 ]; then
+    echo "工具：$NTOOL 個，失敗 $(echo $TOOL_BAD | wc -w | tr -d ' ') 個"
+fi
+
 TSTATUS=0
 if [ "$TESTS" = 1 ]; then
     # Every test binary is built on its own: one that cannot be built is
-    # recorded and the others still are.  $OUT_DIR/targets.status gets one
-    # line per target, "<name>|ok|", "<name>|fail|<reason>" or
-    # "<name>|skip|<reason>" (read by tests/run.sh).
-    STATUS=$OUT_DIR/targets.status
-    : > "$STATUS"
+    # recorded and the others still are.  $OUT_DIR/targets.status (started
+    # above, after the tools) gets one line per target, "<name>|ok|",
+    # "<name>|fail|<reason>" or "<name>|skip|<reason>" (read by tests/run.sh).
     st() {
         printf '%s|%s|%s\n' "$1" "$2" "${3:-}" >> "$STATUS"
         case $2 in
@@ -369,7 +471,7 @@ if [ "$TESTS" = 1 ]; then
             *) echo "  注意  模組 $m 沒有測試程式（llm/experimental/$m/tests/test_*.c）" ;;
         esac
     done
-    echo "測試程式：$(grep -c '|ok|' "$STATUS") 個建好，$(grep -c '|skip|' "$STATUS") 個略過，$(grep -c '|fail|' "$STATUS") 個失敗（$STATUS）"
+    echo "測試程式：$(grep -v '^tool:' "$STATUS" | grep -c '|ok|') 個建好，$(grep -v '^tool:' "$STATUS" | grep -c '|skip|') 個略過，$(grep -v '^tool:' "$STATUS" | grep -c '|fail|') 個失敗（$STATUS）"
 fi
 
 echo
@@ -387,8 +489,11 @@ fi
 if [ "$MSTATUS" != 0 ]; then
     echo "有實驗模組編譯失敗：$(echo $MOD_BAD)（見上面的訊息）。" >&2
 fi
+if [ "$LSTATUS" != 0 ]; then
+    echo "有工具建置失敗：$(echo $TOOL_BAD)（見上面的訊息）。" >&2
+fi
 if [ "$TSTATUS" != 0 ]; then
     echo "有測試程式建置失敗（見上面的訊息）。" >&2
 fi
-[ "$MSTATUS" = 0 ] && [ "$TSTATUS" = 0 ] || exit 1
+[ "$MSTATUS" = 0 ] && [ "$LSTATUS" = 0 ] && [ "$TSTATUS" = 0 ] || exit 1
 exit 0

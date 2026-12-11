@@ -15,8 +15,16 @@
 #      再加上每個實驗模組的測試程式（llm/experimental/<模組>/tests/test_*.c，照慣例找到，
 #      每個一列）：在自己的空目錄裡執行，唯一的參數是 kuda/cubin 目錄；結束碼 0、最後的
 #      「<名稱>: N passed, M failed」（<名稱>＝檔名去掉 test_ 與 .c）M＝0、N>0，
-#      而且沒有留下暫存檔，才算通過。有 src/*.c、卻沒有 tests/test_*.c 的模組
-#      列一列「略過」（沒有測試），所以結果不會是「全部通過」；
+#      而且沒有留下暫存檔，才算通過。模組測試程式因為主機缺少條件而略過的小項，要各印
+#      一行以「略過 」開頭的訊息（不算通過）；記錄裡有這種行時另外列一列
+#      「<名稱>_skips」略過（附行數），所以結果不會是「全部通過」。有 src/*.c 或
+#      bin/*.c、卻沒有 tests/test_*.c 的模組列一列「略過」（沒有測試），理由相同；
+#      每個測試程式（上面的與模組的）執行時都有兩個環境變數：
+#        X_MOD_BIN   放模組工具（llm/experimental/<模組>/bin/*.c）建好的執行檔的目錄（絕對路徑），
+#                    工具 <名稱> 就是 $X_MOD_BIN/<名稱>
+#        X_TEST_CC   這次用的 C 編譯器（等於 CC，可能含參數，例如「gcc -pipe」；使用時要
+#                    按空白拆開，不要加引號當成一個字）
+#      建置失敗的工具各列一列「tool:<名稱>」失敗（建好的工具不另外列）；
 #      test_dev 沒有用 --wrap 建置（LLMX_NO_WRAP=1，或連結器不支援）時，它的故障
 #      注入與裝置記憶體帳目檢查沒有執行，另外列一列 test_dev_wrap「略過」；
 #   3. llm_x 煙霧測試：--help、用法錯誤回傳 2、合成的 F32 模型（llama、qwen2）
@@ -220,7 +228,7 @@ if [ "$BRC" -eq 0 ] && [ "$BUILT" = 1 ]; then
     row build_sim 通過 1 0 $(($(date +%s) - T0)) "$( [ "$NBSKIP" -eq 0 ] || echo "$NBSKIP 個測試程式略過（見下面）" )"
 else
     row build_sim 失敗 0 1 $(($(date +%s) - T0)) "記錄：$W/logs/build_sim.log"
-    grep -E '^  (失敗|略過)  ' "$W/logs/build_sim.log" | sed 's/^/    /'
+    grep -E '^  (失敗|略過)  |^  工具 .*：建置失敗' "$W/logs/build_sim.log" | sed 's/^/    /'
     tail -20 "$W/logs/build_sim.log" | sed 's/^/      /'
 fi
 
@@ -261,6 +269,12 @@ trun() {
 HAVE_CUBIN=0
 [ -f "$CUBIN" ] && HAVE_CUBIN=1
 
+# Environment of every test program: where the module tools are and which C
+# compiler is in use (it may carry arguments: tests word-split it).
+X_MOD_BIN=$B
+X_TEST_CC=$CC
+export X_MOD_BIN X_TEST_CC
+
 # ---- 2. 測試程式 --------------------------------------------------------------
 trun test_xkernels 1 xkernels "$B/test_xkernels" "$CUBIN"
 trun test_ref 0 ref "$B/test_ref"
@@ -296,9 +310,29 @@ for _xs in $XMODT; do
     case $XSEEN in *" $_xn "*) continue ;; esac
     XSEEN="$XSEEN$_xn "
     trun "$_xn" 0 "${_xn#test_}" "$B/$_xn" "$CUBIN_DIR"
+    # Sub-checks the test skipped for lack of something on this host (each
+    # printed as a line starting with "略過 "): not checked, so one 略過 row
+    # and the run does not end with 全部通過 (as for test_dev_wrap).
+    if [ -f "$W/logs/$_xn.log" ]; then
+        _xk=$(grep -c '^略過 ' "$W/logs/$_xn.log")
+        if [ "$_xk" -gt 0 ]; then
+            row "${_xn}_skips" 略過 - - 0 "$_xn 有 $_xk 項小檢查因為這台主機缺少條件而略過（各行以「略過」開頭，執行時印在這一列的下面）"
+            grep '^略過 ' "$W/logs/$_xn.log" | head -10 | sed 's/^/      /'
+        fi
+    fi
 done
-# A module with sources but no test program: one 略過 row each, so an
-# untested module is visible and the result is not 全部通過.
+# Module tools (llm/experimental/<mod>/bin/*.c): build.sh records each as
+# "tool:<name>" in targets.status; one 失敗 row per tool that was not built
+# (a tool that was built needs no row: the tests that use it run it).
+XTSEEN=" "
+for _xn in $(awk -F'|' '$1 ~ /^tool:/ && $2 == "fail" { print $1 }' "$TST"); do
+    case $XTSEEN in *" $_xn "*) continue ;; esac
+    XTSEEN="$XTSEEN$_xn "
+    row "$_xn" 失敗 - - 0 "$(twhy "$_xn")"
+done
+# A module with sources or tools but no test program: one 略過 row each, so
+# an untested module (also one with only bin/*.c) is visible and the result
+# is not 全部通過.
 for _xm in $XMODN; do
     _xd=$LLM/experimental/$_xm
     _xt=0
@@ -306,12 +340,21 @@ for _xm in $XMODN; do
         [ -f "$_xf" ] && _xt=1
     done
     [ "$_xt" = 1 ] && continue
+    _xs=0
+    _xb=0
     for _xf in "$_xd"/src/*.c; do
-        if [ -f "$_xf" ]; then
-            row "mod:$_xm" 略過 - - 0 "沒有測試：模組 llm/experimental/$_xm 有 src/*.c，但沒有 tests/test_<名稱>.c（最後要印出「<名稱>: N passed, M failed」）"
-            break
-        fi
+        [ -f "$_xf" ] && _xs=1
     done
+    for _xf in "$_xd"/bin/*.c; do
+        [ -f "$_xf" ] && _xb=1
+    done
+    case $_xs$_xb in
+        10) _xw="src/*.c" ;;
+        01) _xw="bin/*.c（工具）" ;;
+        11) _xw="src/*.c 與 bin/*.c（工具）" ;;
+        *) continue ;;
+    esac
+    row "mod:$_xm" 略過 - - 0 "沒有測試：模組 llm/experimental/$_xm 有 $_xw，但沒有 tests/test_<名稱>.c（最後要印出「<名稱>: N passed, M failed」）"
 done
 
 # ---- 3. llm_x 煙霧測試 ------------------------------------------------------------

@@ -143,7 +143,8 @@ else
         # Stable components: a fixed list (upstream's binaries).  Experimental
         # components: every SRC_X_* list that targets.sh defines (X_ENGINE,
         # X_SPEED, X_CLI, X_MODS = every further llm/experimental/<mod>/src,
-        # and whatever is added later), so a new one is checked without
+        # X_MOD_TOOLS = every llm/experimental/<mod>/bin/*.c command-line
+        # tool, and whatever is added later), so a new one is checked without
         # editing this script.  Excluded, because they never link against the
         # shim: X_KERNELS_SIM (the C twins of the experimental kernels and
         # their descriptor table, built only into the CPU simulator; the real
@@ -183,9 +184,11 @@ else
         while read -r comp st nsrc; do
             case $st in
                 ok)     COMP_OK="$COMP_OK $comp"; cat "$NM/$comp.objs" >> "$NM/consumer_objs.txt" ;;
-                # No further experimental module is the normal state: a note,
-                # not a skip (check_host counts the skip lines).
+                # No further experimental module (or module tool) is the
+                # normal state: a note, not a skip (check_host counts the
+                # skip lines).
                 absent) if [ "$comp" = X_MODS ]; then echo "        註：沒有其他實驗模組（llm/experimental/<模組>/src/*.c）"
+                        elif [ "$comp" = X_MOD_TOOLS ]; then echo "        註：沒有實驗模組的工具（llm/experimental/<模組>/bin/*.c）"
                         else echo "  略過  元件 $comp：還沒有原始檔"; fi ;;
                 nosys)  echo "  略過  元件 $comp：找不到 ${SYS}（llm 與 llm_server 需要 system 目錄的標頭）" ;;
                 *)      COMP_FAIL="$COMP_FAIL $comp"

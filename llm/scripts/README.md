@@ -154,13 +154,13 @@ projects、`system/` 與輸出目錄的路徑都不能含空白（結束碼 2）
 fork 的樹、有 `system/`、gcc（`EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh`，結束碼 0）：
 
 ```text
-== 主機離線檢查總表（編譯器 cc，共 93 秒）==
-  b1        通過    21 秒  B1 轉接層自檢：共 46 項：通過 46、失敗 0
-  selftest  通過    14 秒  模擬自我測試與基準：這次：通過 569、失敗 25；基準：通過 569、失敗 25；核心檔缺少、已補上的核心：vadd；比對邏輯 自我測試：通過 46、失敗 0
-  simimg    通過     3 秒  主機模擬接合層：sim_image: 689 passed, 0 failed
-  api       通過     7 秒  API 鎖：結果：通過（只有新增，沒有破壞）；鎖定邏輯 自我測試：通過 95、失敗 0
-  x         通過    47 秒  實驗層測試：結果：全部通過（10 項，檢查通過 6061、失敗 0）
-  abi       通過     1 秒  實驗核心 ABI：abi_check：全部通過（8 個核心檔，clang sm_90）
+== 主機離線檢查總表（編譯器 cc，共 112 秒）==
+  b1        通過    22 秒  B1 轉接層自檢：共 46 項：通過 46、失敗 0
+  selftest  通過    15 秒  模擬自我測試與基準：這次：通過 569、失敗 25；基準：通過 569、失敗 25；核心檔缺少、已補上的核心：vadd；比對邏輯 自我測試：通過 46、失敗 0
+  simimg    通過     4 秒  主機模擬接合層：sim_image: 689 passed, 0 failed
+  api       通過     9 秒  API 鎖：結果：通過（只有新增，沒有破壞）；鎖定邏輯 自我測試：通過 95、失敗 0
+  x         通過    62 秒  實驗層測試：結果：全部通過（12 項，檢查通過 6433、失敗 0）
+  abi       通過     0 秒  實驗核心 ABI：abi_check：全部通過（8 個核心檔，clang sm_90）
 
 結果：全部通過
 ```
@@ -194,7 +194,7 @@ CHECK_HOST_OUT=llm/build/check_clang sh llm/scripts/check_host.sh --cc clang
 
 | 項目 | 先看 | 常見的原因 |
 | --- | --- | --- |
-| `b1` | `b1.log` 裡標了「失敗」的小項 | [7] `kernels.manifest 沒有涵蓋全部核心檔`：上游加了核心檔，要分類（記錄的 [7] 寫了分組的意思與判斷方法；合併上游時見 6.4）。[2]：實驗層用了轉接層沒有的 ku* 函式（DESIGN C6） |
+| `b1` | `b1.log` 裡標了「失敗」的小項 | [7] `kernels.manifest 沒有涵蓋全部核心檔`：上游加了核心檔，要分類（記錄的 [7] 寫了分組的意思與判斷方法；合併上游時見 6.4）。[2]：實驗層（含實驗模組與模組工具 `X_MOD_TOOLS`）用了轉接層沒有的 ku* 函式（DESIGN C6）。[2] 裡以「註：」開頭的行（例如樹上沒有實驗模組的工具 `llm/experimental/<模組>/bin/*.c` 時）只是說明，不算略過 |
 | `selftest` | `selftest.log` 的「失敗」行與最後的處理說明 | 新的失敗鍵、通過數變少、提早中止。先用 `--tree` 分清是上游還是 fork 造成的（4.4） |
 | `simimg` | `simimg.log` 的 `FAIL` 行 | 改了 `kuda/backends/sim_host/sim_image_host.c`，或上游換了核心檔 |
 | `api` | `api.log` 裡「失敗」後面列出的項目 | 穩定標頭的項目被改動或移除（第 5 節） |
@@ -236,7 +236,8 @@ PROJS=$(pwd); . llm/scripts/host/targets.sh
 
 它設定的路徑、旗標與原始檔清單（`SRC_ENGINE`、`SRC_KUDA_SIM`、`SRC_X_*` 等）和函式
 （`host_have_sys`、`host_require_sys`、`host_select`、`host_obj_name`、`host_compile_objs`）的說明也在
-檔案開頭。新的實驗模組（`llm/experimental/<模組>/`）靠目錄慣例自動進入 `SRC_X_MODS` 與 `X_MOD_TESTS`，
+檔案開頭。新的實驗模組（`llm/experimental/<模組>/`）靠目錄慣例自動進入 `SRC_X_MODS`、`X_MOD_TESTS` 與（有 `bin/*.c` 時）
+`SRC_X_MOD_TOOLS`／`X_MOD_TOOL_NAMES`，
 不必改這個檔。路徑不能含空白。
 
 ### 3.2 build.sh
@@ -567,7 +568,7 @@ sh llm/scripts/check_host.sh --cc clang
   selftest  失敗    14 秒  模擬自我測試與基準：自我測試 結束碼 1（這次：通過 ?、失敗 ?（中止前數到：通過 567、失敗 9）；基準：通過 569、失敗 25），比對邏輯 結束碼 0；記錄：<輸出目錄>/selftest.log
   simimg    通過     3 秒  主機模擬接合層：sim_image: 659 passed, 0 failed
   api       通過     9 秒  API 鎖：結果：通過（只有新增，沒有破壞）；鎖定邏輯 自我測試：通過 95、失敗 0
-  x         通過    47 秒  實驗層測試：結果：全部通過（10 項，檢查通過 6061、失敗 0）
+  x         通過    47 秒  實驗層測試：結果：全部通過（12 項，檢查通過 6433、失敗 0）
   abi       通過     1 秒  實驗核心 ABI：abi_check：全部通過（8 個核心檔，clang sm_90）
 
 結果：有 2 項失敗（記錄在 <輸出目錄>）
@@ -689,12 +690,12 @@ git diff llm/scripts/host/locks/
 gcc 與 clang 都是結束碼 0：
 
 ```text
-  b1        通過    32 秒  B1 轉接層自檢：共 46 項：通過 46、失敗 0
-  selftest  通過    15 秒  模擬自我測試與基準：已接受的例外：load failed: llm_selftest_qwen35.gguf; kernels not supplied: gdn_step rope_neox_part sigmoid_mul ssm_conv_silu vadd（用了基準裡審查過的例外，不是乾淨的通過）；這次：通過 ?、失敗 ?（中止前數到：通過 567、失敗 9）；基準：通過 567、失敗 9（中止前）；比對邏輯 自我測試：通過 46、失敗 0
-  simimg    通過     4 秒  主機模擬接合層：sim_image: 659 passed, 0 failed
+  b1        通過    31 秒  B1 轉接層自檢：共 46 項：通過 46、失敗 0
+  selftest  通過    16 秒  模擬自我測試與基準：已接受的例外：load failed: llm_selftest_qwen35.gguf; kernels not supplied: gdn_step rope_neox_part sigmoid_mul ssm_conv_silu vadd（用了基準裡審查過的例外，不是乾淨的通過）；這次：通過 ?、失敗 ?（中止前數到：通過 567、失敗 9）；基準：通過 567、失敗 9（中止前）；比對邏輯 自我測試：通過 46、失敗 0
+  simimg    通過     3 秒  主機模擬接合層：sim_image: 659 passed, 0 failed
   api       通過     8 秒  API 鎖：結果：通過（只有新增，沒有破壞）；鎖定邏輯 自我測試：通過 95、失敗 0
-  x         通過    47 秒  實驗層測試：結果：全部通過（10 項，檢查通過 6061、失敗 0）
-  abi       通過     1 秒  實驗核心 ABI：abi_check：全部通過（8 個核心檔，clang sm_90）
+  x         通過    56 秒  實驗層測試：結果：全部通過（12 項，檢查通過 6433、失敗 0）
+  abi       通過     0 秒  實驗核心 ABI：abi_check：全部通過（8 個核心檔，clang sm_90）
 
 結果：通過（1 項用了已接受的例外：selftest）
 ```
@@ -704,7 +705,7 @@ gcc 與 clang 都是結束碼 0：
 
 沒有 `system/` 時：`結果：通過（1 項略過；2 項部分略過：b1 x）`。合併之後，上游的穩定版 CLI 需要 `system/`
 的標頭 `<ewoksys/vfsc.h>`，所以 x 裡用到它的三個測試（test_ext、test_e2e、smoke）略過，x 是
-`結果：通過（3 項略過）（10 項，檢查通過 5460、失敗 0）`。
+`結果：通過（3 項略過）（12 項，檢查通過 5763、失敗 0）`（兩個實驗模組的測試 `test_ceql`、`test_formula` 不需要 `system/`，照跑）。
 
 ### 6.6 上游那一側的兩個行為
 
