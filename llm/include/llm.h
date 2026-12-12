@@ -41,6 +41,13 @@ int llm_ctx(const llm_engine *e);
 int llm_chat_style(const llm_engine *e);
 tok *llm_tokenizer(llm_engine *e);   /* lazy load, NULL if no metadata */
 void llm_set_prof(int on);
+/* launches whose completion semaphore was not observed (advisory, kept going) */
+unsigned long llm_launch_advisories(void);
+/* measured host->device weight-stream volume and GEMV launch count */
+unsigned long long llm_stream_bytes(void);
+unsigned long llm_stream_launches(void);
+/* total kernel launches issued; the driver runs them synchronously */
+unsigned long llm_launches(void);
 void llm_set_ignore_eos(int on);   /* benchmarking: run to max_tokens */
 
 typedef struct {
@@ -156,11 +163,32 @@ int llm_ref_forward(llm_engine *e, const int *toks, int T, double *logits);
 void llm_q4e_route_topk(const float *logits, int n_expert, int k,
                         int *ids, float *weights);
 
+/* qwen4exp stage-9 device router (q4o route_topk_device): 1 when the
+ * softmax + top-k + renorm run ON THE DEVICE (route_topk kernel present,
+ * n_expert<=256, k<=16) so decode reads back only the k ids + k weights
+ * instead of n_expert logits.  The selection is bit-exact to the host
+ * llm_q4e_route_topk.  LLM_Q4E_DEV_ROUTE_OFF=1 forces host selection.
+ * llm_q4e_dev_route_calls counts device selections since load (selftest
+ * hook: proves the device path actually ran). */
+int llm_q4e_dev_route_enabled(void);
+uint64_t llm_q4e_dev_route_calls(void);
+
 /* qwen4exp stage-9 i-quant expert GEMV: 1 when the quantized-upload path
  * (iq2s_gemv, on-the-fly dequant) is active for the loaded model.  The
  * LLM_Q4E_IQ_GEMV_OFF=1 environment knob forces the host-dequant -> F32
  * GEMV correctness path; both produce bit-identical logits in the sim. */
 int llm_q4e_iq_gemv_enabled(void);
+
+/* qwen4exp stage-9 group i-quant GEMV (q4o matvec_group): 1 when the
+ * single-dispatch expert group path is active for the loaded model (all
+ * selected experts' gate+up in one launch, down in a second, instead of
+ * one launch pair per expert).  LLM_Q4E_IQ_GROUP_OFF=1 forces per-expert
+ * launches; group == per-expert bit-identical (the encapsulation gate),
+ * and the canonical routing-order weighted sum is unchanged.
+ * llm_q4e_iq_group_calls counts group dispatch pairs since load (selftest
+ * hook: proves the fused path actually ran). */
+int llm_q4e_iq_group_enabled(void);
+uint64_t llm_q4e_iq_group_calls(void);
 
 /* qwen4exp expert hot-cache pool (q4o expert_pool.cpp / prefetch.cpp).
  * llm_q4e_pool_set (re)configures the host-RAM LRU expert pool at runtime:
@@ -195,6 +223,25 @@ void llm_q4e_idx_select(const float *scores, int n_pool, int kpool,
 void llm_q4e_idx_pool(const float *raw, const float *kn, float *out,
                       int idx_dim, int kpool, int pos, int rot,
                       float base, float eps);
+/* llm_q4e_idx_scores: per-head index_q_norm + partial NeoX rope at pos on
+ * the projected query q[idx_heads*idx_dim] (normed+roped rows to qout, may
+ * alias q), then score[p] = sum_h relu(q_h.pooled_p)/sqrt(idx_dim) over
+ * n_pool pooled rows.  The host FP order the idx_scores kernel matches. */
+void llm_q4e_idx_scores(const float *q, const float *qn, float *qout,
+                        const float *pooled, float *scores,
+                        int idx_dim, int idx_heads, int pos, int n_pool,
+                        int rot, float base, float eps);
+
+/* qwen4exp stage-9 device indexer (q4o idx_pool / idx_scores): 1 when the
+ * block pooling and per-block scoring run ON THE DEVICE (kernels present,
+ * idx_dim*idx_heads <= 2048) so a decode step reads back only n_pool scores
+ * instead of running the context-growing scoring on the host.  Pooled keys
+ * and scores are bit-exact to the host path; the selection (top blocks +
+ * tail + 8 recency) stays host.  LLM_Q4E_IDX_DEV_OFF=1 forces the host
+ * pooling/scoring.  llm_q4e_idx_dev_calls counts device dispatches since
+ * load (selftest hook: proves the device path actually ran). */
+int llm_q4e_idx_dev_enabled(void);
+uint64_t llm_q4e_idx_dev_calls(void);
 
 /* qwen4exp PLE n-gram path (q4o ple.cpp), verification hooks for the
  * selftest (no model needed).
