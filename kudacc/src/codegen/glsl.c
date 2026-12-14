@@ -1401,10 +1401,9 @@ static int efma(gctx *c, kfe_expr *e)
 {
     int wf = is_float_t(e->type), i;
     if (e->nargs != 3) DECLINE("fma arity");
-    gf(c, "((");
+    gf(c, "__intrinsic_ffma(");
     for (i = 0; i < 3; i++) {
-        if (i == 1) gf(c, ") * (");
-        if (i == 2) gf(c, ") + (");
+        if (i) gf(c, ", ");
         if (wf && !is_float_t(e->args[i]->type)) {
             char fn[16]; fcast_name(e->args[i]->type.vec, fn, sizeof fn);
             gf(c, "%s(", fn);
@@ -1412,7 +1411,7 @@ static int efma(gctx *c, kfe_expr *e)
             gf(c, ")");
         } else if (eexpr(c, e->args[i]) != 0) return -1;
     }
-    gf(c, "))");
+    gf(c, ")");
     return 0;
 }
 

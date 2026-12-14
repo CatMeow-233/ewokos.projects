@@ -1582,6 +1582,7 @@ private:
    ir_function_signature *_imma8_intrinsic();
    ir_function_signature *_prmt_intrinsic();
    ir_function_signature *_expf_intrinsic();
+   ir_function_signature *_ffma_intrinsic();
    ir_function_signature *_shuffle(const glsl_type *type);
 
    ir_function_signature *_shuffle_xor_intrinsic(const glsl_type *type);
@@ -2061,6 +2062,7 @@ builtin_builder::create_intrinsics()
    add_function("__intrinsic_imma8", _imma8_intrinsic(), NULL);
    add_function("__intrinsic_prmt", _prmt_intrinsic(), NULL);
    add_function("__intrinsic_expf", _expf_intrinsic(), NULL);
+   add_function("__intrinsic_ffma", _ffma_intrinsic(), NULL);
 
    add_function("__intrinsic_shuffle_xor", FIUBD(_shuffle_xor_intrinsic), NULL);
 
@@ -9399,6 +9401,17 @@ builtin_builder::_expf_intrinsic()
    ir_variable *x = in_var(&glsl_type_builtin_float, "x");
    MAKE_INTRINSIC(&glsl_type_builtin_float, ir_intrinsic_expf,
                   always_available, 1, x);
+   return sig;
+}
+
+ir_function_signature *
+builtin_builder::_ffma_intrinsic()
+{
+   ir_variable *a = in_var(&glsl_type_builtin_float, "a");
+   ir_variable *b = in_var(&glsl_type_builtin_float, "b");
+   ir_variable *c = in_var(&glsl_type_builtin_float, "c");
+   MAKE_INTRINSIC(&glsl_type_builtin_float, ir_intrinsic_ffma,
+                  always_available, 3, a, b, c);
    return sig;
 }
 

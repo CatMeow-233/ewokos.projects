@@ -1277,6 +1277,9 @@ nir_visitor::visit(ir_call *ir)
       case ir_intrinsic_expf:
          op = nir_intrinsic_expf;
          break;
+      case ir_intrinsic_ffma:
+         op = nir_intrinsic_ffma;
+         break;
       case ir_intrinsic_reduce_add:
       case ir_intrinsic_reduce_mul:
       case ir_intrinsic_reduce_min:
@@ -1777,6 +1780,7 @@ nir_visitor::visit(ir_call *ir)
       case nir_intrinsic_imma8:
       case nir_intrinsic_prmt:
       case nir_intrinsic_expf:
+      case nir_intrinsic_ffma:
       case nir_intrinsic_quad_broadcast:
       case nir_intrinsic_quad_swap_horizontal:
       case nir_intrinsic_quad_swap_vertical:

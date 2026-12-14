@@ -627,6 +627,7 @@ intrinsic("imma", src_comp=[1, 1, 1, 1, 1, 1, 1], dest_comp=4, bit_sizes=[32], f
 intrinsic("imma8", src_comp=[1, 1, 1, 1, 1, 1, 1, 1], dest_comp=4, bit_sizes=[32], flags=SUBGROUP_FLAGS)
 intrinsic("prmt", src_comp=[1, 1, 1], dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
 intrinsic("expf", src_comp=[1], dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
+intrinsic("ffma", src_comp=[1, 1, 1], dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
 
 intrinsic("shuffle", src_comp=[0, 1], dest_comp=0, bit_sizes=src0, flags=SUBGROUP_FLAGS)
 intrinsic("shuffle_xor", src_comp=[0, 1], dest_comp=0, bit_sizes=src0, flags=SUBGROUP_FLAGS)

@@ -70,7 +70,7 @@ def disasm(w, idx):
     guard = "" if g == 7 else ("@%sP%d " % ("!" if ginv else "", g))
     name = OPS.get(op9, "OP%03x" % op9)
     dst = fld(w, 16, 24)
-    s0 = regstr(w, 24, 73, 72)
+    s0 = regstr(w, 24, 72, 73)
     if form == 1:
         s1 = regstr(w, 32, 62, 63)
         s2 = regstr(w, 64, 75, 74)
@@ -115,7 +115,9 @@ def disasm(w, idx):
         body = "R%d, SR[%d]" % (dst, fld(w, 72, 80))
     elif op9 == 0x002:
         body = "R%d, %s" % (dst, s1)
-    elif op9 in (0x021, 0x020, 0x009, 0x017):
+    elif op9 == 0x021:
+        body = "R%d, %s, %s" % (dst, s0, s2 if form == 2 else s1)
+    elif op9 in (0x020, 0x009, 0x017):
         body = "R%d, %s, %s" % (dst, s0, s1)
     elif op9 in (0x023, 0x024, 0x025, 0x010, 0x012, 0x019):
         body = "R%d, %s, %s, %s" % (dst, s0, s1, s2)

@@ -17,7 +17,8 @@ __global__ void gelu_mul(const float *g, const float *u, float *h, int n)
     if (i >= n)
         return;
     float v = g[i];
-    float inner = 0.7978845608f * (v + 0.044715f * v * v * v);
+    float t = (0.044715f * v) * v;
+    float inner = 0.7978845608f * fmaf(v, t, v);
     h[i] = 0.5f * v * (1.0f + tanhf(inner)) * u[i];
 }
 

@@ -278,6 +278,7 @@ typedef enum {
    nir_intrinsic_imma8,
    nir_intrinsic_prmt,
    nir_intrinsic_expf,
+   nir_intrinsic_ffma,
    nir_intrinsic_inclusive_scan,
    nir_intrinsic_inclusive_scan_clusters_ir3,
    nir_intrinsic_initialize_node_payloads,

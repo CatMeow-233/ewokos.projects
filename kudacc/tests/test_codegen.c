@@ -202,7 +202,7 @@ static const char *GAP_VEC =
     "    const float4 *a4 = (const float4 *)a, *b4 = (const float4 *)b;\n"
     "    f4 v = a4[threadIdx.x];\n"
     "    float4 w = b4[threadIdx.x];\n"
-    "    c[threadIdx.x] = v.x + v.w + w.y;\n"
+    "    c[threadIdx.x] = fmaf(v.x, v.w, w.y);\n"
     "}\n"
     "}\n";
 
@@ -298,6 +298,8 @@ static void run(const char *name, const char *body, int dump)
     }
     if (!strcmp(name, "gap_vec")) {
         check(strstr(glsl, "vec4 s") != NULL, "  typedef struct shaped to vec4");
+        check(strstr(glsl, "__intrinsic_ffma") != NULL,
+              "  fmaf keeps fused-operation semantics");
     }
     if (!strcmp(name, "gap_arr")) {
         check(meta.shared_size >= (8 * 16 + 4 * 32) * 4,
