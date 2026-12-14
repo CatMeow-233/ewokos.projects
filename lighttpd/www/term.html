@@ -630,19 +630,26 @@
              '&id=' + encodeURIComponent(T.id) + '&wait=300');
   }
   function enterTty(line) {
-    post({ action: 'ttyopen', token: S.token, cmd: line }, function (body) {
-      if ((body || '').indexOf('OK ') !== 0) {
-        append((body || 'tty open failed').replace(/^ERR /, '') + '\n', 'err');
-        refreshPrompt(); cmd.focus(); pin();
-        return;
-      }
-      T.id = body.slice(3).trim();
-      T.active = true; T.queue = ''; T.fails = 0;
-      vReset(); vRender();
-      win.classList.add('tty');
-      $('taskchip').textContent = 'tty · ' + line;
-      ttyPoll();
-    });
+    function attempt(n) {
+      post({ action: 'ttyopen', token: S.token, cmd: line }, function (body) {
+        if ((body || '').indexOf('OK ') !== 0) {
+          /* transient loopback accept hiccup: retry once before surfacing */
+          if ((body || '').indexOf('ERR tty relay') === 0 && n === 0) {
+            setTimeout(function () { attempt(1); }, 300); return;
+          }
+          append((body || 'tty open failed').replace(/^ERR /, '') + '\n', 'err');
+          refreshPrompt(); cmd.focus(); pin();
+          return;
+        }
+        T.id = body.slice(3).trim();
+        T.active = true; T.queue = ''; T.fails = 0;
+        vReset(); vRender();
+        win.classList.add('tty');
+        $('taskchip').textContent = 'tty · ' + line;
+        ttyPoll();
+      });
+    }
+    attempt(0);
   }
   function endTty(gone) {
     if (!T.active) return;

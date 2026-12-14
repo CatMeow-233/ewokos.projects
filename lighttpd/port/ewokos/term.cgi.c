@@ -287,15 +287,26 @@ static void put_u16(unsigned char* p, uint16_t v) {
     p[0] = v & 0xff; p[1] = (v >> 8) & 0xff;
 }
 
+static long mono_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000L + t.tv_nsec / 1000000L;
+}
+
 static int relay_write_all(int fd, const void* buf, size_t len) {
     const unsigned char* p = (const unsigned char*)buf;
     size_t done = 0;
+    long start = mono_ms();
     while(done < len) {
         ssize_t n = write(fd, p + done, len - done);
         if(n > 0) { done += (size_t)n; continue; }
         if(n < 0 && errno != EAGAIN && errno != EINTR) return -1;
+        long now = mono_ms();
+        if(now - start >= 2000) return -1;
         struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-        if(poll(&pfd, 1, 2000) <= 0) return -1;
+        long p0 = mono_ms();
+        if(poll(&pfd, 1, (int)(2000 - (now - start))) <= 0) return -1;
+        if(mono_ms() - p0 < 1) usleep(1000); /* instant stale wake: back off */
     }
     return 0;
 }
@@ -303,13 +314,18 @@ static int relay_write_all(int fd, const void* buf, size_t len) {
 static int relay_read_all(int fd, void* buf, size_t len, int timeout_ms) {
     unsigned char* p = (unsigned char*)buf;
     size_t done = 0;
+    long start = mono_ms();
     while(done < len) {
         ssize_t n = read(fd, p + done, len - done);
         if(n > 0) { done += (size_t)n; continue; }
         if(n == 0) return -1;
         if(errno != EAGAIN && errno != EINTR) return -1;
+        long now = mono_ms();
+        if(now - start >= timeout_ms) return -1;
         struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-        if(poll(&pfd, 1, timeout_ms) <= 0) return -1;
+        long p0 = mono_ms();
+        if(poll(&pfd, 1, (int)(timeout_ms - (now - start))) <= 0) return -1;
+        if(mono_ms() - p0 < 1) usleep(1000); /* instant stale wake: back off */
     }
     return 0;
 }
@@ -330,10 +346,28 @@ static int relay_call(uint8_t op, const char* id,
     addr.sin_family = AF_INET;
     addr.sin_port = htons(TTY_PORT);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); /* preinclude.h maps s_addr */
+    /* non-blocking connect with a total deadline: a blocking connect() on a
+     * wedged loopback listener never returns and leaves this CGI resident. */
+    int fl = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     if(connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-        snprintf(g_relay_err, sizeof(g_relay_err), "connect: %s", strerror(errno));
-        close(fd);
-        return -1;
+        if(errno != EINPROGRESS && errno != EAGAIN && errno != EWOULDBLOCK) {
+            snprintf(g_relay_err, sizeof(g_relay_err), "connect: %s", strerror(errno));
+            close(fd);
+            return -1;
+        }
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+        if(poll(&pfd, 1, 2000) <= 0) {
+            snprintf(g_relay_err, sizeof(g_relay_err), "connect: timeout");
+            close(fd);
+            return -1;
+        }
+        int soerr = 0; socklen_t sl = sizeof(soerr);
+        if(getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0 || soerr != 0) {
+            snprintf(g_relay_err, sizeof(g_relay_err), "connect: %s", strerror(soerr ? soerr : errno));
+            close(fd);
+            return -1;
+        }
     }
     unsigned char hdr[1 + TOKEN_LEN + 4];
     hdr[0] = op;
