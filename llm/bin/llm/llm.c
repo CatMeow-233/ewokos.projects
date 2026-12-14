@@ -537,7 +537,8 @@ static int syn4_write(const char *path, int quantized)
 /* Synthetic Qwen3.5: 8 layers, gated delta net except the full attention
  * layers 3 and 7; 2 key heads / 4 value heads (value heads tile the key
  * heads), 2/1 query/KV heads of 128 dims with 32 rotary dims.  The quantized
- * file mixes Q4_K, Q6_K, Q5_K and Q8_0 (the last two go to F32 on upload).
+ * file mixes Q4_K, Q6_K, Q5_K and Q8_0. An explicit embedding type also
+ * exercises tied packed heads and attention query/gate row slices.
  * mtp 1 adds the MTP block (blk.8); mtp 2 also a trimmed draft head of 64
  * rows copied from token_embd, as Tandem's make_draft_head.py builds it. */
 static uint8_t rbyte(void)
@@ -546,7 +547,8 @@ static uint8_t rbyte(void)
     return (uint8_t)(lcg >> 24);
 }
 
-static int syn35_write(const char *path, int quantized, int ctx, int mtp)
+static int syn35_write_with_embedding(const char *path, int quantized, int ctx,
+                                      int mtp, uint32_t packed_embedding)
 {
     enum { L = 8, E = 256, FF = 512, NH = 2, NKV = 1, HD = 128, ROT = 32,
            HK = 2, HV = 4, S = 64, CK = 4, V = 256, ND = 64,
@@ -561,7 +563,8 @@ static int syn35_write(const char *path, int quantized, int ctx, int mtp)
     uint32_t q6 = quantized ? GGML_TYPE_Q6_K : GGML_TYPE_F32;
     uint32_t q5 = quantized ? GGML_TYPE_Q5_K : GGML_TYPE_F32;
     uint32_t q8 = quantized ? GGML_TYPE_Q8_0 : GGML_TYPE_F32;
-    ADD("token_embd.weight", q6, 2, E, V);
+    uint32_t embedding = packed_embedding ? packed_embedding : q6;
+    ADD("token_embd.weight", embedding, 2, E, V);
     ADD("output_norm.weight", GGML_TYPE_F32, 1, E, 0);
     for (int l = 0; l < L + (mtp ? 1 : 0); l++) {
         int k = 0;
@@ -579,7 +582,7 @@ static int syn35_write(const char *path, int quantized, int ctx, int mtp)
             ADD(NM("ssm_norm.weight"), GGML_TYPE_F32, 1, S, 0); k++;
             ADD(NM("ssm_out.weight"), q5, 2, VD, E); k++;
         } else {
-            ADD(NM("attn_q.weight"), q4, 2, E, 2 * QD); k++;
+            ADD(NM("attn_q.weight"), packed_embedding ? embedding : q4, 2, E, 2 * QD); k++;
             ADD(NM("attn_k.weight"), q4, 2, E, KD); k++;
             ADD(NM("attn_v.weight"), q6, 2, E, KD); k++;
             ADD(NM("attn_output.weight"), q4, 2, QD, E); k++;
@@ -596,7 +599,7 @@ static int syn35_write(const char *path, int quantized, int ctx, int mtp)
             ADD(NM("nextn.hnorm.weight"), GGML_TYPE_F32, 1, E, 0); k++;
             ADD(NM("nextn.shared_head_norm.weight"), GGML_TYPE_F32, 1, E, 0); k++;
             if (mtp == 2) {
-                ADD(NM("nextn.draft_head.weight"), q6, 2, E, ND); k++;
+                ADD(NM("nextn.draft_head.weight"), embedding, 2, E, ND); k++;
                 ADD(NM("nextn.draft_ids.weight"), GGML_TYPE_I32, 1, ND, 0); k++;
             }
         }
@@ -648,7 +651,7 @@ static int syn35_write(const char *path, int quantized, int ctx, int mtp)
     long pos = ftell(f);
     while (pos % 32) { fputc(0, f); pos++; }
     uint8_t *emb = NULL;   /* token_embd bytes, for the draft head rows */
-    size_t emb_row = (size_t)E / ggml_block_size(q6) * ggml_type_size(q6);
+    size_t emb_row = (size_t)E / ggml_block_size(embedding) * ggml_type_size(embedding);
     for (int i = 0; i < nt; i++) {
         uint64_t ne = ts[i].d0 * (ts[i].nd > 1 ? ts[i].d1 : 1);
         uint32_t bs = ggml_block_size(ts[i].type), tsz = ggml_type_size(ts[i].type);
@@ -713,6 +716,11 @@ static int syn35_write(const char *path, int quantized, int ctx, int mtp)
     free(emb);
     fclose(f);
     return 1;
+}
+
+static int syn35_write(const char *path, int quantized, int ctx, int mtp)
+{
+    return syn35_write_with_embedding(path, quantized, ctx, mtp, 0);
 }
 
 /* Synthetic qwen4exp (q4o Qwen4 MoE): 4 layers, layer 3 QSA full attention
@@ -2323,6 +2331,23 @@ static int selftest(const char *cubin_arg)
                               "qwen35 F32";
         run_checks(e, lbl);
         run_mtp_checks(e, lbl);
+        llm_free(e);
+        remove(path);
+    }
+    const uint32_t packed_types[] = { GGML_TYPE_Q8_0, GGML_TYPE_Q5_K };
+    for (size_t i = 0; i < sizeof(packed_types) / sizeof(packed_types[0]); i++) {
+        const char *path = "llm_selftest_qwen35_packed_embedding.gguf";
+        uint32_t type = packed_types[i];
+        lcg = 777;
+        if (!syn35_write_with_embedding(path, 1, T_SEQ, 0, type))
+            return 1;
+        llm_engine *e = llm_load(path, cubin, T_SEQ);
+        if (!e) {
+            remove(path);
+            return 1;
+        }
+        run_checks(e, type == GGML_TYPE_Q8_0 ? "qwen35 Q8_0 tied head and Q/gate" :
+                                               "qwen35 Q5_K tied head and Q/gate");
         llm_free(e);
         remove(path);
     }
