@@ -148,7 +148,7 @@ static weight *w_attn_norm, *w_q, *w_k, *w_v, *w_o, *w_qkv,
 static weight w_ple_emb, w_ple_proj, w_ple_norm;
 static weight *w_inp_gate, *w_proj, *w_ple_post_norm, *w_layer_scale;
 typedef struct {
-    int swa, hd, kv_source;
+    int swa, hd, kv_source, ff;
     float rope_base;
 } g4_layer;
 static g4_layer g4_layers[64];
@@ -333,8 +333,33 @@ static int cfg_read(void)
     CFG_U("embedding_length", n_embd, -1);
     /* qwen4exp has no feed_forward_length: n_ff comes from the 3-D
      * ffn_gate_exps tensor dims (q4e_config) */
-    if (!is_q4e())
-        CFG_U("feed_forward_length", n_ff, -1);
+    if (!is_q4e()) {
+        if (gguf_u64(gguf, KEY("feed_forward_length"), &v)) {
+            cfg->n_ff = (int)v;
+        } else {
+            const gguf_kv *ffa = gguf_kv_find(gguf, KEY("feed_forward_length"));
+            int max_ff = 0;
+            if (ffa && ffa->type == GGUF_TYPE_ARRAY && ffa->v.arr.count > 0) {
+                for (uint64_t i = 0; i < ffa->v.arr.count; i++) {
+                    int fv = 0;
+                    if (ffa->v.arr.elem_type == GGUF_TYPE_UINT32)
+                        fv = (int)((const uint32_t *)ffa->v.arr.data)[i];
+                    else if (ffa->v.arr.elem_type == GGUF_TYPE_INT32)
+                        fv = ((const int32_t *)ffa->v.arr.data)[i];
+                    else if (ffa->v.arr.elem_type == GGUF_TYPE_UINT64)
+                        fv = (int)((const uint64_t *)ffa->v.arr.data)[i];
+                    if (fv > max_ff)
+                        max_ff = fv;
+                }
+            }
+            if (max_ff > 0)
+                cfg->n_ff = max_ff;
+            else {
+                printf("llm: missing %s\n", key);
+                return 0;
+            }
+        }
+    }
     CFG_U("attention.head_count", n_head, -1);
     CFG_U("attention.head_count_kv", n_head_kv, cfg->n_head);
     CFG_U("attention.key_length", head_dim, cfg->n_embd / cfg->n_head);
@@ -694,11 +719,29 @@ static int q4e_config(void)
     return 1;
 }
 
-/* tensors converted to F32 rows at upload: no GEMV kernel reads them as is */
-static int f32_on_device(uint32_t type)
+static CUfunction f_q8_0_gemv, f_q5k_gemv, f_q8_0_row, f_q5k_row;
+static int packed_gemv;
+
+/* The GGUF type stays available for host reads. Upload and device consumers
+ * use the resident type, including slices and a tied embedding/output head. */
+static uint32_t device_weight_type(const gguf_tensor_info *ti)
 {
-    return type == GGML_TYPE_F32 || type == GGML_TYPE_BF16 ||
-           type == GGML_TYPE_Q8_0 || (type == GGML_TYPE_Q5_K && is_q35());
+    uint32_t type = ti->type;
+    if (type == GGML_TYPE_BF16)
+        return GGML_TYPE_F32;
+    if (type != GGML_TYPE_Q8_0 && type != GGML_TYPE_Q5_K)
+        return type;
+    /* Gemma4 PLE has its own Q5_K row consumer, independent of GEMV. */
+    if (type == GGML_TYPE_Q5_K && is_g4() && ti == w_ple_emb.ti)
+        return type;
+    if (!packed_gemv || ti->n_dims != 2 ||
+        ti->dims[0] % ggml_block_size(type) != 0 ||
+        strstr(ti->name, "_norm.weight") || strstr(ti->name, ".bias") ||
+        ti == w_rope_freqs.ti)
+        return GGML_TYPE_F32;
+    CUfunction gemv = type == GGML_TYPE_Q8_0 ? f_q8_0_gemv : f_q5k_gemv;
+    CUfunction row = type == GGML_TYPE_Q8_0 ? f_q8_0_row : f_q5k_row;
+    return gemv && (ti != w_emb.ti || row) ? type : GGML_TYPE_F32;
 }
 
 static int g4_config(void)
@@ -727,6 +770,7 @@ static int g4_config(void)
                         (const uint8_t *)pat->v.arr.data : NULL;
     if (g4_ple <= 0 || g4_producer < 2 || swa_hd <= 0)
         return 0;
+    const gguf_kv *ffa = gguf_kv_find(gguf, "gemma4.feed_forward_length");
     for (int l = 0; l < cfg->n_layers; l++) {
         int swa = pb ? pb[l] != 0 : (l % 6) != 5;
         g4_layers[l].swa = swa;
@@ -734,6 +778,15 @@ static int g4_config(void)
         g4_layers[l].rope_base = swa ? swa_base : cfg->rope_theta;
         g4_layers[l].kv_source = l < g4_producer ? l :
                                  swa ? g4_producer - 2 : g4_producer - 1;
+        g4_layers[l].ff = cfg->n_ff;
+        if (ffa && ffa->type == GGUF_TYPE_ARRAY && (uint64_t)l < ffa->v.arr.count) {
+            if (ffa->v.arr.elem_type == GGUF_TYPE_UINT32)
+                g4_layers[l].ff = (int)((const uint32_t *)ffa->v.arr.data)[l];
+            else if (ffa->v.arr.elem_type == GGUF_TYPE_INT32)
+                g4_layers[l].ff = ((const int32_t *)ffa->v.arr.data)[l];
+            else if (ffa->v.arr.elem_type == GGUF_TYPE_UINT64)
+                g4_layers[l].ff = (int)((const uint64_t *)ffa->v.arr.data)[l];
+        }
         if (g4_layers[l].kv_source < 0 ||
             g4_layers[l].kv_source >= g4_producer)
             return 0;
@@ -756,6 +809,7 @@ static int weight_bind(weight *w, const char *name, int optional)
     }
     uint32_t t = w->ti->type;
     if (t != GGML_TYPE_F32 && t != GGML_TYPE_BF16 && t != GGML_TYPE_Q8_0 &&
+        t != GGML_TYPE_Q4_0 && t != GGML_TYPE_Q4_1 &&
         t != GGML_TYPE_Q4_K && t != GGML_TYPE_Q5_K && t != GGML_TYPE_Q6_K) {
         printf("llm: tensor %s: unsupported type %s\n", name, ggml_type_name(t));
         return 0;
@@ -765,9 +819,8 @@ static int weight_bind(weight *w, const char *name, int optional)
 
 static size_t row_bytes(const weight *w, int K)
 {
-    if (f32_on_device(w->ti->type))
-        return (size_t)K * 4;
-    return (size_t)(K / 256) * ggml_type_size(w->ti->type);
+    uint32_t type = device_weight_type(w->ti);
+    return (size_t)(K / ggml_block_size(type)) * ggml_type_size(type);
 }
 
 static int weights_bind4(void);
@@ -1498,9 +1551,74 @@ static size_t weight_row_offset(const weight *w, int rows, int K)
     return (size_t)rows * row_bytes(w, K);
 }
 
+static CUfunction f_k3_prepack;
+
+static void k3_prepack_one(const weight *w, int N, int K)
+{
+    if (!f_k3_prepack || !w || !w->ti || !w->ptr || N <= 0 || K <= 0)
+        return;
+    int t = (int)w->ti->type;
+    if (t != GGML_TYPE_Q4_0 && t != GGML_TYPE_Q4_1 && t != GGML_TYPE_Q4_K &&
+        t != GGML_TYPE_Q5_K && t != GGML_TYPE_Q6_K && t != GGML_TYPE_Q8_0)
+        return;
+    CUdeviceptr ptr = w->ptr;
+    void *p[4] = { &ptr, &N, &K, &t };
+    kuLaunchKernel(f_k3_prepack, 1, 1, 1, 1, 1, 1, 0, NULL, p, NULL);
+}
+
+static void k3_prepack_ti(const weight *w)
+{
+    if (!w || !w->ti || w->ti->n_dims < 2)
+        return;
+    k3_prepack_one(w, (int)w->ti->dims[1], (int)w->ti->dims[0]);
+}
+
+static void k3_prepack_all(void)
+{
+    if (!f_k3_prepack)
+        return;
+    int E_ = cfg->n_embd;
+    int QD = cfg->n_head * cfg->head_dim;
+    for (int l = 0; l < layer_count_all(); l++) {
+        if (is_q35() && q35_rec[l]) {
+            k3_prepack_ti(&w_ssm_qkv[l]);
+            k3_prepack_ti(&w_ssm_z[l]);
+            k3_prepack_ti(&w_ssm_alpha[l]);
+            k3_prepack_ti(&w_ssm_beta[l]);
+            k3_prepack_ti(&w_ssm_out[l]);
+        } else {
+            if (ad->fused_qkv && w_qkv) {
+                k3_prepack_ti(&w_qkv[l]);
+            } else {
+                if (is_q35() && w_qg) {
+                    k3_prepack_one(&w_q[l], QD, E_);
+                    k3_prepack_one(&w_qg[l], QD, E_);
+                } else {
+                    k3_prepack_ti(&w_q[l]);
+                }
+                k3_prepack_ti(&w_k[l]);
+                k3_prepack_ti(&w_v[l]);
+            }
+            k3_prepack_ti(&w_o[l]);
+        }
+        if (ad->fused_gate_up && w_gate_up) {
+            k3_prepack_ti(&w_gate_up[l]);
+        } else {
+            k3_prepack_ti(&w_gate[l]);
+            k3_prepack_ti(&w_up[l]);
+        }
+        k3_prepack_ti(&w_down[l]);
+        if (w_inp_gate) k3_prepack_ti(&w_inp_gate[l]);
+        if (w_proj)     k3_prepack_ti(&w_proj[l]);
+    }
+    k3_prepack_ti(&w_ple_proj);
+    const weight *head = w_output.ti ? &w_output : &w_emb;
+    k3_prepack_ti(head);
+}
+
 static int weights_upload(void)
 {
-    uint64_t total = 0;
+    uint64_t total = 0, q8_bytes = 0, q5_bytes = 0;
     int n_up = 0;
     for (uint64_t i = 0; i < gguf->n_tensors; i++) {
         const gguf_tensor_info *ti = &gguf->tensors[i];
@@ -1572,10 +1690,9 @@ static int weights_upload(void)
             buf = (uint8_t *)dst;
             nb *= 2;
         }
-        /* no GEMV kernel reads Q8_0 (or Q5_K outside gemma4's row
-         * lookups): dequantize them to F32 rows (f32_on_device) */
-        if (ti->type != GGML_TYPE_BF16 && ti->type != GGML_TYPE_F32 &&
-            f32_on_device(ti->type)) {
+        uint32_t device_type = device_weight_type(ti);
+        if (device_type == GGML_TYPE_F32 &&
+            (ti->type == GGML_TYPE_Q8_0 || ti->type == GGML_TYPE_Q5_K)) {
             uint64_t nf = nb / ggml_type_size(ti->type) *
                           ggml_block_size(ti->type);
             float *dst = malloc((size_t)nf * 4);
@@ -1670,6 +1787,10 @@ static int weights_upload(void)
         CHECK(kuMemcpyHtoD(p, buf, (size_t)nb));
         free(buf);
         total += nb;
+        if (device_type == GGML_TYPE_Q8_0)
+            q8_bytes += nb;
+        if (device_type == GGML_TYPE_Q5_K)
+            q5_bytes += nb;
         n_up++;
         for (size_t k = 0; k < sizeof(primaries) / sizeof(primaries[0]); k++)
             if (primaries[k]->ti == ti)
@@ -1717,6 +1838,10 @@ static int weights_upload(void)
     }
     printf("llm: %d tensors, %.2f GiB on device\n",
            n_up, (double)total / (1024.0 * 1024.0 * 1024.0));
+    if (q8_bytes || q5_bytes)
+        printf("llm: packed weights Q8_0=%" PRIu64 " B, Q5_K=%" PRIu64 " B\n",
+               q8_bytes, q5_bytes);
+    k3_prepack_all();
     return 1;
 }
 
@@ -1728,13 +1853,18 @@ static CUmodule mod_handle;
 static CUfunction f_rms, f_gemv, f_silu, f_add, f_mul, f_rope, f_rope_plain,
                   f_gqa, f_gqa_sc,
                   f_q4k_gemv, f_q6k_gemv, f_q4k_row, f_q6k_row,
-                  f_q5k_row, f_gelu, f_scale;
+                  f_gelu, f_scale;
 /* qwen35 kernels (required for that architecture only) */
 static CUfunction f_ssm_conv, f_gdn, f_rope_part, f_sigmoid_mul;
 /* two-token step kernels (two x columns / one row per workgroup); NULL with a
  * cubin that lacks them */
 static CUfunction f_q4k_gemv2, f_q6k_gemv2, f_q4k_gemv3x2, f_add_rms_rows,
                   f_gqa_rows, f_q4k_gemvc3, f_q4k_gemvc3s1, f_q6k_gemvc3,
+                  f_q4_0_gemv, f_q4_0_gemv2, f_q4_0_gemvc3, f_q4_0_gemv3,
+                  f_q4_0_gemv3x2, f_q4_0_row,
+                  f_q4_1_gemv, f_q4_1_gemv2, f_q4_1_gemvc3,
+                  f_q4_0_gemm, f_q4_1_gemm, f_q4k_gemm, f_q5k_gemm,
+                  f_q6k_gemm, f_q8_0_gemm,
                   f_q4k_gemv2r, f_q4k_gemvc3r, f_q4k_gemvc6r,
                   f_q4k_gemvc7r, f_q4k_gemvc8r,
                   f_q6k_gemv2r, f_q6k_gemvc3r, f_q6k_gemvc6r,
@@ -1785,10 +1915,11 @@ static CUdeviceptr upload_const(float val, int n)
 }
 
 /* --prof: wall time per kernel class (each launch is waited for) */
-enum { P_RMS, P_ELT, P_ROPE, P_GQA, P_F32, P_Q4K, P_Q6K, P_IQ, P_HEAD, P_EMB,
-       P_D2H, P_ARG, P_SMP, P_N };
+enum { P_RMS, P_ELT, P_ROPE, P_GQA, P_F32, P_Q4K, P_Q6K, P_Q8, P_Q5K, P_IQ,
+       P_HEAD, P_EMB, P_D2H, P_ARG, P_SMP, P_N };
 static const char *const prof_name[P_N] = { "rmsnorm", "add/mul/silu", "rope",
-    "attention", "gemv f32", "gemv q4k", "gemv q6k", "gemv iq2s", "lm_head",
+    "attention", "gemv f32", "gemv q4k", "gemv q6k", "gemv q8_0", "gemv q5k",
+    "gemv iq2s", "lm_head",
     "emb row", "logits d2h", "argmax", "emit" };
 static int prof_on, prof_cat;
 static double prof_ms[P_N], prof_bytes[P_N];
@@ -2130,21 +2261,41 @@ static void k_gqa(CUdeviceptr q, CUdeviceptr Kc, CUdeviceptr Vc,
 static void w_gemv(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
 {
     CUdeviceptr wp = w->ptr;
+    uint32_t type = device_weight_type(w->ti);
     prof_cat = w == &w_emb || w == &w_output ? P_HEAD :
-               f32_on_device(w->ti->type) ? P_F32 :
-               w->ti->type == GGML_TYPE_Q4_K ? P_Q4K : P_Q6K;
+               type == GGML_TYPE_F32 ? P_F32 :
+               type == GGML_TYPE_Q8_0 ? P_Q8 :
+               type == GGML_TYPE_Q5_K ? P_Q5K :
+               (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q4_0 ||
+                type == GGML_TYPE_Q4_1) ? P_Q4K : P_Q6K;
     if (prof_on)
-        prof_bytes[prof_cat] += (double)gguf_tensor_nbytes(w->ti);
-    if (f32_on_device(w->ti->type)) {
+        prof_bytes[prof_cat] += (double)N * row_bytes(w, K);
+    if (type == GGML_TYPE_F32) {
         CUdeviceptr nb = 0;
         void *p[6] = { &wp, &x, &nb, &y, &N, &K };
         launch1d(f_gemv, N * 32, 64, p);
+    } else if (type == GGML_TYPE_Q4_0 && f_q4_0_gemv) {
+        void *p[5] = { &wp, &x, &y, &N, &K };
+        int warps = (N + 15) / 16;
+        if (warps > gemv_warp_cap)
+            warps = gemv_warp_cap;
+        launch1d(f_q4_0_gemv, warps * 32, 256, p);
+    } else if (type == GGML_TYPE_Q4_1 && f_q4_1_gemv) {
+        void *p[5] = { &wp, &x, &y, &N, &K };
+        int warps = (N + 15) / 16;
+        if (warps > gemv_warp_cap)
+            warps = gemv_warp_cap;
+        launch1d(f_q4_1_gemv, warps * 32, 256, p);
+    } else if (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_K) {
+        void *p[5] = { &wp, &x, &y, &N, &K };
+        launch1d(type == GGML_TYPE_Q8_0 ? f_q8_0_gemv : f_q5k_gemv,
+                 N * 32, 128, p);
     } else {
         /* Keep large vocabulary launches within the Q4_K kernel's tested row range. */
         int chunk = w->ti->type == GGML_TYPE_Q4_K && N > 65536 ? 65536 : N;
         for (int row = 0; row < N; row += chunk) {
             int nr = N - row < chunk ? N - row : chunk;
-            CUdeviceptr wr = wp + (size_t)row * (K / 256) * 144;
+            CUdeviceptr wr = wp + weight_row_offset(w, row, K);
             CUdeviceptr yr = y + (size_t)row * 4;
             int warps = (nr + 15) / 16;
             if (warps > gemv_warp_cap)
@@ -2201,7 +2352,8 @@ static int w_gemv_n(const weight *const *w, const CUdeviceptr *y, const int *N,
         CUfunction f3 = t == GGML_TYPE_Q4_K ?
                         (q4_packed ? f_q4k_gemv3r : f_q4k_gemv3) :
                         t == GGML_TYPE_Q6_K ?
-                        (q6_packed ? f_q6k_gemv3r : f_q6k_gemv3) : NULL;
+                        (q6_packed ? f_q6k_gemv3r : f_q6k_gemv3) :
+                        t == GGML_TYPE_Q4_0 ? f_q4_0_gemv3 : NULL;
         while (f3 && j < n && j - i < 3 && (int)w[j]->ti->type == t)
             j++;
         if (fuse_rope && j == n) {
@@ -2226,7 +2378,8 @@ static int w_gemv_n(const weight *const *w, const CUdeviceptr *y, const int *N,
         }
         CUdeviceptr W[3] = { 0, 0, 0 }, Y[3] = { 0, 0, 0 };
         int NN[3] = { 0, 0, 0 }, warps = 0;
-        prof_cat = t == GGML_TYPE_Q4_K ? P_Q4K : P_Q6K;
+        prof_cat = (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q4_0 ||
+                    t == GGML_TYPE_Q4_1) ? P_Q4K : P_Q6K;
         for (int m = i; m < j; m++) {
             W[m - i] = w[m]->ptr;
             Y[m - i] = y[m];
@@ -2337,9 +2490,21 @@ static void k_rope_qk(CUdeviceptr q, CUdeviceptr k, int pos0)
 static void emb_row(int tok, CUdeviceptr y)
 {
     int K = cfg->n_embd;
-    if (w_emb.ti->type == GGML_TYPE_F32) {
+    uint32_t type = device_weight_type(w_emb.ti);
+    if (type == GGML_TYPE_F32) {
         CHECK(kuMemcpyDtoD(y, w_emb.ptr + (CUdeviceptr)tok * K * 4,
                            (size_t)K * 4));
+    } else if (type == GGML_TYPE_Q4_0 && f_q4_0_row) {
+        void *p[4] = { &w_emb.ptr, &y, &tok, &K };
+        prof_cat = P_EMB;
+        launch1d(f_q4_0_row, K / 32, 32, p);
+    } else if (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_K) {
+        void *p[4] = { &w_emb.ptr, &y, &tok, &K };
+        prof_cat = P_EMB;
+        if (type == GGML_TYPE_Q8_0)
+            launch1d(f_q8_0_row, K, 64, p);
+        else
+            launch1d(f_q5k_row, K / 256, 64, p);
     } else if (d_emb_src && !q4_packed && !q6_packed) {
         int rb = (K / 256) * (w_emb.ti->type == GGML_TYPE_Q4_K ? 144 : 210);
         CHECK(kuMemcpyDtoD(d_emb_src, w_emb.ptr + (size_t)tok * rb,
@@ -2624,16 +2789,17 @@ static void step(int tok, int pos, float *logits)
 static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
                     int T)
 {
-    /* Single-column large-vocab Q4_K stays within the tested 65536-row
-     * chunks; the multi-column kernels grid-stride over all N, so T columns
-     * share one weight read instead of T chunked passes. */
-    if (w->ti->type == GGML_TYPE_Q4_K && N > 65536 && T == 1) {
+    if (T == 1) {
         w_gemv(w, x, y, N, K);
         return;
     }
     CUfunction f = NULL;
     int is4 = w->ti->type == GGML_TYPE_Q4_K;
+    int is5 = w->ti->type == GGML_TYPE_Q5_K;
     int is6 = w->ti->type == GGML_TYPE_Q6_K;
+    int is8 = w->ti->type == GGML_TYPE_Q8_0;
+    int is40 = w->ti->type == GGML_TYPE_Q4_0;
+    int is41 = w->ti->type == GGML_TYPE_Q4_1;
     /* multi-x kernels share one weight read across T x-columns; LLM_MX=0
      * forces the per-column fallback */
     static int mx = -1;
@@ -2641,12 +2807,38 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
         const char *e = getenv("LLM_MX");
         mx = e ? atoi(e) : 1;
     }
+    if (mx && T >= 2) {
+        CUfunction fg = NULL;
+        if (is40)      fg = f_q4_0_gemm;
+        else if (is41) fg = f_q4_1_gemm;
+        else if (is4)  fg = f_q4k_gemm;
+        else if (is5)  fg = f_q5k_gemm;
+        else if (is6)  fg = f_q6k_gemm;
+        else if (is8)  fg = f_q8_0_gemm;
+        if (fg) {
+            CUdeviceptr wp = w->ptr;
+            prof_cat = w == &w_emb || w == &w_output ? P_HEAD :
+                       (is4 || is40 || is41) ? P_Q4K : P_Q6K;
+            if (prof_on)
+                prof_bytes[prof_cat] += (double)gguf_tensor_nbytes(w->ti);
+            int warps = (N + 15) / 16;
+            if (warps > gemv_warp_cap)
+                warps = gemv_warp_cap;
+            void *p[6] = { &wp, &x, &y, &T, &N, &K };
+            launch1d(fg, warps * 32, 256, p);
+            return;
+        }
+    }
     if (mx) {
         if (T == 2) {
             if (is4)
                 f = q4_packed && f_q4k_gemv2r ? f_q4k_gemv2r : f_q4k_gemv2;
             else if (is6)
                 f = q6_packed && f_q6k_gemv2r ? f_q6k_gemv2r : f_q6k_gemv2;
+            else if (is40)
+                f = f_q4_0_gemv2;
+            else if (is41)
+                f = f_q4_1_gemv2;
         } else if (T == 3) {
             if (is4)
                 f = q4_packed && f_q4k_gemvc3r ? f_q4k_gemvc3r :
@@ -2654,6 +2846,10 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
                      f_q4k_gemvc3s1 : f_q4k_gemvc3);
             else if (is6)
                 f = q6_packed && f_q6k_gemvc3r ? f_q6k_gemvc3r : f_q6k_gemvc3;
+            else if (is40)
+                f = f_q4_0_gemvc3;
+            else if (is41)
+                f = f_q4_1_gemvc3;
         } else if (T == 6 || T == 7 || T == 8) {
             if (is4) {
                 f = T == 6 ? f_q4k_gemvc6r :
@@ -2709,8 +2905,13 @@ static void w_gemv2_qkv(const weight *const *w, const CUdeviceptr *y,
     int i = 0;
     while (i < 3) {
         int j = i + 1;
+        CUfunction f3x2 = NULL;
         if (f_q4k_gemv3x2 && w[i]->ti->type == GGML_TYPE_Q4_K)
-            while (j < 3 && w[j]->ti->type == GGML_TYPE_Q4_K)
+            f3x2 = f_q4k_gemv3x2;
+        else if (f_q4_0_gemv3x2 && w[i]->ti->type == GGML_TYPE_Q4_0)
+            f3x2 = f_q4_0_gemv3x2;
+        if (f3x2)
+            while (j < 3 && w[j]->ti->type == w[i]->ti->type)
                 j++;
         if (j - i < 2) {
             w_gemv2(w[i], x, y[i], N[i], K);
@@ -2730,7 +2931,7 @@ static void w_gemv2_qkv(const weight *const *w, const CUdeviceptr *y,
         }
         void *p[11] = { &W[0], &Y[0], &NN[0], &W[1], &Y[1], &NN[1],
                         &W[2], &Y[2], &NN[2], &x, &K };
-        launch1d(f_q4k_gemv3x2, warps * 32, 256, p);
+        launch1d(f3x2, warps * 32, 256, p);
         i = j;
     }
 }
@@ -2760,7 +2961,7 @@ static void k_gqa_rows(CUdeviceptr q, CUdeviceptr Kc, CUdeviceptr Vc,
                        CUdeviceptr out, int T, int pos0)
 {
     int heads = cfg->n_head, kv = cfg->n_head_kv, hd = cfg->head_dim;
-    if (!f_gqa_rows || E.attn_softcap > 0 || pos0 + T > 2048) {
+    if (!f_gqa_rows || E.attn_softcap > 0) {
         size_t QD = (size_t)heads * hd;
         for (int t = 0; t < T; t++)
             k_gqa(q + t * QD * 4, Kc, Vc, out + t * QD * 4, pos0 + t + 1);
@@ -2966,9 +3167,10 @@ static void g4_forward_device(const int *toks, int T, int pos0, int *out,
         w_gemvN(&w_o[l], bao, bx2, E_, QD, T);
         k_rms_add(bx2, w_attn_post_norm[l].ptr, xs, bx2, T, E_);
         k_rms(bx2, w_ffn_norm[l].ptr, bxn2, T, E_);
-        w_gemv2_fused(&w_gate[l], &w_up[l], bxn2, bg, bu, FF, E_, T);
-        k_gelu_mul(bg, bu, bh, T * FF);
-        w_gemvN(&w_down[l], bh, bf, E_, FF, T);
+        int FFl = g4_layers[l].ff > 0 ? g4_layers[l].ff : FF;
+        w_gemv2_fused(&w_gate[l], &w_up[l], bxn2, bg, bu, FFl, E_, T);
+        k_gelu_mul(bg, bu, bh, T * FFl);
+        w_gemvN(&w_down[l], bh, bf, E_, FFl, T);
         CUdeviceptr xo = xs == bx ? bxm : bx;
         k_rms_add(bf, w_ffn_post_norm[l].ptr, bx2, xo, T, E_);
         w_gemvN(&w_inp_gate[l], xo, bg, P, E_, T);
@@ -3164,8 +3366,15 @@ static void q35_layer(int l, int T, int pos0, int snap)
             ssn = q35_ssm_snap + (size_t)r * (Q35_VERIFY_T - 1) *
                                  q35_ssm_floats() * 4;
         }
-        w_gemvN(&w_ssm_qkv[l], bxn, bc35, C, E_, T);
-        w_gemvN(&w_ssm_z[l], bxn, bz35, VD, E_, T);
+        if (T == 1) {
+            const weight *ws[2] = { &w_ssm_qkv[l], &w_ssm_z[l] };
+            CUdeviceptr ys[2] = { bc35, bz35 };
+            int ns[2] = { C, VD };
+            w_gemv_n(ws, ys, ns, 2, bxn, E_, -1);
+        } else {
+            w_gemvN(&w_ssm_qkv[l], bxn, bc35, C, E_, T);
+            w_gemvN(&w_ssm_z[l], bxn, bz35, VD, E_, T);
+        }
         w_gemvN(&w_ssm_alpha[l], bxn, bal35, Hv, E_, T);
         w_gemvN(&w_ssm_beta[l], bxn, bbe35, Hv, E_, T);
         k_ssm_conv(bc35, cst, w_ssm_conv[l].ptr, bc35, csn, T, C, K);
@@ -3179,24 +3388,47 @@ static void q35_layer(int l, int T, int pos0, int snap)
         CUdeviceptr Vc = dV + (size_t)q35_slot[l] * kv_layer_stride() * 4;
         CUdeviceptr kt = Kc + (size_t)pos0 * KD * 4;
         CUdeviceptr vt = Vc + (size_t)pos0 * KD * 4;
-        w_gemvN(&w_q[l], bxn, bq, QD, E_, T);
-        w_gemvN(&w_qg[l], bxn, bqg35, QD, E_, T);
-        w_gemvN(&w_k[l], bxn, kt, KD, E_, T);
-        w_gemvN(&w_v[l], bxn, vt, KD, E_, T);
+        if (T == 1) {
+            const weight *ws[3] = { &w_q[l], &w_k[l], &w_v[l] };
+            CUdeviceptr ys[3] = { bq, kt, vt };
+            int ns[3] = { QD, KD, KD };
+            w_gemv_n(ws, ys, ns, 3, bxn, E_, -1);
+            w_gemvN(&w_qg[l], bxn, bqg35, QD, E_, 1);
+        } else {
+            w_gemvN(&w_q[l], bxn, bq, QD, E_, T);
+            w_gemvN(&w_qg[l], bxn, bqg35, QD, E_, T);
+            w_gemvN(&w_k[l], bxn, kt, KD, E_, T);
+            w_gemvN(&w_v[l], bxn, vt, KD, E_, T);
+        }
         k_rms(bq, w_q_norm[l].ptr, bq, T * nh, hd);
         k_rms(kt, w_k_norm[l].ptr, kt, T * nkv, hd);
         k_rope_part(bq, T * nh, nh, pos0);
         k_rope_part(kt, T * nkv, nkv, pos0);
-        for (int t = 0; t < T; t++)
-            k_gqa(bq + (size_t)t * QD * 4, Kc, Vc,
-                  bao + (size_t)t * QD * 4, pos0 + t + 1);
+        if (T > 1 && f_gqa_rows) {
+            k_gqa_rows(bq, Kc, Vc, bao, T, pos0);
+        } else {
+            for (int t = 0; t < T; t++)
+                k_gqa(bq + (size_t)t * QD * 4, Kc, Vc,
+                      bao + (size_t)t * QD * 4, pos0 + t + 1);
+        }
         k_sigmoid_mul(bao, bqg35, bao, T * QD);
         w_gemvN(&w_o[l], bao, bx2, E_, QD, T);
     }
-    k_add(bx, bx2, bx, T * E_);
-    k_rms(bx, w_ffn_norm[l].ptr, bxn, T, E_);
-    w_gemvN(&w_gate[l], bxn, bg, FF, E_, T);
-    w_gemvN(&w_up[l], bxn, bu, FF, E_, T);
+    if (T == 1 && f_add_rms) {
+        k_add_rms(bx, bx2, bx, w_ffn_norm[l].ptr, bxn, E_);
+    } else {
+        k_add(bx, bx2, bx, T * E_);
+        k_rms(bx, w_ffn_norm[l].ptr, bxn, T, E_);
+    }
+    if (T == 1) {
+        const weight *wg[2] = { &w_gate[l], &w_up[l] };
+        CUdeviceptr yg[2] = { bg, bu };
+        int ng[2] = { FF, FF };
+        w_gemv_n(wg, yg, ng, 2, bxn, E_, -1);
+    } else {
+        w_gemvN(&w_gate[l], bxn, bg, FF, E_, T);
+        w_gemvN(&w_up[l], bxn, bu, FF, E_, T);
+    }
     k_silu_mul(bg, bu, bh, T * FF);
     w_gemvN(&w_down[l], bh, bf, E_, FF, T);
     k_add(bx, bf, bx, T * E_);
@@ -6672,11 +6904,11 @@ static int kv_alloc(int with_batch, int T)
     dff = allocf(E_); dxa = allocf(E_); dxb = allocf(E_);
     dlogits = allocf(cfg->n_vocab);
     CHECK(kuMemAlloc(&d_greedy, sizeof(int)));
-    CHECK(kuMemAlloc(&d_greedy2, 8 * sizeof(int)));
+    CHECK(kuMemAlloc(&d_greedy2, (size_t)(T > 8 ? T : 8) * sizeof(int)));
     d_ff_ones = upload_const(1.0f, cfg->head_dim / 2);
-    /* scale rows tiled 8x so a flat T-row mul stays in bounds */
-    d_escale = upload_const(sqrtf((float)E_), 8 * E_);
-    /* row-lookup scratch: 8 contiguous rows so a T-token step copies all
+    /* scale rows tiled so a flat T-row mul stays in bounds */
+    d_escale = upload_const(sqrtf((float)E_), (T > 8 ? T : 8) * E_);
+    /* row-lookup scratch: T contiguous rows so a T-token step copies all
      * rows first and decodes them in one launch; the huge embd/PLE
      * segments would otherwise pay a multi-ms attach per launch */
     if (!q4_packed && !q6_packed) {
@@ -6686,11 +6918,11 @@ static int kv_alloc(int with_batch, int T)
         else if (w_emb.ti->type == GGML_TYPE_Q6_K)
             rb = (size_t)(E_ / 256) * 210;
         if (rb)
-            CHECK(kuMemAlloc(&d_emb_src, (rb * 8 + 15) & ~(size_t)15));
+            CHECK(kuMemAlloc(&d_emb_src, (rb * (size_t)(T > 8 ? T : 8) + 15) & ~(size_t)15));
     }
     if (is_g4()) {
         size_t pleb = (size_t)(cfg->n_layers * g4_ple / 256) * 176;
-        CHECK(kuMemAlloc(&d_ple_src, (pleb * 8 + 15) & ~(size_t)15));
+        CHECK(kuMemAlloc(&d_ple_src, (pleb * (size_t)(T > 8 ? T : 8) + 15) & ~(size_t)15));
     }
     if (ad->rope == ROPE_PAIR && f_q4q6k_gemv3r_rope && q4_packed && q6_packed &&
         !ad->fused_qkv && !ad->qkv_bias && !ad->qk_norm) {
@@ -6722,14 +6954,15 @@ static int kv_alloc(int with_batch, int T)
         bg = allocf((size_t)T * FF); bu = allocf((size_t)T * FF);
         bgu = allocf((size_t)T * 2 * FF);
         bh = allocf((size_t)T * FF); bf = allocf((size_t)T * E_);
-        bl = allocf((size_t)T * cfg->n_vocab);
+        bl = allocf((size_t)(T > 16 ? 16 : T) * cfg->n_vocab);
         bxm = allocf((size_t)T * E_);
     }
     if (is_g4()) {
         int LP = cfg->n_layers * g4_ple;
-        g4ple = allocf((size_t)8 * LP);
-        g4u = allocf((size_t)8 * LP);
-        d_ple_scale = upload_const(sqrtf((float)g4_ple / 2.0f), 8 * LP);
+        int g4_T = T > 8 ? T : 8;
+        g4ple = allocf((size_t)g4_T * LP);
+        g4u = allocf((size_t)g4_T * LP);
+        d_ple_scale = upload_const(sqrtf((float)g4_ple / 2.0f), g4_T * LP);
         d_ones4 = upload_const(1.0f, cfg->n_head_kv * cfg->head_dim);
     }
     if (is_q35() || is_q4e()) {
@@ -7060,6 +7293,8 @@ static int kuda_setup(const char *cubin_path)
         { &f_q4q6k_gemv3r_rope, "q4q6k_gemv3r_rope" },
         { &f_q4k_gemv3r_rope, "q4k_gemv3r_rope" },
         { &f_argmax, "argmax_f32" },
+        { &f_q8_0_gemv, "q8_0_gemv" }, { &f_q5k_gemv, "q5k_gemv" },
+        { &f_q8_0_row, "q8_0_row" },
         { &f_q5k_row, "q5k_row" }, { &f_gelu, "gelu" },
         { &f_scale, "scale_f32" },
         { &f_gelu_mul, "gelu_mul" }, { &f_rms_add, "rms_add" },
@@ -7091,10 +7326,22 @@ static int kuda_setup(const char *cubin_path)
         { &f_add_rms_rows, "add_rmsnorm_rows" },
         { &f_gqa_rows, "attention_decode_gqa_rows" },
         { &f_iq2s_gemv, "iq2s_gemv" },
+        { &f_q4_0_gemv, "q4_0_gemv" }, { &f_q4_0_gemv2, "q4_0_gemv2" },
+        { &f_q4_0_gemvc3, "q4_0_gemvc3" }, { &f_q4_0_gemv3, "q4_0_gemv3" },
+        { &f_q4_0_gemv3x2, "q4_0_gemv3x2" }, { &f_q4_0_row, "q4_0_row" },
+        { &f_q4_1_gemv, "q4_1_gemv" }, { &f_q4_1_gemv2, "q4_1_gemv2" },
+        { &f_q4_1_gemvc3, "q4_1_gemvc3" },
+        { &f_q5k_gemv, "q5k_gemv" }, { &f_q8_0_gemv, "q8_0_gemv" },
+        { &f_q4_0_gemm, "q4_0_gemm" }, { &f_q4_1_gemm, "q4_1_gemm" },
+        { &f_q4k_gemm, "q4k_gemm" }, { &f_q5k_gemm, "q5k_gemm" },
+        { &f_q6k_gemm, "q6k_gemm" }, { &f_q8_0_gemm, "q8_0_gemm" },
+        { &f_k3_prepack, "k3_prepack" },
     };
     for (unsigned i = 0; i < sizeof(opt) / sizeof(opt[0]); i++)
         if (kuModuleGetFunction(opt[i].f, mod, opt[i].name) != KUDA_SUCCESS)
             *opt[i].f = NULL;
+    const char *pq = getenv("LLM_PACKED_GEMV");
+    packed_gemv = !pq || strcmp(pq, "0") != 0;
     q4_packed = f_q4k_gemvr && f_q4k_gemv3r && f_q4k_rowr;
     q6_packed = f_q6k_gemvr && f_q6k_gemv3r && f_q6k_rowr;
     CHECK(kuModuleGetFunction(&f_q4k_gemv, mod, "q4k_gemv"));
@@ -7372,17 +7619,24 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
      * single-column one (selftest: pair==incr), so only positions a fresh
      * prefill would write with the same chunking may be kept. */
     const char *pb = getenv("LLM_PB");
-    int cap4 = pb ? atoi(pb) : 8;
+    int max_cap4 = (f_q4k_gemm && f_q6k_gemm) ? 32 : 8;
+    int cap4 = pb ? atoi(pb) : max_cap4;
     if (cap4 < 1) cap4 = 1;
-    if (cap4 > 8) cap4 = 8;
-    int cap = 8;
+    if (cap4 > max_cap4) cap4 = max_cap4;
+    int max_cap = 8;
+    if (f_q4k_gemm && f_q6k_gemm && cfg->n_embd > 512) {
+        if (is_g4()) max_cap = 32;
+        else         max_cap = 128;
+    }
+    int cap = max_cap;
     /* Unsupported eight-column kernels fall back to rereading each weight. */
     if (f_q4k_gemvc3 && f_q6k_gemvc3 &&
-        !(f_q4k_gemvc8r && f_q6k_gemvc8r))
+        !(f_q4k_gemvc8r && f_q6k_gemvc8r) &&
+        !(f_q4k_gemm && f_q6k_gemm))
         cap = 3;
     if (pb) cap = atoi(pb);
     if (cap < 1) cap = 1;
-    if (cap > 8) cap = 8;
+    if (cap > max_cap) cap = max_cap;
     int cap_now = is_g4() ? cap4 : cap;
     /* speculative decode: a drafted next token is verified in the same weight
      * read as the token being emitted.  Greedy only - sampling needs the
@@ -7916,7 +8170,12 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
         return NULL;
     }
 #endif
-    if (!kv_alloc(1, 8) || !weights_upload()) {
+    int alloc_T = 8;
+    if (f_q4k_gemm && f_q6k_gemm) {
+        if (is_g4()) alloc_T = 32;
+        else         alloc_T = 128;
+    }
+    if (!kv_alloc(1, alloc_T) || !weights_upload()) {
         q4e_ple_shard_close();
         gguf_close(gguf);
         gguf = NULL;

@@ -49,6 +49,27 @@ __device__ static inline uint16_t qk_rd16(const uint8_t *p)
     return (uint16_t)(p[0] | (p[1] << 8));
 }
 
+__device__ static inline float qk_packed_h2f(uint16_t h)
+{
+#ifdef KUDA_SIM
+    return qk_h2f(h);
+#elif defined(__NVCC__)
+    return qk_h2f_hw(h);
+#else
+    /* kudacc's portable path avoids a normalization loop and the
+     * vector half-unpack operation unsupported by the sm_87 backend. */
+    uint32_t exp = (h >> 10) & 31u, fraction = h & 1023u;
+    uint32_t sign = (uint32_t)(h & 32768u) << 16;
+    uint32_t normal_mask = 0u - (uint32_t)(exp != 0);
+    uint32_t wide_exp = exp + 112u + 112u * (uint32_t)(exp == 31);
+    union { uint32_t u; float f; } value, subnormal;
+    subnormal.f = (float)fraction * 5.9604644775390625e-8f;  /* 2^-24 */
+    value.u = sign | ((((wide_exp << 23) | (fraction << 13)) & normal_mask) |
+                      (subnormal.u & ~normal_mask));
+    return value.f;
+#endif
+}
+
 /* 6-bit packed scale/min of Q4_K sub-block j (0..7) from the 12 scale bytes */
 __device__ static inline void qk_scale_min(const uint8_t *sc, int j,
                                            float *s, float *m)

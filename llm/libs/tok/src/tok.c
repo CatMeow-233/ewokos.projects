@@ -1,13 +1,13 @@
 /*
  * tok.c - unified GGUF tokenizer for the generic llm engine.
  *
- * gpt2 family (byte-level BPE): Llama-3 / Qwen2 / Qwen3.  The pre-tokenizer
- * is a hand scanner equivalent to the tokenizer.json regex (leftmost-first
- * alternation):
+ * gpt2 family (byte-level BPE): Llama-3 / Qwen2 / Qwen3 / Qwen3.5.
+ * The pre-tokenizer scans tokenizer.json regex alternatives leftmost first:
  *   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|
  *   ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
  * tokenizer.ggml.pre == "llama3" groups digits in runs of up to three;
  * qwen2/gpt-2 style pre-tokenizers emit one digit per chunk.
+ * "qwen35" also includes \p{M} in letter runs and excludes it from punctuation.
  *
  * llama family (SentencePiece unigram vocab): Mistral / Gemma / Phi-3 /
  * Llama-2.  Spaces are escaped to U+2581 and a leading marker is prepended;
@@ -19,7 +19,7 @@
  * newline runs use a direct token when available.  Unmatched UTF-8 bytes use
  * <0xXX> tokens rather than GPT-2's byte-to-Unicode encoding.
  *
- * \p{L}/\p{N} use unicodedata-exact generated range tables.
+ * \p{L}/\p{M}/\p{N} use generated Unicode category ranges.
  */
 #include <tok.h>
 #include <stdlib.h>
@@ -127,6 +127,12 @@ static int pairtab_get(const pairtab *t, uint64_t key, uint32_t *val)
 
 /* ---------------- tokenizer state ---------------- */
 
+enum pretoken_mode {
+	PRE_DEFAULT,       /* qwen2-style */
+	PRE_LLAMA3,
+	PRE_QWEN35,
+};
+
 struct tok {
 	char **tokens;      /* id -> string */
 	uint8_t *ttype;     /* ggml token type */
@@ -139,7 +145,7 @@ struct tok {
 	char **symstr;
 	uint32_t n_sym, cap_sym;
 	pairtab merges;
-	int digits3;        /* llama3 pre-tokenizer digit grouping */
+	enum pretoken_mode pre;
 	/* SPM */
 	int spm_maxlen;     /* longest normal piece, bytes */
 	int32_t byte_ids[256];
@@ -282,16 +288,22 @@ static int in_ranges(uint32_t cp, const uint32_t r[][2], int n)
 	return 0;
 }
 
-static int is_letter(uint32_t cp)
+static int is_word_char(uint32_t cp, enum pretoken_mode pre)
 {
 	return in_ranges(cp, uni_letter_ranges,
-			 (int)(sizeof(uni_letter_ranges) / sizeof(uni_letter_ranges[0])));
+			 (int)(sizeof(uni_letter_ranges) / sizeof(uni_letter_ranges[0]))) ||
+	       (pre == PRE_QWEN35 &&
+		in_ranges(cp, uni_qwen35_word_extra,
+			  (int)(sizeof(uni_qwen35_word_extra) / sizeof(uni_qwen35_word_extra[0]))));
 }
 
-static int is_number(uint32_t cp)
+static int is_number(uint32_t cp, enum pretoken_mode pre)
 {
 	return in_ranges(cp, uni_number_ranges,
-			 (int)(sizeof(uni_number_ranges) / sizeof(uni_number_ranges[0])));
+			 (int)(sizeof(uni_number_ranges) / sizeof(uni_number_ranges[0]))) ||
+	       (pre == PRE_QWEN35 &&
+		in_ranges(cp, uni_qwen35_number_extra,
+			  (int)(sizeof(uni_qwen35_number_extra) / sizeof(uni_qwen35_number_extra[0]))));
 }
 
 static int is_space(uint32_t cp)
@@ -365,12 +377,15 @@ tok *tok_load(const gguf_context *g)
 	if (!is_spm) {
 		if (!is_gemma4) {
 			const char *pre = gguf_str(g, "tokenizer.ggml.pre");
-			if (pre)
-				b->digits3 = strcmp(pre, "llama3") == 0 ||
-					     strcmp(pre, "llama-bpe") == 0;
-			else {
+			if (pre) {
+				if (strcmp(pre, "qwen35") == 0)
+					b->pre = PRE_QWEN35;
+				else if (strcmp(pre, "llama3") == 0 || strcmp(pre, "llama-bpe") == 0)
+					b->pre = PRE_LLAMA3;
+			} else {
 				const char *arch = gguf_str(g, "general.architecture");
-				b->digits3 = arch && strcmp(arch, "llama") == 0;
+				if (arch && strcmp(arch, "llama") == 0)
+					b->pre = PRE_LLAMA3;
 			}
 		}
 		uint32_t mcap = 4096;
@@ -476,7 +491,7 @@ static int lower_ascii(uint32_t c)
 }
 
 /* one pre-token chunk [i, *end); returns 0 at end of input */
-static int pretoken_next(const char *s, int len, int i, int *end, int digits3)
+static int pretoken_next(const char *s, int len, int i, int *end, enum pretoken_mode pre)
 {
 	if (i >= len)
 		return 0;
@@ -501,24 +516,26 @@ static int pretoken_next(const char *s, int len, int i, int *end, int digits3)
 		}
 	}
 
-	/* alt 2: [^\r\n\p{L}\p{N}]?\p{L}+ */
+	/* alt 2: [^\r\n\p{L}\p{N}]?\p{L}+ (qwen35: [\p{L}\p{M}]+ body).
+	 * A leading Mark can match the optional prefix in qwen35. Starting
+	 * the run at that Mark consumes the same span, even for a lone Mark. */
 	{
 		int p = i;
 		uint32_t c0 = cp;
 		int j0 = j;
-		if (c0 != '\r' && c0 != '\n' && !is_letter(c0) && !is_number(c0)) {
+		if (c0 != '\r' && c0 != '\n' && !is_word_char(c0, pre) && !is_number(c0, pre)) {
 			p = j;
 			if (p < len)
 				c0 = utf8_get(s, len, &j0);
 			else
 				c0 = 0;
 		}
-		if (p < len && is_letter(c0)) {
+		if (p < len && is_word_char(c0, pre)) {
 			int k = j0;
 			while (k < len) {
 				int k2 = k;
 				uint32_t c = utf8_get(s, len, &k2);
-				if (!is_letter(c))
+				if (!is_word_char(c, pre))
 					break;
 				k = k2;
 			}
@@ -528,12 +545,12 @@ static int pretoken_next(const char *s, int len, int i, int *end, int digits3)
 	}
 
 	/* alt 3: \p{N}{1,3} (llama3) or \p{N} (qwen2/gpt-2) */
-	if (is_number(cp)) {
-		int k = j, cnt = 1, lim = digits3 ? 3 : 1;
+	if (is_number(cp, pre)) {
+		int k = j, cnt = 1, lim = pre == PRE_LLAMA3 ? 3 : 1;
 		while (cnt < lim && k < len) {
 			int k2 = k;
 			uint32_t c = utf8_get(s, len, &k2);
-			if (!is_number(c))
+			if (!is_number(c, pre))
 				break;
 			k = k2;
 			cnt++;
@@ -542,7 +559,7 @@ static int pretoken_next(const char *s, int len, int i, int *end, int digits3)
 		return 1;
 	}
 
-	/* alt 4: ' '?[^\s\p{L}\p{N}]+[\r\n]* */
+	/* alt 4: ' '?[^\s\p{L}\p{N}]+[\r\n]* (qwen35 also excludes \p{M}) */
 	{
 		int p = i;
 		uint32_t c0 = cp;
@@ -554,12 +571,13 @@ static int pretoken_next(const char *s, int len, int i, int *end, int digits3)
 			else
 				c0 = 0;
 		}
-		if (p < len && c0 && !is_space(c0) && !is_letter(c0) && !is_number(c0)) {
+		if (p < len && c0 && !is_space(c0) &&
+		    !is_word_char(c0, pre) && !is_number(c0, pre)) {
 			int k = j0;
 			while (k < len) {
 				int k2 = k;
 				uint32_t c = utf8_get(s, len, &k2);
-				if (is_space(c) || is_letter(c) || is_number(c))
+				if (is_space(c) || is_word_char(c, pre) || is_number(c, pre))
 					break;
 				k = k2;
 			}
@@ -849,7 +867,7 @@ static int encode_segment(tok *b, const char *text, int len,
 	int p = 0;
 	while (p < len) {
 		int e;
-		if (!pretoken_next(text, len, p, &e, b->digits3) || e <= p)
+		if (!pretoken_next(text, len, p, &e, b->pre) || e <= p)
 			return -1;
 		if (bpe_chunk(b, text + p, e - p, ids, max, n))
 			return -1;
