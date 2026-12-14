@@ -112,35 +112,55 @@ static int split_argv(char* cmd, char** argv, int max) {
     return n;
 }
 
-/* write everything, polling on POLLOUT when the pipe/socket is full */
+/* monotonic milliseconds, for total-time deadlines */
+static long mono_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000L + t.tv_nsec / 1000000L;
+}
+
+/* write everything, polling on POLLOUT when the pipe/socket is full.
+ * Bounded by a TOTAL deadline: on EwokOS a stale readiness edge can make
+ * poll() return instantly forever, so a per-poll timeout alone would spin
+ * inside this call and wedge the single-threaded relay. */
 static int write_all(int fd, const void* buf, size_t len, int timeout_ms) {
     const uint8_t* p = (const uint8_t*)buf;
     size_t done = 0;
+    long start = mono_ms();
     while(done < len) {
         ssize_t n = write(fd, p + done, len - done);
         if(n > 0) { done += (size_t)n; continue; }
         if(n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
             return -1;
+        long now = mono_ms();
+        if(now - start >= timeout_ms) return -1;
         struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-        if(poll(&pfd, 1, timeout_ms) <= 0)
+        long p0 = mono_ms();
+        if(poll(&pfd, 1, (int)(timeout_ms - (now - start))) <= 0)
             return -1;
+        if(mono_ms() - p0 < 1) usleep(1000); /* instant stale wake: back off */
     }
     return 0;
 }
 
-/* read everything, bounded by a poll timeout */
+/* read everything, bounded by a TOTAL deadline (see write_all). */
 static int read_all(int fd, void* buf, size_t len, int timeout_ms) {
     uint8_t* p = (uint8_t*)buf;
     size_t done = 0;
+    long start = mono_ms();
     while(done < len) {
         ssize_t n = read(fd, p + done, len - done);
         if(n > 0) { done += (size_t)n; continue; }
         if(n == 0) return -1; /* peer closed mid-request */
         if(errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
             return -1;
+        long now = mono_ms();
+        if(now - start >= timeout_ms) return -1;
         struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-        if(poll(&pfd, 1, timeout_ms) <= 0)
+        long p0 = mono_ms();
+        if(poll(&pfd, 1, (int)(timeout_ms - (now - start))) <= 0)
             return -1;
+        if(mono_ms() - p0 < 1) usleep(1000); /* instant stale wake: back off */
     }
     return 0;
 }
