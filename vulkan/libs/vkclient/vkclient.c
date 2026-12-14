@@ -456,9 +456,17 @@ int32_t vk_gfx_draw(int32_t prog_handle,
      * in the kernel uniforms (uDepthFunc / uCullSign / uBlendMode), and these
      * zero values keep vc_pgl3d's fixed-function eligibility gates satisfied. */
     {
+        /* fb/z staging sizes are the SEGMENT capacity, not this draw's span,
+         * for the same reason as pos/unif below: the daemon attach cache
+         * freezes its pinned byte count at the first fill, and a resize that
+         * grows the render target WITHIN the staging capacity reuses the same
+         * shm id -- a logical-size claim would then exceed the frozen smaller
+         * value and the whole draw is rejected to the CPU rasterizer.  A
+         * direct swapchain target is exempt: its shm is recreated (fresh id)
+         * on every resize and is sized exactly to the image. */
         g2d_canvas_t dst  = direct_fb
             ? g2d_canvas(fb_shm,  fb_bytes, gpu_w, fb_h)
-            : g2d_canvas(_fb.shm, fb_bytes, gpu_w, fb_h);
+            : g2d_canvas(_fb.shm, _fb.cap, gpu_w, fb_h);
         /* pos.size is the SEGMENT capacity, not this draw's span: the daemon
          * attach cache freezes its pinned byte count at the first fill, so a
          * span that grows frame to frame (HUD vertex count changes) would be
@@ -467,7 +475,7 @@ int32_t vk_gfx_draw(int32_t prog_handle,
          * shm, keeps size >= w*h*4, and matches what the cache actually pins. */
         g2d_canvas_t pos  = g2d_canvas(_attr.shm, _attr.cap, nverts, attr_stride);
         g2d_canvas_t col  = g2d_canvas(0, 0, 0, 0);
-        g2d_canvas_t zc   = g2d_canvas(_z.shm,    fb_bytes, gpu_w, fb_h);
+        g2d_canvas_t zc   = g2d_canvas(_z.shm,    _z.cap, gpu_w, fb_h);
 
         g2d_pgl_draw_req_init(&req, dst, pos, col,
                               G2D_PGL_MODE_TRIANGLES, nverts,
