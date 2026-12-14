@@ -23,17 +23,13 @@ __device__ static inline float qk_h2f(uint16_t h)
     uint32_t mant = h & 0x3ffu;
     uint32_t x;
     if (exp == 0) {
-        if (mant == 0) {
-            x = sign;
-        } else {
-            exp = 127 - 15 + 1;
-            while (!(mant & 0x400u)) {
-                mant <<= 1;
-                exp--;
-            }
-            mant &= 0x3ffu;
-            x = sign | (exp << 23) | (mant << 13);
+        exp = 127 - 15 + 1;
+        while (mant != 0 && !(mant & 0x400u)) {
+            mant <<= 1;
+            exp--;
         }
+        uint32_t sub = sign | (exp << 23) | ((mant & 0x3ffu) << 13);
+        x = mant == 0 ? sign : sub;
     } else if (exp == 0x1f) {
         x = sign | 0x7f800000u | (mant << 13);
     } else {

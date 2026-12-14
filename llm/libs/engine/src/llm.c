@@ -3086,10 +3086,10 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
     if (warps > gemv_warp_cap)
         warps = gemv_warp_cap;
     void *p[5] = { &wp, &x, &y, &N, &K };
-    /* The register file is 64K per SM.  q6k_gemvc5r/6r need 130/136 registers,
-     * so a 512-thread block would ask for 66.5K/69.6K and fail to launch; 256
-     * threads keeps every multi-x kernel inside the budget. */
-    int block = (warps == 128 && T <= 3) ? 512 : 256;
+    /* Q6_K multi-x kernels approach or exceed the 64K register file with 512
+     * threads; keep them at 256.  Q4_K may use the larger block. */
+    int block = (warps == 128 && T <= 3 &&
+                 w->ti->type != GGML_TYPE_Q6_K) ? 512 : 256;
     launch1d(f, warps * 32, block, p);
 }
 static void w_gemv2(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
@@ -3158,7 +3158,7 @@ static void k_gqa_rows(CUdeviceptr q, CUdeviceptr Kc, CUdeviceptr Vc,
                        CUdeviceptr out, int T, int pos0)
 {
     int heads = cfg->n_head, kv = cfg->n_head_kv, hd = cfg->head_dim;
-    if (!f_gqa_rows || E.attn_softcap > 0 || pos0 + T > 2048) {
+    if (!f_gqa_rows || T > 1 || E.attn_softcap > 0 || pos0 + T > 2048) {
         size_t QD = (size_t)heads * hd;
         for (int t = 0; t < T; t++)
             k_gqa(q + t * QD * 4, Kc, Vc, out + t * QD * 4, pos0 + t + 1);

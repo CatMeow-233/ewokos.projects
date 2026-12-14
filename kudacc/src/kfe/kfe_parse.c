@@ -50,6 +50,8 @@ typedef struct {
         char *params[4];
         int   nparams;
         int   tok_start, tok_end;  /* definition span in L->toks            */
+        kfe_token *toks;           /* owned copy: nested instantiation swaps L */
+        int   ntoks;
     } tmpls[32];
     int ntmpls;
     struct {
@@ -1590,6 +1592,23 @@ static kfe_stmt *parse_block(Parser *P)
     return b;
 }
 
+static kfe_expr *dup_expr(kfe_expr *e)
+{
+    kfe_expr *n;
+    int i;
+    if (!e) return NULL;
+    n = (kfe_expr *)calloc(1, sizeof(*n));
+    if (!n) return NULL;
+    *n = *e;
+    n->a = dup_expr(e->a);
+    n->b = dup_expr(e->b);
+    n->c = dup_expr(e->c);
+    n->name = e->name ? dupstr(e->name) : NULL;
+    for (i = 0; i < e->nargs; i++) n->args[i] = dup_expr(e->args[i]);
+    for (i = 0; i < e->ninit; i++) n->init[i] = dup_expr(e->init[i]);
+    return n;
+}
+
 static kfe_stmt *parse_statement(Parser *P)
 {
     if (P->has_err) return NULL;
@@ -1603,6 +1622,84 @@ static kfe_stmt *parse_statement(Parser *P)
             if (!is_punct(P,P_SEMI)) s->expr = parse_expr(P);
             expect_punct(P,P_SEMI,"';'");
             return s;
+        }
+        /* Inline PTX.  Only the sub-byte tensor-core MMA the quantised GEMV
+         * kernels use is supported; it is desugared into a call to the
+         * __intrinsic_imma GLSL builtin (4 outputs, 7 inputs) which the GA10B
+         * backend lowers to IMMA.  Anything else is a hard error, not ignored. */
+        if (!strcmp(w,"asm") || !strcmp(w,"__asm__")) {
+            adv(P);
+            if (tk(P)->kind==TK_IDENT &&
+                (!strcmp(tk(P)->text,"volatile") || !strcmp(tk(P)->text,"__volatile__")))
+                adv(P);
+            if (!expect_punct(P,P_LPAREN,"'('")) return NULL;
+            if (tk(P)->kind != TK_STRING) { perr(P,"asm template must be a string literal"); return NULL; }
+            int mma_variant = -1;   /* 0: 16864 u4/s4  1: 16832 u8/s8  2: 16832 s8/s8 */
+            if (strstr(tk(P)->text,"mma.sync.aligned.m16n8k64.row.col.s32.u4.s4.s32"))
+                mma_variant = 0;
+            else if (strstr(tk(P)->text,"mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32"))
+                mma_variant = 1;
+            else if (strstr(tk(P)->text,"mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32"))
+                mma_variant = 2;
+            if (mma_variant < 0) {
+                perr(P,"unsupported inline asm (mma.sync m16n8k64 u4/s4 or m16n8k32 u8/s8 s8/s8)");
+                return NULL;
+            }
+            adv(P);
+            kfe_expr *outs[4]; int nout = 0;
+            kfe_expr *ins[8];  int nin = 0;
+            for (int sect = 0; sect < 2; sect++) {
+                if (!is_punct(P,P_COLON)) break;
+                adv(P);
+                if (is_punct(P,P_COLON) || is_punct(P,P_RPAREN)) continue;
+                for (;;) {
+                    if (tk(P)->kind != TK_STRING) { perr(P,"asm operand needs a constraint string"); return NULL; }
+                    int is_out = (tk(P)->text[0]=='='); adv(P);
+                    if (!expect_punct(P,P_LPAREN,"'('")) return NULL;
+                    kfe_expr *oe = parse_expr(P);
+                    if (!expect_punct(P,P_RPAREN,"')'")) return NULL;
+                    if (!oe) return NULL;
+                    if (is_out) {
+                        if (sect != 0 || nout >= 4) { perr(P,"bad asm output operand"); return NULL; }
+                        outs[nout++] = oe;
+                    } else {
+                        if (sect != 1 || nin >= 8) { perr(P,"bad asm input operand"); return NULL; }
+                        ins[nin++] = oe;
+                    }
+                    if (!is_punct(P,P_COMMA)) break;
+                    adv(P);
+                }
+            }
+            if (!expect_punct(P,P_RPAREN,"')'")) return NULL;
+            expect_punct(P,P_SEMI,"';'");
+            if (nout != 4) { perr(P,"mma asm needs 4 outputs"); return NULL; }
+            /* the s8/s8 form names only 4 inputs and repeats the zero register
+             * for the remaining A/B/C slots: expand to the full 7. */
+            kfe_expr *full[7];
+            if (mma_variant == 2 && nin == 4) {
+                full[0]=ins[0]; full[1]=ins[1]; full[2]=ins[3]; full[3]=dup_expr(ins[3]);
+                full[4]=ins[2]; full[5]=dup_expr(ins[3]); full[6]=dup_expr(ins[3]);
+            } else if (nin == 7) {
+                for (int i = 0; i < 7; i++) full[i] = ins[i];
+            } else { perr(P,"mma asm needs 7 inputs (or 4 for the s8/s8 form)"); return NULL; }
+            kfe_expr *call = new_expr(E_CALL);
+            call->name = dupstr(mma_variant ? "__intrinsic_imma8" : "__intrinsic_imma");
+            call->is_builtin = 1;
+            call->builtin_id = mma_variant ? BI_IMMA8 : BI_IMMA;
+            for (int i = 0; i < 4; i++) call->args[i] = outs[i];
+            for (int i = 0; i < 7; i++) call->args[4+i] = full[i];
+            call->nargs = 11;
+            if (mma_variant) {
+                kfe_expr *ve = new_expr(E_CONST_INT);
+                ve->li = mma_variant;   /* 1 = u8/s8, 2 = s8/s8 */
+                ve->type = outs[0]->type;
+                call->args[11] = ve;
+                call->nargs = 12;
+            }
+            call->type = outs[0]->type;
+            kfe_stmt *st = new_stmt(S_EXPR);
+            st->expr = call;
+            return st;
         }
         if (!strcmp(w,"break"))    { adv(P); expect_punct(P,P_SEMI,"';'"); return new_stmt(S_BREAK); }
         if (!strcmp(w,"continue")) { adv(P); expect_punct(P,P_SEMI,"';'"); return new_stmt(S_CONTINUE); }
@@ -1682,7 +1779,9 @@ static kfe_stmt *parse_statement(Parser *P)
 
     if (is_type_start(P)) {
         kfe_type t; int c=0;
-        if (!parse_type(P,&t,&c)) { perr(P,"bad declaration"); return NULL; }
+        if (!parse_type(P,&t,&c)) {
+            perr(P,"bad declaration"); return NULL;
+        }
         return parse_local_decl(P,t,c);
     }
     {
@@ -2016,7 +2115,7 @@ static kfe_function *instantiate_template(Parser *P, int ti,
                                           const long long *args, int nargs)
 {
     int i, j, n, nfuncs_before, off;
-    kfe_lexer L2;
+    kfe_lexer L2 = {0};
     Parser P2;
     kfe_function *f = NULL;
     char mangled[128];
@@ -2040,11 +2139,13 @@ static kfe_function *instantiate_template(Parser *P, int ti,
     if (P->ninsts >= 64) { perr(P, "too many template instantiations"); return NULL; }
 
     n = P->tmpls[ti].tok_end - P->tmpls[ti].tok_start;
-    memset(&L2, 0, sizeof(L2));
     L2.toks = (kfe_token *)calloc((size_t)n + 1, sizeof(kfe_token));
     if (!L2.toks) { perr(P, "out of memory"); return NULL; }
     for (i = 0; i < n; i++) {
-        kfe_token *t = &P->L->toks[P->tmpls[ti].tok_start + i];
+        /* use the owned copy: during nested instantiation P->L is the
+         * substituted inner lexer, so the original span indices are stale */
+        kfe_token *t = P->tmpls[ti].toks ? &P->tmpls[ti].toks[i]
+                                        : &P->L->toks[P->tmpls[ti].tok_start + i];
         L2.toks[i] = *t;
         if (t->kind == TK_IDENT) {
             for (j = 0; j < nargs; j++) {
@@ -2260,6 +2361,7 @@ kfe_program *kfe_parse(const char *source, char *errbuf, size_t errsz)
                     adv(&P);
                     for (;;) {
                         if (is_ident(&P,"int")) adv(&P);
+                        else if (is_ident(&P,"bool")) adv(&P);
                         else if (is_ident(&P,"unsigned")) {
                             adv(&P);
                             if (is_ident(&P,"int")) adv(&P);
@@ -2286,6 +2388,17 @@ kfe_program *kfe_parse(const char *source, char *errbuf, size_t errsz)
                         P.tmpls[ti].nparams = np;
                         P.tmpls[ti].tok_start = ts;
                         P.tmpls[ti].tok_end = te;
+                        P.tmpls[ti].ntoks = te - ts;
+                        P.tmpls[ti].toks = (kfe_token *)calloc(
+                            (size_t)(te - ts > 0 ? te - ts : 1), sizeof(kfe_token));
+                        if (P.tmpls[ti].toks) {
+                            int k;
+                            for (k = 0; k < te - ts; k++) {
+                                kfe_token *src2 = &P.L->toks[ts + k];
+                                P.tmpls[ti].toks[k] = *src2;
+                                if (src2->text) P.tmpls[ti].toks[k].text = dupstr(src2->text);
+                            }
+                        }
                         continue;
                     }
                     pwarn(&P, "skipping template declaration (unsupported form)");

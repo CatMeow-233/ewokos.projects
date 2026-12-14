@@ -3,8 +3,9 @@
  *
  *   verify_multi <out.cubin> [sidecar.kmeta]
  *
- * With a sidecar, cross-checks the kernel count and that every sidecar kernel
- * name resolves in the cubin.  For each kernel validates sm_87, no relocs,
+ * With a sidecar, cross-checks that every cubin kernel came from the sidecar;
+ * the backend may omit kernels whose resource use exceeds the target limits.
+ * For each kernel validates sm_87, no relocs,
  * text/reg/exit sanity, the cbank0 param-window fit (the cubin.c launch
  * check), and packs dummy args through the real cubin_pack_params path.
  */
@@ -37,11 +38,15 @@ int main(int argc, char** argv) {
         size_t sn = 0; uint8_t* sc = slurp(argv[2], &sn);
         struct kmeta_header h; memcpy(&h, sc, sizeof h);
         CK(h.magic == KMETA_MAGIC && h.version == KMETA_VERSION);
-        CK(img.nkernels == (int)h.kernel_count);
-        for (uint32_t i = 0; i < h.kernel_count; i++) {
-            const struct kmeta_kernel* k = (const struct kmeta_kernel*)
-                (sc + sizeof h + (size_t)i * sizeof(struct kmeta_kernel));
-            CK(cubin_find_kernel(&img, k->name) != NULL);
+        CK(img.nkernels > 0 && (uint32_t)img.nkernels <= h.kernel_count);
+        for (int i = 0; i < img.nkernels; i++) {
+            uint32_t j;
+            for (j = 0; j < h.kernel_count; j++) {
+                const struct kmeta_kernel* k = (const struct kmeta_kernel*)
+                    (sc + sizeof h + (size_t)j * sizeof(struct kmeta_kernel));
+                if (!strcmp(img.kernels[i].name, k->name)) break;
+            }
+            CK(j < h.kernel_count);
         }
         free(sc);
     }

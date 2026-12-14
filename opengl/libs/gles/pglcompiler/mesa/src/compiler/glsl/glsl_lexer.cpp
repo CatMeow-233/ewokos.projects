@@ -1,6 +1,6 @@
-#line 1 "glsl_lexer.cpp"
+#line 1 "mesa/src/compiler/glsl/glsl_lexer.cpp"
 
-#line 3 "glsl_lexer.cpp"
+#line 3 "mesa/src/compiler/glsl/glsl_lexer.cpp"
 
 #define  YY_INT_ALIGNED short int
 
@@ -419,7 +419,7 @@ typedef size_t yy_size_t;
 	do \
 		{ \
 		/* Undo effects of setting up yytext. */ \
-        int yyless_macro_arg = (n); \
+        size_t yyless_macro_arg = (n); \
         YY_LESS_LINENO(yyless_macro_arg);\
 		*yy_cp = yyg->yy_hold_char; \
 		YY_RESTORE_YY_MORE_OFFSET \
@@ -441,7 +441,7 @@ struct yy_buffer_state
 	/* Size of input buffer in bytes, not including room for EOB
 	 * characters.
 	 */
-	int yy_buf_size;
+	yy_size_t yy_buf_size;
 
 	/* Number of characters read into yy_ch_buf, not including EOB
 	 * characters.
@@ -510,7 +510,7 @@ struct yy_buffer_state
 
 void yyrestart ( FILE *input_file , yyscan_t yyscanner );
 void yy_switch_to_buffer ( YY_BUFFER_STATE new_buffer , yyscan_t yyscanner );
-YY_BUFFER_STATE yy_create_buffer ( FILE *file, int size , yyscan_t yyscanner );
+YY_BUFFER_STATE yy_create_buffer ( FILE *file, yy_size_t size , yyscan_t yyscanner );
 void yy_delete_buffer ( YY_BUFFER_STATE b , yyscan_t yyscanner );
 void yy_flush_buffer ( YY_BUFFER_STATE b , yyscan_t yyscanner );
 void yypush_buffer_state ( YY_BUFFER_STATE new_buffer , yyscan_t yyscanner );
@@ -1490,8 +1490,8 @@ static const flex_int16_t yy_chk[1870] =
 #define yymore() yymore_used_but_not_detected
 #define YY_MORE_ADJ 0
 #define YY_RESTORE_YY_MORE_OFFSET
-#line 1 "glsl_lexer.ll"
-#line 2 "glsl_lexer.ll"
+#line 1 "mesa/src/compiler/glsl/glsl_lexer.ll"
+#line 2 "mesa/src/compiler/glsl/glsl_lexer.ll"
 /*
  * Copyright © 2008, 2009 Intel Corporation
  *
@@ -1701,13 +1701,13 @@ literal_integer(char *text, int len, struct _mesa_glsl_parse_state *state,
 #define LITERAL_INTEGER(base) \
    literal_integer(yytext, yyleng, yyextra, yylval, yylloc, base)
 
-#line 1704 "glsl_lexer.cpp"
-#line 221 "glsl_lexer.ll"
+#line 1704 "mesa/src/compiler/glsl/glsl_lexer.cpp"
+#line 221 "mesa/src/compiler/glsl/glsl_lexer.ll"
 	/* Note: When adding any start conditions to this list, you must also
 	 * update the "Internal compiler error" catch-all rule near the end of
 	 * this file. */
 
-#line 1710 "glsl_lexer.cpp"
+#line 1710 "mesa/src/compiler/glsl/glsl_lexer.cpp"
 
 #define INITIAL 0
 #define PP 1
@@ -1753,7 +1753,7 @@ struct yyguts_t
 
     char *yytext_r;
     int yy_more_flag;
-    int yy_more_len;
+    size_t yy_more_len;
 
     YYSTYPE * yylval_r;
 
@@ -1886,7 +1886,7 @@ static int input ( yyscan_t yyscanner );
 	else \
 		{ \
 		errno=0; \
-		while ( (result = (int) fread(buf, 1, (yy_size_t) max_size, yyin)) == 0 && ferror(yyin)) \
+		while ( (result = fread(buf, 1, max_size, yyin)) == 0 && ferror(yyin)) \
 			{ \
 			if( errno != EINTR) \
 				{ \
@@ -1992,10 +1992,10 @@ YY_DECL
 		}
 
 	{
-#line 234 "glsl_lexer.ll"
+#line 234 "mesa/src/compiler/glsl/glsl_lexer.ll"
 
 
-#line 1998 "glsl_lexer.cpp"
+#line 1998 "mesa/src/compiler/glsl/glsl_lexer.cpp"
 
 	while ( /*CONSTCOND*/1 )		/* loops until end-of-file is reached */
 		{
@@ -2051,7 +2051,7 @@ do_action:	/* This label is used only to access EOF actions. */
 
 case 1:
 YY_RULE_SETUP
-#line 236 "glsl_lexer.ll"
+#line 236 "mesa/src/compiler/glsl/glsl_lexer.ll"
 ;
 	YY_BREAK
 /* Preprocessor tokens. */
@@ -2060,22 +2060,22 @@ case 2:
 yyg->yy_c_buf_p = yy_cp -= 1;
 YY_DO_BEFORE_ACTION; /* set up yytext again */
 YY_RULE_SETUP
-#line 239 "glsl_lexer.ll"
+#line 239 "mesa/src/compiler/glsl/glsl_lexer.ll"
 ;
 	YY_BREAK
 case 3:
 YY_RULE_SETUP
-#line 240 "glsl_lexer.ll"
+#line 240 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { BEGIN PP; return VERSION_TOK; }
 	YY_BREAK
 case 4:
 YY_RULE_SETUP
-#line 241 "glsl_lexer.ll"
+#line 241 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { BEGIN PP; return EXTENSION; }
 	YY_BREAK
 case 5:
 YY_RULE_SETUP
-#line 242 "glsl_lexer.ll"
+#line 242 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
                                   if (!yyextra->ARB_shading_language_include_enable) {
                                      struct _mesa_glsl_parse_state *state = yyextra;
@@ -2090,7 +2090,7 @@ case 6:
 yyg->yy_c_buf_p = yy_cp -= 1;
 YY_DO_BEFORE_ACTION; /* set up yytext again */
 YY_RULE_SETUP
-#line 250 "glsl_lexer.ll"
+#line 250 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 				   /* Eat characters until the first digit is
 				    * encountered
@@ -2122,7 +2122,7 @@ case 7:
 yyg->yy_c_buf_p = yy_cp -= 1;
 YY_DO_BEFORE_ACTION; /* set up yytext again */
 YY_RULE_SETUP
-#line 275 "glsl_lexer.ll"
+#line 275 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
                                    if (!yyextra->ARB_shading_language_include_enable) {
                                       struct _mesa_glsl_parse_state *state = yyextra;
@@ -2171,7 +2171,7 @@ case 8:
 yyg->yy_c_buf_p = yy_cp -= 1;
 YY_DO_BEFORE_ACTION; /* set up yytext again */
 YY_RULE_SETUP
-#line 317 "glsl_lexer.ll"
+#line 317 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 				   /* Eat characters until the first digit is
 				    * encountered
@@ -2197,7 +2197,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 9:
 YY_RULE_SETUP
-#line 339 "glsl_lexer.ll"
+#line 339 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 				  BEGIN PP;
 				  return PRAGMA_DEBUG_ON;
@@ -2205,7 +2205,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 10:
 YY_RULE_SETUP
-#line 343 "glsl_lexer.ll"
+#line 343 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 				  BEGIN PP;
 				  return PRAGMA_DEBUG_OFF;
@@ -2213,7 +2213,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 11:
 YY_RULE_SETUP
-#line 347 "glsl_lexer.ll"
+#line 347 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 				  BEGIN PP;
 				  return PRAGMA_OPTIMIZE_ON;
@@ -2221,7 +2221,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 12:
 YY_RULE_SETUP
-#line 351 "glsl_lexer.ll"
+#line 351 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 				  BEGIN PP;
 				  return PRAGMA_OPTIMIZE_OFF;
@@ -2229,7 +2229,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 13:
 YY_RULE_SETUP
-#line 355 "glsl_lexer.ll"
+#line 355 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 				  BEGIN PP;
 				  return PRAGMA_WARNING_ON;
@@ -2237,7 +2237,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 14:
 YY_RULE_SETUP
-#line 359 "glsl_lexer.ll"
+#line 359 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 				  BEGIN PP;
 				  return PRAGMA_WARNING_OFF;
@@ -2245,7 +2245,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 15:
 YY_RULE_SETUP
-#line 363 "glsl_lexer.ll"
+#line 363 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 				  BEGIN PP;
 				  return PRAGMA_INVARIANT_ALL;
@@ -2253,38 +2253,38 @@ YY_RULE_SETUP
 	YY_BREAK
 case 16:
 YY_RULE_SETUP
-#line 367 "glsl_lexer.ll"
+#line 367 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { BEGIN PRAGMA; }
 	YY_BREAK
 case 17:
 /* rule 17 can match eol */
 YY_RULE_SETUP
-#line 369 "glsl_lexer.ll"
+#line 369 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { BEGIN 0; yylineno++; yycolumn = 0; }
 	YY_BREAK
 case 18:
 YY_RULE_SETUP
-#line 370 "glsl_lexer.ll"
+#line 370 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { }
 	YY_BREAK
 case 19:
 YY_RULE_SETUP
-#line 372 "glsl_lexer.ll"
+#line 372 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { }
 	YY_BREAK
 case 20:
 YY_RULE_SETUP
-#line 373 "glsl_lexer.ll"
+#line 373 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { }
 	YY_BREAK
 case 21:
 YY_RULE_SETUP
-#line 374 "glsl_lexer.ll"
+#line 374 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return COLON;
 	YY_BREAK
 case 22:
 YY_RULE_SETUP
-#line 375 "glsl_lexer.ll"
+#line 375 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 				   /* We're not doing linear_strdup here, to avoid an implicit call
 				    * on strlen() for the length of the string, as this is already
@@ -2299,7 +2299,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 23:
 YY_RULE_SETUP
-#line 386 "glsl_lexer.ll"
+#line 386 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 				    yylval->n = strtol(yytext, NULL, 10);
 				    return INTCONSTANT;
@@ -2307,7 +2307,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 24:
 YY_RULE_SETUP
-#line 390 "glsl_lexer.ll"
+#line 390 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 				    yylval->n = 0;
 				    return INTCONSTANT;
@@ -2316,228 +2316,228 @@ YY_RULE_SETUP
 case 25:
 /* rule 25 can match eol */
 YY_RULE_SETUP
-#line 394 "glsl_lexer.ll"
+#line 394 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { BEGIN 0; yylineno++; yycolumn = 0; return EOL; }
 	YY_BREAK
 case 26:
 YY_RULE_SETUP
-#line 395 "glsl_lexer.ll"
+#line 395 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { return yytext[0]; }
 	YY_BREAK
 case 27:
 /* rule 27 can match eol */
 YY_RULE_SETUP
-#line 397 "glsl_lexer.ll"
+#line 397 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { yylineno++; yycolumn = 0; }
 	YY_BREAK
 case 28:
 YY_RULE_SETUP
-#line 399 "glsl_lexer.ll"
+#line 399 "mesa/src/compiler/glsl/glsl_lexer.ll"
 DEPRECATED_KEYWORD(ATTRIBUTE, yyextra, 420, 300);
 	YY_BREAK
 case 29:
 YY_RULE_SETUP
-#line 400 "glsl_lexer.ll"
+#line 400 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return CONST_TOK;
 	YY_BREAK
 case 30:
 YY_RULE_SETUP
-#line 401 "glsl_lexer.ll"
+#line 401 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { yylval->type = &glsl_type_builtin_bool; return BASIC_TYPE_TOK; }
 	YY_BREAK
 case 31:
 YY_RULE_SETUP
-#line 402 "glsl_lexer.ll"
+#line 402 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { yylval->type = &glsl_type_builtin_float; return BASIC_TYPE_TOK; }
 	YY_BREAK
 case 32:
 YY_RULE_SETUP
-#line 403 "glsl_lexer.ll"
+#line 403 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { yylval->type = &glsl_type_builtin_int; return BASIC_TYPE_TOK; }
 	YY_BREAK
 case 33:
 YY_RULE_SETUP
-#line 404 "glsl_lexer.ll"
+#line 404 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE(130, 300, 130, 300, &glsl_type_builtin_uint);
 	YY_BREAK
 case 34:
 YY_RULE_SETUP
-#line 406 "glsl_lexer.ll"
+#line 406 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return BREAK;
 	YY_BREAK
 case 35:
 YY_RULE_SETUP
-#line 407 "glsl_lexer.ll"
+#line 407 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return CONTINUE;
 	YY_BREAK
 case 36:
 YY_RULE_SETUP
-#line 408 "glsl_lexer.ll"
+#line 408 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return DO;
 	YY_BREAK
 case 37:
 YY_RULE_SETUP
-#line 409 "glsl_lexer.ll"
+#line 409 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return WHILE;
 	YY_BREAK
 case 38:
 YY_RULE_SETUP
-#line 410 "glsl_lexer.ll"
+#line 410 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return ELSE;
 	YY_BREAK
 case 39:
 YY_RULE_SETUP
-#line 411 "glsl_lexer.ll"
+#line 411 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return FOR;
 	YY_BREAK
 case 40:
 YY_RULE_SETUP
-#line 412 "glsl_lexer.ll"
+#line 412 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return IF;
 	YY_BREAK
 case 41:
 YY_RULE_SETUP
-#line 413 "glsl_lexer.ll"
+#line 413 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return DISCARD;
 	YY_BREAK
 case 42:
 YY_RULE_SETUP
-#line 414 "glsl_lexer.ll"
+#line 414 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return RETURN;
 	YY_BREAK
 case 43:
 YY_RULE_SETUP
-#line 415 "glsl_lexer.ll"
+#line 415 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(0, 0, 0, 0, yyextra->EXT_demote_to_helper_invocation_enable, DEMOTE);
 	YY_BREAK
 case 44:
 YY_RULE_SETUP
-#line 417 "glsl_lexer.ll"
+#line 417 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { yylval->type = &glsl_type_builtin_bvec2; return BASIC_TYPE_TOK; }
 	YY_BREAK
 case 45:
 YY_RULE_SETUP
-#line 418 "glsl_lexer.ll"
+#line 418 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { yylval->type = &glsl_type_builtin_bvec3; return BASIC_TYPE_TOK; }
 	YY_BREAK
 case 46:
 YY_RULE_SETUP
-#line 419 "glsl_lexer.ll"
+#line 419 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { yylval->type = &glsl_type_builtin_bvec4; return BASIC_TYPE_TOK; }
 	YY_BREAK
 case 47:
 YY_RULE_SETUP
-#line 420 "glsl_lexer.ll"
+#line 420 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { yylval->type = &glsl_type_builtin_ivec2; return BASIC_TYPE_TOK; }
 	YY_BREAK
 case 48:
 YY_RULE_SETUP
-#line 421 "glsl_lexer.ll"
+#line 421 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { yylval->type = &glsl_type_builtin_ivec3; return BASIC_TYPE_TOK; }
 	YY_BREAK
 case 49:
 YY_RULE_SETUP
-#line 422 "glsl_lexer.ll"
+#line 422 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { yylval->type = &glsl_type_builtin_ivec4; return BASIC_TYPE_TOK; }
 	YY_BREAK
 case 50:
 YY_RULE_SETUP
-#line 423 "glsl_lexer.ll"
+#line 423 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 130, 300, yyextra->EXT_gpu_shader4_enable, &glsl_type_builtin_uvec2);
 	YY_BREAK
 case 51:
 YY_RULE_SETUP
-#line 424 "glsl_lexer.ll"
+#line 424 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 130, 300, yyextra->EXT_gpu_shader4_enable, &glsl_type_builtin_uvec3);
 	YY_BREAK
 case 52:
 YY_RULE_SETUP
-#line 425 "glsl_lexer.ll"
+#line 425 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 130, 300, yyextra->EXT_gpu_shader4_enable, &glsl_type_builtin_uvec4);
 	YY_BREAK
 case 53:
 YY_RULE_SETUP
-#line 426 "glsl_lexer.ll"
+#line 426 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { yylval->type = &glsl_type_builtin_vec2; return BASIC_TYPE_TOK; }
 	YY_BREAK
 case 54:
 YY_RULE_SETUP
-#line 427 "glsl_lexer.ll"
+#line 427 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { yylval->type = &glsl_type_builtin_vec3; return BASIC_TYPE_TOK; }
 	YY_BREAK
 case 55:
 YY_RULE_SETUP
-#line 428 "glsl_lexer.ll"
+#line 428 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { yylval->type = &glsl_type_builtin_vec4; return BASIC_TYPE_TOK; }
 	YY_BREAK
 case 56:
 YY_RULE_SETUP
-#line 429 "glsl_lexer.ll"
+#line 429 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { yylval->type = &glsl_type_builtin_mat2; return BASIC_TYPE_TOK; }
 	YY_BREAK
 case 57:
 YY_RULE_SETUP
-#line 430 "glsl_lexer.ll"
+#line 430 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { yylval->type = &glsl_type_builtin_mat3; return BASIC_TYPE_TOK; }
 	YY_BREAK
 case 58:
 YY_RULE_SETUP
-#line 431 "glsl_lexer.ll"
+#line 431 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { yylval->type = &glsl_type_builtin_mat4; return BASIC_TYPE_TOK; }
 	YY_BREAK
 case 59:
 YY_RULE_SETUP
-#line 432 "glsl_lexer.ll"
+#line 432 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE(120, 300, 120, 300, &glsl_type_builtin_mat2);
 	YY_BREAK
 case 60:
 YY_RULE_SETUP
-#line 433 "glsl_lexer.ll"
+#line 433 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE(120, 300, 120, 300, &glsl_type_builtin_mat2x3);
 	YY_BREAK
 case 61:
 YY_RULE_SETUP
-#line 434 "glsl_lexer.ll"
+#line 434 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE(120, 300, 120, 300, &glsl_type_builtin_mat2x4);
 	YY_BREAK
 case 62:
 YY_RULE_SETUP
-#line 435 "glsl_lexer.ll"
+#line 435 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE(120, 300, 120, 300, &glsl_type_builtin_mat3x2);
 	YY_BREAK
 case 63:
 YY_RULE_SETUP
-#line 436 "glsl_lexer.ll"
+#line 436 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE(120, 300, 120, 300, &glsl_type_builtin_mat3);
 	YY_BREAK
 case 64:
 YY_RULE_SETUP
-#line 437 "glsl_lexer.ll"
+#line 437 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE(120, 300, 120, 300, &glsl_type_builtin_mat3x4);
 	YY_BREAK
 case 65:
 YY_RULE_SETUP
-#line 438 "glsl_lexer.ll"
+#line 438 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE(120, 300, 120, 300, &glsl_type_builtin_mat4x2);
 	YY_BREAK
 case 66:
 YY_RULE_SETUP
-#line 439 "glsl_lexer.ll"
+#line 439 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE(120, 300, 120, 300, &glsl_type_builtin_mat4x3);
 	YY_BREAK
 case 67:
 YY_RULE_SETUP
-#line 440 "glsl_lexer.ll"
+#line 440 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE(120, 300, 120, 300, &glsl_type_builtin_mat4);
 	YY_BREAK
 case 68:
 YY_RULE_SETUP
-#line 442 "glsl_lexer.ll"
+#line 442 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->EXT_YUV_target_enable, &glsl_type_builtin_yuvCscStandardEXT);
 	YY_BREAK
 case 69:
 YY_RULE_SETUP
-#line 444 "glsl_lexer.ll"
+#line 444 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
       if (!yyextra->EXT_YUV_target_enable)
          return classify_identifier(yyextra, yytext, yyleng, yylval);
@@ -2548,7 +2548,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 70:
 YY_RULE_SETUP
-#line 452 "glsl_lexer.ll"
+#line 452 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
       if (!yyextra->EXT_YUV_target_enable)
          return classify_identifier(yyextra, yytext, yyleng, yylval);
@@ -2559,7 +2559,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 71:
 YY_RULE_SETUP
-#line 460 "glsl_lexer.ll"
+#line 460 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
       if (!yyextra->EXT_YUV_target_enable)
          return classify_identifier(yyextra, yytext, yyleng, yylval);
@@ -2570,192 +2570,192 @@ YY_RULE_SETUP
 	YY_BREAK
 case 72:
 YY_RULE_SETUP
-#line 468 "glsl_lexer.ll"
+#line 468 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return IN_TOK;
 	YY_BREAK
 case 73:
 YY_RULE_SETUP
-#line 469 "glsl_lexer.ll"
+#line 469 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return OUT_TOK;
 	YY_BREAK
 case 74:
 YY_RULE_SETUP
-#line 470 "glsl_lexer.ll"
+#line 470 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return INOUT_TOK;
 	YY_BREAK
 case 75:
 YY_RULE_SETUP
-#line 471 "glsl_lexer.ll"
+#line 471 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return UNIFORM;
 	YY_BREAK
 case 76:
 YY_RULE_SETUP
-#line 472 "glsl_lexer.ll"
+#line 472 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(0, 0, 430, 310, yyextra->ARB_shader_storage_buffer_object_enable, BUFFER);
 	YY_BREAK
 case 77:
 YY_RULE_SETUP
-#line 473 "glsl_lexer.ll"
+#line 473 "mesa/src/compiler/glsl/glsl_lexer.ll"
 DEPRECATED_KEYWORD(VARYING, yyextra, 420, 300);
 	YY_BREAK
 case 78:
 YY_RULE_SETUP
-#line 474 "glsl_lexer.ll"
+#line 474 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(120, 300, 120, 300, yyextra->EXT_gpu_shader4_enable, CENTROID);
 	YY_BREAK
 case 79:
 YY_RULE_SETUP
-#line 475 "glsl_lexer.ll"
+#line 475 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(120, 100, 120, 100, INVARIANT);
 	YY_BREAK
 case 80:
 YY_RULE_SETUP
-#line 476 "glsl_lexer.ll"
+#line 476 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(130, 100, 130, 300, yyextra->EXT_gpu_shader4_enable, FLAT);
 	YY_BREAK
 case 81:
 YY_RULE_SETUP
-#line 477 "glsl_lexer.ll"
+#line 477 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(130, 300, 130, 300, SMOOTH);
 	YY_BREAK
 case 82:
 YY_RULE_SETUP
-#line 478 "glsl_lexer.ll"
+#line 478 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(130, 300, 130, 0, yyextra->EXT_gpu_shader4_enable || yyextra->NV_shader_noperspective_interpolation_enable, NOPERSPECTIVE);
 	YY_BREAK
 case 83:
 YY_RULE_SETUP
-#line 479 "glsl_lexer.ll"
+#line 479 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(0, 300, 400, 320, yyextra->has_tessellation_shader(), PATCH);
 	YY_BREAK
 case 84:
 YY_RULE_SETUP
-#line 480 "glsl_lexer.ll"
+#line 480 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(0, 0,   0,  300, yyextra->EXT_shader_pixel_local_storage_enable, PIXEL_LOCAL);
 	YY_BREAK
 case 85:
 YY_RULE_SETUP
-#line 481 "glsl_lexer.ll"
+#line 481 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(0, 0,   0,  300, yyextra->EXT_shader_pixel_local_storage_enable, PIXEL_LOCAL_IN);
 	YY_BREAK
 case 86:
 YY_RULE_SETUP
-#line 482 "glsl_lexer.ll"
+#line 482 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(0, 0,   0,  300, yyextra->EXT_shader_pixel_local_storage_enable, PIXEL_LOCAL_OUT);
 	YY_BREAK
 case 87:
 YY_RULE_SETUP
-#line 484 "glsl_lexer.ll"
+#line 484 "mesa/src/compiler/glsl/glsl_lexer.ll"
 DEPRECATED_ES_TYPE(&glsl_type_builtin_sampler1D);
 	YY_BREAK
 case 88:
 YY_RULE_SETUP
-#line 485 "glsl_lexer.ll"
+#line 485 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { yylval->type = &glsl_type_builtin_sampler2D; return BASIC_TYPE_TOK; }
 	YY_BREAK
 case 89:
 YY_RULE_SETUP
-#line 486 "glsl_lexer.ll"
+#line 486 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { yylval->type = &glsl_type_builtin_sampler3D; return BASIC_TYPE_TOK; }
 	YY_BREAK
 case 90:
 YY_RULE_SETUP
-#line 487 "glsl_lexer.ll"
+#line 487 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { yylval->type = &glsl_type_builtin_samplerCube; return BASIC_TYPE_TOK; }
 	YY_BREAK
 case 91:
 YY_RULE_SETUP
-#line 488 "glsl_lexer.ll"
+#line 488 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 130, 0,   yyextra->EXT_gpu_shader4_enable && yyextra->exts->EXT_texture_array, &glsl_type_builtin_sampler1DArray);
 	YY_BREAK
 case 92:
 YY_RULE_SETUP
-#line 489 "glsl_lexer.ll"
+#line 489 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 130, 300, yyextra->EXT_gpu_shader4_enable && yyextra->exts->EXT_texture_array, &glsl_type_builtin_sampler2DArray);
 	YY_BREAK
 case 93:
 YY_RULE_SETUP
-#line 490 "glsl_lexer.ll"
+#line 490 "mesa/src/compiler/glsl/glsl_lexer.ll"
 DEPRECATED_ES_TYPE(&glsl_type_builtin_sampler1DShadow);
 	YY_BREAK
 case 94:
 YY_RULE_SETUP
-#line 491 "glsl_lexer.ll"
+#line 491 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { yylval->type = &glsl_type_builtin_sampler2DShadow; return BASIC_TYPE_TOK; }
 	YY_BREAK
 case 95:
 YY_RULE_SETUP
-#line 492 "glsl_lexer.ll"
+#line 492 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 130, 300, yyextra->EXT_gpu_shader4_enable, &glsl_type_builtin_samplerCubeShadow);
 	YY_BREAK
 case 96:
 YY_RULE_SETUP
-#line 493 "glsl_lexer.ll"
+#line 493 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 130, 0,   yyextra->EXT_gpu_shader4_enable && yyextra->exts->EXT_texture_array, &glsl_type_builtin_sampler1DArrayShadow);
 	YY_BREAK
 case 97:
 YY_RULE_SETUP
-#line 494 "glsl_lexer.ll"
+#line 494 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 130, 300, yyextra->EXT_gpu_shader4_enable && yyextra->exts->EXT_texture_array, &glsl_type_builtin_sampler2DArrayShadow);
 	YY_BREAK
 case 98:
 YY_RULE_SETUP
-#line 495 "glsl_lexer.ll"
+#line 495 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 130, 0,   yyextra->EXT_gpu_shader4_enable && yyextra->exts->EXT_texture_integer, &glsl_type_builtin_isampler1D);
 	YY_BREAK
 case 99:
 YY_RULE_SETUP
-#line 496 "glsl_lexer.ll"
+#line 496 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 130, 300, yyextra->EXT_gpu_shader4_enable && yyextra->exts->EXT_texture_integer, &glsl_type_builtin_isampler2D);
 	YY_BREAK
 case 100:
 YY_RULE_SETUP
-#line 497 "glsl_lexer.ll"
+#line 497 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 130, 300, yyextra->EXT_gpu_shader4_enable && yyextra->exts->EXT_texture_integer, &glsl_type_builtin_isampler3D);
 	YY_BREAK
 case 101:
 YY_RULE_SETUP
-#line 498 "glsl_lexer.ll"
+#line 498 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 130, 300, yyextra->EXT_gpu_shader4_enable && yyextra->exts->EXT_texture_integer, &glsl_type_builtin_isamplerCube);
 	YY_BREAK
 case 102:
 YY_RULE_SETUP
-#line 499 "glsl_lexer.ll"
+#line 499 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 130, 0,   yyextra->EXT_gpu_shader4_enable && yyextra->exts->EXT_texture_integer && yyextra->exts->EXT_texture_array, &glsl_type_builtin_isampler1DArray);
 	YY_BREAK
 case 103:
 YY_RULE_SETUP
-#line 500 "glsl_lexer.ll"
+#line 500 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 130, 300, yyextra->EXT_gpu_shader4_enable && yyextra->exts->EXT_texture_integer && yyextra->exts->EXT_texture_array, &glsl_type_builtin_isampler2DArray);
 	YY_BREAK
 case 104:
 YY_RULE_SETUP
-#line 501 "glsl_lexer.ll"
+#line 501 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 130, 0,   yyextra->EXT_gpu_shader4_enable && yyextra->exts->EXT_texture_integer, &glsl_type_builtin_usampler1D);
 	YY_BREAK
 case 105:
 YY_RULE_SETUP
-#line 502 "glsl_lexer.ll"
+#line 502 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 130, 300, yyextra->EXT_gpu_shader4_enable && yyextra->exts->EXT_texture_integer, &glsl_type_builtin_usampler2D);
 	YY_BREAK
 case 106:
 YY_RULE_SETUP
-#line 503 "glsl_lexer.ll"
+#line 503 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 130, 300, yyextra->EXT_gpu_shader4_enable && yyextra->exts->EXT_texture_integer, &glsl_type_builtin_usampler3D);
 	YY_BREAK
 case 107:
 YY_RULE_SETUP
-#line 504 "glsl_lexer.ll"
+#line 504 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 130, 300, yyextra->EXT_gpu_shader4_enable && yyextra->exts->EXT_texture_integer, &glsl_type_builtin_usamplerCube);
 	YY_BREAK
 case 108:
 YY_RULE_SETUP
-#line 505 "glsl_lexer.ll"
+#line 505 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 130, 0,   yyextra->EXT_gpu_shader4_enable && yyextra->exts->EXT_texture_integer && yyextra->exts->EXT_texture_array, &glsl_type_builtin_usampler1DArray);
 	YY_BREAK
 case 109:
 YY_RULE_SETUP
-#line 506 "glsl_lexer.ll"
+#line 506 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 130, 300, yyextra->EXT_gpu_shader4_enable && yyextra->exts->EXT_texture_integer && yyextra->exts->EXT_texture_array, &glsl_type_builtin_usampler2DArray);
 	YY_BREAK
 /* additional keywords in ARB_texture_multisample, included in GLSL 1.50 */
@@ -2763,58 +2763,58 @@ TYPE_WITH_ALT(130, 300, 130, 300, yyextra->EXT_gpu_shader4_enable && yyextra->ex
 /* [iu]sampler2DMS are defined in GLSL ES 3.10 */
 case 110:
 YY_RULE_SETUP
-#line 511 "glsl_lexer.ll"
+#line 511 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(150, 300, 150, 310, yyextra->ARB_texture_multisample_enable, &glsl_type_builtin_sampler2DMS);
 	YY_BREAK
 case 111:
 YY_RULE_SETUP
-#line 512 "glsl_lexer.ll"
+#line 512 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(150, 300, 150, 310, yyextra->ARB_texture_multisample_enable, &glsl_type_builtin_isampler2DMS);
 	YY_BREAK
 case 112:
 YY_RULE_SETUP
-#line 513 "glsl_lexer.ll"
+#line 513 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(150, 300, 150, 310, yyextra->ARB_texture_multisample_enable, &glsl_type_builtin_usampler2DMS);
 	YY_BREAK
 case 113:
 YY_RULE_SETUP
-#line 514 "glsl_lexer.ll"
+#line 514 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(150, 300, 150, 320, yyextra->ARB_texture_multisample_enable || yyextra->OES_texture_storage_multisample_2d_array_enable, &glsl_type_builtin_sampler2DMSArray);
 	YY_BREAK
 case 114:
 YY_RULE_SETUP
-#line 515 "glsl_lexer.ll"
+#line 515 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(150, 300, 150, 320, yyextra->ARB_texture_multisample_enable || yyextra->OES_texture_storage_multisample_2d_array_enable, &glsl_type_builtin_isampler2DMSArray);
 	YY_BREAK
 case 115:
 YY_RULE_SETUP
-#line 516 "glsl_lexer.ll"
+#line 516 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(150, 300, 150, 320, yyextra->ARB_texture_multisample_enable || yyextra->OES_texture_storage_multisample_2d_array_enable, &glsl_type_builtin_usampler2DMSArray);
 	YY_BREAK
 /* keywords available with ARB_texture_cube_map_array_enable extension on desktop GLSL */
 case 116:
 YY_RULE_SETUP
-#line 519 "glsl_lexer.ll"
+#line 519 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(400, 310, 400, 320, yyextra->ARB_texture_cube_map_array_enable || yyextra->OES_texture_cube_map_array_enable || yyextra->EXT_texture_cube_map_array_enable, &glsl_type_builtin_samplerCubeArray);
 	YY_BREAK
 case 117:
 YY_RULE_SETUP
-#line 520 "glsl_lexer.ll"
+#line 520 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(400, 310, 400, 320, yyextra->ARB_texture_cube_map_array_enable || yyextra->OES_texture_cube_map_array_enable || yyextra->EXT_texture_cube_map_array_enable, &glsl_type_builtin_isamplerCubeArray);
 	YY_BREAK
 case 118:
 YY_RULE_SETUP
-#line 521 "glsl_lexer.ll"
+#line 521 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(400, 310, 400, 320, yyextra->ARB_texture_cube_map_array_enable || yyextra->OES_texture_cube_map_array_enable || yyextra->EXT_texture_cube_map_array_enable, &glsl_type_builtin_usamplerCubeArray);
 	YY_BREAK
 case 119:
 YY_RULE_SETUP
-#line 522 "glsl_lexer.ll"
+#line 522 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(400, 310, 400, 320, yyextra->ARB_texture_cube_map_array_enable || yyextra->OES_texture_cube_map_array_enable || yyextra->EXT_texture_cube_map_array_enable, &glsl_type_builtin_samplerCubeArrayShadow);
 	YY_BREAK
 case 120:
 YY_RULE_SETUP
-#line 524 "glsl_lexer.ll"
+#line 524 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 			  if (yyextra->OES_EGL_image_external_enable || yyextra->OES_EGL_image_external_essl3_enable) {
 			     yylval->type = &glsl_type_builtin_samplerExternalOES;
@@ -2825,7 +2825,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 121:
 YY_RULE_SETUP
-#line 532 "glsl_lexer.ll"
+#line 532 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 			  if (yyextra->EXT_YUV_target_enable) {
 			     yylval->type = &glsl_type_builtin_samplerExternal2DY2YEXT;
@@ -2837,233 +2837,233 @@ YY_RULE_SETUP
 /* keywords available with ARB_gpu_shader5 */
 case 122:
 YY_RULE_SETUP
-#line 541 "glsl_lexer.ll"
+#line 541 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(400, 310, 400, 320, yyextra->ARB_gpu_shader5_enable || yyextra->EXT_gpu_shader5_enable || yyextra->OES_gpu_shader5_enable, PRECISE);
 	YY_BREAK
 /* keywords available with ARB_shader_image_load_store */
 case 123:
 YY_RULE_SETUP
-#line 544 "glsl_lexer.ll"
+#line 544 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 0, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_image1D);
 	YY_BREAK
 case 124:
 YY_RULE_SETUP
-#line 545 "glsl_lexer.ll"
+#line 545 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 310, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_image2D);
 	YY_BREAK
 case 125:
 YY_RULE_SETUP
-#line 546 "glsl_lexer.ll"
+#line 546 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 310, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_image3D);
 	YY_BREAK
 case 126:
 YY_RULE_SETUP
-#line 547 "glsl_lexer.ll"
+#line 547 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 0, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_image2DRect);
 	YY_BREAK
 case 127:
 YY_RULE_SETUP
-#line 548 "glsl_lexer.ll"
+#line 548 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 310, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_imageCube);
 	YY_BREAK
 case 128:
 YY_RULE_SETUP
-#line 549 "glsl_lexer.ll"
+#line 549 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 320, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable || yyextra->EXT_texture_buffer_enable || yyextra->OES_texture_buffer_enable, &glsl_type_builtin_imageBuffer);
 	YY_BREAK
 case 129:
 YY_RULE_SETUP
-#line 550 "glsl_lexer.ll"
+#line 550 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 0, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_image1DArray);
 	YY_BREAK
 case 130:
 YY_RULE_SETUP
-#line 551 "glsl_lexer.ll"
+#line 551 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 310, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_image2DArray);
 	YY_BREAK
 case 131:
 YY_RULE_SETUP
-#line 552 "glsl_lexer.ll"
+#line 552 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 320, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable || yyextra->OES_texture_cube_map_array_enable || yyextra->EXT_texture_cube_map_array_enable, &glsl_type_builtin_imageCubeArray);
 	YY_BREAK
 case 132:
 YY_RULE_SETUP
-#line 553 "glsl_lexer.ll"
+#line 553 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 0, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_image2DMS);
 	YY_BREAK
 case 133:
 YY_RULE_SETUP
-#line 554 "glsl_lexer.ll"
+#line 554 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 0, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_image2DMSArray);
 	YY_BREAK
 case 134:
 YY_RULE_SETUP
-#line 555 "glsl_lexer.ll"
+#line 555 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 0, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_iimage1D);
 	YY_BREAK
 case 135:
 YY_RULE_SETUP
-#line 556 "glsl_lexer.ll"
+#line 556 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 310, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_iimage2D);
 	YY_BREAK
 case 136:
 YY_RULE_SETUP
-#line 557 "glsl_lexer.ll"
+#line 557 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 310, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_iimage3D);
 	YY_BREAK
 case 137:
 YY_RULE_SETUP
-#line 558 "glsl_lexer.ll"
+#line 558 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 0, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_iimage2DRect);
 	YY_BREAK
 case 138:
 YY_RULE_SETUP
-#line 559 "glsl_lexer.ll"
+#line 559 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 310, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_iimageCube);
 	YY_BREAK
 case 139:
 YY_RULE_SETUP
-#line 560 "glsl_lexer.ll"
+#line 560 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 320, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable || yyextra->EXT_texture_buffer_enable || yyextra->OES_texture_buffer_enable, &glsl_type_builtin_iimageBuffer);
 	YY_BREAK
 case 140:
 YY_RULE_SETUP
-#line 561 "glsl_lexer.ll"
+#line 561 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 0, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_iimage1DArray);
 	YY_BREAK
 case 141:
 YY_RULE_SETUP
-#line 562 "glsl_lexer.ll"
+#line 562 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 310, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_iimage2DArray);
 	YY_BREAK
 case 142:
 YY_RULE_SETUP
-#line 563 "glsl_lexer.ll"
+#line 563 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 320, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable || yyextra->OES_texture_cube_map_array_enable || yyextra->EXT_texture_cube_map_array_enable, &glsl_type_builtin_iimageCubeArray);
 	YY_BREAK
 case 143:
 YY_RULE_SETUP
-#line 564 "glsl_lexer.ll"
+#line 564 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 0, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_iimage2DMS);
 	YY_BREAK
 case 144:
 YY_RULE_SETUP
-#line 565 "glsl_lexer.ll"
+#line 565 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 0, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_iimage2DMSArray);
 	YY_BREAK
 case 145:
 YY_RULE_SETUP
-#line 566 "glsl_lexer.ll"
+#line 566 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 0, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_uimage1D);
 	YY_BREAK
 case 146:
 YY_RULE_SETUP
-#line 567 "glsl_lexer.ll"
+#line 567 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 310, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_uimage2D);
 	YY_BREAK
 case 147:
 YY_RULE_SETUP
-#line 568 "glsl_lexer.ll"
+#line 568 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 310, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_uimage3D);
 	YY_BREAK
 case 148:
 YY_RULE_SETUP
-#line 569 "glsl_lexer.ll"
+#line 569 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 0, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_uimage2DRect);
 	YY_BREAK
 case 149:
 YY_RULE_SETUP
-#line 570 "glsl_lexer.ll"
+#line 570 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 310, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_uimageCube);
 	YY_BREAK
 case 150:
 YY_RULE_SETUP
-#line 571 "glsl_lexer.ll"
+#line 571 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 320, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable || yyextra->EXT_texture_buffer_enable || yyextra->OES_texture_buffer_enable, &glsl_type_builtin_uimageBuffer);
 	YY_BREAK
 case 151:
 YY_RULE_SETUP
-#line 572 "glsl_lexer.ll"
+#line 572 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 0, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_uimage1DArray);
 	YY_BREAK
 case 152:
 YY_RULE_SETUP
-#line 573 "glsl_lexer.ll"
+#line 573 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 310, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_uimage2DArray);
 	YY_BREAK
 case 153:
 YY_RULE_SETUP
-#line 574 "glsl_lexer.ll"
+#line 574 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 320, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable || yyextra->OES_texture_cube_map_array_enable || yyextra->EXT_texture_cube_map_array_enable, &glsl_type_builtin_uimageCubeArray);
 	YY_BREAK
 case 154:
 YY_RULE_SETUP
-#line 575 "glsl_lexer.ll"
+#line 575 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 0, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_uimage2DMS);
 	YY_BREAK
 case 155:
 YY_RULE_SETUP
-#line 576 "glsl_lexer.ll"
+#line 576 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 420, 0, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable, &glsl_type_builtin_uimage2DMSArray);
 	YY_BREAK
 case 156:
 YY_RULE_SETUP
-#line 577 "glsl_lexer.ll"
+#line 577 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(130, 0, 420, 0, IMAGE1DSHADOW);
 	YY_BREAK
 case 157:
 YY_RULE_SETUP
-#line 578 "glsl_lexer.ll"
+#line 578 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(130, 0, 420, 0, IMAGE2DSHADOW);
 	YY_BREAK
 case 158:
 YY_RULE_SETUP
-#line 579 "glsl_lexer.ll"
+#line 579 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(130, 0, 420, 0, IMAGE1DARRAYSHADOW);
 	YY_BREAK
 case 159:
 YY_RULE_SETUP
-#line 580 "glsl_lexer.ll"
+#line 580 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(130, 0, 420, 0, IMAGE2DARRAYSHADOW);
 	YY_BREAK
 case 160:
 YY_RULE_SETUP
-#line 582 "glsl_lexer.ll"
+#line 582 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(420, 300, 420, 310, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable || yyextra->ARB_shader_storage_buffer_object_enable, COHERENT);
 	YY_BREAK
 case 161:
 YY_RULE_SETUP
-#line 583 "glsl_lexer.ll"
+#line 583 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(110, 100, 420, 310, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable || yyextra->ARB_shader_storage_buffer_object_enable, VOLATILE);
 	YY_BREAK
 case 162:
 YY_RULE_SETUP
-#line 584 "glsl_lexer.ll"
+#line 584 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(420, 300, 420, 310, yyextra->ARB_shader_image_load_store_enable || yyextra->EXT_shader_image_load_store_enable || yyextra->ARB_shader_storage_buffer_object_enable, RESTRICT);
 	YY_BREAK
 case 163:
 YY_RULE_SETUP
-#line 585 "glsl_lexer.ll"
+#line 585 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(420, 300, 420, 310, yyextra->ARB_shader_image_load_store_enable || yyextra->ARB_shader_storage_buffer_object_enable, READONLY);
 	YY_BREAK
 case 164:
 YY_RULE_SETUP
-#line 586 "glsl_lexer.ll"
+#line 586 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(420, 300, 420, 310, yyextra->ARB_shader_image_load_store_enable || yyextra->ARB_shader_storage_buffer_object_enable, WRITEONLY);
 	YY_BREAK
 case 165:
 YY_RULE_SETUP
-#line 588 "glsl_lexer.ll"
+#line 588 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(420, 300, 420, 310, yyextra->ARB_shader_atomic_counters_enable, &glsl_type_builtin_atomic_uint);
 	YY_BREAK
 case 166:
 YY_RULE_SETUP
-#line 590 "glsl_lexer.ll"
+#line 590 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(430, 310, 430, 310, yyextra->ARB_compute_shader_enable, SHARED);
 	YY_BREAK
 case 167:
 YY_RULE_SETUP
-#line 592 "glsl_lexer.ll"
+#line 592 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 		    if (yyextra->EXT_mesh_shader_enable)
 		         return TASKPAYLOAD;
@@ -3073,7 +3073,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 168:
 YY_RULE_SETUP
-#line 599 "glsl_lexer.ll"
+#line 599 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 		    if (yyextra->EXT_mesh_shader_enable)
 		         return PERPRIMITIVE;
@@ -3083,17 +3083,17 @@ YY_RULE_SETUP
 	YY_BREAK
 case 169:
 YY_RULE_SETUP
-#line 606 "glsl_lexer.ll"
+#line 606 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return STRUCT;
 	YY_BREAK
 case 170:
 YY_RULE_SETUP
-#line 607 "glsl_lexer.ll"
+#line 607 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return VOID_TOK;
 	YY_BREAK
 case 171:
 YY_RULE_SETUP
-#line 609 "glsl_lexer.ll"
+#line 609 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 		  if ((yyextra->is_version(140, 300))
 		      || yyextra->ARB_bindless_texture_enable
@@ -3120,139 +3120,139 @@ YY_RULE_SETUP
 	YY_BREAK
 case 172:
 YY_RULE_SETUP
-#line 633 "glsl_lexer.ll"
+#line 633 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return INC_OP;
 	YY_BREAK
 case 173:
 YY_RULE_SETUP
-#line 634 "glsl_lexer.ll"
+#line 634 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return DEC_OP;
 	YY_BREAK
 case 174:
 YY_RULE_SETUP
-#line 635 "glsl_lexer.ll"
+#line 635 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return LE_OP;
 	YY_BREAK
 case 175:
 YY_RULE_SETUP
-#line 636 "glsl_lexer.ll"
+#line 636 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return GE_OP;
 	YY_BREAK
 case 176:
 YY_RULE_SETUP
-#line 637 "glsl_lexer.ll"
+#line 637 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return EQ_OP;
 	YY_BREAK
 case 177:
 YY_RULE_SETUP
-#line 638 "glsl_lexer.ll"
+#line 638 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return NE_OP;
 	YY_BREAK
 case 178:
 YY_RULE_SETUP
-#line 639 "glsl_lexer.ll"
+#line 639 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return AND_OP;
 	YY_BREAK
 case 179:
 YY_RULE_SETUP
-#line 640 "glsl_lexer.ll"
+#line 640 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return OR_OP;
 	YY_BREAK
 case 180:
 YY_RULE_SETUP
-#line 641 "glsl_lexer.ll"
+#line 641 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return XOR_OP;
 	YY_BREAK
 case 181:
 YY_RULE_SETUP
-#line 642 "glsl_lexer.ll"
+#line 642 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return LEFT_OP;
 	YY_BREAK
 case 182:
 YY_RULE_SETUP
-#line 643 "glsl_lexer.ll"
+#line 643 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return RIGHT_OP;
 	YY_BREAK
 case 183:
 YY_RULE_SETUP
-#line 645 "glsl_lexer.ll"
+#line 645 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return MUL_ASSIGN;
 	YY_BREAK
 case 184:
 YY_RULE_SETUP
-#line 646 "glsl_lexer.ll"
+#line 646 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return DIV_ASSIGN;
 	YY_BREAK
 case 185:
 YY_RULE_SETUP
-#line 647 "glsl_lexer.ll"
+#line 647 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return ADD_ASSIGN;
 	YY_BREAK
 case 186:
 YY_RULE_SETUP
-#line 648 "glsl_lexer.ll"
+#line 648 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return MOD_ASSIGN;
 	YY_BREAK
 case 187:
 YY_RULE_SETUP
-#line 649 "glsl_lexer.ll"
+#line 649 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return LEFT_ASSIGN;
 	YY_BREAK
 case 188:
 YY_RULE_SETUP
-#line 650 "glsl_lexer.ll"
+#line 650 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return RIGHT_ASSIGN;
 	YY_BREAK
 case 189:
 YY_RULE_SETUP
-#line 651 "glsl_lexer.ll"
+#line 651 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return AND_ASSIGN;
 	YY_BREAK
 case 190:
 YY_RULE_SETUP
-#line 652 "glsl_lexer.ll"
+#line 652 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return XOR_ASSIGN;
 	YY_BREAK
 case 191:
 YY_RULE_SETUP
-#line 653 "glsl_lexer.ll"
+#line 653 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return OR_ASSIGN;
 	YY_BREAK
 case 192:
 YY_RULE_SETUP
-#line 654 "glsl_lexer.ll"
+#line 654 "mesa/src/compiler/glsl/glsl_lexer.ll"
 return SUB_ASSIGN;
 	YY_BREAK
 case 193:
 YY_RULE_SETUP
-#line 656 "glsl_lexer.ll"
+#line 656 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 			    return LITERAL_INTEGER(10);
 			}
 	YY_BREAK
 case 194:
 YY_RULE_SETUP
-#line 659 "glsl_lexer.ll"
+#line 659 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 			    return LITERAL_INTEGER(16);
 			}
 	YY_BREAK
 case 195:
 YY_RULE_SETUP
-#line 662 "glsl_lexer.ll"
+#line 662 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 			    return LITERAL_INTEGER(8);
 			}
 	YY_BREAK
 case 196:
-#line 667 "glsl_lexer.ll"
+#line 667 "mesa/src/compiler/glsl/glsl_lexer.ll"
 case 197:
-#line 668 "glsl_lexer.ll"
+#line 668 "mesa/src/compiler/glsl/glsl_lexer.ll"
 case 198:
-#line 669 "glsl_lexer.ll"
+#line 669 "mesa/src/compiler/glsl/glsl_lexer.ll"
 case 199:
 YY_RULE_SETUP
-#line 669 "glsl_lexer.ll"
+#line 669 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 			    if (!yyextra->AMD_gpu_shader_half_float_enable)
 			        return ERROR_TOK;
@@ -3261,14 +3261,14 @@ YY_RULE_SETUP
 			}
 	YY_BREAK
 case 200:
-#line 677 "glsl_lexer.ll"
+#line 677 "mesa/src/compiler/glsl/glsl_lexer.ll"
 case 201:
-#line 678 "glsl_lexer.ll"
+#line 678 "mesa/src/compiler/glsl/glsl_lexer.ll"
 case 202:
-#line 679 "glsl_lexer.ll"
+#line 679 "mesa/src/compiler/glsl/glsl_lexer.ll"
 case 203:
 YY_RULE_SETUP
-#line 679 "glsl_lexer.ll"
+#line 679 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 			    struct _mesa_glsl_parse_state *state = yyextra;
 			    char suffix = yytext[strlen(yytext) - 1];
@@ -3282,14 +3282,14 @@ YY_RULE_SETUP
 			}
 	YY_BREAK
 case 204:
-#line 692 "glsl_lexer.ll"
+#line 692 "mesa/src/compiler/glsl/glsl_lexer.ll"
 case 205:
-#line 693 "glsl_lexer.ll"
+#line 693 "mesa/src/compiler/glsl/glsl_lexer.ll"
 case 206:
-#line 694 "glsl_lexer.ll"
+#line 694 "mesa/src/compiler/glsl/glsl_lexer.ll"
 case 207:
 YY_RULE_SETUP
-#line 694 "glsl_lexer.ll"
+#line 694 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 			    if (!yyextra->is_version(400, 0) &&
 			        !yyextra->ARB_gpu_shader_fp64_enable)
@@ -3300,7 +3300,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 208:
 YY_RULE_SETUP
-#line 702 "glsl_lexer.ll"
+#line 702 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 			    yylval->n = 1;
 			    return BOOLCONSTANT;
@@ -3308,7 +3308,7 @@ YY_RULE_SETUP
 	YY_BREAK
 case 209:
 YY_RULE_SETUP
-#line 706 "glsl_lexer.ll"
+#line 706 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 			    yylval->n = 0;
 			    return BOOLCONSTANT;
@@ -3317,498 +3317,498 @@ YY_RULE_SETUP
 /* Reserved words in GLSL 1.10. */
 case 210:
 YY_RULE_SETUP
-#line 713 "glsl_lexer.ll"
+#line 713 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, ASM);
 	YY_BREAK
 case 211:
 YY_RULE_SETUP
-#line 714 "glsl_lexer.ll"
+#line 714 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, CLASS);
 	YY_BREAK
 case 212:
 YY_RULE_SETUP
-#line 715 "glsl_lexer.ll"
+#line 715 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, UNION);
 	YY_BREAK
 case 213:
 YY_RULE_SETUP
-#line 716 "glsl_lexer.ll"
+#line 716 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, ENUM);
 	YY_BREAK
 case 214:
 YY_RULE_SETUP
-#line 717 "glsl_lexer.ll"
+#line 717 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, TYPEDEF);
 	YY_BREAK
 case 215:
 YY_RULE_SETUP
-#line 718 "glsl_lexer.ll"
+#line 718 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, TEMPLATE);
 	YY_BREAK
 case 216:
 YY_RULE_SETUP
-#line 719 "glsl_lexer.ll"
+#line 719 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, THIS);
 	YY_BREAK
 case 217:
 YY_RULE_SETUP
-#line 720 "glsl_lexer.ll"
+#line 720 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(110, 100, 140, 300, yyextra->ARB_uniform_buffer_object_enable, PACKED_TOK);
 	YY_BREAK
 case 218:
 YY_RULE_SETUP
-#line 721 "glsl_lexer.ll"
+#line 721 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, GOTO);
 	YY_BREAK
 case 219:
 YY_RULE_SETUP
-#line 722 "glsl_lexer.ll"
+#line 722 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 130, 300, SWITCH);
 	YY_BREAK
 case 220:
 YY_RULE_SETUP
-#line 723 "glsl_lexer.ll"
+#line 723 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 130, 300, DEFAULT);
 	YY_BREAK
 case 221:
 YY_RULE_SETUP
-#line 724 "glsl_lexer.ll"
+#line 724 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, INLINE_TOK);
 	YY_BREAK
 case 222:
 YY_RULE_SETUP
-#line 725 "glsl_lexer.ll"
+#line 725 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, NOINLINE);
 	YY_BREAK
 case 223:
 YY_RULE_SETUP
-#line 726 "glsl_lexer.ll"
+#line 726 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, PUBLIC_TOK);
 	YY_BREAK
 case 224:
 YY_RULE_SETUP
-#line 727 "glsl_lexer.ll"
+#line 727 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, STATIC);
 	YY_BREAK
 case 225:
 YY_RULE_SETUP
-#line 728 "glsl_lexer.ll"
+#line 728 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, EXTERN);
 	YY_BREAK
 case 226:
 YY_RULE_SETUP
-#line 729 "glsl_lexer.ll"
+#line 729 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, EXTERNAL);
 	YY_BREAK
 case 227:
 YY_RULE_SETUP
-#line 730 "glsl_lexer.ll"
+#line 730 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, INTERFACE_TOK);
 	YY_BREAK
 case 228:
 YY_RULE_SETUP
-#line 731 "glsl_lexer.ll"
+#line 731 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, LONG_TOK);
 	YY_BREAK
 case 229:
 YY_RULE_SETUP
-#line 732 "glsl_lexer.ll"
+#line 732 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, SHORT_TOK);
 	YY_BREAK
 case 230:
 YY_RULE_SETUP
-#line 733 "glsl_lexer.ll"
+#line 733 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 100, 130, 300, yyextra->ARB_gpu_shader_fp64_enable, &glsl_type_builtin_double);
 	YY_BREAK
 case 231:
 YY_RULE_SETUP
-#line 734 "glsl_lexer.ll"
+#line 734 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, HALF);
 	YY_BREAK
 case 232:
 YY_RULE_SETUP
-#line 735 "glsl_lexer.ll"
+#line 735 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, FIXED_TOK);
 	YY_BREAK
 case 233:
 YY_RULE_SETUP
-#line 736 "glsl_lexer.ll"
+#line 736 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(110, 100, 0, 0, yyextra->EXT_gpu_shader4_enable, UNSIGNED);
 	YY_BREAK
 case 234:
 YY_RULE_SETUP
-#line 737 "glsl_lexer.ll"
+#line 737 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, INPUT_TOK);
 	YY_BREAK
 case 235:
 YY_RULE_SETUP
-#line 738 "glsl_lexer.ll"
+#line 738 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, OUTPUT);
 	YY_BREAK
 case 236:
 YY_RULE_SETUP
-#line 739 "glsl_lexer.ll"
+#line 739 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, HVEC2);
 	YY_BREAK
 case 237:
 YY_RULE_SETUP
-#line 740 "glsl_lexer.ll"
+#line 740 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, HVEC3);
 	YY_BREAK
 case 238:
 YY_RULE_SETUP
-#line 741 "glsl_lexer.ll"
+#line 741 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, HVEC4);
 	YY_BREAK
 case 239:
 YY_RULE_SETUP
-#line 742 "glsl_lexer.ll"
+#line 742 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(110, 100, 400, 0, yyextra->ARB_gpu_shader_fp64_enable, &glsl_type_builtin_dvec2);
 	YY_BREAK
 case 240:
 YY_RULE_SETUP
-#line 743 "glsl_lexer.ll"
+#line 743 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(110, 100, 400, 0, yyextra->ARB_gpu_shader_fp64_enable, &glsl_type_builtin_dvec3);
 	YY_BREAK
 case 241:
 YY_RULE_SETUP
-#line 744 "glsl_lexer.ll"
+#line 744 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(110, 100, 400, 0, yyextra->ARB_gpu_shader_fp64_enable, &glsl_type_builtin_dvec4);
 	YY_BREAK
 case 242:
 YY_RULE_SETUP
-#line 745 "glsl_lexer.ll"
+#line 745 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(110, 100, 400, 0, yyextra->ARB_gpu_shader_fp64_enable, &glsl_type_builtin_dmat2);
 	YY_BREAK
 case 243:
 YY_RULE_SETUP
-#line 746 "glsl_lexer.ll"
+#line 746 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(110, 100, 400, 0, yyextra->ARB_gpu_shader_fp64_enable, &glsl_type_builtin_dmat3);
 	YY_BREAK
 case 244:
 YY_RULE_SETUP
-#line 747 "glsl_lexer.ll"
+#line 747 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(110, 100, 400, 0, yyextra->ARB_gpu_shader_fp64_enable, &glsl_type_builtin_dmat4);
 	YY_BREAK
 case 245:
 YY_RULE_SETUP
-#line 748 "glsl_lexer.ll"
+#line 748 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(110, 100, 400, 0, yyextra->ARB_gpu_shader_fp64_enable, &glsl_type_builtin_dmat2);
 	YY_BREAK
 case 246:
 YY_RULE_SETUP
-#line 749 "glsl_lexer.ll"
+#line 749 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(110, 100, 400, 0, yyextra->ARB_gpu_shader_fp64_enable, &glsl_type_builtin_dmat2x3);
 	YY_BREAK
 case 247:
 YY_RULE_SETUP
-#line 750 "glsl_lexer.ll"
+#line 750 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(110, 100, 400, 0, yyextra->ARB_gpu_shader_fp64_enable, &glsl_type_builtin_dmat2x4);
 	YY_BREAK
 case 248:
 YY_RULE_SETUP
-#line 751 "glsl_lexer.ll"
+#line 751 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(110, 100, 400, 0, yyextra->ARB_gpu_shader_fp64_enable, &glsl_type_builtin_dmat3x2);
 	YY_BREAK
 case 249:
 YY_RULE_SETUP
-#line 752 "glsl_lexer.ll"
+#line 752 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(110, 100, 400, 0, yyextra->ARB_gpu_shader_fp64_enable, &glsl_type_builtin_dmat3);
 	YY_BREAK
 case 250:
 YY_RULE_SETUP
-#line 753 "glsl_lexer.ll"
+#line 753 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(110, 100, 400, 0, yyextra->ARB_gpu_shader_fp64_enable, &glsl_type_builtin_dmat3x4);
 	YY_BREAK
 case 251:
 YY_RULE_SETUP
-#line 754 "glsl_lexer.ll"
+#line 754 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(110, 100, 400, 0, yyextra->ARB_gpu_shader_fp64_enable, &glsl_type_builtin_dmat4x2);
 	YY_BREAK
 case 252:
 YY_RULE_SETUP
-#line 755 "glsl_lexer.ll"
+#line 755 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(110, 100, 400, 0, yyextra->ARB_gpu_shader_fp64_enable, &glsl_type_builtin_dmat4x3);
 	YY_BREAK
 case 253:
 YY_RULE_SETUP
-#line 756 "glsl_lexer.ll"
+#line 756 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(110, 100, 400, 0, yyextra->ARB_gpu_shader_fp64_enable, &glsl_type_builtin_dmat4);
 	YY_BREAK
 case 254:
 YY_RULE_SETUP
-#line 757 "glsl_lexer.ll"
+#line 757 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, FVEC2);
 	YY_BREAK
 case 255:
 YY_RULE_SETUP
-#line 758 "glsl_lexer.ll"
+#line 758 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, FVEC3);
 	YY_BREAK
 case 256:
 YY_RULE_SETUP
-#line 759 "glsl_lexer.ll"
+#line 759 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, FVEC4);
 	YY_BREAK
 case 257:
 YY_RULE_SETUP
-#line 760 "glsl_lexer.ll"
+#line 760 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(110, 100, 0, 0, yyextra->ARB_texture_rectangle_enable, &glsl_type_builtin_sampler2DRect);
 	YY_BREAK
 case 258:
 YY_RULE_SETUP
-#line 761 "glsl_lexer.ll"
+#line 761 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, SAMPLER3DRECT);
 	YY_BREAK
 case 259:
 YY_RULE_SETUP
-#line 762 "glsl_lexer.ll"
+#line 762 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(110, 100, 0, 0, yyextra->ARB_texture_rectangle_enable, &glsl_type_builtin_sampler2DRectShadow);
 	YY_BREAK
 case 260:
 YY_RULE_SETUP
-#line 763 "glsl_lexer.ll"
+#line 763 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, SIZEOF);
 	YY_BREAK
 case 261:
 YY_RULE_SETUP
-#line 764 "glsl_lexer.ll"
+#line 764 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, CAST);
 	YY_BREAK
 case 262:
 YY_RULE_SETUP
-#line 765 "glsl_lexer.ll"
+#line 765 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, NAMESPACE);
 	YY_BREAK
 case 263:
 YY_RULE_SETUP
-#line 766 "glsl_lexer.ll"
+#line 766 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(110, 100, 0, 0, USING);
 	YY_BREAK
 /* Additional reserved words in GLSL 1.20. */
 case 264:
 YY_RULE_SETUP
-#line 769 "glsl_lexer.ll"
+#line 769 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(120, 100, 130, 100, LOWP);
 	YY_BREAK
 case 265:
 YY_RULE_SETUP
-#line 770 "glsl_lexer.ll"
+#line 770 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(120, 100, 130, 100, MEDIUMP);
 	YY_BREAK
 case 266:
 YY_RULE_SETUP
-#line 771 "glsl_lexer.ll"
+#line 771 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(120, 100, 130, 100, HIGHP);
 	YY_BREAK
 case 267:
 YY_RULE_SETUP
-#line 772 "glsl_lexer.ll"
+#line 772 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(120, 100, 130, 100, PRECISION);
 	YY_BREAK
 /* Additional reserved words in GLSL 1.30. */
 case 268:
 YY_RULE_SETUP
-#line 775 "glsl_lexer.ll"
+#line 775 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(130, 300, 130, 300, CASE);
 	YY_BREAK
 case 269:
 YY_RULE_SETUP
-#line 776 "glsl_lexer.ll"
+#line 776 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(130, 300, 0, 0, COMMON);
 	YY_BREAK
 case 270:
 YY_RULE_SETUP
-#line 777 "glsl_lexer.ll"
+#line 777 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(130, 300, 0, 0, PARTITION);
 	YY_BREAK
 case 271:
 YY_RULE_SETUP
-#line 778 "glsl_lexer.ll"
+#line 778 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(130, 300, 0, 0, ACTIVE);
 	YY_BREAK
 case 272:
 YY_RULE_SETUP
-#line 779 "glsl_lexer.ll"
+#line 779 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(130, 100, 0, 0, SUPERP);
 	YY_BREAK
 case 273:
 YY_RULE_SETUP
-#line 780 "glsl_lexer.ll"
+#line 780 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(130, 300, 140, 320, yyextra->EXT_texture_buffer_enable || yyextra->OES_texture_buffer_enable || (yyextra->EXT_gpu_shader4_enable && yyextra->exts->EXT_texture_buffer_object), &glsl_type_builtin_samplerBuffer);
 	YY_BREAK
 case 274:
 YY_RULE_SETUP
-#line 781 "glsl_lexer.ll"
+#line 781 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(130, 300, 0, 0, FILTER);
 	YY_BREAK
 case 275:
 YY_RULE_SETUP
-#line 782 "glsl_lexer.ll"
+#line 782 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(130, 0, 140, 0, yyextra->ARB_uniform_buffer_object_enable && !yyextra->es_shader, ROW_MAJOR);
 	YY_BREAK
 /* Additional reserved words in GLSL 1.40 */
 case 276:
 YY_RULE_SETUP
-#line 785 "glsl_lexer.ll"
+#line 785 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(140, 300, 140, 0, yyextra->EXT_gpu_shader4_enable && yyextra->exts->NV_texture_rectangle && yyextra->exts->EXT_texture_integer, &glsl_type_builtin_isampler2DRect);
 	YY_BREAK
 case 277:
 YY_RULE_SETUP
-#line 786 "glsl_lexer.ll"
+#line 786 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(140, 300, 140, 0, yyextra->EXT_gpu_shader4_enable && yyextra->exts->NV_texture_rectangle && yyextra->exts->EXT_texture_integer, &glsl_type_builtin_usampler2DRect);
 	YY_BREAK
 case 278:
 YY_RULE_SETUP
-#line 787 "glsl_lexer.ll"
+#line 787 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(140, 300, 140, 320, yyextra->EXT_texture_buffer_enable || yyextra->OES_texture_buffer_enable || (yyextra->EXT_gpu_shader4_enable && yyextra->exts->EXT_texture_buffer_object && yyextra->exts->EXT_texture_integer), &glsl_type_builtin_isamplerBuffer);
 	YY_BREAK
 case 279:
 YY_RULE_SETUP
-#line 788 "glsl_lexer.ll"
+#line 788 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(140, 300, 140, 320, yyextra->EXT_texture_buffer_enable || yyextra->OES_texture_buffer_enable || (yyextra->EXT_gpu_shader4_enable && yyextra->exts->EXT_texture_buffer_object && yyextra->exts->EXT_texture_integer), &glsl_type_builtin_usamplerBuffer);
 	YY_BREAK
 /* Additional reserved words in GLSL ES 3.00 */
 case 280:
 YY_RULE_SETUP
-#line 791 "glsl_lexer.ll"
+#line 791 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD(420, 300, 0, 0, RESOURCE);
 	YY_BREAK
 case 281:
 YY_RULE_SETUP
-#line 792 "glsl_lexer.ll"
+#line 792 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(400, 300, 400, 320, yyextra->ARB_gpu_shader5_enable || yyextra->OES_shader_multisample_interpolation_enable, SAMPLE);
 	YY_BREAK
 case 282:
 YY_RULE_SETUP
-#line 793 "glsl_lexer.ll"
+#line 793 "mesa/src/compiler/glsl/glsl_lexer.ll"
 KEYWORD_WITH_ALT(400, 300, 400, 0, yyextra->ARB_shader_subroutine_enable, SUBROUTINE);
 	YY_BREAK
 /* Additional words for ARB_gpu_shader_int64 */
 case 283:
 YY_RULE_SETUP
-#line 796 "glsl_lexer.ll"
+#line 796 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->ARB_gpu_shader_int64_enable || yyextra->AMD_gpu_shader_int64_enable, &glsl_type_builtin_int64_t);
 	YY_BREAK
 case 284:
 YY_RULE_SETUP
-#line 797 "glsl_lexer.ll"
+#line 797 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->ARB_gpu_shader_int64_enable || yyextra->AMD_gpu_shader_int64_enable, &glsl_type_builtin_i64vec2);
 	YY_BREAK
 case 285:
 YY_RULE_SETUP
-#line 798 "glsl_lexer.ll"
+#line 798 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->ARB_gpu_shader_int64_enable || yyextra->AMD_gpu_shader_int64_enable, &glsl_type_builtin_i64vec3);
 	YY_BREAK
 case 286:
 YY_RULE_SETUP
-#line 799 "glsl_lexer.ll"
+#line 799 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->ARB_gpu_shader_int64_enable || yyextra->AMD_gpu_shader_int64_enable, &glsl_type_builtin_i64vec4);
 	YY_BREAK
 case 287:
 YY_RULE_SETUP
-#line 801 "glsl_lexer.ll"
+#line 801 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->ARB_gpu_shader_int64_enable || yyextra->AMD_gpu_shader_int64_enable, &glsl_type_builtin_uint64_t);
 	YY_BREAK
 case 288:
 YY_RULE_SETUP
-#line 802 "glsl_lexer.ll"
+#line 802 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->ARB_gpu_shader_int64_enable || yyextra->AMD_gpu_shader_int64_enable, &glsl_type_builtin_u64vec2);
 	YY_BREAK
 case 289:
 YY_RULE_SETUP
-#line 803 "glsl_lexer.ll"
+#line 803 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->ARB_gpu_shader_int64_enable || yyextra->AMD_gpu_shader_int64_enable, &glsl_type_builtin_u64vec3);
 	YY_BREAK
 case 290:
 YY_RULE_SETUP
-#line 804 "glsl_lexer.ll"
+#line 804 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->ARB_gpu_shader_int64_enable || yyextra->AMD_gpu_shader_int64_enable, &glsl_type_builtin_u64vec4);
 	YY_BREAK
 /* Additional words for AMD_gpu_shader_half_float */
 case 291:
 YY_RULE_SETUP
-#line 807 "glsl_lexer.ll"
+#line 807 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->AMD_gpu_shader_half_float_enable, &glsl_type_builtin_float16_t);
 	YY_BREAK
 case 292:
 YY_RULE_SETUP
-#line 808 "glsl_lexer.ll"
+#line 808 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->AMD_gpu_shader_half_float_enable, &glsl_type_builtin_f16vec2);
 	YY_BREAK
 case 293:
 YY_RULE_SETUP
-#line 809 "glsl_lexer.ll"
+#line 809 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->AMD_gpu_shader_half_float_enable, &glsl_type_builtin_f16vec3);
 	YY_BREAK
 case 294:
 YY_RULE_SETUP
-#line 810 "glsl_lexer.ll"
+#line 810 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->AMD_gpu_shader_half_float_enable, &glsl_type_builtin_f16vec4);
 	YY_BREAK
 case 295:
 YY_RULE_SETUP
-#line 811 "glsl_lexer.ll"
+#line 811 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->AMD_gpu_shader_half_float_enable, &glsl_type_builtin_f16mat2);
 	YY_BREAK
 case 296:
 YY_RULE_SETUP
-#line 812 "glsl_lexer.ll"
+#line 812 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->AMD_gpu_shader_half_float_enable, &glsl_type_builtin_f16mat3);
 	YY_BREAK
 case 297:
 YY_RULE_SETUP
-#line 813 "glsl_lexer.ll"
+#line 813 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->AMD_gpu_shader_half_float_enable, &glsl_type_builtin_f16mat4);
 	YY_BREAK
 case 298:
 YY_RULE_SETUP
-#line 814 "glsl_lexer.ll"
+#line 814 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->AMD_gpu_shader_half_float_enable, &glsl_type_builtin_f16mat2);
 	YY_BREAK
 case 299:
 YY_RULE_SETUP
-#line 815 "glsl_lexer.ll"
+#line 815 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->AMD_gpu_shader_half_float_enable, &glsl_type_builtin_f16mat2x3);
 	YY_BREAK
 case 300:
 YY_RULE_SETUP
-#line 816 "glsl_lexer.ll"
+#line 816 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->AMD_gpu_shader_half_float_enable, &glsl_type_builtin_f16mat2x4);
 	YY_BREAK
 case 301:
 YY_RULE_SETUP
-#line 817 "glsl_lexer.ll"
+#line 817 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->AMD_gpu_shader_half_float_enable, &glsl_type_builtin_f16mat3x2);
 	YY_BREAK
 case 302:
 YY_RULE_SETUP
-#line 818 "glsl_lexer.ll"
+#line 818 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->AMD_gpu_shader_half_float_enable, &glsl_type_builtin_f16mat3);
 	YY_BREAK
 case 303:
 YY_RULE_SETUP
-#line 819 "glsl_lexer.ll"
+#line 819 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->AMD_gpu_shader_half_float_enable, &glsl_type_builtin_f16mat3x4);
 	YY_BREAK
 case 304:
 YY_RULE_SETUP
-#line 820 "glsl_lexer.ll"
+#line 820 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->AMD_gpu_shader_half_float_enable, &glsl_type_builtin_f16mat4x2);
 	YY_BREAK
 case 305:
 YY_RULE_SETUP
-#line 821 "glsl_lexer.ll"
+#line 821 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->AMD_gpu_shader_half_float_enable, &glsl_type_builtin_f16mat4x3);
 	YY_BREAK
 case 306:
 YY_RULE_SETUP
-#line 822 "glsl_lexer.ll"
+#line 822 "mesa/src/compiler/glsl/glsl_lexer.ll"
 TYPE_WITH_ALT(0, 0, 0, 0, yyextra->AMD_gpu_shader_half_float_enable, &glsl_type_builtin_f16mat4);
 	YY_BREAK
 case 307:
 YY_RULE_SETUP
-#line 824 "glsl_lexer.ll"
+#line 824 "mesa/src/compiler/glsl/glsl_lexer.ll"
 {
 			    struct _mesa_glsl_parse_state *state = yyextra;
 			    if (state->es_shader && yyleng > 1024) {
@@ -3821,22 +3821,22 @@ YY_RULE_SETUP
 	YY_BREAK
 case 308:
 YY_RULE_SETUP
-#line 834 "glsl_lexer.ll"
+#line 834 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { struct _mesa_glsl_parse_state *state = yyextra;
 			  state->is_field = true;
 			  return DOT_TOK; }
 	YY_BREAK
 case 309:
 YY_RULE_SETUP
-#line 838 "glsl_lexer.ll"
+#line 838 "mesa/src/compiler/glsl/glsl_lexer.ll"
 { return yytext[0]; }
 	YY_BREAK
 case 310:
 YY_RULE_SETUP
-#line 840 "glsl_lexer.ll"
+#line 840 "mesa/src/compiler/glsl/glsl_lexer.ll"
 YY_FATAL_ERROR( "flex scanner jammed" );
 	YY_BREAK
-#line 3839 "glsl_lexer.cpp"
+#line 3839 "mesa/src/compiler/glsl/glsl_lexer.cpp"
 case YY_STATE_EOF(INITIAL):
 case YY_STATE_EOF(PP):
 case YY_STATE_EOF(PRAGMA):
@@ -3845,7 +3845,7 @@ case YY_STATE_EOF(PRAGMA):
 	case YY_END_OF_BUFFER:
 		{
 		/* Amount of text matched not including the EOB char. */
-		int yy_amount_of_matched_text = (int) (yy_cp - yyg->yytext_ptr) - 1;
+		size_t yy_amount_of_matched_text = yy_cp - yyg->yytext_ptr - 1;
 
 		/* Undo the effects of YY_DO_BEFORE_ACTION. */
 		*yy_cp = yyg->yy_hold_char;
@@ -3985,7 +3985,7 @@ static int yy_get_next_buffer (yyscan_t yyscanner)
     struct yyguts_t * yyg = (struct yyguts_t*)yyscanner;
 	char *dest = YY_CURRENT_BUFFER_LVALUE->yy_ch_buf;
 	char *source = yyg->yytext_ptr;
-	int number_to_move, i;
+	yy_size_t number_to_move, i;
 	int ret_val;
 
 	if ( yyg->yy_c_buf_p > &YY_CURRENT_BUFFER_LVALUE->yy_ch_buf[yyg->yy_n_chars + 1] )
@@ -4014,7 +4014,7 @@ static int yy_get_next_buffer (yyscan_t yyscanner)
 	/* Try to read more data. */
 
 	/* First move last chars to start of buffer. */
-	number_to_move = (int) (yyg->yy_c_buf_p - yyg->yytext_ptr - 1);
+	number_to_move = yyg->yy_c_buf_p - yyg->yytext_ptr - 1;
 
 	for ( i = 0; i < number_to_move; ++i )
 		*(dest++) = *(source++);
@@ -4036,22 +4036,20 @@ static int yy_get_next_buffer (yyscan_t yyscanner)
 			/* just a shorter name for the current buffer */
 			YY_BUFFER_STATE b = YY_CURRENT_BUFFER_LVALUE;
 
-			int yy_c_buf_p_offset =
-				(int) (yyg->yy_c_buf_p - b->yy_ch_buf);
+			yy_size_t yy_c_buf_p_offset =
+				yyg->yy_c_buf_p - b->yy_ch_buf;
 
 			if ( b->yy_is_our_buffer )
 				{
-				yy_size_t new_size = b->yy_buf_size * 2;
-
-				if ( new_size <= 0 )
-					b->yy_buf_size += b->yy_buf_size / 8;
-				else
+				if ( b->yy_buf_size < (SIZE_MAX - 2) / 2 )
 					b->yy_buf_size *= 2;
+				else
+					b->yy_buf_size = SIZE_MAX - 2;
 
 				b->yy_ch_buf = (char *)
 					/* Include room in for 2 EOB chars. */
 					yyrealloc( (void *) b->yy_ch_buf,
-							 (yy_size_t) (b->yy_buf_size + 2) , yyscanner );
+							 b->yy_buf_size + 2 , yyscanner );
 				}
 			else
 				/* Can't grow it, we don't own it. */
@@ -4101,11 +4099,11 @@ static int yy_get_next_buffer (yyscan_t yyscanner)
 		/* Extend the array by 50%, plus the number we really need. */
 		yy_size_t new_size = yyg->yy_n_chars + number_to_move + (yyg->yy_n_chars >> 1);
 		YY_CURRENT_BUFFER_LVALUE->yy_ch_buf = (char *) yyrealloc(
-			(void *) YY_CURRENT_BUFFER_LVALUE->yy_ch_buf, (yy_size_t) new_size , yyscanner );
+			(void *) YY_CURRENT_BUFFER_LVALUE->yy_ch_buf, new_size , yyscanner );
 		if ( ! YY_CURRENT_BUFFER_LVALUE->yy_ch_buf )
 			YY_FATAL_ERROR( "out of dynamic memory in yy_get_next_buffer()" );
 		/* "- 2" to take care of EOB's */
-		YY_CURRENT_BUFFER_LVALUE->yy_buf_size = (int) (new_size - 2);
+		YY_CURRENT_BUFFER_LVALUE->yy_buf_size = new_size - 2;
 	}
 
 	yyg->yy_n_chars += number_to_move;
@@ -4329,7 +4327,7 @@ static void yy_load_buffer_state  (yyscan_t yyscanner)
  * @param yyscanner The scanner object.
  * @return the allocated buffer state.
  */
-    YY_BUFFER_STATE yy_create_buffer  (FILE * file, int  size , yyscan_t yyscanner)
+    YY_BUFFER_STATE yy_create_buffer  (FILE * file, yy_size_t  size , yyscan_t yyscanner)
 {
 	YY_BUFFER_STATE b;
     
@@ -4342,7 +4340,7 @@ static void yy_load_buffer_state  (yyscan_t yyscanner)
 	/* yy_ch_buf has to be 2 characters longer than the size given because
 	 * we need to put in 2 end-of-buffer characters.
 	 */
-	b->yy_ch_buf = (char *) yyalloc( (yy_size_t) (b->yy_buf_size + 2) , yyscanner );
+	b->yy_ch_buf = (char *) yyalloc( b->yy_buf_size + 2 , yyscanner );
 	if ( ! b->yy_ch_buf )
 		YY_FATAL_ERROR( "out of dynamic memory in yy_create_buffer()" );
 
@@ -4551,7 +4549,7 @@ YY_BUFFER_STATE yy_scan_buffer  (char * base, yy_size_t  size , yyscan_t yyscann
 	if ( ! b )
 		YY_FATAL_ERROR( "out of dynamic memory in yy_scan_buffer()" );
 
-	b->yy_buf_size = (int) (size - 2);	/* "- 2" to take care of EOB's */
+	b->yy_buf_size = size - 2;	/* "- 2" to take care of EOB's */
 	b->yy_buf_pos = b->yy_ch_buf = base;
 	b->yy_is_our_buffer = 0;
 	b->yy_input_file = NULL;
@@ -4577,7 +4575,7 @@ YY_BUFFER_STATE yy_scan_buffer  (char * base, yy_size_t  size , yyscan_t yyscann
 YY_BUFFER_STATE yy_scan_string (const char * yystr , yyscan_t yyscanner)
 {
     
-	return yy_scan_bytes( yystr, (int) strlen(yystr) , yyscanner);
+	return yy_scan_bytes( yystr, strlen(yystr) , yyscanner);
 }
 
 /** Setup the input buffer state to scan the given bytes. The next call to yylex() will
@@ -4594,8 +4592,11 @@ YY_BUFFER_STATE yy_scan_bytes  (const char * yybytes, yy_size_t  _yybytes_len , 
 	yy_size_t n;
 	yy_size_t i;
     
+	/* Prevent overflow in calculation of n below */
+	if ( _yybytes_len > SIZE_MAX - 2 )
+		YY_FATAL_ERROR( "bad length in yy_scan_bytes()" );
 	/* Get memory for full buffer, including space for trailing EOB's. */
-	n = (yy_size_t) (_yybytes_len + 2);
+	n = _yybytes_len + 2;
 	buf = (char *) yyalloc( n , yyscanner );
 	if ( ! buf )
 		YY_FATAL_ERROR( "out of dynamic memory in yy_scan_bytes()" );
@@ -4997,7 +4998,7 @@ void yyfree (void * ptr , yyscan_t yyscanner)
 
 #define YYTABLES_NAME "yytables"
 
-#line 840 "glsl_lexer.ll"
+#line 840 "mesa/src/compiler/glsl/glsl_lexer.ll"
 
 
 int

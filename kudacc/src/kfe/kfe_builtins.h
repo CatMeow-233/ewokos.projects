@@ -62,7 +62,9 @@ typedef enum {
     BI_HALF_AS_USHORT,  /* __half_as_ushort(h)                                */
     BI_FDIV,            /* __fdividef(a,b): fast divide                       */
     BI_FRCP,            /* __frcp_rn / rcp                                    */
-    BI_MAKE_VEC         /* make_floatN / make_intN / make_uintN constructors  */
+    BI_MAKE_VEC,         /* make_floatN / make_intN / make_uintN constructors  */
+    BI_IMMA,            /* inline PTX mma.sync.m16n8k64 u4/s4 (desugared asm) */
+    BI_IMMA8            /* m16n8k32 u8/s8 or s8/s8, variant in args[11] */
 } kfe_builtin;
 
 /* Resolve a builtin name to its id, or BI_NONE if the name is not a builtin.

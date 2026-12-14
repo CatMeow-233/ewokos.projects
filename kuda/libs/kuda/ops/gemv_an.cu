@@ -160,7 +160,7 @@ __device__ __forceinline__ void q4k_rope_an_body(ROPE_AN_PARAMS)
     if (K > KMAX)
         return;
     an_build<false>(res, add, s, gamma, K, eps, XN, red, NULL, NULL);
-    t4_run<8>(W0, y0, N0, W1, y1, N1, W2, y2, N2, XN, K, 1, cs, hd);
+    t4_run<8, 1>(W0, y0, N0, W1, y1, N1, W2, y2, N2, XN, K, 1, cs, hd);
 }
 
 template<int KMAX>
@@ -175,7 +175,7 @@ __device__ __forceinline__ void q4q6_rope_an_body(ROPE_AN_PARAMS)
     int g4 = (N0 + 15) / 16 + (N1 + 15) / 16;
     int b4 = (g4 + wpb - 1) / wpb;
     if (blockIdx.x < b4) {
-        t4_run<8>(W0, y0, N0, W1, y1, N1, NULL, NULL, 0, XN, K, 1, cs, hd);
+        t4_run<8, 1>(W0, y0, N0, W1, y1, N1, NULL, NULL, 0, XN, K, 1, cs, hd);
     } else {
         t6_run_at<8>(W2, y2, N2, NULL, NULL, 0, NULL, NULL, 0,
                      XN, K, 1, b4 * wpb);
@@ -277,10 +277,14 @@ __device__ __forceinline__ void q4k_ffn_an_body(const uint8_t *Wg,
         }
         if (t == 0) {
             int i0 = lg * 16 + g, i1 = i0 + 8;
-            if (i0 < N)
-                h[i0] = r0[0] / (1.0f + expf(-r0[0])) * r0[1];
-            if (i1 < N)
-                h[i1] = r1[0] / (1.0f + expf(-r1[0])) * r1[1];
+            if (i0 < N) {
+                float d = 1.0f + expf(-r0[0]);
+                h[i0] = (d == INFINITY ? r0[0] * 0.0f : r0[0] / d) * r0[1];
+            }
+            if (i1 < N) {
+                float d = 1.0f + expf(-r1[0]);
+                h[i1] = (d == INFINITY ? r1[0] * 0.0f : r1[0] / d) * r1[1];
+            }
         }
     }
 }
