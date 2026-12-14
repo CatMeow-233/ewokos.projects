@@ -296,6 +296,10 @@ cl_ulong cl_now_ns(void);
  * sub-buffer origin). */
 void *cl_mem_device_ptr(struct _cl_mem *m);
 
+/* Convert a standard RGBA fill color into one pixel of a created image format. */
+void cl_image_encode_pixel(const cl_image_format *format, const void *fill_color,
+                           unsigned char *pixel);
+
 #ifdef __cplusplus
 }
 #endif
