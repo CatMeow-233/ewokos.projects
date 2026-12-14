@@ -22,7 +22,9 @@ static const char *PRE =
     "typedef unsigned long uintptr_t;\n"
     "typedef unsigned int uint32_t;\n"
     "typedef unsigned short uint16_t;\n"
-    "typedef unsigned char uint8_t;\n";
+    "typedef short int16_t;\n"
+    "typedef unsigned char uint8_t;\n"
+    "typedef signed char int8_t;\n";
 
 static const char *VEC_ADD =
     "extern \"C\" {\n"
@@ -234,6 +236,23 @@ static const char *GAP_VOID =
     "}\n"
     "}\n";
 
+/* sub-word buffer loads/stores: signed int8_t/int16_t sign-extension,
+ * direct signed byte/halfword params, and uint16/int16 byte-offset shift */
+static const char *SUBWORD =
+    "extern \"C\" {\n"
+    "__global__ void subword(const uint8_t *w, const int8_t *s8,\n"
+    "                        const uint16_t *u16, int16_t *h16, float *out, int n)\n"
+    "{\n"
+    "    int i = blockIdx.x * blockDim.x + threadIdx.x;\n"
+    "    if (i >= n) return;\n"
+    "    const int8_t *q = (const int8_t *)w;\n"
+    "    int a = q[i] + s8[i] + (int)w[i];\n"
+    "    int b = h16[i] + (int)u16[i];\n"
+    "    h16[i] = (int16_t)(a + b);\n"
+    "    out[i] = (float)(a + b);\n"
+    "}\n"
+    "}\n";
+
 static void run(const char *name, const char *body, int dump)
 {
     char src[8192], err[512];
@@ -288,6 +307,21 @@ static void run(const char *name, const char *body, int dump)
         check(strstr(glsl, "(u_null_mask & 0x1u) == 0u") != NULL,
               "  pointer truth -> null-mask bit");
         check(strstr(glsl, "*= s") != NULL, "  void call inlined via alias");
+    }
+    if (!strcmp(name, "subword")) {
+        check(meta.params[1].elem_base == KMETA_ELEM_UINT8,
+              "  int8_t* param uses byte SSBO");
+        check(meta.params[3].elem_base == KMETA_ELEM_UINT16,
+              "  int16_t* param uses halfword SSBO");
+        check(strstr(glsl, "& 0xffu) << 24u) >> 24)") != NULL,
+              "  int8_t read sign-extended");
+        check(strstr(glsl, ">> 1u) & 1u) * 16u)) & 0xffffu) << 16u) >> 16)") != NULL,
+              "  int16_t read uses halfword shift and sign-extension");
+        check(strstr(glsl, ">> 1u) & 1u) * 16u)) & 0xffffu)") != NULL,
+              "  uint16_t read uses halfword shift and outer parens");
+        check(strstr(glsl, "<< (((t") != NULL &&
+              strstr(glsl, ">> 1u) & 1u) * 16u)))") != NULL,
+              "  int16_t write uses halfword byte-offset shift");
     }
     if (dump) {
         printf("---- %s.glsl ----\n%s---- end ----\n", name, glsl);
@@ -351,6 +385,7 @@ int main(int argc, char **argv)
     run("gap_vec", GAP_VEC, dump);
     run("gap_arr", GAP_ARR, dump);
     run("gap_void", GAP_VOID, dump);
+    run("subword", SUBWORD, dump);
     sidecar_test();
     if (g_fail) { printf("\n%d FAILED\n", g_fail); return 1; }
     printf("\nALL CODEGEN CHECKS PASSED\n");

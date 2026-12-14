@@ -198,11 +198,11 @@ static int elem_kind(kfe_base b, int vec)
     if (vec == 4 && b == KFE_FLOAT) return KMETA_ELEM_FLOAT4;
     switch (b) {
     case KFE_FLOAT: case KFE_DOUBLE: case KFE_HALF: return KMETA_ELEM_FLOAT;
-    case KFE_INT: case KFE_LONG: case KFE_SHORT: case KFE_CHAR:
+    case KFE_INT: case KFE_LONG:
     case KFE_PTRDIFF_T:
         return KMETA_ELEM_INT;
-    case KFE_UCHAR: return KMETA_ELEM_UINT8;
-    case KFE_USHORT: return KMETA_ELEM_UINT16;
+    case KFE_CHAR: case KFE_UCHAR: return KMETA_ELEM_UINT8;
+    case KFE_SHORT: case KFE_USHORT: return KMETA_ELEM_UINT16;
     default: return KMETA_ELEM_UINT;
     }
 }
@@ -591,23 +591,43 @@ static int emit_ptr_read(gctx *c, int binding, kfe_expr *base, kfe_expr *index,
         return 0;
     }
     if (kind == KMETA_ELEM_UINT8) {
-        gf(c, "(b%d[", binding);
-        if (ba_tmp) gf(c, "%s", ba_tmp);
-        else if (emit_ba(c, base, index, esz) != 0) return -1;
-        gf(c, " >> 2u] >> ((");
-        if (ba_tmp) gf(c, "%s", ba_tmp);
-        else if (emit_ba(c, base, index, esz) != 0) return -1;
-        gf(c, " & 3u) * 8u)) & 0xffu");
+        if (pt.base == KFE_CHAR) {
+            gf(c, "(int(((b%d[", binding);
+            if (ba_tmp) gf(c, "%s", ba_tmp);
+            else if (emit_ba(c, base, index, esz) != 0) return -1;
+            gf(c, " >> 2u] >> ((");
+            if (ba_tmp) gf(c, "%s", ba_tmp);
+            else if (emit_ba(c, base, index, esz) != 0) return -1;
+            gf(c, " & 3u) * 8u)) & 0xffu) << 24u) >> 24)");
+        } else {
+            gf(c, "((b%d[", binding);
+            if (ba_tmp) gf(c, "%s", ba_tmp);
+            else if (emit_ba(c, base, index, esz) != 0) return -1;
+            gf(c, " >> 2u] >> ((");
+            if (ba_tmp) gf(c, "%s", ba_tmp);
+            else if (emit_ba(c, base, index, esz) != 0) return -1;
+            gf(c, " & 3u) * 8u)) & 0xffu)");
+        }
         return 0;
     }
     if (kind == KMETA_ELEM_UINT16) {
-        gf(c, "(b%d[", binding);
-        if (ba_tmp) gf(c, "%s", ba_tmp);
-        else if (emit_ba(c, base, index, esz) != 0) return -1;
-        gf(c, " >> 2u] >> ((");
-        if (ba_tmp) gf(c, "%s", ba_tmp);
-        else if (emit_ba(c, base, index, esz) != 0) return -1;
-        gf(c, " & 1u) * 16u)) & 0xffffu");
+        if (pt.base == KFE_SHORT) {
+            gf(c, "(int(((b%d[", binding);
+            if (ba_tmp) gf(c, "%s", ba_tmp);
+            else if (emit_ba(c, base, index, esz) != 0) return -1;
+            gf(c, " >> 2u] >> (((");
+            if (ba_tmp) gf(c, "%s", ba_tmp);
+            else if (emit_ba(c, base, index, esz) != 0) return -1;
+            gf(c, " >> 1u) & 1u) * 16u)) & 0xffffu) << 16u) >> 16)");
+        } else {
+            gf(c, "((b%d[", binding);
+            if (ba_tmp) gf(c, "%s", ba_tmp);
+            else if (emit_ba(c, base, index, esz) != 0) return -1;
+            gf(c, " >> 2u] >> (((");
+            if (ba_tmp) gf(c, "%s", ba_tmp);
+            else if (emit_ba(c, base, index, esz) != 0) return -1;
+            gf(c, " >> 1u) & 1u) * 16u)) & 0xffffu)");
+        }
         return 0;
     }
     /* 4-byte scalar element (float/int/uint) */
@@ -692,7 +712,6 @@ static int emit_ptr_write(gctx *c, int ind, int binding, kfe_expr *base,
     if (kind == KMETA_ELEM_UINT8 || kind == KMETA_ELEM_UINT16) {
         int shift = (kind == KMETA_ELEM_UINT8) ? 8 : 16;
         unsigned mask = (kind == KMETA_ELEM_UINT8) ? 0xffu : 0xffffu;
-        int amod = (kind == KMETA_ELEM_UINT8) ? 3 : 1;
         if (strcmp(aop, "=") != 0) DECLINE("compound assign to byte buffer");
         indent(c, ind);
         snprintf(rv, sizeof rv, "t%d", c->next_tmp++);
@@ -700,10 +719,17 @@ static int emit_ptr_write(gctx *c, int ind, int binding, kfe_expr *base,
         if (eexpr(c, rhs) != 0) return -1;
         gf(c, ") & 0x%xu;\n", mask);
         indent(c, ind);
-        gf(c, "b%d[%s >> 2u] = (b%d[%s >> 2u] & ~(0x%xu << ((%s & %du) * %du)))"
-              " | (%s << ((%s & %du) * %du));\n",
-           binding, ba, binding, ba, mask, ba, amod, shift,
-           rv, ba, amod, shift);
+        if (kind == KMETA_ELEM_UINT8) {
+            gf(c, "b%d[%s >> 2u] = (b%d[%s >> 2u] & ~(0x%xu << ((%s & 3u) * %du)))"
+                  " | (%s << ((%s & 3u) * %du));\n",
+               binding, ba, binding, ba, mask, ba, shift,
+               rv, ba, shift);
+        } else {
+            gf(c, "b%d[%s >> 2u] = (b%d[%s >> 2u] & ~(0x%xu << (((%s >> 1u) & 1u) * %du)))"
+                  " | (%s << (((%s >> 1u) & 1u) * %du));\n",
+               binding, ba, binding, ba, mask, ba, shift,
+               rv, ba, shift);
+        }
         return 0;
     }
     /* 4-byte scalar element */
