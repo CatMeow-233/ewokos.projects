@@ -40,3 +40,18 @@ the shared SDK tree.
 `projects/llm`'s inference engine dispatches compute through KUDA to the
 GA10B GPU (orin.nano via gpud). Background and handover details:
 `projects/llm/docs/handover.md`.
+
+## Host conformance tests
+
+Run the standalone 46-API M0 contract suite against the host CPU simulation
+backend (`backend_sim` + `bsp_default`) with no EwokOS cross-toolchain needed:
+
+```bash
+sh scripts/run_host_tests.sh
+# Optional JSON receipt output:
+sh scripts/run_host_tests.sh --json /tmp/kuda_m0_receipt.json
+```
+
+In the default CPU-sim build, 45 APIs pass and `kuModuleLoad` returns
+`KUDA_ERROR_NOT_SUPPORTED` (`UNSUPPORTED`) because `bsp_default` does not parse
+ELF/cubin file images (`0 FAIL`, `0 NOT_RUN`).
