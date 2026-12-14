@@ -51,18 +51,31 @@ __global__ void q8_0_gemv(const uint8_t *W, const float *x, float *y,
         y[r] = sum;
     }
 #else
-    /* Portable device path for kudacc, with no warp primitives. */
-    int r = blockIdx.x * blockDim.x + threadIdx.x;
-    if (r >= N)
-        return;
-    const uint8_t *row = W + (size_t)r * nb * 34;
-    float sum = 0.0f;
-    for (int i = 0; i < K; i++) {
-        const uint8_t *block = row + (size_t)(i / 32) * 34;
-        const int8_t *q = (const int8_t *)(block + 2);
-        sum += (qk_packed_h2f(qk_rd16(block)) * q[i % 32]) * x[i];
+    /* Grid-stride warp-per-row path for kudacc, matching the N*32 launch
+     * geometry in llm.c / packed_ops.c and gemv.cu's shuffle reduction. */
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int sub = lane >> 3;
+    int col = (lane & 7) << 2;
+    for (int r = warp; r < N; r += nw) {
+        const uint8_t *row = W + (size_t)r * nb * 34;
+        float sum = 0.0f;
+        for (int b = sub; b < nb; b += 4) {
+            const uint8_t *block = row + (size_t)b * 34;
+            float d = qk_packed_h2f(qk_rd16(block));
+            const int8_t *q = (const int8_t *)(block + 2 + col);
+            const float *v = x + b * 32 + col;
+            float dot = (float)q[0] * v[0] + (float)q[1] * v[1] +
+                        (float)q[2] * v[2] + (float)q[3] * v[3];
+            sum += d * dot;
+        }
+        for (int offset = 16; offset; offset >>= 1)
+            sum += __shfl_down_sync(0xffffffffu, sum, offset);
+        if (lane == 0)
+            y[r] = sum;
     }
-    y[r] = sum;
 #endif
 }
 
