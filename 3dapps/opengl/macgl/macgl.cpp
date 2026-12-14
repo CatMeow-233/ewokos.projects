@@ -1,8 +1,10 @@
 /* "hello Mac paint" by erpprog, https://www.shadertoy.com/view/fctSzf.
  * Exact Common + Image passes and embedded artwork are preserved in res/.
  * Native-resolution, 57-second animation. GPU lookup data is packed losslessly
- * from the original tables; no external assets, quality presets, camera changes,
- * or default overlays. Optional stats never affect reference captures.
+ * from the original tables; no external assets, quality presets or camera
+ * changes. The stats HUD never affects reference captures.
+ * Interaction mirrors vkmatrix: a clean tap outside the HUD toggles it,
+ * the Exit button quits (deferred to render()), ESC quits immediately.
  */
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
@@ -23,7 +25,9 @@
 static EGLDisplay display = EGL_NO_DISPLAY;
 static EGLSurface surface = EGL_NO_SURFACE;
 static EGLContext context = EGL_NO_CONTEXT;
-static bool current, windowed, stats, fpslog, imgui_initialized, reference = false, probe_mode;
+static bool current, windowed, fpslog, imgui_initialized, reference = false, probe_mode;
+/* stats HUD on by default, like every other 3dapp; argv "nostats" hides it */
+static bool stats = true;
 static FILE *fps_file;
 static xwin_t *window;
 static GLuint program, quad, data_texture;
@@ -33,6 +37,18 @@ static const char *dump_path;
 static float freeze_time = -1.0f, fps;
 static uint32_t start_time, fps_time, imgui_time;
 static int fps_frames;
+/* Dear ImGui input state, latched by on_event */
+static int  mouse_x = 0, mouse_y = 0;
+static bool mouse_buttons[3] = { false, false, false };
+/* overlay visibility: a clean tap outside the HUD window toggles it */
+static bool g_show_ui = true;
+/* deferred quit: the Exit button sets this flag; render() performs the
+ * close in main-loop context (x.on_loop = render), never inside the HUD
+ * draw which runs under the server painting lock. */
+static bool g_quit = false;
+/* Window size: the mouse arrives in window coords while width/height track
+ * the (possibly stride-aligned) render size; scale input into render space. */
+static int scr_width = 800, scr_height = 450;
 
 static bool init_imgui()
 {
@@ -59,16 +75,32 @@ static void draw_stats(int gpu)
     uint32_t now = kernel_tic_ms(0), elapsed = now - imgui_time;
     io.DeltaTime = elapsed ? elapsed / 1000.0f : 0.001f;
     imgui_time = now;
+    /* Mouse arrives in window coordinates; map it into the (possibly larger,
+     * stride-aligned) render coordinate space ImGui draws in.  ImGui >= 1.87
+     * ignores the legacy io.MousePos / io.MouseDown[] fields; the backend must
+     * queue events, otherwise no widget is ever clickable and
+     * io.WantCaptureMouse stays false. */
+    io.AddMousePosEvent((float)mouse_x * (float)width / (float)scr_width,
+                        (float)mouse_y * (float)height / (float)scr_height);
+    io.AddMouseButtonEvent(0, mouse_buttons[0]);
+    io.AddMouseButtonEvent(1, mouse_buttons[1]);
+    io.AddMouseButtonEvent(2, mouse_buttons[2]);
     ImGui_ImplGLES2_NewFrame();
     ImGui::NewFrame();
-    ImGui::SetNextWindowPos(ImVec2(8, 8), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowBgAlpha(0.55f);
-    ImGui::Begin("Macgl", NULL, ImGuiWindowFlags_NoCollapse |
-                 ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs);
-    ImGui::Text("FPS: %.2f", fps);
-    ImGui::Text("Renderer: %s", gpu ? "GPU" : "CPU");
-    ImGui::Text("Shader: %s", reference ? "Reference" : "Optimized");
-    ImGui::End();
+    if (g_show_ui) {
+        ImGui::SetNextWindowPos(ImVec2(8, 8), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowBgAlpha(0.55f);
+        ImGui::Begin("Macgl", NULL, ImGuiWindowFlags_NoCollapse |
+                     ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::Text("FPS: %.2f", fps);
+        ImGui::Text("Renderer: %s", gpu ? "GPU" : "CPU");
+        ImGui::Text("Shader: %s", reference ? "Reference" : "Optimized");
+        if (ImGui::Button("Exit"))
+            g_quit = true;   /* closed by render(), not here (painting lock) */
+        ImGui::SameLine();
+        ImGui::TextUnformatted("(click outside to hide)");
+        ImGui::End();
+    }
     ImGui::Render();
     ImGui_ImplGLES2_RenderDrawData(ImGui::GetDrawData());
 }
@@ -244,6 +276,11 @@ static bool dump_frame()
 static void render(void *)
 {
     if (!current) return;
+    /* deferred Exit-button close: safe here (main-loop context, no paint lock) */
+    if (g_quit) {
+        xwin_close(window);
+        return;
+    }
     EGLint w = 0, h = 0;
     /* Query the render size (stride-aligned on qcom8gen3, == window elsewhere) so
      * glViewport / iResolution / DisplaySize match the engine back buffer. */
@@ -254,6 +291,11 @@ static void render(void *)
         return;
     }
     width = w; height = h;
+    EGLint sw = 0, sh = 0;
+    if (eglQuerySurface(display, surface, EGL_WIDTH, &sw) &&
+        eglQuerySurface(display, surface, EGL_HEIGHT, &sh) && sw > 0 && sh > 0) {
+        scr_width = sw; scr_height = sh;
+    }
     uint32_t now = kernel_tic_ms(0);
     float time = freeze_time >= 0 ? freeze_time : (now - start_time) / 1000.0f;
     glViewport(0, 0, width, height);
@@ -315,8 +357,35 @@ static void render(void *)
 
 static void on_event(xwin_t *win, xevent_t *event)
 {
-    if ((event->type == XEVT_IM && event->state == XIM_STATE_PRESS) ||
-        (event->type == XEVT_MOUSE && event->state == MOUSE_STATE_DOWN)) xwin_close(win);
+    ImGuiIO& io = ImGui::GetIO();
+
+    if (event->type == XEVT_IM) {
+        if (event->value.im.value == 27 && event->state == XIM_STATE_PRESS) {
+            xwin_close(win);
+            return;
+        }
+    }
+    else if (event->type == XEVT_MOUSE) {
+        gpos_t pos = xwin_get_inside_pos(win, event->value.mouse.x, event->value.mouse.y);
+        int32_t state  = event->state;
+        int32_t button = event->value.mouse.button;
+        bool down = (state == MOUSE_STATE_DOWN || state == MOUSE_STATE_DRAG);
+
+        mouse_x = pos.x;
+        mouse_y = pos.y;
+        if (button == MOUSE_BUTTON_LEFT) {
+            mouse_buttons[0] = down;
+            /* a clean tap (CLICK, not a drag) outside the HUD toggles the
+             * overlay; when hidden, WantCaptureMouse is false everywhere so
+             * the next tap brings it back */
+            if (state == MOUSE_STATE_CLICK && !io.WantCaptureMouse)
+                g_show_ui = !g_show_ui;
+        }
+        else if (button == MOUSE_BUTTON_RIGHT)
+            mouse_buttons[1] = down;
+        else if (button == MOUSE_BUTTON_MID)
+            mouse_buttons[2] = down;
+    }
 }
 
 int main(int argc, char **argv)
@@ -324,6 +393,7 @@ int main(int argc, char **argv)
     const char *fps_path = NULL;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "stats")) stats = true;
+        else if (!strcmp(argv[i], "nostats")) stats = false;
         else if (!strcmp(argv[i], "fpslog")) fpslog = true;
         else if (!strcmp(argv[i], "reference")) reference = true;
         /* The lossless lookup-texture variant is the DEFAULT: it renders
@@ -351,7 +421,7 @@ int main(int argc, char **argv)
             if (end == argv[i] + 6 || *end || !isfinite(time) || time < 0 || time > 1e9) return 1;
             freeze_time = (float)time;
         } else {
-            fprintf(stderr, "Usage: macgl [window320x180] [freeze18] [dump=/path/frame.ppm] [stats] [fpslog[=/path/fps.log]] [fast] [probe]\n");
+            fprintf(stderr, "Usage: macgl [window320x180] [freeze18] [dump=/path/frame.ppm] [stats|nostats] [fpslog[=/path/fps.log]] [fast] [probe]\n");
             return 1;
         }
     }

@@ -1,7 +1,9 @@
 /* Shadertoy cs2GWD, "20221105_inercia intended one" by 0b5vr.
  * The original Image pass and input provenance are in res/. All scene assets
  * are procedural. The unavailable musicstream uses the approved silent input.
- * Native resolution and original ray budgets, with a read-only ImGui stats HUD.
+ * Native resolution and original ray budgets, with an ImGui stats HUD.
+ * Interaction mirrors vkmatrix: a clean tap outside the HUD toggles it,
+ * the Exit button quits (deferred to render()), ESC quits immediately.
  */
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
@@ -79,6 +81,18 @@ static int fps_frames;
 static float fps;
 static bool imgui_initialized;
 static uint32_t imgui_time;
+/* Dear ImGui input state, latched by on_event */
+static int  mouse_x = 0, mouse_y = 0;
+static bool mouse_buttons[3] = { false, false, false };
+/* overlay visibility: a clean tap outside the HUD window toggles it */
+static bool g_show_ui = true;
+/* deferred quit: the Exit button sets this flag; render() performs the
+ * close in main-loop context (x.on_loop = render), never inside the HUD
+ * draw which runs under the server painting lock. */
+static bool g_quit = false;
+/* Window size: the mouse arrives in window coords while width/height track
+ * the (possibly stride-aligned) render size; scale input into render space. */
+static int scr_width = 800, scr_height = 450;
 
 static bool init_imgui()
 {
@@ -107,22 +121,37 @@ static void draw_stats(int gpu)
     uint32_t elapsed = now - imgui_time;
     io.DeltaTime = elapsed ? elapsed / 1000.0f : 0.001f;
     imgui_time = now;
+    /* Mouse arrives in window coordinates; map it into the (possibly larger,
+     * stride-aligned) render coordinate space ImGui draws in.  ImGui >= 1.87
+     * ignores the legacy io.MousePos / io.MouseDown[] fields; the backend must
+     * queue events, otherwise no widget is ever clickable and
+     * io.WantCaptureMouse stays false. */
+    io.AddMousePosEvent((float)mouse_x * (float)width / (float)scr_width,
+                        (float)mouse_y * (float)height / (float)scr_height);
+    io.AddMouseButtonEvent(0, mouse_buttons[0]);
+    io.AddMouseButtonEvent(1, mouse_buttons[1]);
+    io.AddMouseButtonEvent(2, mouse_buttons[2]);
     ImGui_ImplGLES2_NewFrame();
     ImGui::NewFrame();
-    ImGui::SetNextWindowPos(ImVec2(8.0f, 8.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowBgAlpha(0.55f);
-    ImGui::Begin("Tuner", NULL,
-                 ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize
-                 | ImGuiWindowFlags_NoInputs);
-    ImGui::Text("FPS: %.2f", fps);
-    ImGui::TextColored(gpu ? ImVec4(0.40f, 1.00f, 0.55f, 1.0f)
-                           : ImVec4(1.00f, 0.70f, 0.30f, 1.0f),
-                       "Renderer: %s", gpu ? "GPU" : "CPU");
+    if (g_show_ui) {
+        ImGui::SetNextWindowPos(ImVec2(8.0f, 8.0f), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowBgAlpha(0.55f);
+        ImGui::Begin("Tuner", NULL,
+                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::Text("FPS: %.2f", fps);
+        ImGui::TextColored(gpu ? ImVec4(0.40f, 1.00f, 0.55f, 1.0f)
+                               : ImVec4(1.00f, 0.70f, 0.30f, 1.0f),
+                           "Renderer: %s", gpu ? "GPU" : "CPU");
 #ifdef PGL_G3D
-    if (gpu && g_fsnum > g_fsden) ImGui::Text("Scale: %d/%d res", g_fsden, g_fsnum);
-    else if (gpu && g_scale > 1) ImGui::Text("Scale: 1/%d res", g_scale);
+        if (gpu && g_fsnum > g_fsden) ImGui::Text("Scale: %d/%d res", g_fsden, g_fsnum);
+        else if (gpu && g_scale > 1) ImGui::Text("Scale: 1/%d res", g_scale);
 #endif
-    ImGui::End();
+        if (ImGui::Button("Exit"))
+            g_quit = true;   /* closed by render(), not here (painting lock) */
+        ImGui::SameLine();
+        ImGui::TextUnformatted("(click outside to hide)");
+        ImGui::End();
+    }
     ImGui::Render();
     ImGui_ImplGLES2_RenderDrawData(ImGui::GetDrawData());
 }
@@ -334,6 +363,11 @@ static bool dump_frame()
 static void render(void *)
 {
     if (!current) return;
+    /* deferred Exit-button close: safe here (main-loop context, no paint lock) */
+    if (g_quit) {
+        xwin_close(window);
+        return;
+    }
     EGLint w = 0, h = 0;
     /* Query the render size (stride-aligned on qcom8gen3, == window elsewhere) so
      * glViewport / iResolution / DisplaySize match the engine back buffer. */
@@ -344,6 +378,11 @@ static void render(void *)
         return;
     }
     width = w; height = h;
+    EGLint sw = 0, sh = 0;
+    if (eglQuerySurface(display, surface, EGL_WIDTH, &sw) &&
+        eglQuerySurface(display, surface, EGL_HEIGHT, &sh) && sw > 0 && sh > 0) {
+        scr_width = sw; scr_height = sh;
+    }
 #ifdef TUNER_VALIDATE
     uint32_t phase_start = bench_frames ? usec_now() : 0;
 #endif
@@ -427,9 +466,35 @@ static void render(void *)
 
 static void on_event(xwin_t *win, xevent_t *event)
 {
-    if ((event->type == XEVT_IM && event->state == XIM_STATE_PRESS) ||
-        (event->type == XEVT_MOUSE && event->state == MOUSE_STATE_DOWN))
-        xwin_close(win);
+    ImGuiIO& io = ImGui::GetIO();
+
+    if (event->type == XEVT_IM) {
+        if (event->value.im.value == 27 && event->state == XIM_STATE_PRESS) {
+            xwin_close(win);
+            return;
+        }
+    }
+    else if (event->type == XEVT_MOUSE) {
+        gpos_t pos = xwin_get_inside_pos(win, event->value.mouse.x, event->value.mouse.y);
+        int32_t state  = event->state;
+        int32_t button = event->value.mouse.button;
+        bool down = (state == MOUSE_STATE_DOWN || state == MOUSE_STATE_DRAG);
+
+        mouse_x = pos.x;
+        mouse_y = pos.y;
+        if (button == MOUSE_BUTTON_LEFT) {
+            mouse_buttons[0] = down;
+            /* a clean tap (CLICK, not a drag) outside the HUD toggles the
+             * overlay; when hidden, WantCaptureMouse is false everywhere so
+             * the next tap brings it back */
+            if (state == MOUSE_STATE_CLICK && !io.WantCaptureMouse)
+                g_show_ui = !g_show_ui;
+        }
+        else if (button == MOUSE_BUTTON_RIGHT)
+            mouse_buttons[1] = down;
+        else if (button == MOUSE_BUTTON_MID)
+            mouse_buttons[2] = down;
+    }
 }
 
 static bool positive_option(const char *arg, const char *prefix, int *value)
