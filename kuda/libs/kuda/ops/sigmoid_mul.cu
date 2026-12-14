@@ -18,7 +18,8 @@ __global__ void sigmoid_mul(const float *x, const float *g, float *y, int n)
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n)
         return;
-    y[i] = x[i] / (1.0f + expf(-g[i]));
+    float d = 1.0f + expf(-g[i]);
+    y[i] = d == INFINITY ? x[i] * 0.0f : x[i] / d;
 }
 
 #ifdef __cplusplus

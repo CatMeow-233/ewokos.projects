@@ -1125,6 +1125,41 @@ const uint8_t *ggml_iq2s_grid(void)
 	return (const uint8_t *)iq2s_grid;
 }
 
+const uint8_t *ggml_iq2xxs_grid(void)
+{
+	return (const uint8_t *)iq2xxs_grid;
+}
+
+const uint8_t *ggml_iq2xs_grid(void)
+{
+	return (const uint8_t *)iq2xs_grid;
+}
+
+const uint8_t *ggml_iq3xxs_grid(void)
+{
+	return (const uint8_t *)iq3xxs_grid;
+}
+
+const uint8_t *ggml_iq3s_grid(void)
+{
+	return (const uint8_t *)iq3s_grid;
+}
+
+const uint8_t *ggml_iq1s_grid(void)
+{
+	return (const uint8_t *)iq1s_grid;
+}
+
+const uint8_t *ggml_ksigns_iq2xs(void)
+{
+	return ksigns_iq2xs;
+}
+
+const uint8_t *ggml_kvalues_iq4nl(void)
+{
+	return (const uint8_t *)kvalues_iq4nl;
+}
+
 static uint16_t rd16(const uint8_t *p)
 {
 	return (uint16_t)(p[0] | (p[1] << 8));

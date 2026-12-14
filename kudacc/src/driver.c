@@ -431,10 +431,10 @@ int main(int argc, char **argv)
         av[n++] = "c++";
         av[n++] = "-D__CUDACC__";
         av[n++] = "-DKUDACC";
-        /* ops sources gate their tensor-core (mma.sync) fast path on this:
-         * the GLSL IR has no tensor-core lowering, so kudacc compiles the
-         * portable scalar dequant-dot branch instead (nvcc keeps the mma) */
-        av[n++] = "-DKUDACC_PORTABLE";
+        /* ops sources gate their tensor-core (mma.sync) fast path on this.
+         * KUDACC_TENSOR=1 opts into the IMMA lowering instead. */
+        if (!getenv("KUDACC_TENSOR"))
+            av[n++] = "-DKUDACC_PORTABLE";
         {
             static char incflag[PATH_MAX + 4];
             snprintf(incflag, sizeof incflag, "-I%s", incdir);

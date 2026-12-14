@@ -53,7 +53,8 @@ __global__ void gdn_step(const float *qkv, const float *alpha,
         float x = alpha[t * Hv + h] + dt[h];
         float sp = x > 20.0f ? x : logf(1.0f + expf(x));
         float decay = expf(sp * a[h]);
-        float b = 1.0f / (1.0f + expf(-beta[t * Hv + h]));
+        float den = 1.0f + expf(-beta[t * Hv + h]);
+        float b = den == INFINITY ? 0.0f : 1.0f / den;
         float sk = 0.0f;
         for (int i = 0; i < S; i++) {
             col[i] *= decay;

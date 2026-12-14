@@ -129,6 +129,8 @@ lower_alu(nir_builder *b, nir_alu_instr *instr, UNUSED void *cb_data)
       break;
    }
    case nir_op_fdiv: {
+      if (b->shader->options && !b->shader->options->lower_fdiv)
+         return false;
       nir_def *d = nir_ssa_for_alu_src(b, instr, 1);
       lowered = nir_fmul(b, a, nir_frcp(b, d));
       break;
@@ -142,6 +144,8 @@ lower_alu(nir_builder *b, nir_alu_instr *instr, UNUSED void *cb_data)
       break;
    }
    case nir_op_fpow: {
+      if (b->shader->options && !b->shader->options->lower_fpow)
+         return false;
       nir_def *e = nir_ssa_for_alu_src(b, instr, 1);
       lowered = nir_fexp2(b, nir_fmul(b, nir_flog2(b, nir_fabs(b, a)), e));
       break;

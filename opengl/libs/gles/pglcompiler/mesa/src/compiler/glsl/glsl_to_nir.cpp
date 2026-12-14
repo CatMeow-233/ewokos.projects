@@ -1265,6 +1265,21 @@ nir_visitor::visit(ir_call *ir)
       case ir_intrinsic_shuffle_down:
          op = nir_intrinsic_shuffle_down;
          break;
+      case ir_intrinsic_imma:
+         op = nir_intrinsic_imma;
+         break;
+      case ir_intrinsic_imma8:
+         op = nir_intrinsic_imma8;
+         break;
+      case ir_intrinsic_prmt:
+         op = nir_intrinsic_prmt;
+         break;
+      case ir_intrinsic_expf:
+         op = nir_intrinsic_expf;
+         break;
+      case ir_intrinsic_ffma:
+         op = nir_intrinsic_ffma;
+         break;
       case ir_intrinsic_reduce_add:
       case ir_intrinsic_reduce_mul:
       case ir_intrinsic_reduce_min:
@@ -1761,6 +1776,11 @@ nir_visitor::visit(ir_call *ir)
       case nir_intrinsic_shuffle_xor:
       case nir_intrinsic_shuffle_up:
       case nir_intrinsic_shuffle_down:
+      case nir_intrinsic_imma:
+      case nir_intrinsic_imma8:
+      case nir_intrinsic_prmt:
+      case nir_intrinsic_expf:
+      case nir_intrinsic_ffma:
       case nir_intrinsic_quad_broadcast:
       case nir_intrinsic_quad_swap_horizontal:
       case nir_intrinsic_quad_swap_vertical:

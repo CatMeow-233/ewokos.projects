@@ -1578,6 +1578,11 @@ private:
    ir_function_signature *_elect();
 
    ir_function_signature *_shuffle_intrinsic(const glsl_type *type);
+   ir_function_signature *_imma_intrinsic();
+   ir_function_signature *_imma8_intrinsic();
+   ir_function_signature *_prmt_intrinsic();
+   ir_function_signature *_expf_intrinsic();
+   ir_function_signature *_ffma_intrinsic();
    ir_function_signature *_shuffle(const glsl_type *type);
 
    ir_function_signature *_shuffle_xor_intrinsic(const glsl_type *type);
@@ -2053,6 +2058,11 @@ builtin_builder::create_intrinsics()
    add_function("__intrinsic_elect", _elect_intrinsic(), NULL);
 
    add_function("__intrinsic_shuffle", FIUBD(_shuffle_intrinsic), NULL);
+   add_function("__intrinsic_imma", _imma_intrinsic(), NULL);
+   add_function("__intrinsic_imma8", _imma8_intrinsic(), NULL);
+   add_function("__intrinsic_prmt", _prmt_intrinsic(), NULL);
+   add_function("__intrinsic_expf", _expf_intrinsic(), NULL);
+   add_function("__intrinsic_ffma", _ffma_intrinsic(), NULL);
 
    add_function("__intrinsic_shuffle_xor", FIUBD(_shuffle_xor_intrinsic), NULL);
 
@@ -9336,6 +9346,72 @@ builtin_builder::_elect()
    body.emit(call(symbols->get_function("__intrinsic_elect"), retval, sig->parameters));
    body.emit(ret(retval));
 
+   return sig;
+}
+
+/* GA10B warp-level integer tensor-core MMA (m16n8k64, u4/s4).  Seven scalar
+ * integer inputs (4 A fragment regs, 2 B fragment regs, 1 C seed) and a
+ * 4-component integer result.  Exposed only as __intrinsic_imma so kudacc can
+ * desugar inline PTX mma.sync into it; the backend emits IMMA. */
+ir_function_signature *
+builtin_builder::_imma_intrinsic()
+{
+   ir_variable *a0 = in_var(&glsl_type_builtin_uint, "a0");
+   ir_variable *a1 = in_var(&glsl_type_builtin_uint, "a1");
+   ir_variable *a2 = in_var(&glsl_type_builtin_uint, "a2");
+   ir_variable *a3 = in_var(&glsl_type_builtin_uint, "a3");
+   ir_variable *b0 = in_var(&glsl_type_builtin_uint, "b0");
+   ir_variable *b1 = in_var(&glsl_type_builtin_uint, "b1");
+   ir_variable *c0 = in_var(&glsl_type_builtin_uint, "c0");
+   MAKE_INTRINSIC(&glsl_type_builtin_uvec4, ir_intrinsic_imma,
+                  always_available, 7, a0, a1, a2, a3, b0, b1, c0);
+   return sig;
+}
+
+ir_function_signature *
+builtin_builder::_imma8_intrinsic()
+{
+   ir_variable *a0 = in_var(&glsl_type_builtin_uint, "a0");
+   ir_variable *a1 = in_var(&glsl_type_builtin_uint, "a1");
+   ir_variable *a2 = in_var(&glsl_type_builtin_uint, "a2");
+   ir_variable *a3 = in_var(&glsl_type_builtin_uint, "a3");
+   ir_variable *b0 = in_var(&glsl_type_builtin_uint, "b0");
+   ir_variable *b1 = in_var(&glsl_type_builtin_uint, "b1");
+   ir_variable *c0 = in_var(&glsl_type_builtin_uint, "c0");
+   ir_variable *v  = in_var(&glsl_type_builtin_uint, "v");
+   MAKE_INTRINSIC(&glsl_type_builtin_uvec4, ir_intrinsic_imma8,
+                  always_available, 8, a0, a1, a2, a3, b0, b1, c0, v);
+   return sig;
+}
+
+ir_function_signature *
+builtin_builder::_prmt_intrinsic()
+{
+   ir_variable *a = in_var(&glsl_type_builtin_uint, "a");
+   ir_variable *b = in_var(&glsl_type_builtin_uint, "b");
+   ir_variable *s = in_var(&glsl_type_builtin_uint, "s");
+   MAKE_INTRINSIC(&glsl_type_builtin_uint, ir_intrinsic_prmt,
+                  always_available, 3, a, b, s);
+   return sig;
+}
+
+ir_function_signature *
+builtin_builder::_expf_intrinsic()
+{
+   ir_variable *x = in_var(&glsl_type_builtin_float, "x");
+   MAKE_INTRINSIC(&glsl_type_builtin_float, ir_intrinsic_expf,
+                  always_available, 1, x);
+   return sig;
+}
+
+ir_function_signature *
+builtin_builder::_ffma_intrinsic()
+{
+   ir_variable *a = in_var(&glsl_type_builtin_float, "a");
+   ir_variable *b = in_var(&glsl_type_builtin_float, "b");
+   ir_variable *c = in_var(&glsl_type_builtin_float, "c");
+   MAKE_INTRINSIC(&glsl_type_builtin_float, ir_intrinsic_ffma,
+                  always_available, 3, a, b, c);
    return sig;
 }
 

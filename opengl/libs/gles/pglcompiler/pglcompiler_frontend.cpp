@@ -315,7 +315,7 @@ init_context(struct gl_context *ctx, unsigned glsl_version, bool is_es,
    ctx->Const.MaxComputeWorkGroupSize[1] = 1024;
    ctx->Const.MaxComputeWorkGroupSize[2] = 64;
    ctx->Const.MaxComputeWorkGroupInvocations = 1024;
-   ctx->Const.MaxComputeSharedMemorySize = 32768;
+   ctx->Const.MaxComputeSharedMemorySize = 49152;  /* sm_87 static shared cap */
 
    /* Compute-stage program limits + SSBO limits (compute route, GLSL ES 3.10).
     * The linker rejects a compute shader whose resource counts exceed these

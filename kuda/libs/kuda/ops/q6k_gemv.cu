@@ -250,8 +250,10 @@ __device__ static inline struct t6_blk t6_open(const uint8_t *blk)
 __device__ static inline uint2 t6_w2(struct t6_blk r, int k)
 {
     uint32_t a = r.w[k], b = r.w[k + 1], c = r.w[k + 2];
-    return make_uint2((uint32_t)((((uint64_t)b << 32) | a) >> r.sh),
-                      (uint32_t)((((uint64_t)c << 32) | b) >> r.sh));
+    if (!r.sh)
+        return make_uint2(a, b);
+    return make_uint2((a >> r.sh) | (b << (32 - r.sh)),
+                      (b >> r.sh) | (c << (32 - r.sh)));
 }
 
 #define T6_M0F 0x0f0f0f0fu
@@ -372,6 +374,17 @@ __device__ __forceinline__ void t6_runT(const uint8_t *W, float *y, int N,
     float pw = (t & 1) ? 65536.0f : 1.0f;
     int zero = 0;
     uint32_t km = T6_M0F * (uint32_t)(nb > 0);
+    if (nb > SEG) {
+        for (int lg = warp; lg < groups; lg += nw) {
+            int i0 = lg * 16 + g, i1 = i0 + 8;
+            for (int c = 0; c < T; c++) {
+                float *yc = y + (size_t)c * N;
+                if (t == 0 && i0 < N) yc[i0] = 0.0f;
+                if (t == 0 && i1 < N) yc[i1] = 0.0f;
+            }
+        }
+        __syncthreads();
+    }
     int live = (g < 4) == (t < 2);
     int bstride = SEG * 8 * 16 + 1;
     const uint2 *bp0 = live ? BT + (is * 8 + (g & 3) * 2 + (t & 1))
@@ -483,10 +496,13 @@ __device__ __forceinline__ void t6_runT(const uint8_t *W, float *y, int N,
                 a1 += __shfl_xor_sync(0xffffffffu, a1, 2);
                 if (t == 0) {
                     float *yc = y + (size_t)c * N;
-                    if (i0 < N)
-                        yc[i0] = sb0 ? yc[i0] + a0 : a0;
-                    if (i1 < N)
-                        yc[i1] = sb0 ? yc[i1] + a1 : a1;
+                    if (ns == nb) {
+                        if (i0 < N) yc[i0] = a0;
+                        if (i1 < N) yc[i1] = a1;
+                    } else {
+                        if (i0 < N) yc[i0] += a0;
+                        if (i1 < N) yc[i1] += a1;
+                    }
                 }
             }
         }
@@ -544,6 +560,20 @@ __device__ __forceinline__ void t6_run_at(const uint8_t *W0, float *y0, int N0,
     int bst = live ? 16 : 0;
     if (threadIdx.x == 0)
         BT[SEG * 8 * 16] = make_uint2(0, 0);
+    for (int rg = warp; rg < groups; rg += nw) {
+        int N = N0, lg = rg;
+        float *y = y0;
+        if (lg >= G0) {
+            lg -= G0; y = y1; N = N1;
+            if (lg >= G1) {
+                lg -= G1; y = y2; N = N2;
+            }
+        }
+        int i0 = lg * 16 + g, i1 = i0 + 8;
+        if (t == 0 && i0 < N) y[i0] = 0.0f;
+        if (t == 0 && i1 < N) y[i1] = 0.0f;
+    }
+    __syncthreads();
     for (int sb0 = 0; sb0 < nb; sb0 += SEG) {
         int ns = nb - sb0 < SEG ? nb - sb0 : SEG;
         const float *xs0 = x + sb0 * 256;
@@ -635,8 +665,8 @@ __device__ __forceinline__ void t6_run_at(const uint8_t *W0, float *y0, int N0,
                     struct t6_blk k1 = t6_open(W + ((size_t)r1 * nb + sb0 + b) * 210);
                     T6_HALF(0);
                     T6_HALF(1);
-                    sa0 = (uint32_t)((((uint64_t)k0.w[49 + t] << 32) | k0.w[48 + t]) >> k0.sh);
-                    sa1 = (uint32_t)((((uint64_t)k1.w[49 + t] << 32) | k1.w[48 + t]) >> k1.sh);
+                    sa0 = t6_w2(k0, 48 + t).x;
+                    sa1 = t6_w2(k1, 48 + t).x;
                     d0 = (k0.w[52] >> k0.sh) & 0xffffu;
                     d1 = (k1.w[52] >> k1.sh) & 0xffffu;
                 }
@@ -655,10 +685,8 @@ __device__ __forceinline__ void t6_run_at(const uint8_t *W0, float *y0, int N0,
             ra1 += __shfl_xor_sync(0xffffffffu, ra1, 1);
             ra1 += __shfl_xor_sync(0xffffffffu, ra1, 2);
             if (t == 0) {
-                if (i0 < N)
-                    y[i0] = sb0 ? y[i0] + ra0 : ra0;
-                if (i1 < N)
-                    y[i1] = sb0 ? y[i1] + ra1 : ra1;
+                if (i0 < N) y[i0] += ra0;
+                if (i1 < N) y[i1] += ra1;
             }
         }
         __syncthreads();
