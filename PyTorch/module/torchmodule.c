@@ -2,7 +2,8 @@
  * torchmodule.c - CPython extension `_torch` for the EwokOS PyTorch subset.
  *
  * Dlopen'd extension: built as _torch.<SOABI>.so into lib-dynload by the
- * python3.12 port (projects/Python/3.12/Makefile, TORCH_ENABLED).  Thin
+ * python3.12 port's explicit torch-ext target, driven from projects/PyTorch's
+ * Makefile.  Thin
  * binding over libtorch.a/libkuda.a; libc/libm/Py* references resolve against
  * the host export tables at load time.  Nested-list handling and the
  * nn/functional API live in the pure-Python torch package installed alongside.

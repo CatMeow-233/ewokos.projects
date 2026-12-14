@@ -9,9 +9,9 @@ the paged block manager, continuous-batching scheduler, sampler, the
 GGUF/HF/npz loaders + tokenizers, and end-to-end generate on both the
 cpu and kuda devices against a pure-Python reference forward.
 
-Skipped wholesale when the vllm package or the torch/_vllm builtins are
-not installed (e.g. a python build without libtorch.a/libllmgguf.a
-staged).  On the guest the KUDA CPU-sim backend is always present, so
+Skipped wholesale when the vllm package or the torch/_vllm extensions are
+not installed (e.g. a python build without the PyTorch/vLLM projects
+built).  On the guest the KUDA CPU-sim backend is always present, so
 the cpu<->kuda equivalence tests run there too.
 """
 import os
@@ -22,7 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 try:
-    import torch          # noqa: F401  (the _torch builtin)
+    import torch          # noqa: F401  (the pure-Python package over _torch)
     import _vllm          # noqa: F401  (the GGUF/tokenizer bridge)
     import vllm           # noqa: F401  (the pure-Python package)
     HAVE_VLLM = True

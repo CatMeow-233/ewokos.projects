@@ -1,11 +1,11 @@
 /*
  * cpu_priv.h - shared internals of the software (CPU) device back-end.  The
- * back-end executes recorded draw/dispatch commands by driving the SPIR-V
- * interpreter (src/spirv): compute runs one invocation per work-item, graphics
- * runs the vertex shader per vertex, rasterizes on the CPU and runs the
- * fragment shader per fragment.  Everything is host-resident and single
- * threaded; there is no portablegl / mesa dependency, mirroring how OpenCL's
- * CPU back-end is self-contained.
+ * back-end executes recorded draw/dispatch commands with the SPIR-V
+ * interpreter (src/spirv), optionally accelerated by the aarch64 NEON JIT.
+ * Graphics uses its own CPU rasterizer, with per-vertex VS execution and
+ * four-lane FS batches when supported. Everything is host-resident and single
+ * threaded. The optional JIT shares the GLSL/NIR frontend; rasterization has
+ * no PortableGL dependency, and unsupported stages remain interpreted.
  */
 #ifndef VULKAN_CPU_PRIV_H
 #define VULKAN_CPU_PRIV_H
@@ -46,5 +46,15 @@ VkResult cpu_dispatch(vk_command_buffer *cb, vk_draw_ctx *dc,
 
 /* Locate the pipeline's GLCompute entry point and its module (cpu_backend.c). */
 const spirv_entry *cpu_find_compute(vk_pipeline *p, const spirv_module **mod);
+
+#ifdef VULKAN_NEON_JIT
+void cpu_neon_free(vk_pipeline *p);
+int cpu_neon_vertex(vk_pipeline *p, spirv_resources *res);
+int cpu_neon_dispatch(vk_pipeline *p, const spirv_resources *res,
+                       uint32_t gx, uint32_t gy, uint32_t gz);
+int cpu_neon_fragments(vk_pipeline *p, vk_draw_ctx *dc, unsigned count,
+                        const float fc[4][4], const float vary[4][CPU_MAX_VARYING][4],
+                        int front, float rgba[4][4], unsigned *alive);
+#endif
 
 #endif /* VULKAN_CPU_PRIV_H */

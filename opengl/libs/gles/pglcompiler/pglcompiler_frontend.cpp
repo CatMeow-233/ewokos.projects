@@ -280,6 +280,13 @@ init_context(struct gl_context *ctx, unsigned glsl_version, bool is_es,
    ctx->Extensions.ARB_ES3_compatibility = true;
    ctx->Extensions.ARB_ES3_1_compatibility = true;
    ctx->Extensions.ARB_ES3_2_compatibility = true;
+   /* Accept ES 1.00-style constructs (attribute/varying/gl_FragColor/texture2D)
+    * inside ES 3.00 shaders.  The CPU NEON JIT feeds the interpreter's ES 1.00
+    * source re-tagged "#version 300 es" (to gain uint/bitwise ops); mesa's
+    * compat-shader path lowers those constructs to ES3 in/out/output/texture.
+    * This only RELAXES reserved-word validation, so ES 1.00 GPU graphics pairs
+    * and ES 3.10 compute shaders compile exactly as before. */
+   ctx->Const.ForceCompatShaders = true;
    /* Adreno 6xx runs f16 ALU at twice the f32 rate; the GEMV inner loops
     * are ALU-bound once several x columns share one weight read. */
    ctx->Extensions.AMD_gpu_shader_half_float = true;

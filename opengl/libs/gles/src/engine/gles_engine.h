@@ -103,6 +103,11 @@ GEuint gles_engine_create_interpreted_program(struct glsl_program *gp,
  * Does NOT delete the portablegl program object itself. */
 void gles_engine_release_interpreted_program(GEuint program);
 
+/* Notify the engine that the current program's uniform block was written
+ * (glUniform*).  The CPU NEON JIT path repacks its per-draw uniform blob
+ * lazily on the next span batch; a no-op when the JIT is not built. */
+void gles_engine_notify_uniform_write(void);
+
 /* Resolve the portablegl texture name currently bound to a texture unit.
  * Used by the interpreter's texture-sampling callback. */
 GEuint gles_engine_texture_for_unit(GEint unit);

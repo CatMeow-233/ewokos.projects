@@ -1,7 +1,7 @@
 """Model loaders: GGUF, HuggingFace safetensors + config.json, npz.
 
 GGUF parsing/dequantization/tokenization reuse the board-verified
-projects/llm C libraries through the static _vllm builtin.  HF
+projects/llm C libraries through the _vllm extension.  HF
 safetensors and config.json/tokenizer.json are read in pure Python
 (F32/F16/BF16 -> fp32; the torch subset computes in fp32 only).
 

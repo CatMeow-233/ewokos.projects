@@ -95,6 +95,7 @@ typedef struct {
 
     /* ---- kernel-generation state (GM_XFORM / GM_RASTER only) ---- */
     int        mode;
+    int        cpu;
     int        in_func;                    /* emitting a called helper body    */
     kern_iface kin[SPIRV_MAX_LOCATIONS];  int nkin;   /* inputs / varyings    */
     kern_iface kout[SPIRV_MAX_LOCATIONS]; int nkout;  /* VS outputs (varyings)*/
@@ -639,6 +640,10 @@ static int map_builtin_name(gctx *c, uint32_t builtin, int is_output,
     }
 }
 
+static int flatten_block(gctx *c, uint32_t id, uint32_t struct_tid,
+                         int set, int binding, int is_push);
+static int declare_pervertex_block(gctx *c, uint32_t id, uint32_t struct_tid);
+
 /* Declare one module-scope OpVariable (resource / interface).  Returns 0 ok. */
 static int declare_global_var(gctx *c, const spirv_insn *in)
 {
@@ -674,9 +679,22 @@ static int declare_global_var(gctx *c, const spirv_insn *in)
             c->is_ptr[id] = 1;
             return 0;
         }
+        if (c->cpu && is_out && loc < 0 && bt && bt->op == OpTypeStruct &&
+            c->ep->exec_model == SPIRV_EXEC_VERTEX) {
+            if (declare_pervertex_block(c, id, pointee) != 0) return -1;
+            gf(c, "vkPerVertex_t vkPerVertex;\n");
+            return 0;
+        }
         if (loc < 0) return decl(c, "interface variable without a location");
         if (type_name_raw(c, pointee, tn, sizeof tn) != 0) return -1;
-        snprintf(nm, sizeof nm, "v%u", id);
+        if (c->cpu)
+            snprintf(nm, sizeof nm, "%s%d",
+                c->ep->exec_model == SPIRV_EXEC_VERTEX && !is_out ? "attr" :
+                c->ep->exec_model == SPIRV_EXEC_FRAGMENT && is_out ? "color" : "vary", loc);
+        else
+            snprintf(nm, sizeof nm, "v%u", id);
+        if (c->cpu && spirv_deco_find(c->m, id, 0xffffffffu, DecoFlat))
+            return decl(c, "flat interface requires provoking-vertex interpolation");
         gf(c, "layout(location = %d) %s %s %s;\n", loc, is_out ? "out" : "in", tn, nm);
         set_name(c, id, nm);
         c->is_ptr[id] = 1;
@@ -731,8 +749,14 @@ static int declare_global_var(gctx *c, const spirv_insn *in)
         c->is_ptr[id] = 1;
         return 0;
     }
-    case SC_Uniform:      return decl(c, "uniform buffer (UBO) unsupported on GPU path");
-    case SC_PushConstant: return decl(c, "push constants unsupported on GPU path");
+    case SC_Uniform:
+    case SC_PushConstant:
+        if (c->cpu) {
+            if (storage == SC_Uniform && binding < 0)
+                return decl(c, "uniform buffer without binding");
+            return flatten_block(c, id, pointee, set, binding, storage == SC_PushConstant);
+        }
+        return decl(c, "UBO/push constants unsupported on raw GPU path");
     case SC_Workgroup:    return decl(c, "workgroup shared memory unsupported");
     case SC_Private:
         /* module-scope private: emit as a main-local below (rare). */
@@ -1975,8 +1999,8 @@ static int emit_functions(gctx *c)
 }
 
 /* ---- top level ----------------------------------------------------------- */
-char *spirv_to_glsl(spirv_module *m, const spirv_entry *e,
-                    spirv_glsl_info *info, char *err, size_t errsz)
+static char *spirv_to_glsl_impl(spirv_module *m, const spirv_entry *e,
+                    spirv_glsl_info *info, char *err, size_t errsz, int cpu)
 {
     gctx c;
     spirv_func *f;
@@ -1990,6 +2014,7 @@ char *spirv_to_glsl(spirv_module *m, const spirv_entry *e,
     c.m = m;
     c.ep = (const spirv_ep *)e;
     c.info = info;
+    c.cpu = cpu;
     info->exec_model = e->exec_model;
 
     f = spirv_func_find(m, c.ep->id);
@@ -2005,7 +2030,10 @@ char *spirv_to_glsl(spirv_module *m, const spirv_entry *e,
     c.name = (char **)calloc(m->bound ? m->bound : 1, sizeof(char *));
     c.is_ptr = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
     c.sdecl = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
-    if (!c.name || !c.is_ptr || !c.sdecl) { decl(&c, "out of memory"); goto done; }
+    if (cpu) c.flat_var = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
+    if (!c.name || !c.is_ptr || !c.sdecl || (cpu && !c.flat_var)) {
+        decl(&c, "out of memory"); goto done;
+    }
 
     /* ---- header ---- */
     gf(&c, "#version 310 es\n");
@@ -2030,12 +2058,20 @@ char *spirv_to_glsl(spirv_module *m, const spirv_entry *e,
     if (c.declined) goto done;
     gf(&c, "\n");
 
+    /* CPU stages share the same helper-function lowering as geometry kernels. */
+    if (cpu && emit_functions(&c) != 0) goto done;
+
     /* ---- main ---- */
-    gf(&c, "void main() {\n");
+    gf(&c, cpu && c.pos_block ? "void cpu_main() {\n" : "void main() {\n");
     declare_phis(&c, 1);
     first_label = m->insns[f->first_block].w[1];
     emit_region(&c, first_label, 0, 1);
     gf(&c, "}\n");
+    if (cpu && c.pos_block)
+        gf(&c, "void main() { cpu_main(); gl_Position = vkPerVertex.m%u; }\n",
+           c.pos_block_member);
+    info->num_flat = c.nflat;
+    memcpy(info->flat, c.flat, (size_t)c.nflat * sizeof(c.flat[0]));
 
 done:
     if (c.declined) {
@@ -2052,9 +2088,22 @@ done:
         free(c.name);
     }
     free(c.is_ptr);
+    free(c.flat_var);
     free(c.sbuf);
     free(c.sdecl);
     return out;
+}
+
+char *spirv_to_glsl(spirv_module *m, const spirv_entry *e,
+                    spirv_glsl_info *info, char *err, size_t errsz)
+{
+    return spirv_to_glsl_impl(m, e, info, err, errsz, 0);
+}
+
+char *spirv_to_glsl_cpu(spirv_module *m, const spirv_entry *e,
+                        spirv_glsl_info *info, char *err, size_t errsz)
+{
+    return spirv_to_glsl_impl(m, e, info, err, errsz, 1);
 }
 
 /* ==========================================================================
@@ -2129,6 +2178,11 @@ static int flatten_block(gctx *c, uint32_t id, uint32_t struct_tid,
                 return decl(c, "bad UBO/push matrix member");
             rows = colv->comps;
             stride = (uint32_t)spirv_deco_int(c->m, mt, 0xffffffffu, DecoMatrixStride, 0);
+            if (c->cpu) {
+                if (spirv_deco_find(c->m, struct_tid, k, DecoRowMajor))
+                    return decl(c, "row-major UBO/push matrix unsupported");
+                stride = (uint32_t)spirv_deco_int(c->m, struct_tid, k, DecoMatrixStride, 0);
+            }
             if (!stride) stride = rows * 4u;
             if (stride != rows * 4u)
                 return decl(c, "non-contiguous UBO/push matrix member");
@@ -2227,7 +2281,7 @@ static int declare_pervertex_block(gctx *c, uint32_t id, uint32_t struct_tid)
     uint32_t mj;
     int pos_member = -1;
 
-    if (c->mode != GM_XFORM)
+    if (c->mode != GM_XFORM && !(c->cpu && c->ep->exec_model == SPIRV_EXEC_VERTEX))
         return decl(c, "gl_PerVertex block on a non-vertex kernel");
     if (!st || st->nmembers == 0 || st->nmembers > KIFACE_MAX_MEMBERS)
         return decl(c, "bad gl_PerVertex block");

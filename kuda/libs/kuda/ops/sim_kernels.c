@@ -385,6 +385,7 @@ static void inv_##nm(const void *packed) \
 }
 MX_INV(q4k_gemvc6r, q4k_gemvc6r)
 MX_INV(q4k_gemvc8r, q4k_gemvc8r)
+MX_INV(q4k_gemvc8r2, q4k_gemvc8r2)
 MX_INV(q4k_gemvc7r, q4k_gemvc7r)
 MX_INV(q6k_gemvc6r, q6k_gemvc6r)
 MX_INV(q6k_gemvc8r, q6k_gemvc8r)
@@ -649,6 +650,7 @@ static const struct kuda_sim_kernel sim_kernels[] = {
     { "q6k_gemvc3r", 5, { 8, 8, 8, 4, 4 }, inv_q6k_gemvc3r, 0 },
     { "q4k_gemvc6r", 5, { 8, 8, 8, 4, 4 }, inv_q4k_gemvc6r, 0 },
     { "q4k_gemvc8r", 5, { 8, 8, 8, 4, 4 }, inv_q4k_gemvc8r, 0 },
+    { "q4k_gemvc8r2", 5, { 8, 8, 8, 4, 4 }, inv_q4k_gemvc8r2, 0 },
 
     { "q4k_gemvc7r", 5, { 8, 8, 8, 4, 4 }, inv_q4k_gemvc7r, 0 },
     { "q6k_gemvc6r", 5, { 8, 8, 8, 4, 4 }, inv_q6k_gemvc6r, 0 },

@@ -32,6 +32,7 @@ void q4k_gemv2r(const uint8_t *W, const float *x, float *y, int N, int K);
 void q4k_gemvc3r(const uint8_t *W, const float *x, float *y, int N, int K);
 void q4k_gemvc6r(const uint8_t *W, const float *x, float *y, int N, int K);
 void q4k_gemvc8r(const uint8_t *W, const float *x, float *y, int N, int K);
+void q4k_gemvc8r2(const uint8_t *W, const float *x, float *y, int N, int K);
 void q4k_gemvc7r(const uint8_t *W, const float *x, float *y, int N, int K);
 void q6k_gemv(const uint8_t *W, const float *x, float *y, int N, int K);
 void q6k_gemvr(const uint8_t *W, const float *x, float *y, int N, int K);

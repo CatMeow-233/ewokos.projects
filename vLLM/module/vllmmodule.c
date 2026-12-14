@@ -1,8 +1,9 @@
 /*
  * vllmmodule.c - CPython extension `_vllm` for the EwokOS vLLM subset.
  *
- * Static builtin (the python3.12 port has no dlopen): registered in
- * port/ewokos/config.c under WITH_VLLM.  Thin bridge over projects/llm's
+ * Dlopen'd extension: built as _vllm.<SOABI>.so into lib-dynload by the
+ * python3.12 port's explicit vllm-ext target, driven from projects/vLLM's
+ * Makefile.  Thin bridge over projects/llm's
  * board-verified libllmgguf.a (GGUF parse + dequantize) and libllmtok.a
  * (gpt2/llama/gemma4 tokenizers + chat templates).  The pure-Python vllm
  * package turns the returned fp32 buffers into torch tensors.

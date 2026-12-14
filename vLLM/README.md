@@ -100,8 +100,9 @@ bash projects/vLLM/scripts/run_host_selftest.sh        # engine/unit suite (59 t
 bash projects/vLLM/scripts/test_openai.sh              # OpenAI protocol (13 checks)
 
 # guest build: PyTorch stages libtorch.a/torch.h, vLLM stages the gguf/tok
-# libs + installs the vllm package; python picks them up conditionally
-# (WITH_TORCH / WITH_VLLM) and compiles _torch/_vllm into the interpreter.
+# libs + installs the vllm package; each then drives the python port's
+# torch-ext/vllm-ext target to link _torch/_vllm as dlopen'd .so's into
+# lib-dynload.  Python itself builds the plain interpreter only.
 make -C porting.qemu/system ARCH=aarch64 HW=virt projs PyTorch vLLM Python
 make -C porting.qemu/system ARCH=aarch64 HW=virt sd
 
@@ -111,7 +112,7 @@ python3 /lib/python3.12/site-packages/vllm/examples/generate.py MODEL --device k
 python3 -m vllm.entrypoints.openai.api_server --model MODEL --port 8080
 ```
 
-`projects/Makefile` orders `vLLM: PyTorch` and `Python: PyTorch vLLM`;
+`projects/Makefile` orders `PyTorch: Python` and `vLLM: Python PyTorch`;
 kuda is auto-built by `PyTorch/Makefile` when `libkuda.a` is not staged,
 and vLLM auto-builds the gguf/tok archives from `projects/llm` when absent.
 

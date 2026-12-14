@@ -1,6 +1,8 @@
 /*
- * qmd.h - Queue Meta Data v3.0 builder for Volta+ compute classes
+ * qmd.h - Queue Meta Data v3.0 builder for Ampere compute classes
  * (c6c0/c7c0, incl. GA10B sm_87).  256 bytes = 64 u32 words.
+ * Note: Volta (GV100) is compute class c3c0 and uses QMD v2.2
+ * (QMDV02_02), a different layout -- this builder does not apply to it.
  *
  * Bit positions follow NVC7C0_QMDV03_00 in Mesa's vendored clc7c0qmd.h
  * (identical to clc6c0 for every field used here); packing semantics follow

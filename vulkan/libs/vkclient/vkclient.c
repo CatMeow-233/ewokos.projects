@@ -459,7 +459,13 @@ int32_t vk_gfx_draw(int32_t prog_handle,
         g2d_canvas_t dst  = direct_fb
             ? g2d_canvas(fb_shm,  fb_bytes, gpu_w, fb_h)
             : g2d_canvas(_fb.shm, fb_bytes, gpu_w, fb_h);
-        g2d_canvas_t pos  = g2d_canvas(_attr.shm, attr_bytes, nverts, attr_stride);
+        /* pos.size is the SEGMENT capacity, not this draw's span: the daemon
+         * attach cache freezes its pinned byte count at the first fill, so a
+         * span that grows frame to frame (HUD vertex count changes) would be
+         * rejected against the stale smaller value and fall back to the CPU
+         * rasterizer.  The capacity is constant for the life of the staging
+         * shm, keeps size >= w*h*4, and matches what the cache actually pins. */
+        g2d_canvas_t pos  = g2d_canvas(_attr.shm, _attr.cap, nverts, attr_stride);
         g2d_canvas_t col  = g2d_canvas(0, 0, 0, 0);
         g2d_canvas_t zc   = g2d_canvas(_z.shm,    fb_bytes, gpu_w, fb_h);
 
@@ -473,6 +479,12 @@ int32_t vk_gfx_draw(int32_t prog_handle,
         g2d_pgl_draw_req_set_shader(&req, prog_handle,
                                     (num_unif > 0u) ? _unif.shm : 0,
                                     num_unif);
+        /* unif.size is the SEGMENT capacity, not this draw's blob span: the
+         * attach cache freezes its pinned byte count at the first fill, so a
+         * later draw with more uniforms (a different program sharing the
+         * staging shm) would be rejected against the stale smaller value. */
+        if (num_unif > 0u)
+            req.unif.size = _unif.cap;
 
         for (i = 0; i < ntex_bound; i++) {
             struct pglc_tex_layout layout;

@@ -609,6 +609,9 @@ void pgl_g3d_flush(void)
 		g2d_pgl_draw_req_set_shader(&req,
 		                            pgl_g3d_shader_daemon_handle(_batch_prog),
 		                            _unif_shm, _unif_count);
+		/* segment capacity, not the per-draw span: see draw_mesh_compiled's
+		   unif.size note (shared _unif_shm + frozen attach-cache bytes). */
+		req.unif.size = PGL_G3D_UNIF_BYTES;
 		/* WS4 sampler bindings: stage each bound unit's texture image as a
 		   ctex canvas (shm, phy pre-filled) so the daemon resolves its
 		   physical base and the back end builds its texture-state record for
@@ -1807,6 +1810,13 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 	   covers any per-draw kernel words the geom branch just patched beyond
 	   the app-staged count. */
 	g2d_pgl_draw_req_set_shader(&req, dh, _unif_shm, unif_n);
+	/* unif.size is the SEGMENT capacity, not this draw's blob span: the
+	   daemon attach cache freezes its pinned byte count at the first fill,
+	   and every program shares _unif_shm.  A later draw whose uniform count
+	   exceeds the first filler's (the HUD after the scene) would be rejected
+	   against the stale smaller value and latch the GPU off.  The capacity is
+	   constant for the life of the staging shm and still >= unif_n*4. */
+	req.unif.size = PGL_G3D_UNIF_BYTES;
 
 	/* Carry the geom branch's pixel-owned launch window into the request
 	   (the init above memsets, so it must be filled after).  Top-left

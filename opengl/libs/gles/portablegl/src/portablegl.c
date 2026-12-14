@@ -6183,6 +6183,38 @@ static void draw_triangle_fill(glVertex* v0, glVertex* v1, glVertex* v2, unsigne
     int ix_min = x_min;
     builtins.fs_input_dx = fs_input_dx;
     builtins.fs_input_dy = fs_input_dy;
+
+    /* Batched fragment-span shader (CPU shader-JIT bridge): coverage, the
+     * depth/stencil pre-pass and draw_pixel stay on this proven scalar path;
+     * only the shader evaluation is gathered into batches of up to 4 covered
+     * pixels and handed to the span hook.  Lanes are committed in raster
+     * order after the batch returns, so depth/blend ordering is unchanged.
+     * The disabled NEON span-fill above (#if 0) is NOT re-enabled: its
+     * coverage decision has an open GCC codegen defect; this path makes no
+     * coverage decision in vector code. */
+    span_frag_func span_shader = c->programs.a[c->cur_program].span_shader;
+    void* span_user = c->programs.a[c->cur_program].span_user;
+    float batch_in[4][GL_MAX_VERTEX_OUTPUT_COMPONENTS];
+    const float* batch_ptr[4];
+    float batch_fc[4][4];
+    int batch_x[4], batch_y[4];
+    int span_n = 0;
+#define PGL_SPAN_FLUSH() do { \
+        if (span_n > 0) { \
+            float span_color[4][4]; float span_depth[4]; unsigned span_alive = 0; \
+            span_shader(span_user, span_n, batch_ptr, batch_fc, \
+                        c->builtins.gl_FrontFacing, span_color, span_depth, &span_alive); \
+            for (int sl = 0; sl < span_n; ++sl) { \
+                if (span_alive & (1u << sl)) { \
+                    vec4 scf; \
+                    SET_V4(scf, span_color[sl][0], span_color[sl][1], span_color[sl][2], span_color[sl][3]); \
+                    draw_pixel(scf, batch_x[sl], batch_y[sl], span_depth[sl], fragdepth_or_discard); \
+                } \
+            } \
+            span_n = 0; \
+        } \
+    } while (0)
+
     for (int i=0; i<vs_output_size; ++i) {
         perspective[i] = v0->vs_out[i]/p0.w;
         perspective[GL_MAX_VERTEX_OUTPUT_COMPONENTS + i] = v1->vs_out[i]/p1.w;
@@ -6247,13 +6279,27 @@ static void draw_triangle_fill(glVertex* v0, glVertex* v1, glVertex* v2, unsigne
                         }
                     }
 
-                    SET_V4(builtins.gl_FragCoord, x, y, z, tmp2);
-                    builtins.discard = GL_FALSE;
-                    builtins.gl_FragDepth = z;
+                    if (span_shader) {
+                        memcpy(batch_in[span_n], fs_input, vs_output_size*sizeof(float));
+                        batch_ptr[span_n] = batch_in[span_n];
+                        batch_fc[span_n][0] = x;
+                        batch_fc[span_n][1] = y;
+                        batch_fc[span_n][2] = z;
+                        batch_fc[span_n][3] = tmp2;
+                        batch_x[span_n] = ix;
+                        batch_y[span_n] = iy;
+                        if (++span_n == 4) {
+                            PGL_SPAN_FLUSH();
+                        }
+                    } else {
+                        SET_V4(builtins.gl_FragCoord, x, y, z, tmp2);
+                        builtins.discard = GL_FALSE;
+                        builtins.gl_FragDepth = z;
 
-                    c->programs.a[c->cur_program].fragment_shader(fs_input, &builtins, c->programs.a[c->cur_program].uniform);
-                    if (!builtins.discard) {
-                        draw_pixel(builtins.gl_FragColor, x, y, builtins.gl_FragDepth, fragdepth_or_discard);
+                        c->programs.a[c->cur_program].fragment_shader(fs_input, &builtins, c->programs.a[c->cur_program].uniform);
+                        if (!builtins.discard) {
+                            draw_pixel(builtins.gl_FragColor, x, y, builtins.gl_FragDepth, fragdepth_or_discard);
+                        }
                     }
                 }
             }
@@ -6267,6 +6313,10 @@ static void draw_triangle_fill(glVertex* v0, glVertex* v1, glVertex* v2, unsigne
             }
         }
     }
+    if (span_shader) {
+        PGL_SPAN_FLUSH();   /* partial batch at the triangle's end */
+    }
+#undef PGL_SPAN_FLUSH
 #endif
 }
 
@@ -9226,6 +9276,14 @@ PGLDEF void pglSetProgramUniform(GLuint program, void* uniform)
     PGL_ERR(program >= c->programs.size, GL_INVALID_OPERATION);
 
     c->programs.a[program].uniform = uniform;
+}
+
+PGLDEF void pglSetProgramSpanShader(GLuint program, span_frag_func fn, void* user)
+{
+    PGL_ERR(program >= c->programs.size, GL_INVALID_OPERATION);
+
+    c->programs.a[program].span_shader = fn;
+    c->programs.a[program].span_user = user;
 }
 
 

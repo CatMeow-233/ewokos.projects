@@ -268,6 +268,22 @@ __global__ void q4k_gemvc8r(const uint8_t *W, const float *x, float *y,
             y[(size_t)c * N + i] = q4kr_row_dot(W, x + (size_t)c * K, i, nb);
 }
 
+/* int16-activation twin of the same float reference: the 2-tok/IMMA
+ * quantization is a GPU-path detail, the sim contract stays the row dot. */
+__global__ void q4k_gemvc8r2(const uint8_t *W, const float *x, float *y,
+                             int N, int K)
+{
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int warp = tid >> 5, lane = tid & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int nb = K / 256;
+    if (lane != 0)
+        return;
+    for (int c = 0; c < 8; c++)
+        for (int i = warp; i < N; i += nw)
+            y[(size_t)c * N + i] = q4kr_row_dot(W, x + (size_t)c * K, i, nb);
+}
+
 float q4kr_row_dot_sim(const uint8_t *W, const float *x, int row, int nb)
 {
     return q4kr_row_dot(W, x, row, nb);
@@ -649,6 +665,174 @@ __device__ __forceinline__ void t4_runT(const uint8_t *W, float *y, int N,
     }
 }
 
+/* 2 tokens per IMMA (opt-in int16 activations, LLM_Q4K_I16): the 8 B
+ * columns carry 4 balanced radix-16 digits of token 2q (columns 0..3) and
+ * of token 2q+1 (columns 4..7), so x is quantized to int16 per 256
+ * super-block instead of int32.  Halves BT and the IMMA count of t4_runT,
+ * halves the live accumulators, and the cross-lane reduction drops to one
+ * shfl_xor 1: lanes t=0,1 hold token 2q (digit pairs 0,1), t=2,3 token
+ * 2q+1.  Quantization error is ~2^-15 of the super-block max instead of
+ * ~2^-31, so this stays outside the 1e-5 batch==incr parity contract. */
+#define T2_LIM 30000.0f          /* 4 balanced digits reach 0x7777 = 30583 */
+
+#define T2_PAIR(p) do { \
+    uint2 w0 = *(const uint2 *)(B0 + 512 * (p)); \
+    uint2 w1 = *(const uint2 *)(B1 + 512 * (p)); \
+    uint32_t al[4] = { w0.x & 0x0f0f0f0fu, w1.x & 0x0f0f0f0fu, \
+                       w0.y & 0x0f0f0f0fu, w1.y & 0x0f0f0f0fu }; \
+    uint32_t ah[4] = { w0.x & 0xf0f0f0f0u, w1.x & 0xf0f0f0f0u, \
+                       w0.y & 0xf0f0f0f0u, w1.y & 0xf0f0f0f0u }; \
+    uint2 bb = BT[((q * SEG + b) * 4 + (p)) * 32 + lane]; \
+    int c[4]; \
+    T4_IMMA(c, al, bb, zero); \
+    acc[0] += t4_scale(h0, 2 * (p)) * (c[0] + 16 * c[1]); \
+    acc[1] += t4_scale(h1, 2 * (p)) * (c[2] + 16 * c[3]); \
+    T4_IMMA(c, ah, bb, zero); \
+    acc[0] += t4_scale(h0, 2 * (p) + 1) * (c[0] + 16 * c[1]); \
+    acc[1] += t4_scale(h1, 2 * (p) + 1) * (c[2] + 16 * c[3]); \
+} while (0)
+
+template<int SEG, int T>
+__device__ __forceinline__ void t4_runT2(const uint8_t *W, float *y, int N,
+                                         const float *x, int K)
+{
+    __shared__ uint2 BT[(T / 2) * SEG * 4 * 32];
+    __shared__ float X[T * SEG * 8];
+    __shared__ float M[T * SEG * 8];
+    __shared__ float QS[T * SEG];
+    __shared__ float XS[T * SEG];
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int nb = K / 256;
+    if ((((uintptr_t)W | (uintptr_t)x) & 15) != 0 || (blockDim.x & 31) != 0) {
+        if (lane != 0)
+            return;
+        for (int c = 0; c < T; c++)
+            for (int i = warp; i < N; i += nw)
+                y[(size_t)c * N + i] = q4kr_row_dot(W, x + (size_t)c * K, i, nb);
+        return;
+    }
+    int groups = (N + 15) / 16;
+    if ((int)(blockIdx.x * (blockDim.x >> 5)) >= groups)
+        return;
+    float pw = (t & 1) ? 256.0f : 1.0f;
+    int zero = 0;
+    for (int sb0 = 0; sb0 < nb; sb0 += SEG) {
+        int ns = nb - sb0 < SEG ? nb - sb0 : SEG;
+        for (int j = threadIdx.x; j < T * ns * 8; j += blockDim.x) {
+            int c = j / (ns * 8), jj = j - c * ns * 8;
+            const float4 *p = (const float4 *)(x + (size_t)c * K +
+                                               sb0 * 256 + jj * 32);
+            float s = 0.0f, m = 0.0f;
+            for (int i = 0; i < 8; i++) {
+                float4 v = p[i];
+                s += (v.x + v.y) + (v.z + v.w);
+                m = fmaxf(fmaxf(m, fmaxf(fabsf(v.x), fabsf(v.y))),
+                          fmaxf(fabsf(v.z), fabsf(v.w)));
+            }
+            X[c * SEG * 8 + jj] = s;
+            M[c * SEG * 8 + jj] = m;
+        }
+        __syncthreads();
+        for (int e = threadIdx.x; e < T * ns; e += blockDim.x) {
+            int c = e / ns, b = e - c * ns;
+            float m = 0.0f;
+            for (int i = 0; i < 8; i++)
+                m = fmaxf(m, M[c * SEG * 8 + b * 8 + i]);
+            QS[c * SEG + b] = m > 0.0f ? T2_LIM / m : 0.0f;
+            XS[c * SEG + b] = m / T2_LIM;
+        }
+        __syncthreads();
+        for (int e = threadIdx.x; e < (T / 2) * ns * 16; e += blockDim.x) {
+            int q = e / (ns * 16), ee = e - q * ns * 16;
+            int b = ee >> 4, p = (ee >> 2) & 3, tt = ee & 3;
+            float qs0 = QS[(2 * q) * SEG + b];
+            float qs1 = QS[(2 * q + 1) * SEG + b];
+            const float *xl0 = x + (size_t)(2 * q) * K + sb0 * 256 +
+                               b * 256 + (2 * p) * 32 + 8 * tt;
+            const float *xl1 = xl0 + K;
+            /* byte k of ev/od: digit 2k / 2k+1 of the low-nibble weight's
+             * x (low nibble) and the high-nibble weight's x (high nibble);
+             * only the low 2 bytes of each word carry the 4 digits */
+            uint32_t ev0[8], od0[8], ev1[8], od1[8];
+            for (int i = 0; i < 8; i++) {
+                uint32_t l0 = ((uint32_t)__float2int_rn(xl0[i] * qs0) + 0x8888u) ^ 0x8888u;
+                uint32_t h0 = ((uint32_t)__float2int_rn(xl0[i + 32] * qs0) + 0x8888u) ^ 0x8888u;
+                uint32_t l1 = ((uint32_t)__float2int_rn(xl1[i] * qs1) + 0x8888u) ^ 0x8888u;
+                uint32_t h1 = ((uint32_t)__float2int_rn(xl1[i + 32] * qs1) + 0x8888u) ^ 0x8888u;
+                ev0[i] = (l0 & 0x0f0fu) | ((h0 << 4) & 0xf0f0u);
+                od0[i] = ((l0 >> 4) & 0x0f0fu) | (h0 & 0xf0f0u);
+                ev1[i] = (l1 & 0x0f0fu) | ((h1 << 4) & 0xf0f0u);
+                od1[i] = ((l1 >> 4) & 0x0f0fu) | (h1 & 0xf0f0u);
+            }
+            for (int n = 0; n < 8; n++) {
+                const uint32_t *v = (n & 1) ? ((n >> 2) ? od1 : od0)
+                                            : ((n >> 2) ? ev1 : ev0);
+                uint32_t by = (uint32_t)((n >> 1) & 1);
+                uint32_t sel = by | ((4 + by) << 4);
+                uint32_t b0 = __byte_perm(__byte_perm(v[0], v[1], sel),
+                                          __byte_perm(v[2], v[3], sel), 0x5410u);
+                uint32_t b1 = __byte_perm(__byte_perm(v[4], v[5], sel),
+                                          __byte_perm(v[6], v[7], sel), 0x5410u);
+                BT[((q * SEG + b) * 4 + p) * 32 + n * 4 + tt] = make_uint2(b0, b1);
+            }
+        }
+        __syncthreads();
+        for (int lg = warp; lg < groups; lg += nw) {
+            int i0 = lg * 16 + g, i1 = i0 + 8;
+            float ra[T / 2][2];
+            for (int q = 0; q < T / 2; q++)
+                ra[q][0] = ra[q][1] = 0.0f;
+            for (int b = 0; b < ns; b++) {
+                const uint8_t *G = W + ((size_t)lg * nb + sb0 + b) * 2304;
+                uint4 h0 = *((const uint4 *)G + g);
+                uint4 h1 = *((const uint4 *)G + g + 8);
+                const uint8_t *B0 = G + 256 + lane * 8;
+                const uint8_t *B1 = B0 + 256;
+                float d0 = qk_h2f_hw(h0.x & 0xffffu);
+                float dm0 = qk_h2f_hw(h0.x >> 16);
+                float d1 = qk_h2f_hw(h1.x & 0xffffu);
+                float dm1 = qk_h2f_hw(h1.x >> 16);
+                for (int q = 0; q < T / 2; q++) {
+                    int acc[2] = { 0, 0 };
+                    T2_PAIR(0);
+                    T2_PAIR(1);
+                    T2_PAIR(2);
+                    T2_PAIR(3);
+                    /* this lane's token of the pair; u picks its digit pair
+                     * (C cols 2t,2t+1 = digit pair u of that token's 4) and
+                     * its min-correction quarter (sub-blocks 4u..4u+3); the
+                     * shfl_xor 1 sums the two digit pairs of each token */
+                    int tok = 2 * q + (t >> 1), u = t & 1;
+                    float mt0 = 0.0f, mt1 = 0.0f;
+                    for (int j = 4 * u; j < 4 * u + 4; j++) {
+                        float xs = X[tok * SEG * 8 + b * 8 + j];
+                        mt0 += t4_min(h0, j >> 1, j & 1) * xs;
+                        mt1 += t4_min(h1, j >> 1, j & 1) * xs;
+                    }
+                    float sc = XS[tok * SEG + b] * pw;
+                    ra[q][0] += d0 * (sc * (float)acc[0]) - dm0 * mt0;
+                    ra[q][1] += d1 * (sc * (float)acc[1]) - dm1 * mt1;
+                }
+            }
+            for (int q = 0; q < T / 2; q++) {
+                float a0 = ra[q][0], a1 = ra[q][1];
+                a0 += __shfl_xor_sync(0xffffffffu, a0, 1);
+                a1 += __shfl_xor_sync(0xffffffffu, a1, 1);
+                if ((t & 1) == 0) {
+                    float *yc = y + (size_t)(2 * q + (t >> 1)) * N;
+                    if (i0 < N)
+                        yc[i0] = sb0 ? yc[i0] + a0 : a0;
+                    if (i1 < N)
+                        yc[i1] = sb0 ? yc[i1] + a1 : a1;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 extern "C" {
 
 #ifdef KUDACC_PORTABLE
@@ -735,6 +919,14 @@ __global__ void q4k_gemvc8r(const uint8_t *W, const float *x, float *y,
                             int N, int K)
 {
     t4_runT<4, 8>(W, y, N, x, K);
+}
+
+/* Opt-in int16-activation prefill (LLM_Q4K_I16): 2 tokens per IMMA, half
+ * the BT/registers of q4k_gemvc8r (24 warps/SM on sm_87). */
+__global__ void q4k_gemvc8r2(const uint8_t *W, const float *x, float *y,
+                             int N, int K)
+{
+    t4_runT2<4, 8>(W, y, N, x, K);
 }
 
 #endif /* KUDACC_PORTABLE */

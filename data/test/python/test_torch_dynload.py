@@ -1,15 +1,16 @@
 """_torch shipped as a runtime .so plugin on EwokOS (projects/PyTorch).
 
-projects/Python/3.12's Makefile builds torchmodule.c as _torch.<SOABI>.so
-into /lib/python3.12/lib-dynload (TORCH_ENABLED), linking the PIC libtorch.a/
+projects/PyTorch's Makefile drives the python3.12 port's torch-ext target,
+which builds torchmodule.c as _torch.<SOABI>.so into
+/lib/python3.12/lib-dynload, linking the PIC libtorch.a/
 libkuda.a archives; libc/libm/Py* references stay undefined and resolve
 against the host export tables at load time, exactly like the stdlib
 extensions.  The sim kernels call libm (cos/expf/sinf/tanhf/...) published
 via mathexport.c, so the unary/softmax tests below double as regression
 coverage for that math export table.
 
-Skipped wholesale when _torch is not installed (host runs, or a python build
-without libtorch.a staged).
+Skipped wholesale when _torch is not installed (host runs, or a python
+build without the PyTorch project built).
 """
 import importlib
 import importlib.machinery

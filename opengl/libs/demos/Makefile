@@ -15,11 +15,13 @@ ROOTFS_BIN = $(BUILD_DIR)/rootfs/bin/x
 # and the cpu/gpu trees coexist without a `make clean`.
 OBJDIR = $(ARCH)/$(HW)
 
-CFLAGS += -I.. -I../external -I $(BUILD_DIR)/include/SDL2 -D__ewokos__
-CXXFLAGS += -I.. -I../external -I $(BUILD_DIR)/include/SDL2 -I../glcommon/include -I../glcommon/include/glcommon -D__ewokos__ -fno-threadsafe-statics
+CFLAGS += -I.. -I../external -D__ewokos__
+CXXFLAGS += -I.. -I../external -I../glcommon/include -I../glcommon/include/glcommon -D__ewokos__ -fno-threadsafe-statics
 
-# Common LDFLAGS
-LDFLAGS += -lSDL2_image -lSDL2_mixer -lSDL2_gfx -lSDL2_ttf -lSDL2 -lfreetype -lpng -lvorbis -logg -lz -lm -lopenlibm $(EWOK_LIB_X) $(EWOK_LIB_GRAPH) $(EWOK_LIBC) -lcxx
+# Common LDFLAGS.  The demos were ported off SDL2 onto libEGL + libx, so no
+# SDL2 archive (nor SDL2_mixer's vorbis/ogg) is linked: projects/opengl has no
+# dependency on projects/sdl2.
+LDFLAGS += -lfreetype -lpng -lz -lm -lopenlibm $(EWOK_LIB_X) $(EWOK_LIB_GRAPH) $(EWOK_LIBC) -lcxx
 
 # raspi5 (PGL_G3D=yes): shadertoy.cpp compiles its GLSL ES ports to VideoCore
 # VII QPU via pgl_g3d_program_compile.  portablegl and the on-device mesa
@@ -47,15 +49,8 @@ GLCOMMON_LIB = $(BUILD_DIR)/lib/libglcommon.a \
 	$(BUILD_DIR)/lib/libGLESv2.a
 LD_LIB_DEPS = \
 	$(GLCOMMON_LIB) \
-	$(BUILD_DIR)/lib/libSDL2.a \
-	$(BUILD_DIR)/lib/libSDL2_image.a \
-	$(BUILD_DIR)/lib/libSDL2_mixer.a \
-	$(BUILD_DIR)/lib/libSDL2_gfx.a \
-	$(BUILD_DIR)/lib/libSDL2_ttf.a \
 	$(BUILD_DIR)/lib/libfreetype.a \
 	$(BUILD_DIR)/lib/libpng.a \
-	$(BUILD_DIR)/lib/libvorbis.a \
-	$(BUILD_DIR)/lib/libogg.a \
 	$(BUILD_DIR)/lib/libgif.a \
 	$(BUILD_DIR)/lib/libz.a
 

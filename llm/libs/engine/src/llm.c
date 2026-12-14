@@ -1944,7 +1944,7 @@ static CUfunction f_q4k_gemv2, f_q6k_gemv2, f_q4k_gemv3x2, f_add_rms_rows,
                   f_q4k_gemv2r, f_q4k_gemvc3r, f_q4k_gemvc6r,
                   f_q4k_gemvc7r, f_q4k_gemvc8r,
                   f_q6k_gemv2r, f_q6k_gemvc3r, f_q6k_gemvc6r,
-                  f_q6k_gemvc7r, f_q6k_gemvc8r;
+                  f_q6k_gemvc7r, f_q6k_gemvc8r, f_q4k_gemvc8r2;
 
 /* fused decode-step kernels; NULL with an older cubin (plain ops are used) */
 static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
@@ -3053,10 +3053,21 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
             else if (is6)
                 f = q6_packed && f_q6k_gemvc3r ? f_q6k_gemvc3r : f_q6k_gemvc3;
         } else if (T == 6 || T == 7 || T == 8) {
-            if (is4)
+            if (is4) {
                 f = T == 6 ? f_q4k_gemvc6r :
                     T == 7 ? f_q4k_gemvc7r : f_q4k_gemvc8r;
-            else if (is6)
+                /* LLM_Q4K_I16=1: int16-activation 2-tok/IMMA prefill kernel
+                 * (halved BT/registers, 24 warps/SM on sm_87).  Quantizes x
+                 * to ~2^-15 of the super-block max, so it is opt-in only:
+                 * outside the 1e-5 batch==incr parity contract. */
+                static int i16 = -1;
+                if (i16 < 0) {
+                    const char *e = getenv("LLM_Q4K_I16");
+                    i16 = e && atoi(e) > 0;   /* opt-in only: >0 enables */
+                }
+                if (T == 8 && i16 && f_q4k_gemvc8r2)
+                    f = f_q4k_gemvc8r2;
+            } else if (is6)
                 f = T == 6 ? f_q6k_gemvc6r :
                     T == 7 ? f_q6k_gemvc7r : f_q6k_gemvc8r;
         }
@@ -7945,6 +7956,7 @@ static int kuda_setup(const char *cubin_path)
         { &f_q6k_gemvc8r, "q6k_gemvc8r" },
         { &f_q4k_gemvc6r, "q4k_gemvc6r" }, { &f_q4k_gemvc7r, "q4k_gemvc7r" },
         { &f_q4k_gemvc8r, "q4k_gemvc8r" },
+        { &f_q4k_gemvc8r2, "q4k_gemvc8r2" },
         { &f_q6k_gemvc6r, "q6k_gemvc6r" }, { &f_q6k_gemvc7r, "q6k_gemvc7r" },
         { &f_q6k_gemvc8r, "q6k_gemvc8r" },
         { &f_q6k_gemvc3, "q6k_gemvc3" },

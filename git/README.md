@@ -5,15 +5,20 @@ remote helpers:
 
 | Directory | Content |
 |---|---|
-| `upstream` | Upstream Git source tree |
-| `port/ewokos` | EwokOS compatibility layer (curl / netinet / sys / syslog / utime gap-filling headers and compat implementations) |
+| `upstream` | Upstream Git source tree — submodule of `https://github.com/git/git.git` pinned at `v2.47.1`, kept pristine |
+| `port/ewokos` | EwokOS compatibility layer (curl / netinet / sys / syslog / utime gap-filling headers and compat implementations), plus `config.mak` (cross-build configuration) and `upstream.patch` (source deltas against `v2.47.1`) |
 
 ## Build
 
 ```bash
+git submodule update --init git/upstream   # once, from projects/
 make ARCH=aarch64 HW=virt   # defaults to aarch64/virt
 make clean
 ```
+
+`make` copies `port/ewokos/config.mak` into `upstream/` and applies
+`port/ewokos/upstream.patch`; `make clean` reverts both, returning the
+submodule to zero diff.
 
 Products:
 

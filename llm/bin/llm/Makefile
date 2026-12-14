@@ -48,7 +48,7 @@ endif
 ifeq ($(HW),k3)
 .PHONY: $(KUDA_LIB) $(KUDA_BSP_LIB)
 $(KUDA_LIB) $(KUDA_BSP_LIB):
-	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/spacemit.k3/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/spacemit/k3/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
 endif
 
 $(TASK): $(TASK_OBJS) $(KUDA_LIB) $(KUDA_BSP_LIB) llm_libs $(SDK_DIR)/lib/libewoksys.a

@@ -26,8 +26,8 @@ make clean
 
 ## Consumers
 
-- `projects/opengl/apps` (incl. `cube`) — link `libimgui_gles.a`
-- `projects/vulkan/apps` — link `libimgui_vk.a`
+- `projects/3dapps/opengl` (incl. `cube`) — link `libimgui_gles.a`
+- `projects/3dapps/vulkan` — link `libimgui_vk.a`
 
 Note: the Makefile prepends `-I.. -I.` with `:=` so compilation always
 hits this directory's own source headers, never a stale staged SDK copy

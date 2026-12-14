@@ -7,3 +7,9 @@
 [submodule "python/3.12/upstream"]
 	path = python/3.12/upstream
 	url = https://github.com/python/cpython.git
+[submodule "bash/upstream"]
+	path = bash/upstream
+	url = https://git.savannah.gnu.org/git/bash.git
+[submodule "git/upstream"]
+	path = git/upstream
+	url = https://github.com/git/git.git

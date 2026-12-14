@@ -18,19 +18,20 @@ DIRS = sdl2 \
 	opencl \
 	vulkan \
 	imgui \
+	3dapps \
 	games \
 	ereader \
 	video \
-	oled_saver \
 	camera \
 	browser \
 	git \
 	lighttpd \
+	bash \
 	nx11 \
 	re3 \
+	Python \
 	PyTorch \
-	vLLM \
-	Python
+	vLLM
 
 # qt needs the Qt tree that projects/qt/build.sh produces; if it is missing for
 # the current ARCH/HW, qt's Makefile now runs build.sh automatically and then
@@ -67,43 +68,45 @@ vulkan: opengl
 # (GLES2 backend) and libimgui_vk.a (Vulkan backend) -- and stages its headers into
 # build_$(ARCH)/$(HW)/include/imgui.  It compiles straight from the sibling Khronos
 # SOURCE headers (opengl/libs/gles/include, vulkan/include), so it needs no upstream
-# project to be BUILT and carries NO prerequisites of its own.  Instead everything
-# that LINKS libimgui_gles.a must come AFTER it: opengl's apps (3ddemo, imgui_demo,
-# teapot, ...) and blender.  Ordering opengl after imgui -- with blender/opencl/vulkan
-# already ordered after opengl above -- keeps the parallel machine build cycle-free
-# and guarantees the archive exists before any consumer links it.
-opengl: imgui
+# project to be BUILT and carries NO prerequisites of its own.  opengl and vulkan
+# are pure library projects and do NOT depend on imgui either: the demo apps that
+# link its archives live in 3dapps.
+
+# 3dapps holds the GLES2 demos (3dapps/opengl: 3ddemo, imgui_demo, teapot, ...)
+# and the Vulkan demos (3dapps/vulkan: vkteapot, vkmatrix, ...).  They compile
+# against the headers and link libEGL/libGLESv2/libglcommon (opengl), libvulkan
+# (vulkan) and libimgui_gles.a/libimgui_vk.a (imgui), all staged into
+# build_$(ARCH)/$(HW), so order 3dapps after all three: the parallel machine build
+# then finds every archive staged before any app links it.
+3dapps: opengl vulkan imgui
 
 # sdl2 (moved here from system/xwin/libs/SDL2) stages libSDL2 + the
 # image/mixer/gfx/ttf companions into build_$(ARCH)/$(HW).  It compiles against
 # the libx headers the system build staged before projs runs, so it carries no
 # prerequisites of its own; everything that LINKS its archives must come after
-# it: opengl's demos (still link the SDL2 stack) and video's mp4player.
-opengl: sdl2
+# it: video's mp4player.  opengl does NOT depend on sdl2: its libs/demos were
+# ported onto libEGL + libx and link no SDL2 archive.
 video: sdl2
 
 # re3 (see projects/re3/Makefile) compiles its librw gl3 backend against the
 # EGL/GLES2 headers and links libglcommon/libEGL/libGLESv2 that opengl stages
 # into build_$(ARCH)/$(HW).  Without this edge the parallel machine build starts
 # re3 before opengl has staged those, and it dies with "EGL/egl.h: No such file".
-# opengl is itself ordered after imgui above, so re3: opengl keeps the graph
-# cycle-free (same idiom as blender/opencl/vulkan).
+# Same idiom as opencl/vulkan.
 re3: opengl
 
-# PyTorch stages libtorch.a + torch.h into build_$(ARCH)/$(HW); Python's
-# Makefile picks them up conditionally (WITH_TORCH) and compiles the _torch
-# extension into the interpreter.  Order Python after PyTorch so the parallel
-# machine build always finds the archive staged before python links (same
-# idiom as blender: soft3d).
-Python: PyTorch
-
-# vLLM stages the pure-Python vllm package and builds projects/llm's
-# libllmgguf.a/libllmtok.a; Python's WITH_VLLM block compiles the _vllm
-# bridge into the interpreter once those archives are staged.  vLLM needs
-# libtorch.a from PyTorch, and Python must come after vLLM so the parallel
-# machine build finds everything staged before python links.
+# Python builds ONLY the plain interpreter + stdlib extensions and carries NO
+# prerequisites -- it never reads torch/vllm artifacts.  The dependency runs
+# the other way: PyTorch stages libtorch.a and vLLM stages libllmgguf.a/
+# libllmtok.a, then each invokes Python's explicit torch-ext/vllm-ext target
+# (see their Makefiles) to link _torch/_vllm as dlopen'd .so's into the
+# stdlib's lib-dynload.  Order them AFTER Python so the parallel machine build
+# installs into the finished stdlib tree (install-lib's rsync never deletes
+# lib-dynload).  vLLM also needs libtorch.a from PyTorch (same idiom as
+# re3: opengl).
+PyTorch: Python
+vLLM: Python
 vLLM: PyTorch
-Python: vLLM
 
 # lighttpd links only system SDK archives (libwolfssl/libsocket/libz/libewoksys)
 # that the system build stages before projs runs, and its Makefile rebuilds the
@@ -130,7 +133,26 @@ $(DIRS):
 list_dirs:
 	@echo $(DIRS)
 
-.PHONY: all clean list_dirs kudacc $(DIRS)
+# One-line dependency list for the same selector (projsel.sh -D), so picking a
+# project in the menu also selects what it needs: "name:dep,dep name:dep ..."
+# for every DIRS project with DIRS prerequisites.  Read back from make's own
+# rule database (-p) rather than a second hand-kept table, so the ordering
+# edges above are the only place a dependency is ever declared.  -q on
+# list_dirs keeps it a pure query: that recipe has no $(MAKE), nothing runs.
+list_deps:
+	@$(MAKE) -pq --no-print-directory list_dirs 2>/dev/null | awk -v dirs="$(DIRS)" ' \
+		BEGIN { n = split(dirs, d, " "); for (i = 1; i <= n; i++) isdir[d[i]] = 1 } \
+		/^[^#\t ]/ && $$1 ~ /:$$/ { \
+			name = substr($$1, 1, length($$1) - 1); \
+			if (!(name in isdir)) next; \
+			out = ""; \
+			for (i = 2; i <= NF; i++) \
+				if ($$i in isdir) out = out (out == "" ? "" : ",") $$i; \
+			if (out != "") { printf "%s%s:%s", sep, name, out; sep = " " } \
+		} \
+		END { print "" }'
+
+.PHONY: all clean list_dirs list_deps kudacc $(DIRS)
 
 clean:	
 	@for dir in $(DIRS); do \

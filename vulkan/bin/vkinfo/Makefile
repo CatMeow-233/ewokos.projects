@@ -25,6 +25,12 @@ VK_GPU_LIBS := -lg2dclient -lewokstl
 VK_GPU_CXX := -lcxx
 endif
 endif
+ifeq ($(ARCH),aarch64)
+ifneq ($(PGL_G3D),yes)
+VK_GPU_LIBS := -lewokstl
+VK_GPU_CXX := -lcxx
+endif
+endif
 
 all: $(TASK)
 

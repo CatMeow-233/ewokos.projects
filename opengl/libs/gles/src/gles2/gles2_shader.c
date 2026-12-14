@@ -538,6 +538,9 @@ static glsl_uniform *cur_uniform(GLint loc, GLsizei count, const void *values,
             return NULL;
         }
     }
+    /* every glUniform* setter resolves through here: flag the engine's
+     * per-draw NEON uniform blob for lazy repack (no-op without the JIT). */
+    gles_engine_notify_uniform_write();
     return u;
 }
 

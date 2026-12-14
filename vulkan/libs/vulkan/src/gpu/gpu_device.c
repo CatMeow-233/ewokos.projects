@@ -1335,7 +1335,7 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
                         firstInstance, index_data, index_type); } while (0)
 
     if (!p)
-        return VK_ERROR_INITIALIZATION_FAILED;
+        GFX_CPU();   /* cpu_draw replays a deferred pass clear before erroring */
 
     /* ---- static eligibility gate (pipeline + draw state) ---- */
     if (p->bind_point != VK_PIPELINE_BIND_POINT_GRAPHICS)  GFX_CPU();
@@ -1433,7 +1433,8 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
     cx1 = (int)ceilf(hix);  if (cx1 > (int)rt_w) cx1 = (int)rt_w;
     cy1 = (int)ceilf(hiy);  if (cy1 > (int)rt_h) cy1 = (int)rt_h;
     if (cx1 <= cx0 || cy1 <= cy0)
-        return VK_SUCCESS;   /* empty clip rect: the CPU also draws nothing */
+        GFX_CPU();   /* empty clip: CPU draws nothing too, but its replay of a
+                      * deferred pass clear (vk_clear_deferred) must still run */
     if (cx0 <= 0 && cy0 <= 0 && cx1 >= (int)rt_w && cy1 >= (int)rt_h) {
         scx = scy = scw = sch = 0;   /* covers the target: disable kernel scissor */
     } else {

@@ -102,8 +102,8 @@ a weak empty descriptor, so libtorch.a compiles the ops C twins
 bash projects/PyTorch/scripts/run_host_selftest.sh
 
 # guest build: PyTorch stages libtorch.a/torch.h + installs the torch
-# package; python picks them up conditionally (WITH_TORCH) and compiles
-# _torch into the interpreter.  Without libtorch.a python builds unchanged.
+# package, then drives the python port's torch-ext target to link _torch
+# as a dlopen'd .so into lib-dynload.  Python itself builds unchanged.
 make -C porting.qemu/system ARCH=aarch64 HW=virt projs PyTorch Python
 make -C porting.qemu/system ARCH=aarch64 HW=virt sd
 
@@ -113,10 +113,10 @@ python3 /data/test/pytorch/run_all.py           # torch subset suite
 python3 /lib/python3.12/site-packages/torch/examples/mlp.py
 ```
 
-`projects/Makefile` orders `Python: PyTorch`; kuda is auto-built by
+`projects/Makefile` orders `PyTorch: Python`; kuda is auto-built by
 `PyTorch/Makefile` when `libkuda.a` is not staged. Note: the python
 Makefile has no header dependency tracking — after `torch.h` changes
-remove `projects/python/3.12/<arch>/obj/port/torchmodule.o` (and after
+remove `projects/python/3.12/<arch>/dynobj/port/torchmodule.o` (and after
 kuda header changes rebuild kuda) manually.
 
 ## Threading & process model

@@ -133,32 +133,13 @@ GETPATH_DEFS = -DPYTHONPATH='""' -DPREFIX='"$(PREFIX)"' \
 	-DEXEC_PREFIX='"$(PREFIX)"' -DVERSION='"$(VERSION)"' -DVPATH='""' \
 	-DPLATLIBDIR='"lib"' -DPYTHONFRAMEWORK='""'
 
-# --- optional _torch extension (projects/PyTorch) ---------------------------
-# When libtorch.a is staged, build _torch as a dlopen'd .so in lib-dynload
-# (the same channel as the stdlib extensions); the pure-Python torch package
-# in site-packages does `import _torch`.  Without libtorch.a the build is
-# exactly the plain interpreter.  The .so target/rule live after STDLIB and
-# EXT_CFLAGS are defined (below), since a target name expands at parse time.
-# Pin the default goal so no object rule hijacks a bare `make`.
+# Python builds ONLY the plain interpreter + stdlib extensions: it carries no
+# torch/vllm conditionals and never reads their staged artifacts.  The _torch
+# and _vllm CPython extensions are driven the other way round -- projects/
+# PyTorch and projects/vLLM stage their libs and then invoke the explicit
+# `torch-ext` / `vllm-ext` targets below (see their Makefiles).  Pin the
+# default goal so no object rule hijacks a bare `make`.
 .DEFAULT_GOAL := all
-ifneq ($(wildcard $(BUILD_DIR)/lib/libtorch.a),)
-TORCH_ENABLED = yes
-endif
-
-# --- optional _vllm builtin (projects/vLLM) --------------------------------
-# Same idiom as WITH_TORCH: when projects/llm's libllmgguf.a is staged,
-# compile the _vllm bridge (GGUF + tokenizer) into the binary and register
-# it in port/ewokos/config.c via WITH_VLLM.  gguf.h/tok.h are staged into
-# $(BUILD_DIR)/include by the llm libs, already on the include path.
-ifneq ($(wildcard $(BUILD_DIR)/lib/libllmgguf.a),)
-PY_CFLAGS += -DWITH_VLLM
-TARGET_OBJS += $(ARCH)/obj/port/vllmmodule.o
-VLLM_LIBS = -lllmgguf -lllmtok
-
-$(ARCH)/obj/port/vllmmodule.o: ../../vLLM/module/vllmmodule.c
-	@mkdir -p $(dir $@)
-	$(CC) $(PY_CFLAGS) -c -o $@ $<
-endif
 
 TASK = $(TARGET_DIR)/bin/python$(VERSION)
 STDLIB = $(TARGET_DIR)/lib/python$(VERSION)
@@ -192,7 +173,7 @@ PROBE = $(ARCH)/gen/python.probe
 # __register_frame references pull the libgcc members, and libgcc's emutls
 # member stays out because libewoksys already defines __emutls_get_address.
 PY_LINK_LIBS = -L$(BUILD_DIR)/lib -ldl \
-	--start-group -lewoksys -lc -lgloss -lz -lopenlibm -lsocket $(VLLM_LIBS) --end-group \
+	--start-group -lewoksys -lc -lgloss -lz -lopenlibm -lsocket --end-group \
 	--whole-archive -lsupc++ --no-whole-archive $(LIBGCC_A)
 
 # .eh_frame bounds for the interpreter link (rules further down). Defined here
@@ -291,7 +272,7 @@ CPP_SOS = $(STDLIB)/lib-dynload/_ewokcpp.$(SOABI_TAG).so
 # for libdl to find - the .so would load but every throw would terminate.
 PIC_STDCXX = $(PORT)/prebuilt/libstdc++.a
 
-# The C++ demo is opt-in, same idiom as TORCH_ENABLED: a plain interpreter
+# The C++ demo is opt-in via its staged archive: a plain interpreter
 # build must never require the one-off GCC-source PIC libstdc++ build (the
 # interpreter itself links the toolchain's non-PIC libsupc++, which is fine
 # for a static ET_EXEC).  With the archive staged the demo joins `all`;
@@ -355,19 +336,26 @@ $(foreach p,$(DYN_EXT_PAIRS),\
 		@mkdir -p $$(dir $$@) ; \
 		$(CC) $(EWOK_SO_FLAGS) -Wl,-soname,$$(notdir $$@) $$< -o $$@))
 
-# --- _torch as a dlopen'd extension (projects/PyTorch) ----------------------
-# torchmodule.c binds the public CPython API (EXT_CFLAGS, no Py_BUILD_CORE);
-# libtorch.a/libkuda.a are already PIC (make.rule's global -fPIC).  Only the
-# torch/kuda archives are linked into the .so - libc/libm/Py* references stay
-# undefined and resolve against the host export tables at load time, exactly
-# like the stdlib extensions.  libtorch's sim kernels call libm (cos/expf/
-# sinf/tanhf/...), published via mathexport.c.  Pure C with no C++ exceptions,
-# so no .eh_frame registration is needed: without --eh-frame-hdr there is no
-# PT_GNU_EH_FRAME and libdl skips it (nothing ever unwinds through torch).
-# No header dep tracking (no .d inclusion in this Makefile): after torch.h
-# changes remove $(ARCH)/dynobj/port/torchmodule.o manually.
-ifeq ($(TORCH_ENABLED),yes)
+# --- _torch/_vllm extensions, driven by projects/PyTorch and projects/vLLM --
+# NOT part of `all`: Python never depends on those projects.  PyTorch/vLLM
+# invoke `make torch-ext` / `make vllm-ext` here AFTER staging their archives
+# (aggregate ordering: PyTorch/vLLM come after Python), installing the .so's
+# into the stdlib's lib-dynload -- the same channel as the stdlib extensions;
+# the pure-Python torch/vllm packages do `import _torch` / `import _vllm`.
+# Both bind the public CPython API (EXT_CFLAGS, no Py_BUILD_CORE); libtorch/
+# libkuda/libllmgguf/libllmtok are already PIC (make.rule's global -fPIC).
+# Only those archives are linked into the .so's - libc/libm/Py* references
+# stay undefined and resolve against the host export tables at load time,
+# exactly like the stdlib extensions.  libtorch's sim kernels call libm
+# (cos/expf/sinf/tanhf/...), published via mathexport.c.  Pure C with no C++
+# exceptions, so no .eh_frame registration is needed: without --eh-frame-hdr
+# there is no PT_GNU_EH_FRAME and libdl skips it (nothing ever unwinds).
+# gguf.h/tok.h are staged into $(BUILD_DIR)/include by the llm libs, already
+# on EXT_CFLAGS' include path; torch.h comes from the PyTorch source tree.
+# No header dep tracking (no .d inclusion in this Makefile): after torch.h/
+# gguf.h/tok.h changes remove the matching $(ARCH)/dynobj/port/*.o manually.
 TORCH_SO = $(STDLIB)/lib-dynload/_torch.$(SOABI_TAG).so
+VLLM_SO = $(STDLIB)/lib-dynload/_vllm.$(SOABI_TAG).so
 
 $(ARCH)/dynobj/port/torchmodule.o: ../../PyTorch/module/torchmodule.c
 	@mkdir -p $(dir $@)
@@ -377,10 +365,20 @@ $(TORCH_SO): $(ARCH)/dynobj/port/torchmodule.o $(BUILD_DIR)/lib/libtorch.a $(BUI
 	@mkdir -p $(dir $@)
 	$(CC) $(EWOK_SO_FLAGS) -Wl,-soname,$(notdir $@) $< -o $@ \
 		-L$(BUILD_DIR)/lib -Wl,--start-group -ltorch -lkuda -Wl,--end-group
-endif
 
-.PHONY: all clean install-lib
-all: $(TASK) install-lib $(DEMO_SOS) $(STDLIB_SOS) $(CPP_TARGETS) $(TORCH_SO)
+$(ARCH)/dynobj/port/vllmmodule.o: ../../vLLM/module/vllmmodule.c
+	@mkdir -p $(dir $@)
+	$(CC) $(EXT_CFLAGS) -c -o $@ $<
+
+$(VLLM_SO): $(ARCH)/dynobj/port/vllmmodule.o $(BUILD_DIR)/lib/libllmgguf.a $(BUILD_DIR)/lib/libllmtok.a
+	@mkdir -p $(dir $@)
+	$(CC) $(EWOK_SO_FLAGS) -Wl,-soname,$(notdir $@) $< -o $@ \
+		-L$(BUILD_DIR)/lib -Wl,--start-group -lllmgguf -lllmtok -Wl,--end-group
+
+.PHONY: all clean install-lib torch-ext vllm-ext
+torch-ext: $(TORCH_SO)
+vllm-ext: $(VLLM_SO)
+all: $(TASK) install-lib $(DEMO_SOS) $(STDLIB_SOS) $(CPP_TARGETS)
 
 $(TASK): $(TARGET_OBJS) $(BUILD_DIR)/lib/libdl.a $(EH_FRAME_BEGIN_OBJ) $(EH_FRAME_END_OBJ)
 	@mkdir -p $(dir $@)
@@ -487,7 +485,7 @@ install-lib: $(TASK)
 	mkdir -p $(STDLIB)/lib-dynload $(STDLIB)/site-packages
 	# The sd image packer copies files only, so empty dirs vanish; the
 	# getpath lib-dynload landmark needs a file to survive into the guest.
-	printf 'Runtime-loaded extension modules (.so) live here: the _ewokdemo/_ewoklegacy test pair, the stdlib extensions _json, _csv, array, binascii, _bisect, _heapq and _statistics, the C++ demo _ewokcpp (when the PIC libstdc++ is staged) and _torch (when libtorch.a is staged).\n' \
+	printf 'Runtime-loaded extension modules (.so) live here: the _ewokdemo/_ewoklegacy test pair, the stdlib extensions _json, _csv, array, binascii, _bisect, _heapq and _statistics, the C++ demo _ewokcpp (when the PIC libstdc++ is staged), plus _torch/_vllm staged here by projects/PyTorch and projects/vLLM.\n' \
 		> $(STDLIB)/lib-dynload/README.txt
 	printf 'Site packages directory.\n' > $(STDLIB)/site-packages/README.txt
 	# sysconfig._init_posix imports _sysconfigdata_<abiflags>_<platform>_<multiarch>;

@@ -57,10 +57,28 @@ else
 GPU_MERGE_LIBS =
 endif
 
+# CPU aarch64 JIT shares the GLSL frontend and NEON backend with GLES.
+# GPU hardware and 32-bit targets retain their existing build gates.
+ifeq ($(ARCH),aarch64)
+ifneq ($(PGL_G3D),yes)
+CFLAGS := -DVULKAN_NEON_JIT -I../../../opengl/libs/gles/neoncompiler/include \
+          -I../../../opengl/libs/gles/pglcompiler/include $(CFLAGS)
+PGC_NEON_A = $(PRIV_GLES)/libpglcompiler_neon.a
+GPU_MERGE_LIBS += $(PGC_FE_A) $(PGC_NEON_A)
+.PHONY: neon_force
+neon_force:
+$(PGC_FE_A): neon_force
+	$(MAKE) -C ../../../opengl/libs/gles/pglcompiler PGL_NEON_JIT=yes LIB=$@
+$(PGC_NEON_A): neon_force $(PGC_FE_A)
+	$(MAKE) -C ../../../opengl/libs/gles/neoncompiler PGL_NEON_JIT=yes LIB=$@
+endif
+endif
+
 OBJS = $(patsubst %.c,$(OBJDIR)/%.o,$(SRCS))
 
 VULKAN = $(BUILD_DIR)/lib/libvulkan.a
 
+.DEFAULT_GOAL := all
 all: $(VULKAN) install_headers
 
 # Order-only on install_headers: the SDK include dir precedes -I../../include
@@ -71,8 +89,8 @@ $(OBJDIR)/%.o: %.c | install_headers
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-ifeq ($(VULKAN_GPU),yes)
-# GPU target: merge our objects + the private vkclient + mesa compiler archives
+ifneq ($(strip $(GPU_MERGE_LIBS)),)
+# Compiled target: merge our objects + the private vkclient + mesa compiler archives
 # into one libvulkan.a with an ar MRI script (the same idiom libs/opencl uses for
 # libOpenCL.a).  Uses $(AR) (the cross ar) exclusively - never mix host/cross ar.
 $(VULKAN): $(OBJS) $(GPU_MERGE_LIBS)

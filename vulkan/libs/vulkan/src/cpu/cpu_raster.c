@@ -268,6 +268,9 @@ static int shade_vertex(vk_pipeline *p, vk_draw_ctx *dc, const spirv_module *mod
         }
     }
 
+#ifdef VULKAN_NEON_JIT
+    if (!cpu_neon_vertex(p, &res))
+#endif
     if (spirv_run(mod, e, &res) != 0)
         return -1;
     if (!res.wrote_position)
@@ -375,6 +378,30 @@ static void write_fragment(vk_pipeline *p, const rt_state *rt, uint32_t x,
     }
 }
 
+#ifdef VULKAN_NEON_JIT
+/* Coverage/interpolation and fragment commits retain their scalar raster order;
+ * only pure shader evaluation is grouped into four independent lanes. */
+static void shade_span(vk_pipeline *p, vk_draw_ctx *dc, const rt_state *rt,
+                       const spirv_module *mod, const spirv_entry *ep,
+                       unsigned n, const float fc[4][4],
+                       const float vary[4][CPU_MAX_VARYING][4],
+                       uint32_t nvar, int front)
+{
+    float rgba[4][4];
+    unsigned alive = 0, l;
+    if (!ep || !cpu_neon_fragments(p, dc, n, fc, vary, front, rgba, &alive)) {
+        for (l = 0; l < n; l++)
+            if (!shade_fragment(p, dc, mod, ep, fc[l][0], fc[l][1], fc[l][2],
+                                fc[l][3], vary[l], nvar, front, rgba[l]))
+                write_fragment(p, rt, (uint32_t)fc[l][0], (uint32_t)fc[l][1], fc[l][2], rgba[l]);
+        return;
+    }
+    for (l = 0; l < n; l++)
+        if (alive & (1u << l))
+            write_fragment(p, rt, (uint32_t)fc[l][0], (uint32_t)fc[l][1], fc[l][2], rgba[l]);
+}
+#endif
+
 /* ---- triangle rasterization ---------------------------------------------- */
 static float edge(float ax, float ay, float bx, float by, float cx, float cy)
 {
@@ -390,6 +417,10 @@ static void raster_triangle(vk_pipeline *p, vk_draw_ctx *dc, const rt_state *rt,
     float minx, miny, maxx, maxy;
     int x0i, y0i, x1i, y1i, px, py, front;
     uint32_t nvar;
+#ifdef VULKAN_NEON_JIT
+    float batch_fc[4][4], batch_vary[4][CPU_MAX_VARYING][4] = {0};
+    unsigned batch_n = 0;
+#endif
     if (area == 0.0f) return;
     nvar = v0->num_vary;
     if (v1->num_vary > nvar) nvar = v1->num_vary;
@@ -467,11 +498,25 @@ static void raster_triangle(vk_pipeline *p, vk_draw_ctx *dc, const rt_state *rt,
                     vary[li][0]=vary[li][1]=vary[li][2]=vary[li][3]=0.0f;
                 }
             }
+#ifdef VULKAN_NEON_JIT
+            (void)st; (void)rgba;
+            batch_fc[batch_n][0] = cx; batch_fc[batch_n][1] = cy;
+            batch_fc[batch_n][2] = z; batch_fc[batch_n][3] = iw;
+            memcpy(batch_vary[batch_n], vary, nvar * 4 * sizeof(float));
+            if (++batch_n == 4) {
+                shade_span(p, dc, rt, fmod, fe, batch_n, batch_fc, batch_vary, nvar, front);
+                batch_n = 0;
+            }
+#else
             st = shade_fragment(p, dc, fmod, fe, cx, cy, z, iw, vary, nvar, front, rgba);
             if (st != 0) continue;   /* decline or discard */
             write_fragment(p, rt, (uint32_t)px, (uint32_t)py, z, rgba);
+#endif
         }
     }
+#ifdef VULKAN_NEON_JIT
+    if (batch_n) shade_span(p, dc, rt, fmod, fe, batch_n, batch_fc, batch_vary, nvar, front);
+#endif
 }
 
 /* ---- line / point rasterization ------------------------------------------ */

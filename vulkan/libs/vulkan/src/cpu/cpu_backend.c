@@ -161,6 +161,9 @@ VkResult cpu_dispatch(vk_command_buffer *cb, vk_draw_ctx *dc,
     if (cpu_fill_bindings(dc, &res) != 0)
         return VK_SUCCESS;   /* unresolvable bindings: benign no-op dispatch   */
 
+#ifdef VULKAN_NEON_JIT
+    if (cpu_neon_dispatch(p, &res, gx, gy, gz)) return VK_SUCCESS;
+#endif
     lsx = e->local_size[0] ? e->local_size[0] : 1;
     lsy = e->local_size[1] ? e->local_size[1] : 1;
     lsz = e->local_size[2] ? e->local_size[2] : 1;

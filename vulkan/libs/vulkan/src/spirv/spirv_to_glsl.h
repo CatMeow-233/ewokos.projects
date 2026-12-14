@@ -93,7 +93,14 @@ typedef struct spirv_glsl_info {
     int      num_inputs, num_outputs;
     uint32_t in_locations[SPIRV_MAX_LOCATIONS];
     uint32_t out_locations[SPIRV_MAX_LOCATIONS];
+    int num_flat;
+    spirv_glsl_flat flat[SPIRV_MAX_FLAT];
 } spirv_glsl_info;
+
+/* CPU JIT variant: flatten UBO/push members and use location-stable interface
+ * names across independently translated vertex/fragment modules. */
+char *spirv_to_glsl_cpu(spirv_module *m, const spirv_entry *e,
+                       spirv_glsl_info *info, char *err, size_t errsz);
 
 /* Transpile entry point `e` of `m` to GLSL ES 3.10.  On success returns a
  * malloc()ed NUL-terminated source string the caller frees and fills *info; on

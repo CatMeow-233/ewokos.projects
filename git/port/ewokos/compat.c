@@ -11,15 +11,8 @@ intmax_t strtoimax(const char *nptr, char **endptr, int base)
 	return (intmax_t)strtoll(nptr, endptr, base);
 }
 
-int vprintf(const char *fmt, va_list ap)
-{
-	return vfprintf(stdout, fmt, ap);
-}
-
-int getc(FILE *stream)
-{
-	return fgetc(stream);
-}
+/* vprintf() and getc() now come from libc; defining them here would
+ * collide at link time with libgloss/compat.o. */
 
 FILE *freopen(const char *path, const char *mode, FILE *stream)
 {

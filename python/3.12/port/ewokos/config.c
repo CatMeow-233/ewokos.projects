@@ -86,10 +86,6 @@ extern PyObject* PyInit_termios(void);
 extern PyObject* PyInit_time(void);
 extern PyObject* PyInit_unicodedata(void);
 extern PyObject* PyInit_zlib(void);
-#ifdef WITH_VLLM
-/* projects/vLLM: static _vllm bridge (libllmgguf.a + libllmtok.a) */
-extern PyObject* PyInit__vllm(void);
-#endif
 #endif /* !EWOKOS_FREEZE_HOST */
 
 struct _inittab _PyImport_Inittab[] = {
@@ -178,9 +174,6 @@ struct _inittab _PyImport_Inittab[] = {
     {"time", PyInit_time},
     {"unicodedata", PyInit_unicodedata},
     {"zlib", PyInit_zlib},
-#ifdef WITH_VLLM
-    {"_vllm", PyInit__vllm},
-#endif
 #endif /* !EWOKOS_FREEZE_HOST */
 
     /* Sentinel */

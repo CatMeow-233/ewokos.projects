@@ -8,31 +8,32 @@ LIB       = $(BUILD_DIR)/lib/.gles_priv/libpglcompiler_fe.a
 
 .PHONY: all clean
 
-ifneq ($(PGL_G3D),yes)
+# Build gate: the GPU route (PGL_G3D, machine GPU compiler backend supplies
+# port/) or the CPU NEON shader-JIT route (PGL_NEON_JIT, exported by
+# gles/Makefile on aarch64 CPU targets; the port/ shims then come from the
+# neoncompiler backend, which drives this same frontend).  Everywhere else
+# the frontend is a no-op and portablegl keeps its CPU/NEON rasterizer.
+ifeq ($(PGL_G3D),yes)
+ifeq ($(PGL_G3D_COMPILER_DIR),)
+$(error pglcompiler: PGL_G3D=yes but PGL_G3D_COMPILER_DIR is empty - the platform must export it from machines/<hw>/system/make.inc, pointing at the machine's GPU compiler backend dir (holding port/mesa_config.h))
+endif
+PORT_DIR = $(PGL_G3D_COMPILER_DIR)/port
+else ifeq ($(PGL_NEON_JIT),yes)
+# relative to this Makefile's dir (pglcompiler/); the NEON backend is a sibling
+PORT_DIR = ../neoncompiler/port
+else
+PGLC_SKIP = yes
+endif
 
-# libpglcompiler_fe.a is the shared on-device mesa GLSL->NIR compiler FRONTEND
-# used by portablegl's GPU 3D backend. It is built only when the target exports
-# the PGL_G3D capability (a GPU compute/3D pipeline with a compiler backend
-# under PGL_G3D_COMPILER_DIR); everywhere else it is a no-op so portablegl
-# keeps its CPU/NEON rasterizer and links no GPU compiler.
+ifeq ($(PGLC_SKIP),yes)
+
 all:
-	@echo "pglcompiler: skipped (PGL_G3D=$(PGL_G3D) != yes; no GPU compiler)"
+	@echo "pglcompiler: skipped (PGL_G3D=$(PGL_G3D) PGL_NEON_JIT=$(PGL_NEON_JIT); no compiler route)"
 
 clean:
 	@true
 
 else
-
-# The machine's GPU compiler backend dir supplies the EwokOS build config
-# (port/mesa_config.h and the port/assert.h, port/syslog.h shims) that the
-# vendored mesa sources are compiled against, and implements pglcompiler.h on
-# top of this frontend (pglcompiler_frontend.h).  It is exported as
-# PGL_G3D_COMPILER_DIR by the owning machine's system/make.inc, so this shared
-# Makefile never names a board.
-ifeq ($(PGL_G3D_COMPILER_DIR),)
-$(error pglcompiler: PGL_G3D_COMPILER_DIR is empty - the platform must export it from machines/<hw>/system/make.inc, pointing at the machine's GPU compiler backend dir (holding port/mesa_config.h))
-endif
-PORT_DIR = $(PGL_G3D_COMPILER_DIR)/port
 
 # Objects are keyed by $(HW), not just $(ARCH): every machine's port/ headers
 # (mesa_config.h) and SDK include staging differ, so a shared $(ARCH)/ tree
