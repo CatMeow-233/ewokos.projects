@@ -3388,47 +3388,24 @@ static void q35_layer(int l, int T, int pos0, int snap)
         CUdeviceptr Vc = dV + (size_t)q35_slot[l] * kv_layer_stride() * 4;
         CUdeviceptr kt = Kc + (size_t)pos0 * KD * 4;
         CUdeviceptr vt = Vc + (size_t)pos0 * KD * 4;
-        if (T == 1) {
-            const weight *ws[3] = { &w_q[l], &w_k[l], &w_v[l] };
-            CUdeviceptr ys[3] = { bq, kt, vt };
-            int ns[3] = { QD, KD, KD };
-            w_gemv_n(ws, ys, ns, 3, bxn, E_, -1);
-            w_gemvN(&w_qg[l], bxn, bqg35, QD, E_, 1);
-        } else {
-            w_gemvN(&w_q[l], bxn, bq, QD, E_, T);
-            w_gemvN(&w_qg[l], bxn, bqg35, QD, E_, T);
-            w_gemvN(&w_k[l], bxn, kt, KD, E_, T);
-            w_gemvN(&w_v[l], bxn, vt, KD, E_, T);
-        }
+        w_gemvN(&w_q[l], bxn, bq, QD, E_, T);
+        w_gemvN(&w_qg[l], bxn, bqg35, QD, E_, T);
+        w_gemvN(&w_k[l], bxn, kt, KD, E_, T);
+        w_gemvN(&w_v[l], bxn, vt, KD, E_, T);
         k_rms(bq, w_q_norm[l].ptr, bq, T * nh, hd);
         k_rms(kt, w_k_norm[l].ptr, kt, T * nkv, hd);
         k_rope_part(bq, T * nh, nh, pos0);
         k_rope_part(kt, T * nkv, nkv, pos0);
-        if (T > 1 && f_gqa_rows) {
-            k_gqa_rows(bq, Kc, Vc, bao, T, pos0);
-        } else {
-            for (int t = 0; t < T; t++)
-                k_gqa(bq + (size_t)t * QD * 4, Kc, Vc,
-                      bao + (size_t)t * QD * 4, pos0 + t + 1);
-        }
+        for (int t = 0; t < T; t++)
+            k_gqa(bq + (size_t)t * QD * 4, Kc, Vc,
+                  bao + (size_t)t * QD * 4, pos0 + t + 1);
         k_sigmoid_mul(bao, bqg35, bao, T * QD);
         w_gemvN(&w_o[l], bao, bx2, E_, QD, T);
     }
-    if (T == 1 && f_add_rms) {
-        k_add_rms(bx, bx2, bx, w_ffn_norm[l].ptr, bxn, E_);
-    } else {
-        k_add(bx, bx2, bx, T * E_);
-        k_rms(bx, w_ffn_norm[l].ptr, bxn, T, E_);
-    }
-    if (T == 1) {
-        const weight *wg[2] = { &w_gate[l], &w_up[l] };
-        CUdeviceptr yg[2] = { bg, bu };
-        int ng[2] = { FF, FF };
-        w_gemv_n(wg, yg, ng, 2, bxn, E_, -1);
-    } else {
-        w_gemvN(&w_gate[l], bxn, bg, FF, E_, T);
-        w_gemvN(&w_up[l], bxn, bu, FF, E_, T);
-    }
+    k_add(bx, bx2, bx, T * E_);
+    k_rms(bx, w_ffn_norm[l].ptr, bxn, T, E_);
+    w_gemvN(&w_gate[l], bxn, bg, FF, E_, T);
+    w_gemvN(&w_up[l], bxn, bu, FF, E_, T);
     k_silu_mul(bg, bu, bh, T * FF);
     w_gemvN(&w_down[l], bh, bf, E_, FF, T);
     k_add(bx, bf, bx, T * E_);
