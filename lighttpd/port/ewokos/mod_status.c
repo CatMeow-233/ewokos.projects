@@ -2,7 +2,7 @@
  * Port-local copy of upstream src/mod_status.c (upstream stays at zero
  * local diff).  Port change: the HTML status page is wrapped in the same
  * EwokOS web-desktop chrome as www/index.html and the listing CGIs --
- * menu bar, a top taskbar and a titled window -- and pulls the shared
+ * a single top taskbar and a titled window -- and pulls the shared
  * /style.css instead of the upstream inline <style>.  The sort script,
  * refresh handling and all statistics logic are untouched.
  */
@@ -400,18 +400,13 @@ static handler_t mod_status_handle_server_status_html(server *srv, request_st * 
 	buffer_append_string_len(b, CONST_STR_LEN(
 				 " </head>\n"
 				 "<body>\n"
-				 "<div class=\"menubar\">"
-				 "<span class=\"brand\"><span class=\"mark\"></span>EwokOS</span>"
-				 "<span class=\"menu\">Server Status</span>"
-				 "<span class=\"spacer\"></span>"
-				 "<span class=\"badge\">mod_status</span>"
-				 "<a class=\"backlink\" href=\"/\">Desktop</a>"
-				 "</div>\n"
 				 "<div class=\"desktop wide\">"
 				 "<div class=\"taskbar\">"
 				 "<a class=\"startbtn\" href=\"/\">EwokOS</a>"
 				 "<span class=\"task\">mod_status · /server-status</span>"
+				 "<span class=\"menu\">Server Status</span>"
 				 "<span class=\"spacer\"></span>"
+				 "<span class=\"badge\">mod_status</span>"
 				 "<span class=\"hint\">served by lighttpd · TLS by wolfSSL</span>"
 				 "</div>"
 				 "<div class=\"window\">"

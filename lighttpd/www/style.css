@@ -15,33 +15,12 @@ body {
 a { color: #2f6ba3; text-decoration: none; }
 a:hover { text-decoration: underline; }
 
-/* ---- top menu bar ---- */
-.menubar {
-  background: #eceade;
-  border-bottom: 1px solid #8f8c7e;
-  box-shadow: 0 1px 0 rgba(255,255,255,0.6) inset, 0 2px 6px rgba(0,0,0,0.25);
-  padding: 0 14px;
-  height: 34px;
-  display: flex;
-  align-items: center;
-  gap: 18px;
-  font-size: 13px;
-}
-.menubar .brand { font-weight: 700; letter-spacing: 0.2px; color: #1d3b37; }
-.menubar .brand .mark {
-  display: inline-block; width: 12px; height: 12px; margin-right: 7px;
-  background: #2b5d57; border: 2px solid #1d3b37; border-radius: 3px;
-  vertical-align: -1px;
-}
-.menubar .menu { color: #55524a; }
-.menubar .spacer { flex: 1; }
-.menubar .backlink { font-weight: 600; }
+/* ---- badges (shared by the top taskbar) ---- */
 .badge {
   font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 9px;
   border: 1px solid #9a978c; color: #6b685c; background: #f4f2e9;
 }
 .badge.tls, .badge.live { color: #1c6b3c; border-color: #2e9e5b; background: #e2f4e8; }
-.menubar .clock { font-variant-numeric: tabular-nums; color: #3c3a33; font-weight: 600; }
 
 /* ---- desktop ---- */
 .desktop { max-width: 860px; margin: 0 auto; padding: 13px 18px 18px; }
@@ -159,7 +138,7 @@ table.specs td.v { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monosp
 .tile .name { font-weight: 700; font-size: 14px; }
 .tile .desc { font-size: 11.5px; color: #7a776b; margin-top: 3px; line-height: 1.35; }
 
-/* ---- taskbar (top navigation bar on every page) ---- */
+/* ---- taskbar (single top navigation bar on every page) ---- */
 .taskbar {
   margin: 0 0 11px;
   background: #eceade; border: 1px solid #8f8c7e; border-radius: 8px;
@@ -177,11 +156,14 @@ a.startbtn:hover { text-decoration: none; box-shadow: 0 0 0 2px #7fb2a9; }
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 11.5px;
 }
 .taskbar .spacer { flex: 1; }
+.taskbar .menu { color: #55524a; }
+.taskbar .clock { font-variant-numeric: tabular-nums; color: #3c3a33; font-weight: 600; }
+.taskbar .logout { font-weight: 600; color: #2f6ba3; cursor: pointer; }
 .taskbar .hint { color: #7a776b; }
 
 @media (max-width: 720px) {
   .tiles { grid-template-columns: repeat(2, 1fr); }
-  .menubar .menu { display: none; }
+  .taskbar .menu, .taskbar .hint { display: none; }
 }
 @media (max-width: 420px) {
   .tiles { grid-template-columns: 1fr; }

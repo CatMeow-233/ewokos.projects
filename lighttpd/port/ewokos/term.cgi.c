@@ -7,6 +7,15 @@
  *   ping   token=               -> "OK\n" + X-Term-Cwd (session resume)
  *   logout token=               -> "OK\n"
  *
+ * Interactive console (vim & friends): the one-shot exec model has no tty,
+ * so full-screen apps run in a real sshd-style shell session held by
+ * webttyd (loopback relay, pipe stdio -- same spawn recipe as sshd):
+ *   ttyopen  token=&cmd=        -> "OK <ttyid>\n" (spawns shell, feeds cmd)
+ *   ttysend  token=&id=&keys=   -> "OK\n" (raw keystrokes incl. ESC)
+ *   ttypoll  token=&id=&wait=   -> raw output bytes; X-Tty-Eof: 1 when the
+ *                                  shell exited
+ *   ttyclose token=&id=         -> "OK\n"
+ *
  * Credentials go through sessiond (session_check), exactly like sshd.
  * Each exec forks /bin/shell -c with the session uid/gid and login env
  * (CONSOLE_ID/HOME/USER), so commands behave like a console one-shot.
@@ -19,13 +28,18 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
 #include <time.h>
+#include <poll.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <ewoksys/session.h>
 #include <ewoksys/core.h>
 #include <setenv.h>
@@ -253,6 +267,195 @@ static void run_command(const char* tok, const char* cmd) {
     fflush(stdout);
 }
 
+/* ---- interactive tty via webttyd (sshd-style pipe sessions) ---- */
+
+#define TTY_PORT   7681
+#define OP_OPEN    1
+#define OP_SEND    2
+#define OP_POLL    3
+#define OP_CLOSE   4
+
+static void put_u32(unsigned char* p, uint32_t v) {
+    p[0] = v & 0xff; p[1] = (v >> 8) & 0xff;
+    p[2] = (v >> 16) & 0xff; p[3] = (v >> 24) & 0xff;
+}
+static uint32_t get_u32(const unsigned char* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+        ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static void put_u16(unsigned char* p, uint16_t v) {
+    p[0] = v & 0xff; p[1] = (v >> 8) & 0xff;
+}
+
+static int relay_write_all(int fd, const void* buf, size_t len) {
+    const unsigned char* p = (const unsigned char*)buf;
+    size_t done = 0;
+    while(done < len) {
+        ssize_t n = write(fd, p + done, len - done);
+        if(n > 0) { done += (size_t)n; continue; }
+        if(n < 0 && errno != EAGAIN && errno != EINTR) return -1;
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+        if(poll(&pfd, 1, 2000) <= 0) return -1;
+    }
+    return 0;
+}
+
+static int relay_read_all(int fd, void* buf, size_t len, int timeout_ms) {
+    unsigned char* p = (unsigned char*)buf;
+    size_t done = 0;
+    while(done < len) {
+        ssize_t n = read(fd, p + done, len - done);
+        if(n > 0) { done += (size_t)n; continue; }
+        if(n == 0) return -1;
+        if(errno != EAGAIN && errno != EINTR) return -1;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        if(poll(&pfd, 1, timeout_ms) <= 0) return -1;
+    }
+    return 0;
+}
+
+/* one framed request/response round trip to the loopback relay.
+ * resp payload is malloc'd; caller frees. returns status byte or -1. */
+static char g_relay_err[64];
+static int relay_call(uint8_t op, const char* id,
+        const void* payload, size_t plen,
+        unsigned char** resp, size_t* resp_len) {
+    *resp = NULL;
+    *resp_len = 0;
+    g_relay_err[0] = 0;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if(fd < 0) { snprintf(g_relay_err, sizeof(g_relay_err), "socket: %s", strerror(errno)); return -1; }
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(TTY_PORT);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); /* preinclude.h maps s_addr */
+    if(connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        snprintf(g_relay_err, sizeof(g_relay_err), "connect: %s", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    unsigned char hdr[1 + TOKEN_LEN + 4];
+    hdr[0] = op;
+    memcpy(hdr + 1, id, TOKEN_LEN);
+    put_u32(hdr + 1 + TOKEN_LEN, (uint32_t)plen);
+    if(relay_write_all(fd, hdr, sizeof(hdr)) != 0 ||
+            (plen > 0 && relay_write_all(fd, payload, plen) != 0)) {
+        snprintf(g_relay_err, sizeof(g_relay_err), "send: %s", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    unsigned char rh[5];
+    if(relay_read_all(fd, rh, sizeof(rh), 3000) != 0) {
+        snprintf(g_relay_err, sizeof(g_relay_err), "recv hdr: %s", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    uint32_t n = get_u32(rh + 1);
+    if(n > OUT_CAP) {
+        snprintf(g_relay_err, sizeof(g_relay_err), "recv len %u", (unsigned)n);
+        close(fd);
+        return -1;
+    }
+    unsigned char* buf = malloc(n + 1);
+    if(buf == NULL) {
+        snprintf(g_relay_err, sizeof(g_relay_err), "oom");
+        close(fd);
+        return -1;
+    }
+    if(n > 0 && relay_read_all(fd, buf, n, 3000) != 0) {
+        snprintf(g_relay_err, sizeof(g_relay_err), "recv body: %s", strerror(errno));
+        free(buf);
+        close(fd);
+        return -1;
+    }
+    buf[n] = 0;
+    close(fd);
+    *resp = buf;
+    *resp_len = n;
+    return rh[0];
+}
+
+static void gen_id(char* id) {
+    srand((unsigned)time(NULL) ^ (unsigned)getpid() ^ (unsigned)rand());
+    for(int i = 0; i < TOKEN_LEN; i++)
+        id[i] = "0123456789abcdef"[rand() % 16];
+    id[TOKEN_LEN] = 0;
+}
+
+static void tty_open(const char* cmd) {
+    char id[TOKEN_LEN + 1];
+    gen_id(id);
+    /* webttyd execs the command directly as the session child and chdirs to
+     * the "home" field, so pass the raw command and the session cwd (no shell
+     * "cd" line -- that would leave an intermediate shell after the command). */
+    unsigned char pl[CMD_MAX + 1280];
+    size_t off = 0;
+    put_u32(pl + off, (uint32_t)g_uid); off += 4;
+    put_u32(pl + off, (uint32_t)g_gid); off += 4;
+    const char* strs[] = { g_user, g_cwd, cmd };
+    for(int i = 0; i < 3; i++) {
+        size_t n = strlen(strs[i]);
+        put_u16(pl + off, (uint16_t)n); off += 2;
+        memcpy(pl + off, strs[i], n); off += n;
+    }
+    unsigned char* resp = NULL;
+    size_t rlen = 0;
+    int st = relay_call(OP_OPEN, id, pl, off, &resp, &rlen);
+    free(resp);
+    if(st != 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "tty relay unavailable (webttyd not running?) %s",
+                g_relay_err);
+        reply_err(msg);
+        return;
+    }
+    reply_text("OK %s\n", id, "", "", "");
+}
+
+static void tty_send(const char* id, const char* keys) {
+    unsigned char* resp = NULL;
+    size_t rlen = 0;
+    int st = relay_call(OP_SEND, id, keys, strlen(keys), &resp, &rlen);
+    free(resp);
+    if(st != 0) {
+        reply_err("tty session gone");
+        return;
+    }
+    reply_text("OK\n", "", "", "", "");
+}
+
+static void tty_poll(const char* id, const char* waitstr) {
+    unsigned char pl[4];
+    put_u32(pl, (uint32_t)strtoul(waitstr, NULL, 10));
+    unsigned char* resp = NULL;
+    size_t rlen = 0;
+    int st = relay_call(OP_POLL, id, pl, sizeof(pl), &resp, &rlen);
+    if(st < 0 || st == 2) {
+        free(resp);
+        printf("Content-Type: application/octet-stream\r\n"
+               "Cache-Control: no-store\r\n"
+               "X-Tty-Eof: 1\r\n\r\n");
+        fflush(stdout);
+        return;
+    }
+    printf("Content-Type: application/octet-stream\r\n"
+           "Cache-Control: no-store\r\n"
+           "X-Tty-Eof: %d\r\n\r\n", st == 1 ? 1 : 0);
+    if(rlen > 0)
+        fwrite(resp, 1, rlen, stdout);
+    free(resp);
+    fflush(stdout);
+}
+
+static void tty_close(const char* id) {
+    unsigned char* resp = NULL;
+    size_t rlen = 0;
+    relay_call(OP_CLOSE, id, NULL, 0, &resp, &rlen);
+    free(resp);
+    reply_text("OK\n", "", "", "", "");
+}
+
 int main(void) {
     char action[16], tok[64], user[64], pass[96], cmd[CMD_MAX + 1];
     long clen = 0;
@@ -299,6 +502,34 @@ int main(void) {
     if(strcmp(action, "exec") == 0) {
         form_get(g_body, "cmd", cmd, sizeof(cmd));
         run_command(tok, cmd);
+        return 0;
+    }
+    if(strcmp(action, "ttyopen") == 0) {
+        form_get(g_body, "cmd", cmd, sizeof(cmd));
+        tty_open(cmd);
+        return 0;
+    }
+    if(strcmp(action, "ttysend") == 0 || strcmp(action, "ttypoll") == 0 ||
+            strcmp(action, "ttyclose") == 0) {
+        char id[TOKEN_LEN + 1];
+        form_get(g_body, "id", id, sizeof(id));
+        if(!token_valid(id)) {
+            reply_err("bad tty id");
+            return 0;
+        }
+        if(strcmp(action, "ttysend") == 0) {
+            form_get(g_body, "keys", cmd, sizeof(cmd));
+            tty_send(id, cmd);
+        }
+        else if(strcmp(action, "ttypoll") == 0) {
+            char wait[16];
+            if(!form_get(g_body, "wait", wait, sizeof(wait)))
+                snprintf(wait, sizeof(wait), "200");
+            tty_poll(id, wait);
+        }
+        else {
+            tty_close(id);
+        }
         return 0;
     }
     if(strcmp(action, "ping") == 0) {
