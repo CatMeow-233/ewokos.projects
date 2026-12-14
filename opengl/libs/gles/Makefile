@@ -37,17 +37,30 @@ ifeq ($(PGL_G3D),yes)
 CFLAGS += -DPGL_G3D
 endif
 
-# CPU NEON shader JIT (neoncompiler/): on aarch64 CPU targets (no PGL_G3D GPU
-# compiler) the engine compiles linked GLSL to NEON machine code in-process
-# and runs the FS through portablegl's span-shader hook.  The shared mesa
-# frontend is built on this route too (PGL_NEON_JIT exported to pglcompiler/
-# and neoncompiler/); the engine TU gets -DGLES_NEON_JIT and the backend's
-# public contract headers.  arm32/x86 and GPU targets keep the interpreter.
-ifeq ($(ARCH),aarch64)
+# CPU shader JIT: on CPU targets (no PGL_G3D GPU compiler) the engine compiles
+# linked GLSL to SIMD machine code in-process and runs the FS through
+# portablegl's span-shader hook.  The shared mesa frontend + arch-neutral
+# driver/contract live in shaderjit/; the ISA backend is neoncompiler/ on
+# aarch64 and x86compiler/ (SSE2) on x86.  The shared frontend is built on this
+# route too (PGL_SHADER_JIT exported to pglcompiler/ and the backend); the
+# engine TU gets -DGLES_SHADER_JIT and the backend's public contract headers.
+# arm32 and GPU targets keep the interpreter.
+# Defaults keep the delegation well-formed when the route is off (the
+# sub-makes are no-ops without PGL_SHADER_JIT=yes).
+SHADER_JIT_DIR  = neoncompiler
+SHADER_JIT_PRIV = libpglcompiler_neon.a
+ifneq ($(filter aarch64 x86,$(ARCH)),)
 ifneq ($(PGL_G3D),yes)
-PGL_NEON_JIT = yes
-export PGL_NEON_JIT
-CFLAGS += -DGLES_NEON_JIT -Ineoncompiler/include -Ipglcompiler/include
+PGL_SHADER_JIT = yes
+export PGL_SHADER_JIT
+ifeq ($(ARCH),aarch64)
+SHADER_JIT_DIR  = neoncompiler
+SHADER_JIT_PRIV = libpglcompiler_neon.a
+else
+SHADER_JIT_DIR  = x86compiler
+SHADER_JIT_PRIV = libpglcompiler_x86.a
+endif
+CFLAGS += -DGLES_SHADER_JIT -Ishaderjit/include -Ipglcompiler/include
 endif
 endif
 
@@ -63,7 +76,7 @@ endif
 # against too, so the glContext layout stays identical on both sides.
 # (portablegl/include holds only the portablegl/ subdir, so this cannot shadow
 # the EGL/GLES/system headers the other TUs need.)
-$(OBJDIR)/src/engine/pgl_engine.o: CFLAGS := -Iportablegl/include -Ineoncompiler/include -Ipglcompiler/include $(CFLAGS)
+$(OBJDIR)/src/engine/pgl_engine.o: CFLAGS := -Iportablegl/include -Ishaderjit/include -Ipglcompiler/include $(CFLAGS)
 
 # libGLESv2.a: the engine adapter (portablegl bridge) + the gl* entry points,
 # merged with the portablegl engine and (on PGL_G3D targets) the mesa compiler.
@@ -94,7 +107,7 @@ EGLIB  = $(BUILD_DIR)/lib/libEGL.a
 PGL_PRIV   = $(PRIV)/libportablegl.a
 FE_PRIV    = $(PRIV)/libpglcompiler_fe.a
 BE_PRIV    = $(PRIV)/libpglcompiler_be.a
-NEON_PRIV  = $(PRIV)/libpglcompiler_neon.a
+JIT_PRIV   = $(PRIV)/$(SHADER_JIT_PRIV)
 MERGE_LIBS = $(PGL_PRIV)
 ifeq ($(PGL_G3D),yes)
 ifeq ($(PGL_G3D_COMPILER_DIR),)
@@ -109,9 +122,9 @@ else
 MERGE_LIBS += $(FE_PRIV) $(BE_PRIV)
 endif
 endif
-# CPU NEON JIT route: frontend + NEON backend (no GPU backend, no daemon).
-ifeq ($(PGL_NEON_JIT),yes)
-MERGE_LIBS += $(FE_PRIV) $(NEON_PRIV)
+# CPU shader-JIT route: frontend + ISA backend (no GPU backend, no daemon).
+ifeq ($(PGL_SHADER_JIT),yes)
+MERGE_LIBS += $(FE_PRIV) $(JIT_PRIV)
 endif
 
 all: $(GLESV2) $(EGLIB)
@@ -175,14 +188,15 @@ $(FE_PRIV): FORCE
 	@mkdir -p $(PRIV)
 	$(MAKE) -C pglcompiler LIB=$(FE_PRIV)
 
-# CPU NEON shader-JIT backend (aarch64 CPU targets).  Compiles against the
-# frontend's in-tree mesa headers; the frontend archive is merged alongside.
-ifeq ($(PGL_NEON_JIT),yes)
-$(NEON_PRIV): $(FE_PRIV)
+# CPU shader-JIT ISA backend (neoncompiler/ on aarch64, x86compiler/ on x86).
+# Compiles against the frontend's in-tree mesa headers; the frontend archive
+# is merged alongside.
+ifeq ($(PGL_SHADER_JIT),yes)
+$(JIT_PRIV): $(FE_PRIV)
 endif
-$(NEON_PRIV): FORCE
+$(JIT_PRIV): FORCE
 	@mkdir -p $(PRIV)
-	$(MAKE) -C neoncompiler LIB=$(NEON_PRIV)
+	$(MAKE) -C $(SHADER_JIT_DIR) LIB=$(JIT_PRIV)
 
 # The machine GPU compiler backend lives in the machine tree, outside this
 # project; it is driven from here because it depends on the staged SDK and on
@@ -203,6 +217,7 @@ clean:
 	-$(MAKE) -C portablegl clean
 	-$(MAKE) -C pglcompiler clean
 	-$(MAKE) -C neoncompiler clean
+	-$(MAKE) -C x86compiler clean
 ifeq ($(PGL_G3D),yes)
 	-$(MAKE) -C $(PGL_G3D_COMPILER_DIR) LIB=$(BE_PRIV) clean
 endif

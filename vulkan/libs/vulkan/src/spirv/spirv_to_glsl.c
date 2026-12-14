@@ -643,6 +643,7 @@ static int map_builtin_name(gctx *c, uint32_t builtin, int is_output,
 static int flatten_block(gctx *c, uint32_t id, uint32_t struct_tid,
                          int set, int binding, int is_push);
 static int declare_pervertex_block(gctx *c, uint32_t id, uint32_t struct_tid);
+static int iface_float_comps(gctx *c, uint32_t tid, uint32_t *comps);
 
 /* Declare one module-scope OpVariable (resource / interface).  Returns 0 ok. */
 static int declare_global_var(gctx *c, const spirv_insn *in)
@@ -683,6 +684,51 @@ static int declare_global_var(gctx *c, const spirv_insn *in)
             c->ep->exec_model == SPIRV_EXEC_VERTEX) {
             if (declare_pervertex_block(c, id, pointee) != 0) return -1;
             gf(c, "vkPerVertex_t vkPerVertex;\n");
+            return 0;
+        }
+        if (c->cpu && bt && bt->op == OpTypeStruct) {
+            /* Struct interface block (e.g. ImGui's `{vec4 Color; vec2 UV;}`):
+             * flatten to one harness variable per member, exactly the
+             * consecutive-location mapping spirv_interp.c fill_input /
+             * copyback_outputs uses.  Member access chains resolve through the
+             * same c->flat registry as flattened UBO/push members. */
+            uint32_t mj, nmemb = bt->nmembers;
+            int l = loc;
+            if (l < 0)
+                l = spirv_deco_int(c->m, pointee, 0, DecoLocation, -1);
+            if (l < 0) return decl(c, "interface block without a location");
+            if (nmemb == 0 || nmemb > SPIRV_MAX_LOCATIONS)
+                return decl(c, "interface block member count unsupported");
+            for (mj = 0; mj < nmemb; mj++) {
+                uint32_t mt = struct_member_type(c, pointee, mj);
+                uint32_t mc = 0;
+                spirv_glsl_flat *fl;
+                if (iface_float_comps(c, mt, &mc) != 0) return -1;
+                if (type_name_raw(c, mt, tn, sizeof tn) != 0) return -1;
+                if (spirv_deco_find(c->m, pointee, mj, DecoFlat))
+                    return decl(c, "flat interface requires provoking-vertex interpolation");
+                if (c->nflat >= SPIRV_MAX_FLAT)
+                    return decl(c, "too many interface members");
+                snprintf(nm, sizeof nm, "%s%d",
+                    c->ep->exec_model == SPIRV_EXEC_VERTEX && !is_out ? "attr" :
+                    c->ep->exec_model == SPIRV_EXEC_FRAGMENT && is_out ? "color" : "vary", l);
+                gf(c, "layout(location = %d) %s %s %s;\n", l, is_out ? "out" : "in", tn, nm);
+                fl = &c->flat[c->nflat++];
+                memset(fl, 0, sizeof(*fl));
+                snprintf(fl->name, sizeof fl->name, "%s", nm);
+                fl->var = id; fl->member = mj; fl->comps = mc;
+                if (is_out) {
+                    if (c->info->num_outputs < SPIRV_MAX_LOCATIONS)
+                        c->info->out_locations[c->info->num_outputs++] = (uint32_t)l;
+                } else {
+                    if (c->info->num_inputs < SPIRV_MAX_LOCATIONS)
+                        c->info->in_locations[c->info->num_inputs++] = (uint32_t)l;
+                }
+                l++;
+            }
+            set_name(c, id, "");   /* sentinel: only an access-chain base */
+            if (c->flat_var) c->flat_var[id] = 1;
+            c->is_ptr[id] = 1;
             return 0;
         }
         if (loc < 0) return decl(c, "interface variable without a location");

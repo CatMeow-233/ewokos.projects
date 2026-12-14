@@ -1,8 +1,8 @@
 /* In-process CPU shader JIT. All failed compilation/reflection/resource checks
  * return before observable writes, leaving the SPIR-V interpreter available. */
 #include "cpu_priv.h"
-#ifdef VULKAN_NEON_JIT
-#include "neoncompiler.h"
+#ifdef VULKAN_SHADER_JIT
+#include "shaderjit.h"
 #include "spirv_to_glsl.h"
 #include <stdlib.h>
 #include <string.h>
@@ -13,22 +13,25 @@ typedef struct {
     spirv_glsl_info info[PGLC_STAGE_COUNT];
     void *entry[PGLC_STAGE_COUNT];
     uint32_t *uniforms[PGLC_STAGE_COUNT];
+    /* FS sampler unit -> resolved binding, refreshed once per draw by
+     * cpu_sjit_draw_begin (the per-sample name/binding walk is hoisted). */
+    const spirv_binding *samp_resolved[SJIT_MAX_SAMPLERS];
     int attempted;
     unsigned executed;
-} cpu_neon_program;
+} cpu_sjit_program;
 
-static void note_execution(cpu_neon_program *n, unsigned kind)
+static void note_execution(cpu_sjit_program *n, unsigned kind)
 {
     if (!(n->executed & (1u << kind))) {
         n->executed |= 1u << kind;
-        if (getenv("NEON_JIT_LOG"))
-            fprintf(stderr, "NEONJIT Vulkan: executed %s\n",
+        if (getenv("SJIT_JIT_LOG"))
+            fprintf(stderr, "SHADERJIT Vulkan: executed %s\n",
                     kind == PGLC_STAGE_VERTEX ? "VS" :
                     kind == PGLC_STAGE_FRAGMENT ? "FS" : "CS");
     }
 }
 
-static int io_location(const neon_io_map *io, const char *prefix)
+static int io_location(const sjit_io_map *io, const char *prefix)
 {
     size_t n = strlen(prefix);
     char *end;
@@ -41,7 +44,7 @@ static int io_location(const neon_io_map *io, const char *prefix)
 
 static int stage_valid(const struct pglc_stage *st, unsigned kind)
 {
-    const neon_stage_meta *m = st->backend;
+    const sjit_stage_meta *m = st->backend;
     unsigned i;
     int position = 0;
     if (!st->code_words || !m) return 0;
@@ -50,16 +53,16 @@ static int stage_valid(const struct pglc_stage *st, unsigned kind)
     /* The CPU rasterizer currently has no fragment-depth output route. */
     if (kind == PGLC_STAGE_FRAGMENT && m->writes_depth) return 0;
     for (i = 0; i < m->num_inputs; i++) {
-        const neon_io_map *io = &m->inputs[i];
-        if (io->slot >= NEON_MAX_IO || io->num_components > 4 || io->flat) return 0;
+        const sjit_io_map *io = &m->inputs[i];
+        if (io->slot >= SJIT_MAX_IO || io->num_components > 4 || io->flat) return 0;
         if (kind == PGLC_STAGE_VERTEX) {
             if (io_location(io, "attr") < 0) return 0;
         } else if (io->location != 0 && io->location != 24 &&
                    io_location(io, "vary") < 0) return 0;
     }
     for (i = 0; i < m->num_outputs; i++) {
-        const neon_io_map *io = &m->outputs[i];
-        if (io->slot >= NEON_MAX_IO || io->num_components > 4) return 0;
+        const sjit_io_map *io = &m->outputs[i];
+        if (io->slot >= SJIT_MAX_IO || io->num_components > 4) return 0;
         if (kind == PGLC_STAGE_VERTEX) {
             if (io->location == 0 && io->num_components == 4) position = 1;
             else if (io->location == 12 && io->num_components == 1) continue;
@@ -70,18 +73,18 @@ static int stage_valid(const struct pglc_stage *st, unsigned kind)
     return kind != PGLC_STAGE_VERTEX || position;
 }
 
-static cpu_neon_program *prepare(vk_pipeline *p)
+static cpu_sjit_program *prepare(vk_pipeline *p)
 {
-    cpu_neon_program *n = p->cpu_neon_data;
+    cpu_sjit_program *n = p->cpu_sjit_data;
     char *src[PGLC_STAGE_COUNT] = {0};
     char err[192] = {0};
     unsigned i;
     if (n) return n;
     n = calloc(1, sizeof(*n));
     if (!n) return NULL;
-    p->cpu_neon_data = n;
+    p->cpu_sjit_data = n;
     n->attempted = 1;
-    { const char *enabled = getenv("NEON_JIT");
+    { const char *enabled = getenv("SJIT_JIT");
       if (enabled && !strcmp(enabled, "0")) return n; }
     for (i = 0; i < p->num_stages; i++) {
         const vk_pipeline_stage *st = &p->stages[i];
@@ -102,20 +105,20 @@ static cpu_neon_program *prepare(vk_pipeline *p)
     }
     if (p->bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
         if (!src[PGLC_STAGE_COMPUTE] ||
-            !neonc_compile_compute_raw(src[PGLC_STAGE_COMPUTE], &n->program)) goto done;
+            !sjit_compile_compute_raw(src[PGLC_STAGE_COMPUTE], &n->program)) goto done;
     } else {
         if (!src[PGLC_STAGE_VERTEX] || !src[PGLC_STAGE_FRAGMENT] ||
-            !neonc_compile_glsl(src[PGLC_STAGE_VERTEX], src[PGLC_STAGE_FRAGMENT], &n->program)) goto done;
+            !sjit_compile_glsl(src[PGLC_STAGE_VERTEX], src[PGLC_STAGE_FRAGMENT], &n->program)) goto done;
     }
     for (i = 0; i < PGLC_STAGE_COUNT; i++) {
         struct pglc_stage *st = &n->program.stage[i];
         if (!stage_valid(st, i)) continue;
         n->uniforms[i] = calloc(st->uniform_blob_dwords ? st->uniform_blob_dwords : 1, 4);
-        if (n->uniforms[i]) n->entry[i] = neon_jit_load(st->code, st->code_words, NULL, 0);
+        if (n->uniforms[i]) n->entry[i] = sjit_jit_load(st->code, st->code_words, NULL, 0);
     }
 done:
-    if (getenv("NEON_JIT_LOG")) {
-        fprintf(stderr, "NEONJIT Vulkan: VS=%d FS=%d CS=%d %s %s\n",
+    if (getenv("SJIT_JIT_LOG")) {
+        fprintf(stderr, "SHADERJIT Vulkan: VS=%d FS=%d CS=%d %s %s\n",
                 n->entry[PGLC_STAGE_VERTEX] != NULL,
                 n->entry[PGLC_STAGE_FRAGMENT] != NULL,
                 n->entry[PGLC_STAGE_COMPUTE] != NULL, err, n->program.log);
@@ -124,18 +127,18 @@ done:
     return n;
 }
 
-void cpu_neon_free(vk_pipeline *p)
+void cpu_sjit_free(vk_pipeline *p)
 {
-    cpu_neon_program *n = p ? p->cpu_neon_data : NULL;
+    cpu_sjit_program *n = p ? p->cpu_sjit_data : NULL;
     unsigned i;
     if (!n) return;
     for (i = 0; i < PGLC_STAGE_COUNT; i++) {
-        if (n->entry[i]) neon_jit_free(n->entry[i], n->program.stage[i].code_words);
+        if (n->entry[i]) sjit_jit_free(n->entry[i], n->program.stage[i].code_words);
         free(n->uniforms[i]);
     }
-    neonc_program_free(&n->program);
+    sjit_program_free(&n->program);
     free(n);
-    p->cpu_neon_data = NULL;
+    p->cpu_sjit_data = NULL;
 }
 
 static const spirv_binding *binding(const spirv_resources *r, unsigned set, unsigned index)
@@ -147,7 +150,7 @@ static const spirv_binding *binding(const spirv_resources *r, unsigned set, unsi
     return NULL;
 }
 
-static int pack(cpu_neon_program *n, unsigned kind, const spirv_resources *r)
+static int pack(cpu_sjit_program *n, unsigned kind, const spirv_resources *r)
 {
     const struct pglc_stage *st = &n->program.stage[kind];
     const spirv_glsl_info *info = &n->info[kind];
@@ -174,13 +177,33 @@ static int pack(cpu_neon_program *n, unsigned kind, const spirv_resources *r)
     return 1;
 }
 
-int cpu_neon_dispatch(vk_pipeline *p, const spirv_resources *r,
+void cpu_sjit_draw_begin(vk_pipeline *p, cpu_draw_sess *s)
+{
+    cpu_sjit_program *n = prepare(p);
+    if (!n) return;
+    memset(n->samp_resolved, 0, sizeof(n->samp_resolved));
+    if (n->entry[PGLC_STAGE_VERTEX] && pack(n, PGLC_STAGE_VERTEX, &s->res))
+        s->sjit_vs = 1;
+    if (n->entry[PGLC_STAGE_FRAGMENT] && pack(n, PGLC_STAGE_FRAGMENT, &s->res)) {
+        const spirv_glsl_info *info = &n->info[PGLC_STAGE_FRAGMENT];
+        int j;
+        s->sjit_fs = 1;
+        for (j = 0; j < info->num_bindings; j++) {
+            const spirv_glsl_binding *g = &info->bindings[j];
+            if (g->kind == SPIRV_RES_COMBINED_IMAGE_SAMPLER &&
+                g->binding < SJIT_MAX_SAMPLERS)
+                n->samp_resolved[g->binding] = binding(&s->res, g->set, g->binding_src);
+        }
+    }
+}
+
+int cpu_sjit_dispatch(vk_pipeline *p, const spirv_resources *r,
                        uint32_t gx, uint32_t gy, uint32_t gz)
 {
-    cpu_neon_program *n = prepare(p);
+    cpu_sjit_program *n = prepare(p);
     const unsigned kind = PGLC_STAGE_COMPUTE;
-    const neon_stage_meta *m;
-    void *ssbo[NEON_MAX_SSBOS] = {0};
+    const sjit_stage_meta *m;
+    void *ssbo[SJIT_MAX_SSBOS] = {0};
     uint32_t ids[7] = {0, 0, 0, 0, gx, gy, gz};
     uint64_t count;
     unsigned i;
@@ -192,7 +215,7 @@ int cpu_neon_dispatch(vk_pipeline *p, const spirv_resources *r,
     for (i = 0; i < m->num_ssbos; i++) {
         unsigned slot = m->ssbo_bindings[i];
         const spirv_binding *b = NULL;
-        if (slot >= NEON_MAX_SSBOS) return 0;
+        if (slot >= SJIT_MAX_SSBOS) return 0;
         for (j = 0; j < n->info[kind].num_bindings; j++) {
             const spirv_glsl_binding *g = &n->info[kind].bindings[j];
             if (g->kind == SPIRV_RES_STORAGE_BUFFER && g->binding == slot)
@@ -206,66 +229,73 @@ int cpu_neon_dispatch(vk_pipeline *p, const spirv_resources *r,
             for (ids[0] = 0; ids[0] < gx; ids[0]++)
                 for (ids[3] = 0; ids[3] < count; ids[3] += 4) {
                     unsigned lanes = count - ids[3] < 4 ? (unsigned)(count - ids[3]) : 4;
-                    ((neon_cs_kernel)n->entry[kind])(n->uniforms[kind], ssbo, NULL, ids, (1u << lanes) - 1);
+                    ((sjit_cs_kernel)n->entry[kind])(n->uniforms[kind], ssbo, NULL, ids, (1u << lanes) - 1);
                 }
     if (gx && gy && gz) note_execution(n, kind);
     return 1;
 }
 
-int cpu_neon_vertex(vk_pipeline *p, spirv_resources *r)
+int cpu_sjit_vertex_s(vk_pipeline *p, const cpu_draw_sess *s,
+                      uint32_t vindex, uint32_t instance, vtx_out *o)
 {
-    cpu_neon_program *n = prepare(p);
+    cpu_sjit_program *n = p->cpu_sjit_data;
     const unsigned kind = PGLC_STAGE_VERTEX;
-    const neon_stage_meta *m;
-    float in[NEON_MAX_IO * 16] = {0}, out[NEON_MAX_IO * 16] = {0};
+    const sjit_stage_meta *m;
+    float in[SJIT_MAX_IO * 16] = {0}, out[SJIT_MAX_IO * 16];
     unsigned i, c;
-    if (!n || !n->entry[kind] || !pack(n, kind, r)) return 0;
+    (void)instance;   /* JIT VS inputs are attributes only (stage_valid) */
+    if (!n || !n->entry[kind]) return 0;
     m = n->program.stage[kind].backend;
     for (i = 0; i < m->num_inputs; i++) {
-        const neon_io_map *io = &m->inputs[i];
+        const sjit_io_map *io = &m->inputs[i];
         int loc = io_location(io, "attr");
-        for (c = 0; c < io->num_components; c++) in[io->slot * 16 + c * 4] = r->in_loc[loc][c];
+        uint32_t a;
+        /* Unbound attribute leaves zeros (the old memset'd resource table);
+         * cpu_decode_attr supplies its own {0,0,0,1} default for formats it
+         * cannot decode, exactly like the per-vertex fetch it replaces. */
+        float v[4] = {0, 0, 0, 0};
+        for (a = 0; a < s->num_attrs; a++) {
+            const cpu_attr_plan *pl = &s->attr[a];
+            if (pl->location != (uint32_t)loc || !pl->base) continue;
+            cpu_decode_attr(pl->format, pl->base + (size_t)vindex * pl->stride + pl->offset, v);
+            break;
+        }
+        for (c = 0; c < io->num_components; c++)
+            in[io->slot * 16 + c * 4] = v[c];
     }
-    ((neon_vs_kernel)n->entry[kind])(in, n->uniforms[kind], out, 1);
+    ((sjit_vs_kernel)n->entry[kind])(in, n->uniforms[kind], out, 1);
     note_execution(n, kind);
+    o->num_vary = 0;
     for (i = 0; i < m->num_outputs; i++) {
-        const neon_io_map *io = &m->outputs[i];
+        const sjit_io_map *io = &m->outputs[i];
         float *dst;
-        if (io->location == 0) { dst = r->position; r->wrote_position = 1; }
+        if (io->location == 0) dst = o->clip;
         else if (io->location == 12) continue; /* Rasterizer ignores point size. */
         else {
             int loc = io_location(io, "vary");
-            dst = r->out_loc[loc];
-            if ((unsigned)loc + 1 > r->num_out_loc) r->num_out_loc = loc + 1;
+            dst = o->vary[loc];
+            if ((unsigned)loc + 1 > o->num_vary) o->num_vary = loc + 1;
         }
         for (c = 0; c < io->num_components; c++) dst[c] = out[io->slot * 16 + c * 4];
     }
+    o->valid = 1;
     return 1;
 }
 
 /* Per-lane texture bridge for JIT fragments.  Mirrors the interpreter's
  * OpImageSampleImplicitLod exactly: truncated nearest texel, clamped to the
- * border, RGBA8 widened by /255 (16-byte formats copied verbatim). */
-typedef struct {
-    const spirv_resources *res;
-    const spirv_glsl_info *info;
-} cpu_samp_user;
-
+ * border, RGBA8 widened by /255 (16-byte formats copied verbatim).  The unit ->
+ * binding resolution happened once in cpu_sjit_draw_begin. */
 static void cpu_sample2D(void *user, uint32_t unit, float u, float v, float rgba[4])
 {
-    const cpu_samp_user *s = user;
-    const spirv_binding *b = NULL;
+    const cpu_sjit_program *n = user;
+    const spirv_binding *b;
     uint8_t *p;
     size_t off;
-    int j, x, y, i;
+    int x, y, i;
     rgba[0] = rgba[1] = rgba[2] = rgba[3] = 0.0f;
-    for (j = 0; j < s->info->num_bindings; j++) {
-        const spirv_glsl_binding *g = &s->info->bindings[j];
-        if (g->kind == SPIRV_RES_COMBINED_IMAGE_SAMPLER && g->binding == unit) {
-            b = binding(s->res, g->set, g->binding_src);
-            break;
-        }
-    }
+    if (unit >= SJIT_MAX_SAMPLERS) return;
+    b = n->samp_resolved[unit];
     if (!b || !b->data || !b->width || !b->height) return;
     x = (int)(u * (float)b->width);
     y = (int)(v * (float)b->height);
@@ -279,22 +309,20 @@ static void cpu_sample2D(void *user, uint32_t unit, float u, float v, float rgba
     else for (i = 0; i < 4; i++) rgba[i] = p[i] / 255.0f;
 }
 
-int cpu_neon_fragments(vk_pipeline *p, vk_draw_ctx *dc, unsigned count,
-                        const float fc[4][4], const float vary[4][CPU_MAX_VARYING][4],
-                        int front, float rgba[4][4], unsigned *alive)
+int cpu_sjit_fragments_s(vk_pipeline *p, const cpu_draw_sess *s, unsigned count,
+                         const float fc[4][4], const float vary[4][CPU_MAX_VARYING][4],
+                         int front, float rgba[4][4], unsigned *alive)
 {
-    cpu_neon_program *n = prepare(p);
+    cpu_sjit_program *n = p->cpu_sjit_data;
     const unsigned kind = PGLC_STAGE_FRAGMENT;
-    const neon_stage_meta *m;
-    spirv_resources r;
-    float in[NEON_MAX_IO * 16] = {0}, out[NEON_MAX_IO * 16] = {0};
+    const sjit_stage_meta *m;
+    float in[SJIT_MAX_IO * 16] = {0}, out[SJIT_MAX_IO * 16];
     unsigned i, c, l;
+    (void)s;   /* uniforms/samplers were packed into the program per draw */
     if (!n || !n->entry[kind] || count < 1 || count > 4) return 0;
-    memset(&r, 0, sizeof(r));
-    if (cpu_fill_bindings(dc, &r) || !pack(n, kind, &r)) return 0;
     m = n->program.stage[kind].backend;
     for (i = 0; i < m->num_inputs; i++) {
-        const neon_io_map *io = &m->inputs[i];
+        const sjit_io_map *io = &m->inputs[i];
         int loc = io_location(io, "vary");
         for (l = 0; l < count; l++)
             for (c = 0; c < io->num_components; c++) {
@@ -304,11 +332,12 @@ int cpu_neon_fragments(vk_pipeline *p, vk_draw_ctx *dc, unsigned count,
                 else *dst = vary[l][loc][c];
             }
     }
-    cpu_samp_user su = { &r, &n->info[kind] };
-    neon_samp_ctx samp = { &su, cpu_sample2D };
-    ((neon_fs_kernel)n->entry[kind])(in, n->uniforms[kind],
-                                    m->num_samplers ? &samp : NULL,
-                                    out, (1u << count) - 1, alive);
+    {
+        sjit_samp_ctx samp = { n, cpu_sample2D };
+        ((sjit_fs_kernel)n->entry[kind])(in, n->uniforms[kind],
+                                        m->num_samplers ? &samp : NULL,
+                                        out, (1u << count) - 1, alive);
+    }
     note_execution(n, kind);
     memset(rgba, 0, 4 * 4 * sizeof(float));
     for (i = 0; i < m->num_outputs; i++)

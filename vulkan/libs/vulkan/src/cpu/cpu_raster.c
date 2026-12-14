@@ -29,7 +29,7 @@ typedef struct {
 } rt_state;
 
 /* ---- attribute decode ---------------------------------------------------- */
-static void decode_attr(VkFormat f, const uint8_t *p, float *out)
+void cpu_decode_attr(VkFormat f, const uint8_t *p, float *out)
 {
     out[0] = out[1] = out[2] = 0.0f; out[3] = 1.0f;
     switch (f) {
@@ -141,6 +141,10 @@ static int depth_read(const rt_state *rt, uint32_t x, uint32_t y, float *z)
     const uint8_t *p;
     if (!rt->depth) return 0;
     p = rt->depth + (size_t)y * rt->dpitch + (size_t)x * rt->dbpp;
+    if (rt->dfmt == VK_FORMAT_D32_SFLOAT) {   /* common case: no switch call */
+        *z = *(const float *)p;
+        return 1;
+    }
     switch (rt->dfmt) {
     case VK_FORMAT_D32_SFLOAT: *z = *(const float *)p; return 1;
     case VK_FORMAT_D16_UNORM: *z = *(const uint16_t *)p / 65535.0f; return 1;
@@ -156,6 +160,10 @@ static void depth_write(const rt_state *rt, uint32_t x, uint32_t y, float z)
     uint8_t *p;
     if (!rt->depth) return;
     p = rt->depth + (size_t)y * rt->dpitch + (size_t)x * rt->dbpp;
+    if (rt->dfmt == VK_FORMAT_D32_SFLOAT) {
+        *(float *)p = z;
+        return;
+    }
     switch (rt->dfmt) {
     case VK_FORMAT_D32_SFLOAT: *(float *)p = z; break;
     case VK_FORMAT_D16_UNORM: {
@@ -221,56 +229,37 @@ static void blend_pixel(const vk_pipeline *p, float *out, const float *src,
     }
 }
 
-/* ---- vertex output ------------------------------------------------------- */
-typedef struct {
-    float clip[4];                     /* raw clip-space position (VS out)   */
-    float sx, sy, sz;                  /* framebuffer-space position         */
-    float inv_w;
-    float vary[CPU_MAX_VARYING][4];    /* perspective-divided varyings        */
-    uint32_t num_vary;                 /* active varying slots the VS wrote   */
-    int   valid;
-} vtx_out;
-
 /* ---- per-vertex shading -------------------------------------------------- */
-static int shade_vertex(vk_pipeline *p, vk_draw_ctx *dc, const spirv_module *mod,
+static int shade_vertex(cpu_draw_sess *sess, const spirv_module *mod,
                         const spirv_entry *e, uint32_t vindex, uint32_t instance,
                         vtx_out *o)
 {
     spirv_resources res;
     uint32_t i;
-    memset(&res, 0, sizeof(res));
-    if (cpu_fill_bindings(dc, &res) != 0)
+#ifdef VULKAN_SHADER_JIT
+    if (sess->sjit_vs &&
+        cpu_sjit_vertex_s(sess->dc->pipeline, sess, vindex, instance, o))
+        return 0;
+#endif
+    if (!sess->res_ok)
         return -1;
+    /* Bindings/push are draw-invariant: copy the session template (its location
+     * arrays stay zero) instead of re-walking descriptors per vertex. */
+    memcpy(&res, &sess->res, sizeof(res));
     res.vertex_index = vindex;
     res.instance_index = instance;
 
-    /* fetch vertex attributes */
-    for (i = 0; i < p->num_vtx_attrs; i++) {
-        const vk_vertex_attr *a = &p->vtx_attrs[i];
-        uint32_t b, stride = 0, found = 0;
-        const uint8_t *base;
-        if (a->binding >= VK_MAX_VERTEX_BINDINGS || !dc->vb[a->binding])
+    /* fetch vertex attributes through the per-draw plan */
+    for (i = 0; i < sess->num_attrs; i++) {
+        const cpu_attr_plan *pl = &sess->attr[i];
+        if (!pl->base || pl->location >= SPIRV_MAX_LOCATIONS)
             continue;
-        for (b = 0; b < p->num_vtx_bindings; b++)
-            if (p->vtx_bindings[b].binding == a->binding) {
-                stride = p->vtx_bindings[b].stride; found = 1; break;
-            }
-        if (!found) stride = 0;
-        base = (const uint8_t *)vk_buffer_ptr(dc->vb[a->binding]);
-        if (!base) continue;
-        base += dc->vb_off[a->binding] + (size_t)vindex * stride + a->offset;
-        if (a->location < SPIRV_MAX_LOCATIONS) {
-            float v[4];
-            decode_attr(a->format, base, v);
-            res.in_loc[a->location][0] = v[0]; res.in_loc[a->location][1] = v[1];
-            res.in_loc[a->location][2] = v[2]; res.in_loc[a->location][3] = v[3];
-            if (a->location + 1 > res.num_in_loc) res.num_in_loc = a->location + 1;
-        }
+        cpu_decode_attr(pl->format,
+                        pl->base + (size_t)vindex * pl->stride + pl->offset,
+                        res.in_loc[pl->location]);
+        if (pl->location + 1 > res.num_in_loc) res.num_in_loc = pl->location + 1;
     }
 
-#ifdef VULKAN_NEON_JIT
-    if (!cpu_neon_vertex(p, &res))
-#endif
     if (spirv_run(mod, e, &res) != 0)
         return -1;
     if (!res.wrote_position)
@@ -307,17 +296,16 @@ static void transform_vertex(const VkViewport *vp, vtx_out *o)
 }
 
 /* ---- fragment shading ---------------------------------------------------- */
-static int shade_fragment(vk_pipeline *p, vk_draw_ctx *dc, const spirv_module *mod,
+static int shade_fragment(cpu_draw_sess *sess, const spirv_module *mod,
                           const spirv_entry *e, float fx, float fy, float fz,
                           float inv_w, const float vary[CPU_MAX_VARYING][4],
                           uint32_t nvar, int front_facing, float out_rgba[4])
 {
     spirv_resources res;
     uint32_t i;
-    (void)p;
-    memset(&res, 0, sizeof(res));
-    if (cpu_fill_bindings(dc, &res) != 0)
+    if (!sess->res_ok)
         return -1;
+    memcpy(&res, &sess->res, sizeof(res));
     res.frag_coord[0] = fx; res.frag_coord[1] = fy;
     res.frag_coord[2] = fz; res.frag_coord[3] = inv_w;
     res.front_facing = front_facing;
@@ -341,33 +329,64 @@ static int shade_fragment(vk_pipeline *p, vk_draw_ctx *dc, const spirv_module *m
     return 0;
 }
 
+/* Depth-test predicate shared by the early-Z reject and the final commit so
+ * the two can never disagree (unknown ops pass, NEVER fails - as before). */
+static int depth_pass(VkCompareOp op, float z, float oldz)
+{
+    switch (op) {
+    case VK_COMPARE_OP_LESS: return z < oldz;
+    case VK_COMPARE_OP_LESS_OR_EQUAL: return z <= oldz;
+    case VK_COMPARE_OP_GREATER: return z > oldz;
+    case VK_COMPARE_OP_GREATER_OR_EQUAL: return z >= oldz;
+    case VK_COMPARE_OP_EQUAL: return z == oldz;
+    case VK_COMPARE_OP_NOT_EQUAL: return z != oldz;
+    case VK_COMPARE_OP_NEVER: return 0;
+    default: return 1;   /* ALWAYS and unknown */
+    }
+}
+
 static void write_fragment(vk_pipeline *p, const rt_state *rt, uint32_t x,
                            uint32_t y, float z, const float rgba[4])
 {
     /* depth test */
     if (p->depth_test_enable && rt->depth) {
         float oldz;
-        if (depth_read(rt, x, y, &oldz)) {
-            int pass;
-            switch (p->depth_compare) {
-            case VK_COMPARE_OP_LESS: pass = z < oldz; break;
-            case VK_COMPARE_OP_LESS_OR_EQUAL: pass = z <= oldz; break;
-            case VK_COMPARE_OP_GREATER: pass = z > oldz; break;
-            case VK_COMPARE_OP_GREATER_OR_EQUAL: pass = z >= oldz; break;
-            case VK_COMPARE_OP_EQUAL: pass = z == oldz; break;
-            case VK_COMPARE_OP_NOT_EQUAL: pass = z != oldz; break;
-            case VK_COMPARE_OP_ALWAYS: pass = 1; break;
-            default: pass = 1; break;   /* NEVER -> fail */
-            }
-            if (p->depth_compare == VK_COMPARE_OP_NEVER) pass = 0;
-            if (!pass) return;
-        }
+        if (depth_read(rt, x, y, &oldz) && !depth_pass(p->depth_compare, z, oldz))
+            return;
         if (p->depth_write_enable)
             depth_write(rt, x, y, z);
     }
     if (rt->num_color && rt->color[0]) {
         uint8_t *px = rt->color[0] + (size_t)y * rt->cpitch[0] + (size_t)x * rt->cbpp[0];
-        if (p->blend_enable) {
+        VkFormat cf = rt->cfmt[0];
+        int bgra = (cf == VK_FORMAT_B8G8R8A8_UNORM || cf == VK_FORMAT_B8G8R8A8_SRGB);
+        int rgba8 = bgra || cf == VK_FORMAT_R8G8B8A8_UNORM || cf == VK_FORMAT_R8G8B8A8_SRGB;
+        /* Fast commit for the common 8-bit targets: the same arithmetic the
+         * generic decode/blend/encode chain performs (bit-identical), without
+         * the per-channel blend_factor switch calls. */
+        if (rgba8 && !p->blend_enable) {
+            px[0] = f2u8(rgba[bgra ? 2 : 0]); px[1] = f2u8(rgba[1]);
+            px[2] = f2u8(rgba[bgra ? 0 : 2]); px[3] = f2u8(rgba[3]);
+        } else if (rgba8 && p->blend_enable &&
+                   p->color_op == VK_BLEND_OP_ADD &&
+                   p->src_color == VK_BLEND_FACTOR_SRC_ALPHA &&
+                   p->dst_color == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA &&
+                   p->alpha_op == VK_BLEND_OP_ADD &&
+                   p->dst_alpha == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA &&
+                   (p->src_alpha == VK_BLEND_FACTOR_ONE ||
+                    p->src_alpha == VK_BLEND_FACTOR_SRC_ALPHA)) {
+            float sa = rgba[3], da, dst[4], outc[4];
+            int i;
+            dst[0] = px[bgra ? 2 : 0] / 255.0f; dst[1] = px[1] / 255.0f;
+            dst[2] = px[bgra ? 0 : 2] / 255.0f; dst[3] = px[3] / 255.0f;
+            da = dst[3];
+            for (i = 0; i < 3; i++)
+                outc[i] = rgba[i]*sa + dst[i]*(1.0f - sa);
+            outc[3] = sa*(p->src_alpha == VK_BLEND_FACTOR_ONE ? 1.0f : sa)
+                    + da*(1.0f - sa);
+            px[0] = f2u8(outc[bgra ? 2 : 0]); px[1] = f2u8(outc[1]);
+            px[2] = f2u8(outc[bgra ? 0 : 2]); px[3] = f2u8(outc[3]);
+        } else if (p->blend_enable) {
             float dst[4], outc[4];
             decode_color(rt->cfmt[0], px, dst);
             blend_pixel(p, outc, rgba, dst);
@@ -378,20 +397,21 @@ static void write_fragment(vk_pipeline *p, const rt_state *rt, uint32_t x,
     }
 }
 
-#ifdef VULKAN_NEON_JIT
+#ifdef VULKAN_SHADER_JIT
 /* Coverage/interpolation and fragment commits retain their scalar raster order;
  * only pure shader evaluation is grouped into four independent lanes. */
-static void shade_span(vk_pipeline *p, vk_draw_ctx *dc, const rt_state *rt,
+static void shade_span(cpu_draw_sess *sess, const rt_state *rt,
                        const spirv_module *mod, const spirv_entry *ep,
                        unsigned n, const float fc[4][4],
                        const float vary[4][CPU_MAX_VARYING][4],
                        uint32_t nvar, int front)
 {
+    vk_pipeline *p = sess->dc->pipeline;
     float rgba[4][4];
     unsigned alive = 0, l;
-    if (!ep || !cpu_neon_fragments(p, dc, n, fc, vary, front, rgba, &alive)) {
+    if (!ep || !cpu_sjit_fragments_s(p, sess, n, fc, vary, front, rgba, &alive)) {
         for (l = 0; l < n; l++)
-            if (!shade_fragment(p, dc, mod, ep, fc[l][0], fc[l][1], fc[l][2],
+            if (!shade_fragment(sess, mod, ep, fc[l][0], fc[l][1], fc[l][2],
                                 fc[l][3], vary[l], nvar, front, rgba[l]))
                 write_fragment(p, rt, (uint32_t)fc[l][0], (uint32_t)fc[l][1], fc[l][2], rgba[l]);
         return;
@@ -408,16 +428,18 @@ static float edge(float ax, float ay, float bx, float by, float cx, float cy)
     return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
 }
 
-static void raster_triangle(vk_pipeline *p, vk_draw_ctx *dc, const rt_state *rt,
+static void raster_triangle(cpu_draw_sess *sess, const rt_state *rt,
                             const spirv_module *fmod, const spirv_entry *fe,
                             vtx_out *v0, vtx_out *v1, vtx_out *v2,
                             const VkViewport *vp, const VkRect2D *sc, int has_sc)
 {
+    vk_pipeline *p = sess->dc->pipeline;
     float area = edge(v0->sx, v0->sy, v1->sx, v1->sy, v2->sx, v2->sy);
     float minx, miny, maxx, maxy;
     int x0i, y0i, x1i, y1i, px, py, front;
     uint32_t nvar;
-#ifdef VULKAN_NEON_JIT
+    int early_z = p->depth_test_enable && rt->depth;
+#ifdef VULKAN_SHADER_JIT
     float batch_fc[4][4], batch_vary[4][CPU_MAX_VARYING][4] = {0};
     unsigned batch_n = 0;
 #endif
@@ -468,6 +490,11 @@ static void raster_triangle(vk_pipeline *p, vk_draw_ctx *dc, const rt_state *rt,
     if (x1i > (int)rt->width) x1i = (int)rt->width;
     if (y1i > (int)rt->height) y1i = (int)rt->height;
 
+    /* Exact per-pixel edge evaluation: incremental affine stepping drifts by
+     * a few ulps within a row, which perturbs the barycentrics enough to flip
+     * D32 depth bytes and UNORM8 rounding, and can flip coverage at pixels
+     * lying exactly on an edge.  The cross products are cheap next to the
+     * per-draw session reuse + early-Z + fast commit wins. */
     for (py = y0i; py < y1i; py++) {
         for (px = x0i; px < x1i; px++) {
             float cx = px + 0.5f, cy = py + 0.5f;
@@ -481,12 +508,26 @@ static void raster_triangle(vk_pipeline *p, vk_draw_ctx *dc, const rt_state *rt,
             else               { if (w0 > 0 || w1 > 0 || w2 > 0) continue; }
             b0 = w0 / area; b1 = w1 / area; b2 = w2 / area;
 
-            /* perspective-correct interpolation */
+            /* perspective-correct interpolation; expression association is
+             * kept identical to the reference rasterizer so FMA contraction
+             * (-ffp-contract=fast) produces bit-identical results */
             iw = b0*v0->inv_w + b1*v1->inv_w + b2*v2->inv_w;
             z = b0*v0->sz + b1*v1->sz + b2*v2->sz;
+
+            /* Early-Z: a pixel's depth can only be written by its own commit
+             * (coverage is unique within a triangle and batches commit in
+             * raster order), so rejecting here is exactly the commit-time
+             * test - hidden pixels never pay interpolation or shading. */
+            if (early_z) {
+                float oldz;
+                if (depth_read(rt, (uint32_t)px, (uint32_t)py, &oldz) &&
+                    !depth_pass(p->depth_compare, z, oldz))
+                    continue;
+            }
+
             for (li = 0; li < nvar; li++) {
                 int k;
-                float acc[4] = {0,0,0,0};
+                float acc[4];
                 for (k = 0; k < 4; k++)
                     acc[k] = (b0*v0->inv_w*v0->vary[li][k] +
                               b1*v1->inv_w*v1->vary[li][k] +
@@ -498,32 +539,33 @@ static void raster_triangle(vk_pipeline *p, vk_draw_ctx *dc, const rt_state *rt,
                     vary[li][0]=vary[li][1]=vary[li][2]=vary[li][3]=0.0f;
                 }
             }
-#ifdef VULKAN_NEON_JIT
+#ifdef VULKAN_SHADER_JIT
             (void)st; (void)rgba;
             batch_fc[batch_n][0] = cx; batch_fc[batch_n][1] = cy;
             batch_fc[batch_n][2] = z; batch_fc[batch_n][3] = iw;
             memcpy(batch_vary[batch_n], vary, nvar * 4 * sizeof(float));
             if (++batch_n == 4) {
-                shade_span(p, dc, rt, fmod, fe, batch_n, batch_fc, batch_vary, nvar, front);
+                shade_span(sess, rt, fmod, fe, batch_n, batch_fc, batch_vary, nvar, front);
                 batch_n = 0;
             }
 #else
-            st = shade_fragment(p, dc, fmod, fe, cx, cy, z, iw, vary, nvar, front, rgba);
+            st = shade_fragment(sess, fmod, fe, cx, cy, z, iw, vary, nvar, front, rgba);
             if (st != 0) continue;   /* decline or discard */
             write_fragment(p, rt, (uint32_t)px, (uint32_t)py, z, rgba);
 #endif
         }
     }
-#ifdef VULKAN_NEON_JIT
-    if (batch_n) shade_span(p, dc, rt, fmod, fe, batch_n, batch_fc, batch_vary, nvar, front);
+#ifdef VULKAN_SHADER_JIT
+    if (batch_n) shade_span(sess, rt, fmod, fe, batch_n, batch_fc, batch_vary, nvar, front);
 #endif
 }
 
 /* ---- line / point rasterization ------------------------------------------ */
-static void raster_point(vk_pipeline *p, vk_draw_ctx *dc, const rt_state *rt,
+static void raster_point(cpu_draw_sess *sess, const rt_state *rt,
                          const spirv_module *fmod, const spirv_entry *fe,
                          vtx_out *v, const VkRect2D *sc, int has_sc)
 {
+    vk_pipeline *p = sess->dc->pipeline;
     int px = (int)v->sx, py = (int)v->sy;
     float vary[CPU_MAX_VARYING][4], rgba[4];
     uint32_t li;
@@ -533,14 +575,15 @@ static void raster_point(vk_pipeline *p, vk_draw_ctx *dc, const rt_state *rt,
         py >= sc->offset.y + (int)sc->extent.height)) return;
     for (li = 0; li < v->num_vary; li++)
         memcpy(vary[li], v->vary[li], 4 * sizeof(float));
-    if (shade_fragment(p, dc, fmod, fe, v->sx, v->sy, v->sz, v->inv_w, vary, v->num_vary, 1, rgba) == 0)
+    if (shade_fragment(sess, fmod, fe, v->sx, v->sy, v->sz, v->inv_w, vary, v->num_vary, 1, rgba) == 0)
         write_fragment(p, rt, (uint32_t)px, (uint32_t)py, v->sz, rgba);
 }
 
-static void raster_line(vk_pipeline *p, vk_draw_ctx *dc, const rt_state *rt,
+static void raster_line(cpu_draw_sess *sess, const rt_state *rt,
                         const spirv_module *fmod, const spirv_entry *fe,
                         vtx_out *a, vtx_out *b, const VkRect2D *sc, int has_sc)
 {
+    vk_pipeline *p = sess->dc->pipeline;
     float dx = b->sx - a->sx, dy = b->sy - a->sy;
     int steps = (int)(fabsf(dx) > fabsf(dy) ? fabsf(dx) : fabsf(dy));
     int i;
@@ -567,7 +610,7 @@ static void raster_line(vk_pipeline *p, vk_draw_ctx *dc, const rt_state *rt,
             py >= sc->offset.y + (int)sc->extent.height)) continue;
         for (li = 0; li < nvar; li++)
             memcpy(vary[li], v.vary[li], 4 * sizeof(float));
-        if (shade_fragment(p, dc, fmod, fe, v.sx, v.sy, v.sz, v.inv_w, vary, nvar, 1, rgba) == 0)
+        if (shade_fragment(sess, fmod, fe, v.sx, v.sy, v.sz, v.inv_w, vary, nvar, 1, rgba) == 0)
             write_fragment(p, rt, (uint32_t)px, (uint32_t)py, v.sz, rgba);
     }
 }
@@ -619,6 +662,7 @@ int cpu_vertex_screen(vk_pipeline *p, vk_draw_ctx *dc, const VkViewport *vp,
 {
     const spirv_module *vmod = NULL;
     const spirv_entry *ve = NULL;
+    cpu_draw_sess sess;
     vtx_out o;
     uint32_t i;
 
@@ -634,7 +678,8 @@ int cpu_vertex_screen(vk_pipeline *p, vk_draw_ctx *dc, const VkViewport *vp,
     }
     if (!vmod || !ve)
         return -1;
-    if (shade_vertex(p, dc, vmod, ve, vindex, instance, &o) != 0)
+    cpu_sess_init(dc, &sess);
+    if (shade_vertex(&sess, vmod, ve, vindex, instance, &o) != 0)
         return -1;
     transform_vertex(vp, &o);
     *sx = o.sx;
@@ -651,6 +696,7 @@ VkResult cpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
     vk_pipeline *p = dc->pipeline;
     const spirv_module *vmod = NULL, *fmod = NULL;
     const spirv_entry *ve = NULL, *fe = NULL;
+    cpu_draw_sess sess;
     rt_state rt;
     VkViewport vp;
     VkRect2D sc;
@@ -690,6 +736,10 @@ VkResult cpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
     vp = dc->has_vp ? dc->vp : (VkViewport){0, 0, (float)rt.width, (float)rt.height, 0.0f, 1.0f};
     sc = dc->sc;
 
+    /* Resolve bindings/attributes/uniform pack once per draw (Vulkan forbids
+     * updating them mid-draw); every stage invocation below shares the plan. */
+    cpu_sess_init(dc, &sess);
+
     prim_count = vertexCount;
 
     for (inst = firstInstance; inst < firstInstance + instanceCount; inst++) {
@@ -698,19 +748,19 @@ VkResult cpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
             for (i = 0; i < prim_count; i++) {
                 vtx_out o;
                 uint32_t vi = VIDX(i);
-                if (shade_vertex(p, dc, vmod, ve, vi, inst, &o) != 0) continue;
+                if (shade_vertex(&sess, vmod, ve, vi, inst, &o) != 0) continue;
                 transform_vertex(&vp, &o);
-                raster_point(p, dc, &rt, fmod, fe, &o, &sc, has_sc);
+                raster_point(&sess, &rt, fmod, fe, &o, &sc, has_sc);
             }
             break;
         }
         case VK_PRIMITIVE_TOPOLOGY_LINE_LIST: {
             for (i = 0; i + 1 < prim_count; i += 2) {
                 vtx_out a, b;
-                if (shade_vertex(p, dc, vmod, ve, VIDX(i), inst, &a) != 0) continue;
-                if (shade_vertex(p, dc, vmod, ve, VIDX(i + 1), inst, &b) != 0) continue;
+                if (shade_vertex(&sess, vmod, ve, VIDX(i), inst, &a) != 0) continue;
+                if (shade_vertex(&sess, vmod, ve, VIDX(i + 1), inst, &b) != 0) continue;
                 transform_vertex(&vp, &a); transform_vertex(&vp, &b);
-                raster_line(p, dc, &rt, fmod, fe, &a, &b, &sc, has_sc);
+                raster_line(&sess, &rt, fmod, fe, &a, &b, &sc, has_sc);
             }
             break;
         }
@@ -718,9 +768,9 @@ VkResult cpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
             vtx_out prev; int have = 0;
             for (i = 0; i < prim_count; i++) {
                 vtx_out cur;
-                if (shade_vertex(p, dc, vmod, ve, VIDX(i), inst, &cur) != 0) { have = 0; continue; }
+                if (shade_vertex(&sess, vmod, ve, VIDX(i), inst, &cur) != 0) { have = 0; continue; }
                 transform_vertex(&vp, &cur);
-                if (have) raster_line(p, dc, &rt, fmod, fe, &prev, &cur, &sc, has_sc);
+                if (have) raster_line(&sess, &rt, fmod, fe, &prev, &cur, &sc, has_sc);
                 prev = cur; have = 1;
             }
             break;
@@ -729,11 +779,11 @@ VkResult cpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
         default: {
             for (i = 0; i + 2 < prim_count; i += 3) {
                 vtx_out a, b, c;
-                if (shade_vertex(p, dc, vmod, ve, VIDX(i), inst, &a) != 0) continue;
-                if (shade_vertex(p, dc, vmod, ve, VIDX(i + 1), inst, &b) != 0) continue;
-                if (shade_vertex(p, dc, vmod, ve, VIDX(i + 2), inst, &c) != 0) continue;
+                if (shade_vertex(&sess, vmod, ve, VIDX(i), inst, &a) != 0) continue;
+                if (shade_vertex(&sess, vmod, ve, VIDX(i + 1), inst, &b) != 0) continue;
+                if (shade_vertex(&sess, vmod, ve, VIDX(i + 2), inst, &c) != 0) continue;
                 transform_vertex(&vp, &a); transform_vertex(&vp, &b); transform_vertex(&vp, &c);
-                raster_triangle(p, dc, &rt, fmod, fe, &a, &b, &c, &vp, &sc, has_sc);
+                raster_triangle(&sess, &rt, fmod, fe, &a, &b, &c, &vp, &sc, has_sc);
             }
             break;
         }
@@ -741,14 +791,14 @@ VkResult cpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
             vtx_out v[3]; int n = 0; uint32_t k = 0;
             for (i = 0; i < prim_count; i++) {
                 vtx_out o;
-                if (shade_vertex(p, dc, vmod, ve, VIDX(i), inst, &o) != 0) { n = 0; continue; }
+                if (shade_vertex(&sess, vmod, ve, VIDX(i), inst, &o) != 0) { n = 0; continue; }
                 transform_vertex(&vp, &o);
                 if (n < 3) { v[n++] = o; }
                 else { v[k] = o; k = (k + 1) % 3; }
                 if (n == 3) {
                     vtx_out *t0 = &v[(k + 0) % 3], *t1 = &v[(k + 1) % 3], *t2 = &v[(k + 2) % 3];
                     if (i >= 2)
-                        raster_triangle(p, dc, &rt, fmod, fe, t0, t1, t2, &vp, &sc, has_sc);
+                        raster_triangle(&sess, &rt, fmod, fe, t0, t1, t2, &vp, &sc, has_sc);
                 }
             }
             break;
@@ -757,10 +807,10 @@ VkResult cpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
             vtx_out center, prev; int have = 0;
             for (i = 0; i < prim_count; i++) {
                 vtx_out cur;
-                if (shade_vertex(p, dc, vmod, ve, VIDX(i), inst, &cur) != 0) { have = 0; continue; }
+                if (shade_vertex(&sess, vmod, ve, VIDX(i), inst, &cur) != 0) { have = 0; continue; }
                 transform_vertex(&vp, &cur);
                 if (i == 0) { center = cur; }
-                else if (have) raster_triangle(p, dc, &rt, fmod, fe, &center, &prev, &cur, &vp, &sc, has_sc);
+                else if (have) raster_triangle(&sess, &rt, fmod, fe, &center, &prev, &cur, &vp, &sc, has_sc);
                 prev = cur; have = 1;
             }
             break;

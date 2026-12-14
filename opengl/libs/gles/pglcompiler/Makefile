@@ -9,18 +9,19 @@ LIB       = $(BUILD_DIR)/lib/.gles_priv/libpglcompiler_fe.a
 .PHONY: all clean
 
 # Build gate: the GPU route (PGL_G3D, machine GPU compiler backend supplies
-# port/) or the CPU NEON shader-JIT route (PGL_NEON_JIT, exported by
-# gles/Makefile on aarch64 CPU targets; the port/ shims then come from the
-# neoncompiler backend, which drives this same frontend).  Everywhere else
-# the frontend is a no-op and portablegl keeps its CPU/NEON rasterizer.
+# port/) or the CPU shader-JIT route (PGL_SHADER_JIT, exported by
+# gles/Makefile on aarch64/x86 CPU targets; the port/ shims then come from
+# shaderjit/, shared by the NEON and x86 SSE2 backends, which drive this same
+# frontend).  Everywhere else the frontend is a no-op and portablegl keeps
+# its CPU rasterizer.
 ifeq ($(PGL_G3D),yes)
 ifeq ($(PGL_G3D_COMPILER_DIR),)
 $(error pglcompiler: PGL_G3D=yes but PGL_G3D_COMPILER_DIR is empty - the platform must export it from machines/<hw>/system/make.inc, pointing at the machine's GPU compiler backend dir (holding port/mesa_config.h))
 endif
 PORT_DIR = $(PGL_G3D_COMPILER_DIR)/port
-else ifeq ($(PGL_NEON_JIT),yes)
-# relative to this Makefile's dir (pglcompiler/); the NEON backend is a sibling
-PORT_DIR = ../neoncompiler/port
+else ifeq ($(PGL_SHADER_JIT),yes)
+# relative to this Makefile's dir (pglcompiler/); shaderjit/ is a sibling
+PORT_DIR = ../shaderjit/port
 else
 PGLC_SKIP = yes
 endif
@@ -28,7 +29,7 @@ endif
 ifeq ($(PGLC_SKIP),yes)
 
 all:
-	@echo "pglcompiler: skipped (PGL_G3D=$(PGL_G3D) PGL_NEON_JIT=$(PGL_NEON_JIT); no compiler route)"
+	@echo "pglcompiler: skipped (PGL_G3D=$(PGL_G3D) PGL_SHADER_JIT=$(PGL_SHADER_JIT); no compiler route)"
 
 clean:
 	@true
@@ -85,6 +86,25 @@ PGLC_FORCEINC = -include $(PORT_DIR)/mesa_config.h
 CFLAGS   := $(PGLC_INC) $(PGLC_FORCEINC) $(CFLAGS) -w -DNDEBUG -std=gnu11
 CXXFLAGS := $(PGLC_INC) $(PGLC_FORCEINC) $(CXXFLAGS) -w -DNDEBUG -std=gnu++17
 
+# x86 make.rule builds -ffreestanding (implies -fno-builtin), so mesa's alloca()
+# (nir_vla.h -> c99_alloca.h -> stdlib.h, no alloca decl in the SDK) stays a real
+# library call and the link fails; aarch64 has no -ffreestanding so GCC expands
+# it inline. Force the builtin explicitly, scoped to this archive only.
+ifeq ($(ARCH),x86)
+CFLAGS   += -Dalloca=__builtin_alloca
+CXXFLAGS += -Dalloca=__builtin_alloca
+# The x86_64-elf toolchain emits NATIVE initial-exec TLS (%fs segment), but
+# EwokOS x86 has no FS-base/TLS carry (the kernel only saves a TLS base on
+# aarch64/riscv), so any %fs access faults with #GP. Demote mesa's TLS vars
+# (u_call_once.c, u_debug.c, os_misc.c, ...) to ordinary static storage:
+# process-shared, exactly the libgcc-emutls semantics documented in
+# libewoksys/src/tls/emutls.c for arches without a kernel-carried TLS base.
+# The frontend is single-threaded per process, so this is semantically safe.
+# c11/threads.h guards its thread_local macro with #ifndef, so these win.
+CFLAGS   += -Dthread_local= -D_Thread_local= -D__thread=
+CXXFLAGS += -Dthread_local= -D_Thread_local= -D__thread=
+endif
+
 # === sources ================================================================
 S = mesa/src
 
@@ -118,9 +138,18 @@ UTIL_CXX =
 # u_format_tests.c is a standalone test harness with its own main().
 FORMAT_C = $(filter-out $(S)/util/format/u_format_tests.c, $(wildcard $(S)/util/format/*.c))
 
-# blake3: portable + NEON dispatch only (no x86 avx2/avx512/sse2/sse41).
+# blake3: portable + dispatch always; the NEON kernel only on aarch64 (it
+# includes <arm_neon.h> unconditionally). On x86 the dispatcher references the
+# SSE2/SSE41/AVX2/AVX512 kernels unless they are compiled out, so force the
+# portable path with BLAKE3_NO_* (same flags the host oracle builds with).
 BLAKE3_C = $(S)/util/blake3/blake3.c $(S)/util/blake3/blake3_dispatch.c \
-	$(S)/util/blake3/blake3_portable.c $(S)/util/blake3/blake3_neon.c
+	$(S)/util/blake3/blake3_portable.c
+ifeq ($(ARCH),aarch64)
+BLAKE3_C += $(S)/util/blake3/blake3_neon.c
+endif
+ifeq ($(ARCH),x86)
+CFLAGS += -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512
+endif
 
 # compiler top level. builtin_types.c is the GENERATED builtin-name table; the
 # real glsl/builtin_types.cpp defines the type instances (different symbols, so

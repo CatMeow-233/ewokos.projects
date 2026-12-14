@@ -8,13 +8,13 @@
  *
  * Range reduction is Cody-Waite two-step; polynomials are the classic cephes
  * minimax sets (float coefficients), evaluated with NEON FMA.  aarch64 only
- * (vector FMA / vdiv are base ARMv8-A); arm32/x86 never build this file.
+ * (vector FMA / vdiv are base ARMv8-A); no other arch builds this file.
  */
 #include <stdint.h>
 #include <math.h>
 #include <arm_neon.h>
 
-#include "neon_abi.h"
+#include "shaderjit_abi.h"
 
 #define PI_HI   1.57079637050628662109375f   /* float(pi/2), low bits zero-ish */
 #define PI_LO  -4.37113882867379288654e-8f   /* pi/2 - PI_HI                 */
@@ -176,13 +176,13 @@ neon_atan24(float32x4_t y, float32x4_t x)
 typedef float32x4_t (*neon_fn1)(float32x4_t);
 typedef float32x4_t (*neon_fn2)(float32x4_t, float32x4_t);
 
-#ifdef NEON_EMIT_TRACE
+#ifdef SJIT_EMIT_TRACE
 /* Diagnostic carry-phi trace: the harness defines this; the emitter calls it
  * once per carry per iteration (w0=tag, w1=iter, v0=value). */
-extern void neonc_trace_hook(uint32_t tag, uint32_t iter, float32x4_t v);
+extern void sjit_trace_hook(uint32_t tag, uint32_t iter, float32x4_t v);
 #endif
 
-#ifdef NEON_MATH_LIBM
+#ifdef SJIT_MATH_LIBM
 /* Diagnostic build: per-lane libm so the kernel uses the SAME transcendental
  * math as the scalar reference.  Isolates emitter correctness from polynomial
  * drift (chaotic raymarchers diverge wildly between libm and polynomial). */
@@ -200,24 +200,24 @@ static float32x4_t libm_atan24(float32x4_t y, float32x4_t x){
 #endif
 
 void *
-neon_helper_addr(uint32_t helper)
+sjit_helper_addr(uint32_t helper)
 {
    switch (helper) {
-#ifdef NEON_EMIT_TRACE
-   case NEON_HLP_TRACE: return (void *)(uintptr_t)neonc_trace_hook;
+#ifdef SJIT_EMIT_TRACE
+   case SJIT_HLP_TRACE: return (void *)(uintptr_t)sjit_trace_hook;
 #endif
-#ifdef NEON_MATH_LIBM
-   case NEON_HLP_SIN:   return (void *)(uintptr_t)(neon_fn1)libm_sin4;
-   case NEON_HLP_COS:   return (void *)(uintptr_t)(neon_fn1)libm_cos4;
-   case NEON_HLP_EXP2:  return (void *)(uintptr_t)(neon_fn1)libm_exp24;
-   case NEON_HLP_LOG2:  return (void *)(uintptr_t)(neon_fn1)libm_log24;
-   case NEON_HLP_ATAN2: return (void *)(uintptr_t)(neon_fn2)libm_atan24;
+#ifdef SJIT_MATH_LIBM
+   case SJIT_HLP_SIN:   return (void *)(uintptr_t)(neon_fn1)libm_sin4;
+   case SJIT_HLP_COS:   return (void *)(uintptr_t)(neon_fn1)libm_cos4;
+   case SJIT_HLP_EXP2:  return (void *)(uintptr_t)(neon_fn1)libm_exp24;
+   case SJIT_HLP_LOG2:  return (void *)(uintptr_t)(neon_fn1)libm_log24;
+   case SJIT_HLP_ATAN2: return (void *)(uintptr_t)(neon_fn2)libm_atan24;
 #else
-   case NEON_HLP_SIN:   return (void *)(uintptr_t)(neon_fn1)neon_sin4;
-   case NEON_HLP_COS:   return (void *)(uintptr_t)(neon_fn1)neon_cos4;
-   case NEON_HLP_EXP2:  return (void *)(uintptr_t)(neon_fn1)neon_exp24;
-   case NEON_HLP_LOG2:  return (void *)(uintptr_t)(neon_fn1)neon_log24;
-   case NEON_HLP_ATAN2: return (void *)(uintptr_t)(neon_fn2)neon_atan24;
+   case SJIT_HLP_SIN:   return (void *)(uintptr_t)(neon_fn1)neon_sin4;
+   case SJIT_HLP_COS:   return (void *)(uintptr_t)(neon_fn1)neon_cos4;
+   case SJIT_HLP_EXP2:  return (void *)(uintptr_t)(neon_fn1)neon_exp24;
+   case SJIT_HLP_LOG2:  return (void *)(uintptr_t)(neon_fn1)neon_log24;
+   case SJIT_HLP_ATAN2: return (void *)(uintptr_t)(neon_fn2)neon_atan24;
 #endif
    default:             return NULL;
    }
