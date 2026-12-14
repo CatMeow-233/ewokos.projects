@@ -168,8 +168,3 @@ backends/qc/main.c    kmeta → Adreno 690 q8b image
 include/              freestanding stub headers (stdint/math/float/…)
 tests/                host suites + artifact verifiers (verify_multi/verify_q8b)
 ```
-
-## License
-
-`kudacc` is licensed under the [Apache License, Version 2.0](../LICENSE).
-Vendored Mesa frontend and backend code retains its upstream licenses.
