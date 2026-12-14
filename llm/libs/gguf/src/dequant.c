@@ -144,6 +144,17 @@ static void deq_q4_0(const uint8_t *b, float *y)
 	}
 }
 
+static void deq_q4_1(const uint8_t *p, float *y)
+{
+	float d = ggml_f16_to_f32(rd16(p));
+	float m = ggml_f16_to_f32(rd16(p + 2));
+	const uint8_t *q = p + 4;
+	for (int l = 0; l < 16; l++) {
+		y[l]      = d * (float)(q[l] & 0xF) + m;
+		y[l + 16] = d * (float)(q[l] >> 4) + m;
+	}
+}
+
 int ggml_dequantize(uint32_t type, const void *src, float *dst, uint64_t n)
 {
 	const uint8_t *p = (const uint8_t *)src;
@@ -167,6 +178,10 @@ int ggml_dequantize(uint32_t type, const void *src, float *dst, uint64_t n)
 	case GGML_TYPE_Q4_0:
 		for (uint64_t i = 0; i < nb; i++)
 			deq_q4_0(p + i * ts, dst + i * bs);
+		return 0;
+	case GGML_TYPE_Q4_1:
+		for (uint64_t i = 0; i < nb; i++)
+			deq_q4_1(p + i * ts, dst + i * bs);
 		return 0;
 	case GGML_TYPE_Q8_0:
 		for (uint64_t i = 0; i < nb; i++)

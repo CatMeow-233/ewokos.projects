@@ -16,6 +16,8 @@
 #include "../libs/kuda/ops/attention_decode.cu"
 #include "../libs/kuda/ops/q4k_gemv.cu"
 #include "../libs/kuda/ops/q6k_gemv.cu"
+#include "../libs/kuda/ops/q8_0_gemv.cu"
+#include "../libs/kuda/ops/q5k_gemv.cu"
 #include "../libs/kuda/ops/q46k_gemv.cu"
 #include "../libs/kuda/ops/iq2s_gemv.cu"
 #include "../libs/kuda/ops/iq2xxs_gemv.cu"

@@ -3,7 +3,7 @@ include $(PROJS_ROOT_DIR)/make.inc
 
 BUILD_DIR = $(EWOKOS_SYS_DIR)/build_$(ARCH)/$(HW)
 
-CFLAGS += -I $(BUILD_DIR)/include -I$(PROJS_ROOT_DIR)/kuda/libs/kuda/ops
+CFLAGS += -I $(BUILD_DIR)/include -I$(PROJS_ROOT_DIR)/llm/include -I$(PROJS_ROOT_DIR)/kuda/libs/kuda/ops
 LDFLAGS += -L $(BUILD_DIR)/lib
 
 TASK = llm
@@ -23,7 +23,7 @@ GPU_LIBS = -lkudabsp -lg2dclient -u kuda_backend_bsp -u kuda_sim_module_ops
 KUDA_BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
 endif
 ifeq ($(HW),k3)
-GPU_LIBS = -lkudabsp
+GPU_LIBS = -lkudabsp -lk3ai
 KUDA_BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
 endif
 
@@ -46,9 +46,10 @@ $(KUDA_LIB) $(KUDA_BSP_LIB):
 	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/nvidia/orin.nano/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
 endif
 ifeq ($(HW),k3)
+K3_KUDA_DIR ?= $(EWOKOS_ROOT_DIR)/hardwares/spacemit/k3/system/libs/kuda
 .PHONY: $(KUDA_LIB) $(KUDA_BSP_LIB)
 $(KUDA_LIB) $(KUDA_BSP_LIB):
-	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/spacemit/k3/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
+	$(MAKE) -C $(K3_KUDA_DIR) ewokos=$(EWOKOS_ROOT_DIR) HW=$(HW) ARCH=$(ARCH)
 endif
 
 $(TASK): $(TASK_OBJS) $(KUDA_LIB) $(KUDA_BSP_LIB) llm_libs $(SDK_DIR)/lib/libewoksys.a

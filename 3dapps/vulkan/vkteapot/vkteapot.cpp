@@ -1151,6 +1151,10 @@ static void update_scene(float dt)
     memcpy(T.ubo.map, mvp, 64);
 }
 
+/* argv[2]=="nohud" skips the ImGui overlay (mirrors the GL twin's argv[4]
+ * knob) to A/B-measure its cost. */
+static int g_nohud = 0;
+
 /* record + submit + present one frame into swapchain image `idx`. */
 static void render_frame(uint32_t idx, float dt)
 {
@@ -1212,7 +1216,8 @@ static void render_frame(uint32_t idx, float dt)
     /* Draw the ImGui overlay into the same render pass, on top of the teapot.
      * The backend records its own pipeline binds / indexed draws into T.cmd,
      * so the overlay is presented by the identical swapchain blit. */
-    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), T.cmd);
+    if (!g_nohud)
+        ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), T.cmd);
 
     vkCmdEndRenderPass(T.cmd);
     if (vkEndCommandBuffer(T.cmd) != VK_SUCCESS) return;
@@ -1236,6 +1241,12 @@ static void render_frame(uint32_t idx, float dt)
 
 static void on_event(xwin_t *xwin, xevent_t *ev)
 {
+    if (g_nohud) {   /* no ImGui context: only the ESC quit path remains */
+        if (ev->type == XEVT_IM && ev->value.im.value == 27 &&
+            ev->state == XIM_STATE_PRESS)
+            xwin_close(xwin);
+        return;
+    }
     ImGuiIO& io = ImGui::GetIO();
 
     if (ev->type == XEVT_IM) {
@@ -1277,6 +1288,10 @@ static void on_event(xwin_t *xwin, xevent_t *ev)
 /* ---- fps accounting ------------------------------------------------------ */
 static int   fps_count = 0, fps = 0;
 static uint32_t last_tic = 0, last_frame_tic = 0;
+/* Optional FPS log path from argv[1], mirroring projects/3dapps/opengl/teapot:
+ * the exec channel does not forward stdout, so on-target FPS is measured by
+ * having the app write it to a device file once per second. */
+static const char* g_fpslog = NULL;
 
 static float frame_dt(void)
 {
@@ -1298,6 +1313,10 @@ static void update_fps(void)
         last_tic = low;
         fps = fps_count;   /* consumed by the ImGui overlay readout */
         fps_count = 0;
+        if (g_fpslog) {
+            FILE* fp = fopen(g_fpslog, "w");
+            if (fp) { fprintf(fp, "%d\n", fps); fclose(fp); }
+        }
     }
     fps_count++;
 }
@@ -1485,8 +1504,10 @@ static void on_repaint(xwin_t *xwin, graph_t *g)
     dt = frame_dt();
     /* Build and finish the ImGui frame first so its draw data is ready for
      * render_frame() to record into the scene command buffer. */
-    process_imgui_frame();
-    ImGui::Render();
+    if (!g_nohud) {
+        process_imgui_frame();
+        ImGui::Render();
+    }
     render_frame(idx, dt);
     update_fps();
 }
@@ -1536,7 +1557,8 @@ int main(int argc, char *argv[])
 {
     x_t x;
     xwin_t *xwin;
-    (void)argc; (void)argv;
+    if (argc > 1) g_fpslog = argv[1];   /* optional FPS log path (see g_fpslog) */
+    if (argc > 2 && strcmp(argv[2], "nohud") == 0) g_nohud = 1;
 
     if (build_teapot_geometry() != 0)
         return -1;
@@ -1549,7 +1571,7 @@ int main(int argc, char *argv[])
 
     /* ImGui's Vulkan backend reuses the scene device/queue/render pass, so it is
      * initialised only after init_vulkan() has populated T. */
-    init_imgui();
+    if (!g_nohud) init_imgui();
 
     x_init(&x, NULL);
     x.on_loop = loop;
@@ -1571,8 +1593,10 @@ int main(int argc, char *argv[])
     x_run(&x, xwin);
 
     /* Tear ImGui down before the Vulkan device it borrows is destroyed. */
-    ImGui_ImplVulkan_Shutdown();
-    ImGui::DestroyContext();
+    if (!g_nohud) {
+        ImGui_ImplVulkan_Shutdown();
+        ImGui::DestroyContext();
+    }
 
     xwin_destroy(xwin);
     cleanup_vulkan();

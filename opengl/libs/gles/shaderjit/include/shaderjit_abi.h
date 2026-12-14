@@ -1,14 +1,15 @@
 /*
- * neon_abi.h - stable kernel ABI of the CPU NEON shader JIT (neoncompiler).
+ * shaderjit_abi.h - stable kernel ABI of the CPU SIMD shader JIT (shaderjit).
  *
- * The NEON backend compiles GLSL/SPIR-V-derived NIR into aarch64 machine code
- * in the calling process (on-device JIT, isomorphic to the raspi5 GLSL->NIR->
- * V3D route).  A compiled stage is a plain C function over 4-lane SoA batches:
- * every NIR value is vectorised across 4 invocations (pixels / vertices /
- * workitems), one NEON q-register lane each.  The engine drives the kernels
- * per 4-pixel span / 4-vertex batch / 4-invocation compute group and passes a
- * lane_mask for partial batches; inactive lanes compute garbage but never
- * write observable state.
+ * The backend compiles GLSL/SPIR-V-derived NIR into machine code in the
+ * calling process (on-device JIT, isomorphic to the raspi5 GLSL->NIR->V3D
+ * route): aarch64 NEON (neoncompiler/) or x86-64 SSE2 (x86compiler/).  A
+ * compiled stage is a plain C function over 4-lane SoA batches: every NIR
+ * value is vectorised across 4 invocations (pixels / vertices / workitems),
+ * one 128-bit SIMD register lane each (NEON q-register / SSE xmm).  The
+ * engine drives the kernels per 4-pixel span / 4-vertex batch / 4-invocation
+ * compute group and passes a lane_mask for partial batches; inactive lanes
+ * compute garbage but never write observable state.
  *
  * SoA layout ("component planes")
  * -----------------------------
@@ -23,17 +24,17 @@
  * a load_uniform at byte offset B reads unif[B/4] and broadcasts it to all
  * 4 lanes.
  *
- * Textures go through a per-lane scalar bridge (neon_samp_ctx) supplied by the
+ * Textures go through a per-lane scalar bridge (sjit_samp_ctx) supplied by the
  * engine, so sampling semantics (filter/wrap/format) stay exactly the
  * interpreter's; the JIT only calls the bridge for active lanes.
  *
  * Precision contract: GPU-level tolerance, NOT bit-identity with the scalar
  * interpreter.  Transcendentals are 4-wide polynomial approximations
- * (neon_math.c); the interpreter remains the reference and the decline
+ * (sjit_math.c); the interpreter remains the reference and the decline
  * fallback.
  */
-#ifndef NEON_ABI_H
-#define NEON_ABI_H
+#ifndef SJIT_ABI_H
+#define SJIT_ABI_H
 
 #include <stdint.h>
 #include <stddef.h>
@@ -46,10 +47,10 @@ extern "C" {
  * (textureN / layout(binding=N)); (u,v) are normalised coordinates; the
  * callback writes linear-space RGBA floats (the engine's own sampler, same
  * result the interpreter's texture2D produces for one invocation). */
-typedef struct neon_samp_ctx {
+typedef struct sjit_samp_ctx {
    void *user;
    void (*sample2D)(void *user, uint32_t unit, float u, float v, float rgba[4]);
-} neon_samp_ctx;
+} sjit_samp_ctx;
 
 /* Fragment kernel: one 4-pixel batch.
  *   vary_soa  - input planes (meta->inputs: gl_FragCoord, varyings, ...)
@@ -61,14 +62,14 @@ typedef struct neon_samp_ctx {
  *               = lane i survived).  NULL when the caller does not care.
  * The kernel never writes out_soa planes of killed lanes' observables: the
  * engine must consult alive_out (discard) before committing colour/depth. */
-typedef void (*neon_fs_kernel)(const float *vary_soa, const uint32_t *unif,
-                               const neon_samp_ctx *samp, float *out_soa,
+typedef void (*sjit_fs_kernel)(const float *vary_soa, const uint32_t *unif,
+                               const sjit_samp_ctx *samp, float *out_soa,
                                uint32_t lane_mask, uint32_t *alive_out);
 
 /* Vertex kernel: one 4-vertex batch.  attr_soa planes are meta->inputs
  * (dense attribute slots), vout_soa planes meta->outputs (gl_Position +
  * varyings).  No discard exists in a VS. */
-typedef void (*neon_vs_kernel)(const float *attr_soa, const uint32_t *unif,
+typedef void (*sjit_vs_kernel)(const float *attr_soa, const uint32_t *unif,
                                float *vout_soa, uint32_t lane_mask);
 
 /* Compute kernel: one 4-invocation group inside one workgroup.
@@ -80,8 +81,8 @@ typedef void (*neon_vs_kernel)(const float *attr_soa, const uint32_t *unif,
  *          lane 0 (lanes are consecutive local indices), [4..6] num workgroups
  *          xyz.  local_size is baked into the code (meta->local_size).
  *   lane_mask - bit i set = lane i is a real invocation */
-typedef void (*neon_cs_kernel)(const uint32_t *unif, void *const *ssbo,
-                               const neon_samp_ctx *samp, const uint32_t *ids,
+typedef void (*sjit_cs_kernel)(const uint32_t *unif, void *const *ssbo,
+                               const sjit_samp_ctx *samp, const uint32_t *ids,
                                uint32_t lane_mask);
 
 /* I/O reflection: one NIR variable's SoA placement.  `location` is the NIR
@@ -92,78 +93,84 @@ typedef void (*neon_cs_kernel)(const uint32_t *unif, void *const *ssbo,
  * lowered to system values): the engine maps user varyings/attributes BY NAME
  * because the NIR linker compacts unused producer outputs, so generic slot
  * indices need not match the client-side declaration order. */
-typedef struct neon_io_map {
+typedef struct sjit_io_map {
    uint32_t location;
    uint32_t slot;
    uint32_t num_components;
    uint32_t flat;          /* FS input: 1 = flat (provoking vertex), 0 = interp */
    char     name[64];
-} neon_io_map;
+} sjit_io_map;
 
-#define NEON_MAX_IO       32
-#define NEON_MAX_SAMPLERS 16
-#define NEON_MAX_SSBOS    16
+#define SJIT_MAX_IO       32
+#define SJIT_MAX_SAMPLERS 16
+#define SJIT_MAX_SSBOS    16
 
-/* Backend-private stage snapshot (pglc_stage.backend).  Owned by the neon
- * backend; released by neonc_program_free(). */
-typedef struct neon_stage_meta {
+/* Backend-private stage snapshot (pglc_stage.backend).  Owned by the ISA
+ * backend (neoncompiler/ or x86compiler/); released by sjit_program_free(). */
+typedef struct sjit_stage_meta {
    uint32_t kind;                 /* enum pglc_stage_id */
    uint32_t frame_bytes;          /* kernel stack frame (informational) */
 
    uint32_t num_inputs;
-   neon_io_map inputs[NEON_MAX_IO];
+   sjit_io_map inputs[SJIT_MAX_IO];
    uint32_t num_outputs;
-   neon_io_map outputs[NEON_MAX_IO];
+   sjit_io_map outputs[SJIT_MAX_IO];
 
    uint32_t num_samplers;
-   uint32_t sampler_units[NEON_MAX_SAMPLERS]; /* NIR sampler index -> binding */
-   char sampler_names[NEON_MAX_SAMPLERS][64]; /* identity after linker compaction */
+   uint32_t sampler_units[SJIT_MAX_SAMPLERS]; /* NIR sampler index -> binding */
+   char sampler_names[SJIT_MAX_SAMPLERS][64]; /* identity after linker compaction */
 
    uint32_t local_size[3];        /* compute workgroup shape */
    uint32_t num_ssbos;
-   uint32_t ssbo_bindings[NEON_MAX_SSBOS];    /* NIR block index -> binding */
+   uint32_t ssbo_bindings[SJIT_MAX_SSBOS];    /* NIR block index -> binding */
 
    uint32_t uses_discard;         /* FS: kernel reports alive_out */
    uint32_t writes_depth;         /* FS: gl_FragDepth output present */
-} neon_stage_meta;
+} sjit_stage_meta;
 
-/* ---- JIT executable loader (neon_jit.c) ---------------------------------
- * code is a little-endian aarch64 instruction stream (pglc_stage.code).
- * relocs patch helper calls: each reloc names the first word of a 4-instruction
- * movz/movk x16 sequence the emitter left as a placeholder; the loader writes
- * the absolute address of neon helper `helper` (NEON_HLP_*) into it.  The
- * following blr x16 then reaches the helper regardless of text/JIT distance. */
-enum neon_helper {
-   NEON_HLP_SIN = 0,
-   NEON_HLP_COS,
-   NEON_HLP_EXP2,
-   NEON_HLP_LOG2,
-   NEON_HLP_ATAN2,
-   NEON_HLP_TRACE,   /* diagnostic only: emitted under NEON_EMIT_TRACE */
-   NEON_HLP_COUNT
+/* ---- JIT executable loader (sjit_jit.c / x86_jit.c) ---------------------
+ * code holds the instruction stream: aarch64 little-endian instruction words,
+ * or an x86 byte stream packed little-endian into dwords (code_words =
+ * ceil(bytes/4)).  relocs patch helper calls, arch-specific:
+ *   aarch64: word_offset indexes the first word of a 4-instruction movz/movk
+ *            x16 sequence; the following blr x16 reaches the helper.
+ *   x86:     word_offset is the BYTE offset of the 8-byte immediate of a
+ *            movabs r11,imm64; the following call r11 reaches the helper.
+ * The loader writes the absolute address of helper `helper` (SJIT_HLP_*). */
+enum sjit_helper {
+   SJIT_HLP_SIN = 0,
+   SJIT_HLP_COS,
+   SJIT_HLP_EXP2,
+   SJIT_HLP_LOG2,
+   SJIT_HLP_ATAN2,
+   SJIT_HLP_TRACE,   /* diagnostic only: emitted under SJIT_EMIT_TRACE */
+   SJIT_HLP_COUNT
 };
 
-typedef struct neon_reloc {
-   uint32_t word_offset;   /* index of the movz word in code[] */
-   uint32_t helper;        /* enum neon_helper */
-} neon_reloc;
+typedef struct sjit_reloc {
+   uint32_t word_offset;   /* aarch64: movz word index; x86: imm64 byte offset */
+   uint32_t helper;        /* enum sjit_helper */
+} sjit_reloc;
 
-/* Map RW, copy+patch code, switch to RX, sync the instruction cache.  Returns
- * the executable entry (code[0]) or NULL on failure.  EwokOS: kernel
- * SYS_MMAP_ANON/MPROTECT (W^X dl_window) + SYS_CACHE_SYNC; host harness: POSIX
- * mmap/mprotect (MAP_JIT + pthread_jit_write_protect on macOS arm64). */
-void *neon_jit_load(const uint32_t *code, uint32_t code_words,
-                    const neon_reloc *relocs, uint32_t num_relocs);
-void  neon_jit_free(void *entry, uint32_t code_words);
+/* Map RW, copy+patch code, switch to RX (aarch64 also syncs the instruction
+ * cache; x86 I-fetch is store-coherent).  Returns the executable entry
+ * (code[0]) or NULL on failure.  EwokOS: kernel SYS_MMAP_ANON/MPROTECT (W^X
+ * dl_window) + SYS_CACHE_SYNC on aarch64; host harness: POSIX mmap/mprotect
+ * (MAP_JIT + pthread_jit_write_protect on macOS). */
+void *sjit_jit_load(const uint32_t *code, uint32_t code_words,
+                    const sjit_reloc *relocs, uint32_t num_relocs);
+void  sjit_jit_free(void *entry, uint32_t code_words);
 
-/* 4-wide GPU-tolerance transcendental helpers (neon_math.c).  The JIT calls
- * them through the patched movz/movk+blr sequence; they are plain AAPCS64
- * functions taking/returning a float32x4 in v0.  Declared here as void* so
- * this header stays includable from TUs without <arm_neon.h>. */
-void *neon_helper_addr(uint32_t helper);
+/* 4-wide GPU-tolerance transcendental helpers (sjit_math.c / x86_math.c).
+ * The JIT calls them through the patched address sequence; they are plain
+ * C-ABI functions taking/returning one 128-bit float vector in the arch's
+ * first SIMD arg register (AAPCS64 v0 / SysV xmm0; atan2 also v1/xmm1).
+ * Declared here as void* so this header stays includable from TUs without
+ * SIMD intrinsics headers. */
+void *sjit_helper_addr(uint32_t helper);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* NEON_ABI_H */
+#endif /* SJIT_ABI_H */

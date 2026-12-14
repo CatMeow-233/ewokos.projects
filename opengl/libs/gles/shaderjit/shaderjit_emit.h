@@ -1,10 +1,11 @@
 /*
- * neon_emit.h - internal NIR -> aarch64 NEON machine-code emitter.
+ * shaderjit_emit.h - internal NIR -> SIMD machine-code emitter interface.
  *
- * Consumes a linked, lowered NIR shader (the frontend + neon_pglc.c run the
- * mesa lowering passes: system values, function inline, vars->SSA, loop
- * unroll, bool->int32, focused algebraic, dce) and produces a 4-lane SoA
- * kernel per neon_abi.h.  The emitter itself only validates the NIR shape it
+ * Implemented per ISA: neon_emit.c (aarch64 NEON) or x86_emit.c (x86-64
+ * SSE2).  Consumes a linked, lowered NIR shader (the frontend + shaderjit_pglc.c
+ * run the mesa lowering passes: system values, function inline, vars->SSA,
+ * loop unroll, bool->int32, focused algebraic, dce) and produces a 4-lane SoA
+ * kernel per shaderjit_abi.h.  The emitter itself only validates the NIR shape it
  * can handle (acyclic masked CFG, 32-bit components, supported ALU/intrinsic
  * subset) and declines anything else so the caller falls back to the
  * interpreter - it never mis-renders.
@@ -17,34 +18,34 @@
  * per-lane mask; both sides of a branch compute, bsl selects per lane;
  * discard/terminate clears a global "alive" mask.
  */
-#ifndef NEON_EMIT_H
-#define NEON_EMIT_H
+#ifndef SJIT_EMIT_H
+#define SJIT_EMIT_H
 
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
 
-#include "neon_abi.h"
+#include "shaderjit_abi.h"
 #include "pglcompiler.h"
 
 struct nir_shader;
 
-typedef struct neon_emit_result {
+typedef struct sjit_emit_result {
    uint32_t *code;          /* malloc()ed A64 instruction words */
    uint32_t  code_words;
-   neon_reloc *relocs;      /* malloc()ed helper-call relocations */
+   sjit_reloc *relocs;      /* malloc()ed helper-call relocations */
    uint32_t  num_relocs;
    uint32_t  frame_bytes;   /* kernel stack frame size */
-} neon_emit_result;
+} sjit_emit_result;
 
 /* Emit one stage.  kind is enum pglc_stage_id (VERTEX / FRAGMENT / COMPUTE).
  * Fills meta (I/O reflection, samplers, ssbo bindings, local_size, flags) and
  * out (code + relocs).  Returns false and appends a reason to log on decline
  * or OOM; out is zeroed on failure. */
-bool neon_emit_stage(struct nir_shader *nir, uint32_t kind,
-                     neon_stage_meta *meta, neon_emit_result *out,
+bool sjit_emit_stage(struct nir_shader *nir, uint32_t kind,
+                     sjit_stage_meta *meta, sjit_emit_result *out,
                      char *log, size_t logsz);
 
-void neon_emit_result_free(neon_emit_result *r);
+void sjit_emit_result_free(sjit_emit_result *r);
 
-#endif /* NEON_EMIT_H */
+#endif /* SJIT_EMIT_H */

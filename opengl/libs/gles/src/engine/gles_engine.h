@@ -104,7 +104,7 @@ GEuint gles_engine_create_interpreted_program(struct glsl_program *gp,
 void gles_engine_release_interpreted_program(GEuint program);
 
 /* Notify the engine that the current program's uniform block was written
- * (glUniform*).  The CPU NEON JIT path repacks its per-draw uniform blob
+ * (glUniform*).  The CPU shader JIT path repacks its per-draw uniform blob
  * lazily on the next span batch; a no-op when the JIT is not built. */
 void gles_engine_notify_uniform_write(void);
 

@@ -16,7 +16,7 @@
 #include <stddef.h>
 #include <string.h>
 
-#include "neon_abi.h"
+#include "shaderjit_abi.h"
 
 #define JIT_PAGE 4096u
 
@@ -44,8 +44,8 @@ patch_movz64(uint32_t *w, uint64_t addr)
 #include <sys/mman.h>
 
 void *
-neon_jit_load(const uint32_t *code, uint32_t code_words,
-              const neon_reloc *relocs, uint32_t num_relocs)
+sjit_jit_load(const uint32_t *code, uint32_t code_words,
+              const sjit_reloc *relocs, uint32_t num_relocs)
 {
    if (!code || code_words == 0)
       return NULL;
@@ -58,11 +58,11 @@ neon_jit_load(const uint32_t *code, uint32_t code_words,
    memcpy(mem, code, (size_t)code_words * 4u);
    for (uint32_t i = 0; i < num_relocs; i++) {
       if (relocs[i].word_offset + 4u > code_words ||
-          relocs[i].helper >= NEON_HLP_COUNT) {
+          relocs[i].helper >= SJIT_HLP_COUNT) {
          sys_munmap(mem, size);
          return NULL;
       }
-      void *fn = neon_helper_addr(relocs[i].helper);
+      void *fn = sjit_helper_addr(relocs[i].helper);
       patch_movz64((uint32_t *)mem + relocs[i].word_offset, (uint64_t)(uintptr_t)fn);
    }
 
@@ -78,7 +78,7 @@ neon_jit_load(const uint32_t *code, uint32_t code_words,
 }
 
 void
-neon_jit_free(void *entry, uint32_t code_words)
+sjit_jit_free(void *entry, uint32_t code_words)
 {
    if (entry)
       sys_munmap(entry, jit_map_size(code_words));
@@ -92,8 +92,8 @@ neon_jit_free(void *entry, uint32_t code_words)
 #endif
 
 void *
-neon_jit_load(const uint32_t *code, uint32_t code_words,
-              const neon_reloc *relocs, uint32_t num_relocs)
+sjit_jit_load(const uint32_t *code, uint32_t code_words,
+              const sjit_reloc *relocs, uint32_t num_relocs)
 {
    if (!code || code_words == 0)
       return NULL;
@@ -113,14 +113,14 @@ neon_jit_load(const uint32_t *code, uint32_t code_words,
    memcpy(mem, code, (size_t)code_words * 4u);
    for (uint32_t i = 0; i < num_relocs; i++) {
       if (relocs[i].word_offset + 4u > code_words ||
-          relocs[i].helper >= NEON_HLP_COUNT) {
+          relocs[i].helper >= SJIT_HLP_COUNT) {
 #if defined(__APPLE__)
          pthread_jit_write_protect_np(1);
 #endif
          munmap(mem, size);
          return NULL;
       }
-      void *fn = neon_helper_addr(relocs[i].helper);
+      void *fn = sjit_helper_addr(relocs[i].helper);
       patch_movz64((uint32_t *)mem + relocs[i].word_offset, (uint64_t)(uintptr_t)fn);
    }
 #if defined(__APPLE__)
@@ -136,7 +136,7 @@ neon_jit_load(const uint32_t *code, uint32_t code_words,
 }
 
 void
-neon_jit_free(void *entry, uint32_t code_words)
+sjit_jit_free(void *entry, uint32_t code_words)
 {
    if (entry)
       munmap(entry, jit_map_size(code_words));

@@ -3,7 +3,7 @@
  *
  * Lives in neoncompiler/port; the pglcompiler Makefile force-includes it
  * (-include port/mesa_config.h) into every translation unit when the frontend
- * is built for a CPU aarch64 target (PGL_NEON_JIT=yes), replacing mesa's
+ * is built for a CPU aarch64 target (PGL_SHADER_JIT=yes), replacing mesa's
  * meson-generated build config. Macro-only except for one force-included math
  * header (see below), so it is safe to prepend to C, C++, bison and flex TUs.
  * Identical in content to the GPU backends' port/mesa_config.h (the frontend
@@ -12,8 +12,8 @@
  * Upstream pin f45825a0c724d06f231a1210484fe9af71a3ffab. See the pglcompiler
  * VENDORED.txt.
  */
-#ifndef NEONCOMPILER_MESA_CONFIG_H
-#define NEONCOMPILER_MESA_CONFIG_H
+#ifndef SHADERJIT_MESA_CONFIG_H
+#define SHADERJIT_MESA_CONFIG_H
 
 /* mesa/main/macros.h uses C99 signbit() inside a static inline, but EwokOS
  * <math.h> does not declare it. The SDK <cmath> does (a global inline signbit
@@ -257,4 +257,4 @@ typedef enum { GL_VERTEX_PROCESSING_MODE_STUB = 0 } gl_vertex_processing_mode;
  *   HAVE___BUILTIN_IA32_CLFLUSHOPT (x86-only)
  */
 
-#endif /* NEONCOMPILER_MESA_CONFIG_H */
+#endif /* SHADERJIT_MESA_CONFIG_H */

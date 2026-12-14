@@ -1,5 +1,5 @@
 /*
- * neon_emit.c - NIR -> aarch64 NEON machine-code emitter (see neon_emit.h).
+ * neon_emit.c - NIR -> aarch64 NEON machine-code emitter (see shaderjit_emit.h).
  *
  * Stack-slot codegen: every SSA component is a 16-byte plane (4 lanes) in the
  * kernel frame; ops load planes into q-regs, compute, store back.  Planes are
@@ -7,7 +7,7 @@
  * in RPO with per-lane masks, bsl selects branch results, a global alive mask
  * tracks discard.  Anything outside the supported subset declines cleanly.
  */
-#include "neon_emit.h"
+#include "shaderjit_emit.h"
 #include "neon_asm.h"
 
 #include "compiler/nir/nir.h"
@@ -83,9 +83,9 @@ typedef struct {
    nir_shader *nir;
    nir_function_impl *impl;
    uint32_t kind;
-   neon_stage_meta *meta;
+   sjit_stage_meta *meta;
    neon_code code;
-   neon_reloc *relocs;
+   sjit_reloc *relocs;
    uint32_t nrelocs, caprelocs;
    char *log; size_t logsz;
    int failed;
@@ -146,7 +146,7 @@ add_reloc(emit_ctx *c, uint32_t word_offset, uint32_t helper)
 {
    if (c->nrelocs == c->caprelocs) {
       uint32_t nc = c->caprelocs ? c->caprelocs * 2 : 64;
-      neon_reloc *nr = realloc(c->relocs, (size_t)nc * sizeof(*nr));
+      sjit_reloc *nr = realloc(c->relocs, (size_t)nc * sizeof(*nr));
       if (!nr) { efail(c, "oom relocs"); return; }
       c->relocs = nr; c->caprelocs = nc;
    }
@@ -322,7 +322,7 @@ dec_use(emit_ctx *c, nir_def *def)
 static int
 io_slot_for_location(emit_ctx *c, uint32_t location, int is_output)
 {
-   neon_io_map *m = is_output ? c->meta->outputs : c->meta->inputs;
+   sjit_io_map *m = is_output ? c->meta->outputs : c->meta->inputs;
    uint32_t n = is_output ? c->meta->num_outputs : c->meta->num_inputs;
    for (uint32_t i = 0; i < n; i++)
       if (m[i].location == location)
@@ -348,14 +348,14 @@ build_io_map(emit_ctx *c)
          return;
       }
       int is_out = (var->data.mode == nir_var_shader_out);
-      neon_io_map *m;
+      sjit_io_map *m;
       uint32_t slot;
       if (is_out) {
-         if (out_slot >= NEON_MAX_IO) { efail(c, "too many outputs"); return; }
+         if (out_slot >= SJIT_MAX_IO) { efail(c, "too many outputs"); return; }
          m = &c->meta->outputs[out_slot];
          slot = out_slot++;
       } else {
-         if (in_slot >= NEON_MAX_IO) { efail(c, "too many inputs"); return; }
+         if (in_slot >= SJIT_MAX_IO) { efail(c, "too many inputs"); return; }
          m = &c->meta->inputs[in_slot];
          slot = in_slot++;
       }
@@ -483,12 +483,12 @@ loop_bound(nir_loop *l)
    return best;
 }
 
-#ifdef NEON_EMIT_PROBE
+#ifdef SJIT_EMIT_PROBE
 /* scratch-harness introspection: the literal bound the emitter would pick */
 uint32_t neonc_probe_loop_bound(nir_loop *l) { return loop_bound(l); }
 #endif
 
-#ifdef NEON_EMIT_TRACE
+#ifdef SJIT_EMIT_TRACE
 /* diagnostic: extra defs to trace at each latch (tag = 4096 + ssa*4 + comp) */
 nir_def *neonc_trace_defs[32];
 unsigned neonc_trace_ndefs;
@@ -1151,13 +1151,13 @@ emit_alu(emit_ctx *c, nir_alu_instr *alu)
          break;
 
       case nir_op_fexp2:
-         load_plane(c, 0, p0); emit_helper(c, NEON_HLP_EXP2); store_plane(c, 0, dp); break;
+         load_plane(c, 0, p0); emit_helper(c, SJIT_HLP_EXP2); store_plane(c, 0, dp); break;
       case nir_op_flog2:
-         load_plane(c, 0, p0); emit_helper(c, NEON_HLP_LOG2); store_plane(c, 0, dp); break;
+         load_plane(c, 0, p0); emit_helper(c, SJIT_HLP_LOG2); store_plane(c, 0, dp); break;
       case nir_op_fsin:
-         load_plane(c, 0, p0); emit_helper(c, NEON_HLP_SIN); store_plane(c, 0, dp); break;
+         load_plane(c, 0, p0); emit_helper(c, SJIT_HLP_SIN); store_plane(c, 0, dp); break;
       case nir_op_fcos:
-         load_plane(c, 0, p0); emit_helper(c, NEON_HLP_COS); store_plane(c, 0, dp); break;
+         load_plane(c, 0, p0); emit_helper(c, SJIT_HLP_COS); store_plane(c, 0, dp); break;
 
       /* float compares -> 0/1 int32 */
       case nir_op_flt: case nir_op_fge: case nir_op_feq: case nir_op_fneu: {
@@ -1815,7 +1815,7 @@ emit_block_edges(emit_ctx *c, nir_block *b)
       store_plane_base(c, 6, 27, c->edge_mask_off[b->index * 2 + 0]);
       nc_bic_v(&c->code, 7, 4, 5);               /* else = eff & ~cond */
       store_plane_base(c, 7, 27, c->edge_mask_off[b->index * 2 + 1]);
-#ifdef NEON_EMIT_TRACE
+#ifdef SJIT_EMIT_TRACE
       /* diagnostic: conditional edge split — eff/cond/then/else lane bits */
       if (b == neonc_trace_edge_block) {
          int li = c->block_in_loop[b->index];
@@ -1842,7 +1842,7 @@ emit_block_edges(emit_ctx *c, nir_block *b)
                   nc_mov_imm32(&c->code, 1, b->index);
                }
                nc_mov_imm32(&c->code, 0, 3840 + (uint32_t)(li < 0 ? 0 : li) * 32 + p * 8 + l);
-               emit_helper(c, NEON_HLP_TRACE);
+               emit_helper(c, SJIT_HLP_TRACE);
             }
          }
       }
@@ -1930,7 +1930,7 @@ emit_loop_post(emit_ctx *c, int li)
 {
    neon_loop *L = &c->loops[li];
    uint32_t back_off = c->edge_mask_off[L->latch->index * 2 + 0];
-#ifdef NEON_EMIT_TRACE
+#ifdef SJIT_EMIT_TRACE
    /* diagnostic: %1544 plane at latch entry (before carry snapshot/commit) */
    if (li == 0 && c->slot_base[1544] != DEAD_PLANE) {
       for (int l = 0; l < 4; l++) {
@@ -1941,7 +1941,7 @@ emit_loop_post(emit_ctx *c, int li)
          nc_mov_imm32(&c->code, 10, L->bound + 1);
          nc_sub_w(&c->code, 1, 10, 9);
          nc_mov_imm32(&c->code, 0, 3976 + l);
-         emit_helper(c, NEON_HLP_TRACE);
+         emit_helper(c, SJIT_HLP_TRACE);
       }
    }
 #endif
@@ -1977,7 +1977,7 @@ emit_loop_post(emit_ctx *c, int li)
    }
    load_plane_base(c, 0, 27, back_off);
    store_plane_base(c, 0, 27, L->la_off);
-#ifdef NEON_EMIT_TRACE
+#ifdef SJIT_EMIT_TRACE
    if (li == 0) {
       fprintf(stderr, "[slots] loop0 carry slots:");
       for (uint32_t i = 0; i < L->ncarry; i++)
@@ -2000,7 +2000,7 @@ emit_loop_post(emit_ctx *c, int li)
          load_word_base(c, 9, 27, L->cnt_off);
          nc_sub_w(&c->code, 1, 10, 9);
          nc_mov_imm32(&c->code, 0, 3072 + (uint32_t)li * 8 + l);
-         emit_helper(c, NEON_HLP_TRACE);
+         emit_helper(c, SJIT_HLP_TRACE);
       }
    }
 #endif
@@ -2008,7 +2008,7 @@ emit_loop_post(emit_ctx *c, int li)
    nc_mov_imm32(&c->code, 10, 1);
    nc_sub_w(&c->code, 9, 9, 10);
    store_word_base(c, 9, 27, L->cnt_off);
-#ifdef NEON_EMIT_TRACE
+#ifdef SJIT_EMIT_TRACE
    /* diagnostic: trace each carry's committed value (entering next iter).
     * w0 = tag (loop*256 + carry*4 + comp), w1 = 0-based latch index, v0 = comp.
     * Emitted AFTER all frame updates: the helper clobbers v0-v7/x0-x18. */
@@ -2022,7 +2022,7 @@ emit_loop_post(emit_ctx *c, int li)
          nc_sub_w(&c->code, 1, 10, 9);
          nc_mov_imm32(&c->code, 0, (uint32_t)li * 256 + i * 4 + cc);
          load_plane(c, 0, pb + cc);
-         emit_helper(c, NEON_HLP_TRACE);
+         emit_helper(c, SJIT_HLP_TRACE);
       }
    }
    for (unsigned di = 0; di < neonc_trace_ndefs; di++) {
@@ -2038,7 +2038,7 @@ emit_loop_post(emit_ctx *c, int li)
          nc_sub_w(&c->code, 1, 10, 9);
          nc_mov_imm32(&c->code, 0, 4096 + d->index * 4 + cc);
          load_plane(c, 0, pb + cc);
-         emit_helper(c, NEON_HLP_TRACE);
+         emit_helper(c, SJIT_HLP_TRACE);
       }
    }
    load_word_base(c, 9, 27, L->cnt_off);   /* trace clobbered w9 */
@@ -2065,7 +2065,7 @@ emit_loop_post(emit_ctx *c, int li)
          }
       }
    }
-#ifdef NEON_EMIT_TRACE
+#ifdef SJIT_EMIT_TRACE
    /* diagnostic: post-restore live-out values (tag 5000 + li*256 + k*4 + cc) */
    if (li == 0) {
       fprintf(stderr, "[restmap] loop0 liveout:");
@@ -2081,7 +2081,7 @@ emit_loop_post(emit_ctx *c, int li)
          nc_mov_imm32(&c->code, 0, 5000 + (uint32_t)li * 256 + k * 4 + cc);
          nc_mov_imm32(&c->code, 1, 0);
          load_plane(c, 0, db + cc);
-         emit_helper(c, NEON_HLP_TRACE);
+         emit_helper(c, SJIT_HLP_TRACE);
       }
    }
 #endif
@@ -2128,7 +2128,7 @@ emit_block(emit_ctx *c, nir_block *b, uint32_t pos)
       }
    }
    if (c->failed) return;
-#ifdef NEON_EMIT_TRACE
+#ifdef SJIT_EMIT_TRACE
    /* after all instrs (incl. merge phis): helper clobbers v0-v7/x9-x18, but
     * emit_block_edges reloads everything it needs from the frame */
    {
@@ -2152,7 +2152,7 @@ emit_block(emit_ctx *c, nir_block *b, uint32_t pos)
             nc_mov_imm32(&c->code, 0, 4096 + d->index * 4 + cc);
             nc_mov_imm32(&c->code, 1, 1000 + b->index);
             load_plane(c, 0, pb + cc);
-            emit_helper(c, NEON_HLP_TRACE);
+            emit_helper(c, SJIT_HLP_TRACE);
          }
       }
       }
@@ -2160,7 +2160,7 @@ emit_block(emit_ctx *c, nir_block *b, uint32_t pos)
 #endif
    if (c->block_break[b->index] >= 0) {
       emit_loop_freeze(c, c->block_break[b->index], b);
-#ifdef NEON_EMIT_TRACE
+#ifdef SJIT_EMIT_TRACE
       /* diagnostic: breaking mask at this break block, per-lane bits */
       {
          int li = c->block_break[b->index];
@@ -2173,12 +2173,12 @@ emit_block(emit_ctx *c, nir_block *b, uint32_t pos)
             nc_mov_imm32(&c->code, 10, L->bound + 1);
             nc_sub_w(&c->code, 1, 10, 9);
             nc_mov_imm32(&c->code, 0, 3584 + (uint32_t)li * 8 + l);
-            emit_helper(c, NEON_HLP_TRACE);
+            emit_helper(c, SJIT_HLP_TRACE);
          }
       }
 #endif
    }
-#ifdef NEON_EMIT_TRACE
+#ifdef SJIT_EMIT_TRACE
    /* diagnostic: cond plane value right before edge split (pre-edge), to
     * compare against the latch trace of the same def */
    if (b == neonc_trace_edge_block && c->block_in_loop[b->index] >= 0) {
@@ -2199,7 +2199,7 @@ emit_block(emit_ctx *c, nir_block *b, uint32_t pos)
             nc_mov_imm32(&c->code, 10, L->bound + 1);
             nc_sub_w(&c->code, 1, 10, 9);
             nc_mov_imm32(&c->code, 0, 3968 + (uint32_t)li * 8 + l);
-            emit_helper(c, NEON_HLP_TRACE);
+            emit_helper(c, SJIT_HLP_TRACE);
          }
       }
    }
@@ -2271,7 +2271,7 @@ emit_epilogue(emit_ctx *c)
 
 /* ---- public entry -------------------------------------------------------- */
 void
-neon_emit_result_free(neon_emit_result *r)
+sjit_emit_result_free(sjit_emit_result *r)
 {
    if (!r) return;
    free(r->code);
@@ -2280,8 +2280,8 @@ neon_emit_result_free(neon_emit_result *r)
 }
 
 bool
-neon_emit_stage(nir_shader *nir, uint32_t kind, neon_stage_meta *meta,
-                neon_emit_result *out, char *log, size_t logsz)
+sjit_emit_stage(nir_shader *nir, uint32_t kind, sjit_stage_meta *meta,
+                sjit_emit_result *out, char *log, size_t logsz)
 {
    emit_ctx c;
    memset(&c, 0, sizeof(c));

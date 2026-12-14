@@ -185,6 +185,27 @@ static void inv_q6k_gemvr(const void *packed)
               PTR(b, 16, float *), INT(b, 24), INT(b, 28));
 }
 
+static void inv_q8_0_gemv(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    q8_0_gemv(PTR(b, 0, const uint8_t *), PTR(b, 8, const float *),
+              PTR(b, 16, float *), INT(b, 24), INT(b, 28));
+}
+
+static void inv_q5k_gemv(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    q5k_gemv(PTR(b, 0, const uint8_t *), PTR(b, 8, const float *),
+             PTR(b, 16, float *), INT(b, 24), INT(b, 28));
+}
+
+static void inv_q8_0_row(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    q8_0_row(PTR(b, 0, const uint8_t *), PTR(b, 8, float *),
+             INT(b, 16), INT(b, 20));
+}
+
 /* q4k_row / q6k_row(W@0, y@8, row@16, K@20) */
 static void inv_q4k_row(const void *packed)
 {
@@ -693,6 +714,9 @@ static const struct kuda_sim_kernel sim_kernels[] = {
     { "q6k_row",  4, { 8, 8, 4, 4 },    inv_q6k_row, 0 },
     { "q6k_rowr", 4, { 8, 8, 4, 4 },    inv_q6k_rowr, 0 },
     { "q5k_row",  4, { 8, 8, 4, 4 },    inv_q5k_row, 0 },
+    { "q8_0_row", 4, { 8, 8, 4, 4 },    inv_q8_0_row, 0 },
+    { "q8_0_gemv", 5, { 8, 8, 8, 4, 4 }, inv_q8_0_gemv, KUDA_SIM_KERNEL_WHOLE_LAUNCH },
+    { "q5k_gemv",  5, { 8, 8, 8, 4, 4 }, inv_q5k_gemv, KUDA_SIM_KERNEL_WHOLE_LAUNCH },
     { "scale_f32", 3, { 8, 8, 4 },      inv_scale_f32, 0 },
     { "rms_add",  7, { 8, 8, 8, 8, 4, 4, 4 }, inv_rms_add, 0 },
     { "gelu_mul", 4, { 8, 8, 8, 4 }, inv_gelu_mul, 0 },

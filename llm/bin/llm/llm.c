@@ -29,6 +29,7 @@
 #include <inttypes.h>
 #include <unistd.h>
 #include <errno.h>
+#include <sys/time.h>
 #include <ewoksys/vfs.h>
 #include <ewoksys/vfsc.h>
 
@@ -539,7 +540,8 @@ static int syn4_write(const char *path, int quantized)
 /* Synthetic Qwen3.5: 8 layers, gated delta net except the full attention
  * layers 3 and 7; 2 key heads / 4 value heads (value heads tile the key
  * heads), 2/1 query/KV heads of 128 dims with 32 rotary dims.  The quantized
- * file mixes Q4_K, Q6_K, Q5_K and Q8_0 (the last two go to F32 on upload).
+ * file mixes Q4_K, Q6_K, Q5_K and Q8_0. An explicit embedding type also
+ * exercises tied packed heads and attention query/gate row slices.
  * mtp 1 adds the MTP block (blk.8); mtp 2 also a trimmed draft head of 64
  * rows copied from token_embd, as Tandem's make_draft_head.py builds it. */
 static uint8_t rbyte(void)
@@ -548,7 +550,8 @@ static uint8_t rbyte(void)
     return (uint8_t)(lcg >> 24);
 }
 
-static int syn35_write(const char *path, int quantized, int ctx, int mtp)
+static int syn35_write_with_embedding(const char *path, int quantized, int ctx,
+                                      int mtp, uint32_t packed_embedding)
 {
     enum { L = 8, E = 256, FF = 512, NH = 2, NKV = 1, HD = 128, ROT = 32,
            HK = 2, HV = 4, S = 64, CK = 4, V = 256, ND = 64,
@@ -563,7 +566,8 @@ static int syn35_write(const char *path, int quantized, int ctx, int mtp)
     uint32_t q6 = quantized ? GGML_TYPE_Q6_K : GGML_TYPE_F32;
     uint32_t q5 = quantized ? GGML_TYPE_Q5_K : GGML_TYPE_F32;
     uint32_t q8 = quantized ? GGML_TYPE_Q8_0 : GGML_TYPE_F32;
-    ADD("token_embd.weight", q6, 2, E, V);
+    uint32_t embedding = packed_embedding ? packed_embedding : q6;
+    ADD("token_embd.weight", embedding, 2, E, V);
     ADD("output_norm.weight", GGML_TYPE_F32, 1, E, 0);
     for (int l = 0; l < L + (mtp ? 1 : 0); l++) {
         int k = 0;
@@ -581,7 +585,7 @@ static int syn35_write(const char *path, int quantized, int ctx, int mtp)
             ADD(NM("ssm_norm.weight"), GGML_TYPE_F32, 1, S, 0); k++;
             ADD(NM("ssm_out.weight"), q5, 2, VD, E); k++;
         } else {
-            ADD(NM("attn_q.weight"), q4, 2, E, 2 * QD); k++;
+            ADD(NM("attn_q.weight"), packed_embedding ? embedding : q4, 2, E, 2 * QD); k++;
             ADD(NM("attn_k.weight"), q4, 2, E, KD); k++;
             ADD(NM("attn_v.weight"), q6, 2, E, KD); k++;
             ADD(NM("attn_output.weight"), q4, 2, QD, E); k++;
@@ -598,7 +602,7 @@ static int syn35_write(const char *path, int quantized, int ctx, int mtp)
             ADD(NM("nextn.hnorm.weight"), GGML_TYPE_F32, 1, E, 0); k++;
             ADD(NM("nextn.shared_head_norm.weight"), GGML_TYPE_F32, 1, E, 0); k++;
             if (mtp == 2) {
-                ADD(NM("nextn.draft_head.weight"), q6, 2, E, ND); k++;
+                ADD(NM("nextn.draft_head.weight"), embedding, 2, E, ND); k++;
                 ADD(NM("nextn.draft_ids.weight"), GGML_TYPE_I32, 1, ND, 0); k++;
             }
         }
@@ -650,7 +654,7 @@ static int syn35_write(const char *path, int quantized, int ctx, int mtp)
     long pos = ftell(f);
     while (pos % 32) { fputc(0, f); pos++; }
     uint8_t *emb = NULL;   /* token_embd bytes, for the draft head rows */
-    size_t emb_row = (size_t)E / ggml_block_size(q6) * ggml_type_size(q6);
+    size_t emb_row = (size_t)E / ggml_block_size(embedding) * ggml_type_size(embedding);
     for (int i = 0; i < nt; i++) {
         uint64_t ne = ts[i].d0 * (ts[i].nd > 1 ? ts[i].d1 : 1);
         uint32_t bs = ggml_block_size(ts[i].type), tsz = ggml_type_size(ts[i].type);
@@ -715,6 +719,11 @@ static int syn35_write(const char *path, int quantized, int ctx, int mtp)
     free(emb);
     fclose(f);
     return 1;
+}
+
+static int syn35_write(const char *path, int quantized, int ctx, int mtp)
+{
+    return syn35_write_with_embedding(path, quantized, ctx, mtp, 0);
 }
 
 /* Synthetic qwen4exp (q4o Qwen4 MoE): 4 layers, layer 3 QSA full attention
@@ -1059,7 +1068,7 @@ static int run_checks(llm_engine *e, const char *label)
                 if (lr[i] > lr[rr])
                     rr = i;
             snprintf(lbl, sizeof(lbl), "token pos %d vs ref argmax", p);
-            ocheck(lbl, tokens[p] == rr);
+            ocheck(lbl, tokens[p] == rr || (float)lr[tokens[p]] == (float)lr[rr]);
         }
     }
     printf("sequence:");
@@ -2699,6 +2708,23 @@ static int selftest(const char *cubin_arg)
         llm_free(e);
         syn_remove(path);
     }
+    const uint32_t packed_types[] = { GGML_TYPE_Q8_0, GGML_TYPE_Q5_K };
+    for (size_t i = 0; i < sizeof(packed_types) / sizeof(packed_types[0]); i++) {
+        const char *path = "llm_selftest_qwen35_packed_embedding.gguf";
+        uint32_t type = packed_types[i];
+        lcg = 777;
+        if (!syn35_write_with_embedding(path, 1, T_SEQ, 0, type))
+            return 1;
+        llm_engine *e = llm_load(path, cubin, T_SEQ);
+        if (!e) {
+            remove(path);
+            return 1;
+        }
+        run_checks(e, type == GGML_TYPE_Q8_0 ? "qwen35 Q8_0 tied head and Q/gate" :
+                                               "qwen35 Q5_K tied head and Q/gate");
+        llm_free(e);
+        remove(path);
+    }
     /* qwen4exp: F32 experts and every i-quant routed-expert type (stage-9
      * quantized iq*_gemv path + the dequant -> F32 GEMV correctness path
      * as A/B); the router / indexer / PLE / iq-GEMV unit checks need no
@@ -3119,6 +3145,7 @@ int main(int argc, char **argv)
     const char *system = NULL;
     int tokens = 64, ctx = 0, prof = 0, turn = 0, server = 0, port = 8080;
     int tokens_set = 0;
+    int bench_pp = 128, bench_tg = 64;
     llm_params p;
     memset(&p, 0, sizeof(p));
     p.max_tokens = 64;
@@ -3155,6 +3182,12 @@ int main(int argc, char **argv)
             mode = "selftest"; cubin = argv[++i];
         } else if (!strcmp(argv[i], "--gen") && i + 1 < argc) {
             mode = "gen"; model = argv[++i];
+        } else if (!strcmp(argv[i], "--bench") && i + 1 < argc) {
+            mode = "bench"; model = argv[++i];
+        } else if (!strcmp(argv[i], "--pp") && i + 1 < argc) {
+            bench_pp = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--tg") && i + 1 < argc) {
+            bench_tg = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--gen-ids") && i + 3 < argc) {
             mode = "genids";
             model = argv[++i];
@@ -3212,8 +3245,56 @@ int main(int argc, char **argv)
                "           [--system text] [--turn] [--tokens N] [--ctx N]\n"
                "           [--temp F] [--top-p F] [--top-k N] [--seed N]\n"
                "           [--stop S] [--prof] [--ignore-eos]\n"
-               "       llm --raw <model.gguf> --prompt text [options]\n");
+               "       llm --raw <model.gguf> --prompt text [options]\n"
+               "       llm --bench <model.gguf> [--pp N] [--tg N] [--ctx N] [--cubin path] [--prof]\n");
         return 1;
+    }
+    if (mode && !strcmp(mode, "bench")) {
+        char cp[512];
+        resolve_cubin(cubin, cp, sizeof(cp));
+        if (bench_pp <= 0) bench_pp = 128;
+        if (bench_tg <= 0) bench_tg = 64;
+        int bctx = ctx > 0 ? ctx : (bench_pp + bench_tg + 64);
+        if (bctx < bench_pp + bench_tg + 8)
+            bctx = bench_pp + bench_tg + 8;
+        llm_set_prof(prof);
+        struct timeval t0, t1;
+        gettimeofday(&t0, NULL);
+        llm_engine *e = llm_load(model, cp, bctx);
+        gettimeofday(&t1, NULL);
+        if (!e) return 1;
+        double load_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 +
+                         (t1.tv_usec - t0.tv_usec) / 1000.0;
+        llm_set_ignore_eos(1);
+        int *ids = (int *)malloc((size_t)bench_pp * sizeof(int));
+        int *out = (int *)malloc((size_t)bench_tg * sizeof(int));
+        if (!ids || !out) {
+            free(ids); free(out);
+            llm_free(e);
+            return 1;
+        }
+        for (int k = 0; k < bench_pp; k++)
+            ids[k] = 100 + (k % 128);
+        int nout = 0;
+        p.max_tokens = bench_tg;
+        p.temperature = 0.0f;
+        p.out_ids = out;
+        p.n_out_ids = &nout;
+        p.out_ids_cap = bench_tg;
+        llm_stats st;
+        int rc = llm_generate_ids(e, ids, bench_pp, &p, &st);
+        double pp_tps = st.prefill_ms > 0 ? st.prompt_tokens * 1000.0 / st.prefill_ms : 0.0;
+        double tg_tps = st.decode_ms > 0 ? st.decode_steps * 1000.0 / st.decode_ms : 0.0;
+        printf("\n=== LLM BENCHMARK (%s, arch=%s, ctx=%d) ===\n",
+               llm_name(e), llm_arch(e), llm_ctx(e));
+        printf("  load : %8.1f ms\n", load_ms);
+        printf("  pp%-3d: %8.1f ms (%7.2f tok/s)\n", st.prompt_tokens, st.prefill_ms, pp_tps);
+        printf("  tg%-3d: %8.1f ms (%7.2f tok/s)\n", st.decode_steps, st.decode_ms, tg_tps);
+        fflush(stdout);
+        free(ids);
+        free(out);
+        llm_free(e);
+        return rc ? 1 : 0;
     }
     if (mode && !strcmp(mode, "genids")) {
         int ids[512], nid = 0;

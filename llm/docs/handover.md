@@ -220,11 +220,12 @@ chat 与 agent 客户端是无状态的：每个请求重发整段对话，新 p
   - MTP 草稿（`LLM_SPEC=mtp`，host 上 `LLM_SPEC_FORCE=1`）：32 个 token 与普通贪心逐字相同；接受率 k=1 为 14/18（77.8%），k=2 为 19/24（79.2%）。host sim 没有多列核，验证步不省权重读取，速度数字没有意义；板上收益要等 GPU 算子。
   - host sim 上每 token 约 3 秒（2B，单线程 C 孪生）。
 
+- tokenizer：`tokenizer.ggml.pre=qwen35` 使用 Unicode 16.0.0 的字母、数字和 Mark 分类。字母 run 接受 Mark，标点分支按这些分类确定边界。tokenizer-only GGUF 对拍使用原始 UTF-8 输入，HF tokenizer 的 NFC 结果单独记录。离线夹具及对拍命令见 `llm/tests/host/test_tok_qwen35.py`。
+
 ### 未验证与局限
 
 - 新算子没有 GPU 产物（见上），板上目前跑不了 qwen35；板上速度和 MTP 的净收益都未测。
 - 裁剪草稿头只在合成模型上测过；真模型的裁剪头需要先用 Tandem 的 `make_draft_head.py` 生成。
-- tokenizer：qwen35 的预分词正则比 qwen2 多了 `\p{M}`（组合附加符号）。`libs/tok` 按 qwen2 规则切分，含组合符号的文本（如印地语元音符号、分解形式的重音字母）可能与官方切法不同；中英文不受影响。
 - 只支持 1 个 MTP 块（Qwen3.5 都是 1 个），不支持 `nextn.embed_tokens`。
 
 ## 5c. qwen35 的 prompt 复用：Tandem 分叉点 checkpoint
@@ -315,6 +316,6 @@ curl http://HOST:8080/v1/chat/completions -d '{"messages":[{"role":"user","conte
 - 板上 `batch==incr` 自检容差（1e-5 绝对值）对量化模型在真 GPU 上过严，待定是否放宽。
 - gemma/gemma2/phi3/mistral/qwen2 仅合成自检，未用真模型验证（本机无对应 GGUF）。
 - host 自检脚本与 kuda 核心/BSP 拆分后的源码树不再匹配（2026-12-05 发现，脚本未改）：`run_sim_selftest.sh`/`build_host_server.sh` 仍编译 `libs/kuda/src/*.c`，其中拆分前的 Orin 后端（`backend_ga10b.c`、`backend_orin.c`、`ga10b.c`）已编不过，kuda 自己的 Makefile 已排除它们；漏了 `libs/gguf/src/quant.c`；glibc 下 `-std=c99` 需 `-D_GNU_SOURCE`；拆分后 core-only 链接没有 cubin 镜像解析器（`kuda_sim_module_load_image` 弱回退返回 NOT_SUPPORTED），`ops.cubin` 无法加载。§6 的复用自检是把引擎的 `kuModuleLoad` 换成加载 sim 描述符 `kuda_sim_module_ops`（C 孪生核）跑的，该路径上 gemma4 两组共 25 项失败（改动前即如此）。
-- qwen35（§5b）待办：四个新算子的 GPU 产物（Orin `ops.cubin` 需 nvcc；8gen3 需对应 `.comp` 着色器并重建 `ops.q8b`）和板测；Q5_K GEMV（现上传时转 F32）；qwen35 预分词的 `\p{M}`。host 上的真模型与 llama.cpp 对拍（§5b）、qwen35 的 prompt 复用（§5c）已做。
+- qwen35（§5b）待办：四个新算子的 GPU 产物（Orin `ops.cubin` 需 nvcc；8gen3 需对应 `.comp` 着色器并重建 `ops.q8b`）和板测；Q5_K GEMV（现上传时转 F32）。host 上的真模型与 llama.cpp 对拍（§5b）、qwen35 的 prompt 复用（§5c）已做。
 - qwen35 的 checkpoint 复用只在单列 prefill（`LLM_PB=1`）下启用：检查点要逐位等于 fresh prefill 的结果，而多列 step 与单列不逐位一致（selftest: `pair==incr`），按分叉点选的恢复位置也没有按列数对齐；要放开需先把检查点位置对齐到列数边界，并重建含四个新算子的 cubin 才能验证。
 - 已修复（2026-12-05，host 自检时发现）：两处被 EwokOS 可读 0 页掩盖的空指针解引用。非 gemma4 架构未分配 gemma4 专用的逐层数组，`weights_upload` 却遍历它们；无 tokenizer 元数据时 `generate_ids` 先调 `tok_is_spm(NULL)` 再判断 `pl > 0`。板上读 0 页不崩，host 上段错误。
