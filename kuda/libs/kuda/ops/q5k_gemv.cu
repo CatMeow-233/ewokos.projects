@@ -71,25 +71,38 @@ __global__ void q5k_gemv(const uint8_t *W, const float *x, float *y,
         y[r] = sum;
     }
 #else
-    int r = blockIdx.x * blockDim.x + threadIdx.x;
-    if (r >= N)
-        return;
-    const uint8_t *row = W + (size_t)r * nb * 176;
-    float sum = 0.0f;
-    for (int i = 0; i < K; i++) {
-        const uint8_t *block = row + (size_t)(i / 256) * 176;
-        int group = (i % 256) / 32, lane = i % 32;
-        unsigned low = block[48 + (group / 2) * 32 + lane];
-        unsigned high = block[16 + lane];
-        unsigned q = ((low >> ((group & 1) * 4)) & 15) |
-                     (((high >> group) & 1) << 4);
-        float s, m;
-        qk_scale_min(block + 4, group, &s, &m);
-        float d = qk_packed_h2f(qk_rd16(block));
-        float dmin = qk_packed_h2f(qk_rd16(block + 2));
-        sum += ((d * s) * q - dmin * m) * x[i];
+    /* Grid-stride warp-per-row path for kudacc, matching the N*32 launch
+     * geometry in llm.c / packed_ops.c and gemv.cu's shuffle reduction. */
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    for (int r = warp; r < N; r += nw) {
+        const uint8_t *row = W + (size_t)r * nb * 176;
+        float sum = 0.0f;
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *block = row + (size_t)b * 176;
+            float d = qk_packed_h2f(qk_rd16(block));
+            float dmin = qk_packed_h2f(qk_rd16(block + 2));
+            unsigned high = block[16 + lane];
+            const float *v = x + b * 256 + lane;
+            for (int pair = 0; pair < 4; pair++) {
+                unsigned low = block[48 + pair * 32 + lane];
+                for (int h = 0; h < 2; h++) {
+                    int group = pair * 2 + h;
+                    float s, m;
+                    qk_scale_min(block + 4, group, &s, &m);
+                    unsigned q = ((low >> (h * 4)) & 15u) |
+                                 (((high >> group) & 1u) << 4);
+                    sum += ((d * s) * (float)q - dmin * m) * v[group * 32];
+                }
+            }
+        }
+        for (int offset = 16; offset; offset >>= 1)
+            sum += __shfl_down_sync(0xffffffffu, sum, offset);
+        if (lane == 0)
+            y[r] = sum;
     }
-    y[r] = sum;
 #endif
 }
 
