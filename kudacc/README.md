@@ -171,5 +171,5 @@ tests/                host suites + artifact verifiers (verify_multi/verify_q8b)
 
 ## License
 
-MIT (see source headers). Vendored mesa frontend/backend trees keep their
-upstream licenses.
+`kudacc` is licensed under the [Apache License, Version 2.0](../LICENSE).
+Vendored Mesa frontend and backend code retains its upstream licenses.

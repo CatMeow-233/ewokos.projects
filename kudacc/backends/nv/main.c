@@ -19,7 +19,7 @@
  * here they are rewritten to load_num_workgroups, which the backend reads
  * from the QMD grid fields at c[0][0x0c] - no runtime uniform wiring needed.
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 #include <stdio.h>
 #include <stdlib.h>

@@ -34,7 +34,7 @@
  * gl_WorkGroupSize produced before.  The u_bdim slots stay reserved in the
  * uniform blob, like u_gdim's.
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 #include <stdio.h>
 #include <stdlib.h>
