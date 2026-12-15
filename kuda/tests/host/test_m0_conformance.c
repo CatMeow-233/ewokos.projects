@@ -79,7 +79,7 @@ struct api_result {
     enum status status;
     CUresult actual;
     size_t count;
-    struct observation checks[16];
+    struct observation checks[48];
 };
 
 #define API_RESULT(api) [API_##api] = {.name = #api},
@@ -556,17 +556,302 @@ static void write_receipt(FILE *out, const struct utsname *host, const unsigned 
     fputs("  }\n}\n", out);
 }
 
+/* ---- binary-image paths of the core-only cubin loader ---- */
+
+static uint8_t *slurp_file(const char *path, size_t *size)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    long n = ftell(f);
+    if (n <= 0) {
+        fclose(f);
+        return NULL;
+    }
+    rewind(f);
+    uint8_t *buf = (uint8_t *)malloc((size_t)n);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    if (fread(buf, 1, (size_t)n, f) != (size_t)n) {
+        free(buf);
+        fclose(f);
+        return NULL;
+    }
+    fclose(f);
+    *size = (size_t)n;
+    return buf;
+}
+
+/* Scratch images need a writable directory; try the usual candidates. */
+static int write_scratch(const char *name, const uint8_t *data, size_t size,
+                         char *path, size_t pathlen)
+{
+    static const char *const dirs[] = {".", "/home/root", "/tmp"};
+    for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        snprintf(path, pathlen, "%s/%s", dirs[i], name);
+        FILE *f = fopen(path, "wb");
+        if (!f)
+            continue;
+        size_t wrote = size ? fwrite(data, 1, size, f) : 0;
+        fclose(f);
+        if (wrote == size)
+            return 1;
+        remove(path);
+    }
+    path[0] = '\0';
+    return 0;
+}
+
+static void put16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void put32(uint8_t *p, uint32_t v)
+{
+    for (int i = 0; i < 4; i++)
+        p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static void put64(uint8_t *p, uint64_t v)
+{
+    for (int i = 0; i < 8; i++)
+        p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static void put_shdr(uint8_t *s, uint32_t name, uint32_t type, uint64_t flags,
+                     uint64_t off, uint64_t size, uint32_t link, uint32_t info,
+                     uint64_t align, uint64_t entsize)
+{
+    memset(s, 0, 64);
+    put32(s + 0, name);
+    put32(s + 4, type);
+    put64(s + 8, flags);
+    put64(s + 16, 0); /* sh_addr */
+    put64(s + 24, off);
+    put64(s + 32, size);
+    put32(s + 40, link);
+    put32(s + 44, info);
+    put64(s + 48, align);
+    put64(s + 56, entsize);
+}
+
+/* Minimal KUDA ELF holding nkernels .text.kNNN kernels: ET_EXEC/EM_KUDA
+ * header, one STT_FUNC symbol per text section and the three string/symbol
+ * tables cubin_parse requires.  No .nv.info, so the kernels carry no params.
+ * 128 kernels must load, 129 must hit the parser's resource cap. */
+static uint8_t *make_cubin(unsigned nkernels, size_t *out_size)
+{
+    enum { TEXT_BYTES = 16, SYM_BYTES = 24, SHDR_BYTES = 64, EHDR_BYTES = 64 };
+    unsigned shnum = nkernels + 4;
+    unsigned symtab_sh = nkernels + 1, strtab_sh = nkernels + 2, shstr_sh = nkernels + 3;
+    size_t text_total = (size_t)nkernels * TEXT_BYTES;
+    size_t sym_total = (size_t)nkernels * SYM_BYTES;
+    size_t strtab_size = 1 + (size_t)nkernels * 5;              /* "" + "kNNN\0" */
+    size_t shstr_size = 1 + (size_t)nkernels * 11 + 8 + 8 + 10; /* names below */
+    size_t shdr_total = (size_t)shnum * SHDR_BYTES;
+    size_t total = EHDR_BYTES + text_total + sym_total + strtab_size + shstr_size +
+                   shdr_total;
+    size_t text_off = EHDR_BYTES;
+    size_t sym_off = text_off + text_total;
+    size_t str_off = sym_off + sym_total;
+    size_t shstr_off = str_off + strtab_size;
+    size_t shdr_off = shstr_off + shstr_size;
+
+    uint8_t *img = (uint8_t *)calloc(1, total);
+    if (!img)
+        return NULL;
+    uint8_t *strtab = img + str_off;
+    uint8_t *shstr = img + shstr_off;
+    size_t str_cur = 1, shstr_cur = 1;
+
+    for (unsigned i = 0; i < nkernels; i++) {
+        char kname[8];
+        snprintf(kname, sizeof(kname), "k%03u", i);
+        uint32_t sym_name_off = (uint32_t)str_cur;
+        memcpy(strtab + str_cur, kname, 5);
+        str_cur += 5;
+        uint32_t sec_name_off = (uint32_t)shstr_cur;
+        memcpy(shstr + shstr_cur, ".text.", 6);
+        memcpy(shstr + shstr_cur + 6, kname, 5);
+        shstr_cur += 11;
+
+        put_shdr(img + shdr_off + (size_t)(i + 1) * SHDR_BYTES, sec_name_off,
+                 1 /* SHT_PROGBITS */, 0x6 /* ALLOC | EXECINSTR */,
+                 text_off + (size_t)i * TEXT_BYTES, TEXT_BYTES, 0, 0, 16, 0);
+
+        uint8_t *sym = img + sym_off + (size_t)i * SYM_BYTES;
+        memset(sym, 0, SYM_BYTES);
+        put32(sym + 0, sym_name_off);
+        sym[4] = 0x12;                     /* STB_GLOBAL | STT_FUNC */
+        put16(sym + 6, (uint16_t)(i + 1)); /* st_shndx */
+        put64(sym + 16, TEXT_BYTES);       /* st_size */
+    }
+
+    uint32_t symtab_name = (uint32_t)shstr_cur;
+    memcpy(shstr + shstr_cur, ".symtab", 8);
+    shstr_cur += 8;
+    uint32_t strtab_name = (uint32_t)shstr_cur;
+    memcpy(shstr + shstr_cur, ".strtab", 8);
+    shstr_cur += 8;
+    uint32_t shstr_name = (uint32_t)shstr_cur;
+    memcpy(shstr + shstr_cur, ".shstrtab", 10);
+
+    put_shdr(img + shdr_off, 0, 0 /* SHT_NULL */, 0, 0, 0, 0, 0, 0, 0);
+    put_shdr(img + shdr_off + (size_t)symtab_sh * SHDR_BYTES, symtab_name,
+             2 /* SHT_SYMTAB */, 0, sym_off, sym_total, strtab_sh, 1, 8,
+             SYM_BYTES);
+    put_shdr(img + shdr_off + (size_t)strtab_sh * SHDR_BYTES, strtab_name,
+             3 /* SHT_STRTAB */, 0, str_off, strtab_size, 0, 0, 1, 0);
+    put_shdr(img + shdr_off + (size_t)shstr_sh * SHDR_BYTES, shstr_name,
+             3 /* SHT_STRTAB */, 0, shstr_off, shstr_size, 0, 0, 1, 0);
+
+    uint8_t *eh = img;
+    eh[0] = 0x7f;
+    eh[1] = 'E';
+    eh[2] = 'L';
+    eh[3] = 'F';
+    eh[4] = 2; /* ELFCLASS64 */
+    eh[5] = 1; /* ELFDATA2LSB */
+    eh[6] = 1; /* EV_CURRENT */
+    put16(eh + 16, 2);   /* e_type = ET_EXEC */
+    put16(eh + 18, 190); /* e_machine = EM_KUDA */
+    put32(eh + 20, 1);   /* e_version */
+    put64(eh + 40, shdr_off);
+    put32(eh + 48, 87); /* e_flags: sm_87 (abiversion 0 -> low byte) */
+    put16(eh + 52, EHDR_BYTES);
+    put16(eh + 58, SHDR_BYTES);
+    put16(eh + 60, (uint16_t)shnum);
+    put16(eh + 62, (uint16_t)shstr_sh);
+
+    *out_size = total;
+    return img;
+}
+
+static void test_image_paths(const char *image, const char *fatbin_path,
+                             const char *kfatbin_path)
+{
+    enum { MAX_ARGS = 32 };
+    CUmodule mod = NULL;
+    char path[128];
+
+    /* Garbage through the size-less path: not an ELF, so the loader must
+     * refuse before it derives an extent. */
+    unsigned char garbage[256];
+    memset(garbage, 0xAB, sizeof(garbage));
+    EXPECT(kuModuleLoadData, (&mod, garbage), KUDA_ERROR_INVALID_IMAGE);
+
+    /* The real cubin in memory: kuModuleLoadData carries no size, so the
+     * extent comes from the ELF headers. */
+    size_t size = 0;
+    uint8_t *buf = slurp_file(image, &size);
+    if (!buf) {
+        record(API_kuModuleLoadData, "read cubin fixture",
+               KUDA_ERROR_FILE_NOT_FOUND, KUDA_SUCCESS, FAIL);
+        return;
+    }
+    mod = NULL;
+    OK(kuModuleLoadData, (&mod, buf), mod != NULL);
+    if (mod) {
+        CUfunction fn = NULL, missing = NULL;
+        OK(kuModuleGetFunction, (&fn, mod, "vadd"), fn != NULL);
+        EXPECT(kuModuleGetFunction, (&missing, mod, "no_such_kernel"),
+               KUDA_ERROR_NOT_FOUND);
+        if (fn) {
+            /* No CPU twin for a cubin kernel in a core-only link: the sim
+             * backend must report NOT_FOUND rather than run or crash. */
+            static unsigned char argbuf[MAX_ARGS][256];
+            void *args[MAX_ARGS];
+            for (unsigned i = 0; i < MAX_ARGS; i++)
+                args[i] = argbuf[i];
+            EXPECT(kuLaunchKernel, (fn, 1, 1, 1, 1, 1, 1, 0, NULL, args, NULL),
+                   KUDA_ERROR_NOT_FOUND);
+        }
+        OK(kuModuleUnload, (mod), true);
+    }
+
+    /* Truncated and empty files: the file path knows the real size, so a
+     * short image must fail validation instead of reading past the buffer. */
+    size_t keep = size < 128 ? size : 128;
+    if (write_scratch("kuda_m0_trunc.bin", buf, keep, path, sizeof(path))) {
+        mod = NULL;
+        EXPECT(kuModuleLoad, (&mod, path), KUDA_ERROR_INVALID_IMAGE);
+        remove(path);
+    } else {
+        record(API_kuModuleLoad, "scratch file for truncated cubin",
+               KUDA_ERROR_FILE_NOT_FOUND, KUDA_SUCCESS, FAIL);
+    }
+    if (write_scratch("kuda_m0_empty.bin", NULL, 0, path, sizeof(path))) {
+        mod = NULL;
+        EXPECT(kuModuleLoad, (&mod, path), KUDA_ERROR_INVALID_IMAGE);
+        remove(path);
+    } else {
+        record(API_kuModuleLoad, "scratch file for empty image",
+               KUDA_ERROR_FILE_NOT_FOUND, KUDA_SUCCESS, FAIL);
+    }
+    free(buf);
+
+    /* The kernel-table cap: 128 loads, 129 is refused by the parser. */
+    size_t cap_size = 0, over_size = 0;
+    uint8_t *cap = make_cubin(128, &cap_size);
+    if (cap) {
+        mod = NULL;
+        OK(kuModuleLoadData, (&mod, cap), mod != NULL);
+        if (mod)
+            OK(kuModuleUnload, (mod), true);
+        free(cap);
+    } else {
+        record(API_kuModuleLoadData, "build 128-kernel image",
+               KUDA_ERROR_OUT_OF_MEMORY, KUDA_SUCCESS, FAIL);
+    }
+    uint8_t *over = make_cubin(129, &over_size);
+    if (over) {
+        mod = NULL;
+        EXPECT(kuModuleLoadData, (&mod, over), KUDA_ERROR_INVALID_IMAGE);
+        free(over);
+    } else {
+        record(API_kuModuleLoadData, "build 129-kernel image",
+               KUDA_ERROR_OUT_OF_MEMORY, KUDA_SUCCESS, FAIL);
+    }
+
+    /* Containers: a core-only link has no image arch to select an entry
+     * with, so both must report "no binary for this GPU". */
+    if (fatbin_path) {
+        mod = NULL;
+        EXPECT(kuModuleLoad, (&mod, fatbin_path), KUDA_ERROR_NO_BINARY_FOR_GPU);
+    }
+    if (kfatbin_path) {
+        mod = NULL;
+        EXPECT(kuModuleLoad, (&mod, kfatbin_path), KUDA_ERROR_NO_BINARY_FOR_GPU);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *receipt = NULL;
     const char *image = "cubin/vectorAdd.sm_87.cubin";
+    const char *fatbin_path = NULL, *kfatbin_path = NULL;
     for (int i = 1; i < argc; i += 2) {
         if (i + 1 < argc && strcmp(argv[i], "--json") == 0)
             receipt = argv[i + 1];
         else if (i + 1 < argc && strcmp(argv[i], "--module") == 0)
             image = argv[i + 1];
+        else if (i + 1 < argc && strcmp(argv[i], "--fatbin") == 0)
+            fatbin_path = argv[i + 1];
+        else if (i + 1 < argc && strcmp(argv[i], "--kfatbin") == 0)
+            kfatbin_path = argv[i + 1];
         else {
-            fprintf(stderr, "Usage: %s [--json receipt_path] [--module cubin_path]\n", argv[0]);
+            fprintf(stderr,
+                    "Usage: %s [--json receipt_path] [--module cubin_path]"
+                    " [--fatbin fatbin_path] [--kfatbin kfatbin_path]\n",
+                    argv[0]);
             return EXIT_FAILURE;
         }
     }
@@ -592,6 +877,7 @@ int main(int argc, char **argv)
         test_launch_stream_events(fn);
         if (fn)
             test_occupancy(fn);
+        test_image_paths(image, fatbin_path, kfatbin_path);
         EXPECT(kuModuleUnload, (NULL), KUDA_ERROR_INVALID_VALUE);
         if (module)
             OK(kuModuleUnload, (module), true);

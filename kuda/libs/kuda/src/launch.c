@@ -5,15 +5,18 @@
  * are packed into the kernel's parameter window using the BSP-provided
  * offset/size table, or copied from the KU_LAUNCH_PARAM_BUFFER_POINTER/SIZE
  * extra list.  Either way the backend receives a full, zero-padded window.
+ * While the target stream is capturing, the validated launch is recorded
+ * as a graph node instead of reaching the backend (graph.c).
  */
 #include "internal.h"
 #include <stdlib.h>
 #include <string.h>
 
 /* Pack kernelParams (array of pointers to each argument, indexed by
- * ordinal) into the parameter window image. */
-static CUresult pack_params(const struct kuda_kernel_info *k,
-                            void *const *params, void *buf, size_t bufsize)
+ * ordinal) into the parameter window image.  Shared with graph.c: kernel
+ * node creation snapshots its arguments through the same kmeta layout. */
+CUresult kuda_pack_params(const struct kuda_kernel_info *k,
+                          void *const *params, void *buf, size_t bufsize)
 {
     if (k->nparams == 0)
         return KUDA_SUCCESS;
@@ -85,6 +88,38 @@ static CUresult check_dims(CUcontext ctx, const unsigned *grid,
     return threads > (uint64_t)max ? KUDA_ERROR_INVALID_VALUE : KUDA_SUCCESS;
 }
 
+/* Grid/block limits plus the shared-memory budget of one launch of f.
+ * *smem_total receives static + dynamic bytes.  Shared with graph.c so a
+ * kernel node is validated exactly like the launch it stands for. */
+CUresult kuda_check_launch(CUcontext ctx, CUfunction f,
+                           const unsigned grid[3], const unsigned block[3],
+                           unsigned sharedMemBytes, unsigned *smem_total)
+{
+    CUresult r = check_dims(ctx, grid, block);
+    if (r)
+        return r;
+    /* The dynamic request is bounded by the function's limit (default: what
+     * is left of the 48KB per-block budget; raised by kuFuncSetAttribute up
+     * to the opt-in maximum).  Sum in 64 bits: sharedMemBytes is caller data. */
+    const struct kuda_kernel_info *k = f->kernel;
+    uint32_t max_dyn;
+    r = kuda_func_max_dyn_smem(f, &max_dyn);
+    if (r)
+        return r;
+    if (sharedMemBytes > max_dyn)
+        return KUDA_ERROR_INVALID_VALUE;
+    int optin;
+    r = ctx->be->device_attr(ctx->dev,
+        KU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, &optin);
+    if (r)
+        return r;
+    uint64_t total = (uint64_t)k->shared_size + sharedMemBytes;
+    if (total > (uint64_t)optin)
+        return KUDA_ERROR_LAUNCH_OUT_OF_RESOURCES;
+    *smem_total = (unsigned)total;
+    return KUDA_SUCCESS;
+}
+
 CUresult kuLaunchKernel(CUfunction f,
                         unsigned int gridDimX, unsigned int gridDimY, unsigned int gridDimZ,
                         unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ,
@@ -101,32 +136,19 @@ CUresult kuLaunchKernel(CUfunction f,
         return KUDA_ERROR_INVALID_CONTEXT;
     if (hStream && (!kuda_stream_live(hStream) || hStream->ctx != ctx))
         return KUDA_ERROR_INVALID_HANDLE;
+    if (hStream && hStream->capture_id == 1)
+        return KUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
 
     struct kuda_launch_cfg cfg;
+    cfg.func = f;
     cfg.grid[0] = gridDimX; cfg.grid[1] = gridDimY; cfg.grid[2] = gridDimZ;
     cfg.block[0] = blockDimX; cfg.block[1] = blockDimY; cfg.block[2] = blockDimZ;
-    r = check_dims(ctx, cfg.grid, cfg.block);
+    unsigned smem_total;
+    r = kuda_check_launch(ctx, f, cfg.grid, cfg.block, sharedMemBytes,
+                          &smem_total);
     if (r)
         return r;
-
-    /* The dynamic request is bounded by the function's limit (default: what
-     * is left of the 48KB per-block budget; raised by kuFuncSetAttribute up
-     * to the opt-in maximum).  Sum in 64 bits: sharedMemBytes is caller data. */
     const struct kuda_kernel_info *k = f->kernel;
-    uint32_t max_dyn;
-    r = kuda_func_max_dyn_smem(f, &max_dyn);
-    if (r)
-        return r;
-    if (sharedMemBytes > max_dyn)
-        return KUDA_ERROR_INVALID_VALUE;
-    int optin;
-    r = ctx->be->device_attr(ctx->dev,
-        KU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, &optin);
-    if (r)
-        return r;
-    uint64_t smem_total = (uint64_t)k->shared_size + sharedMemBytes;
-    if (smem_total > (uint64_t)optin)
-        return KUDA_ERROR_LAUNCH_OUT_OF_RESOURCES;
 
     /* a decode step is hundreds of launches: the usual small window lives
      * on the stack */
@@ -154,17 +176,24 @@ CUresult kuLaunchKernel(CUfunction f,
         if (size)
             memcpy(window, buf, size);
     } else if (k->nparams > 0) {
-        r = pack_params(k, kernelParams, window, k->param_total);
+        r = kuda_pack_params(k, kernelParams, window, k->param_total);
         if (r) {
             free(heap);
             return r;
         }
     }
 
-    cfg.smem = (unsigned)smem_total;
+    cfg.smem = smem_total;
     cfg.stream = hStream;
     cfg.params = window;
     cfg.params_size = k->param_total;
+    /* Capture interception: the one launch entry records into the stream's
+     * graph instead of submitting; the window snapshot moves to the node. */
+    if (hStream && hStream->capture_graph) {
+        r = kuda_capture_launch(ctx, f, hStream, &cfg);
+        free(heap);
+        return r;
+    }
     r = ctx->be->launch(ctx, f, &cfg);
     free(heap);
     return r;

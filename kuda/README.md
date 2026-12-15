@@ -8,13 +8,21 @@ sources compile against it largely unchanged.
 ## M0 scope
 
 Implemented: init / device / context, **cubin module load**, function
-query, memory management, kernel launch, streams and events; the cubin
-loader, QMD builder and API dispatch are fully functional without a GPU.
+query, memory management, kernel launch, streams and events, occupancy,
+and **CUDA-compatible graphs** (`kuGraph*` build/instantiate/launch plus
+`kuStreamBeginCapture`/`EndCapture` stream capture); the cubin loader,
+QMD builder and API dispatch are fully functional without a GPU.
 
-Not implemented: PTX JIT (compile offline with `nvcc -cubin`),
-arrays/textures, graphics interop, unified memory, IPC, graphs. Hardware
-paths return `KUDA_ERROR_NOT_SUPPORTED` until the nvgpu GR driver (M1)
-lands.
+Not implemented: PTX JIT (compile offline with the in-house `kudacc` or
+`nvcc -cubin`), arrays/textures, graphics interop, unified memory, IPC.
+
+Hardware paths: the Adreno 690 BSP (`hardwares/qcom/8gen3`) runs real GPU
+launches but has no graph callbacks, so graph instantiation there returns
+`KUDA_ERROR_NOT_SUPPORTED` (build and capture still work). The Orin Nano
+KUDA BSP (`hardwares/nvidia/orin.nano/system/libs/kuda`) fills the graph
+callbacks over the `ga10b` driver: instantiation pre-builds QMD templates
+per node and a graph exec replays the batch with one doorbell. See wiki
+chapter 32 (`docs/wiki/32-kuda-graph.md`) for the full graph walkthrough.
 
 Deviations from NVIDIA: the current context is process-wide (not
 per-thread) and the library is not thread-safe.
@@ -22,8 +30,9 @@ per-thread) and the library is not thread-safe.
 | Directory | Content |
 |---|---|
 | `libs/kuda` | The library (`include/kuda.h` + src + ops) |
-| `cubin` | Sample cubin / fatbin files (ops, vectorAdd, sm_87) |
-| `scripts` | `build_cubins.sh` (offline nvcc compilation of sample kernels) |
+| `cubin` | Sample cubin / fatbin / kfatbin files (ops, vectorAdd, sm_87) |
+| `tests` | Host conformance suites (`tests/host/test_m0_conformance.c`, `test_graph.c`) |
+| `scripts` | `run_host_tests.sh` (host suites), `build_cubins.sh` (offline nvcc compilation of sample kernels) |
 
 ## Build
 
@@ -43,15 +52,24 @@ GA10B GPU (orin.nano via gpud). Background and handover details:
 
 ## Host conformance tests
 
-Run the standalone 46-API M0 contract suite against the host CPU simulation
-backend (`backend_sim` + `bsp_default`) with no EwokOS cross-toolchain needed:
+Run the 46-API M0 contract suite plus the graph suite (185 assertions:
+explicit build, cycle refusal, parameter snapshots, stream capture
+fork/join, invalidate/destroy paths, numeric replay) against the host CPU
+simulation backend (`backend_sim` + `bsp_default`) with no EwokOS
+cross-toolchain needed:
 
 ```bash
 sh scripts/run_host_tests.sh
+# Same suites rebuilt with ASan + UBSan (catches teardown use-after-free
+# that a plain functional run cannot see):
+KUDA_SANITIZE=1 sh scripts/run_host_tests.sh
 # Optional JSON receipt output:
 sh scripts/run_host_tests.sh --json /tmp/kuda_m0_receipt.json
 ```
 
-In the default CPU-sim build, 45 APIs pass and `kuModuleLoad` returns
-`KUDA_ERROR_NOT_SUPPORTED` (`UNSUPPORTED`) because `bsp_default` does not parse
-ELF/cubin file images (`0 FAIL`, `0 NOT_RUN`).
+The runner loads the sample images through the weak-symbol default
+loader, so all **46 APIs pass** (`0 FAIL`, `0 UNSUPPORTED`, `0 NOT_RUN`)
+including `kuModuleLoad` of cubin / fatbin / kfatbin fixtures
+(`--module`, `--fatbin`, `--kfatbin` are forwarded to the M0 binary).
+Current status: M0 46 PASS, graph suite 185 PASS, both clean under
+`KUDA_SANITIZE=1`; the same suites are board-verified on 8gen3.
