@@ -8,7 +8,7 @@
  *   .cu -> host cc -E -nostdinc (stub headers in ../include)
  *       -> kfe parse -> GLSL ES 3.10 + kmeta sidecar
  *       -> bin/kudacc-nv <sidecar> -o <cubin>   (sm_87 SASS -> cubin)
- *       -> bin/kudacc-qc <sidecar> -o <q8b>     (ir3 -> q8b image)
+ *       -> bin/kudacc-qc <sidecar> -o <q8b>     (ir3 -> Adreno image)
  *       -> bin/kudacc-v3d <sidecar> -o <v3d>    (QPU -> v3d image)
  *       -> kfatbin pack (default) / plain cubin (-cubin) / fatbin (-fatbin)
  *
@@ -83,7 +83,7 @@ static void usage(FILE *out)
 "Usage: kudacc [options] <file.cu>\n"
 "\n"
 "Device compilation of the KUDA CUDA subset to per-target binaries.\n"
-"Default output is a .kfatbin holding sm_87 (NVIDIA), q8b (Adreno) and\n"
+"Default output is a .kfatbin holding sm_87 (NVIDIA), adreno (Qualcomm) and\n"
 "v3d (VideoCore VII) images; libkuda selects the entry matching the active\n"
 "backend.\n"
 "\n"
@@ -297,7 +297,7 @@ static void parse_args(int argc, char **argv, struct opts *o)
         const char *val;
         if (!strcmp(a, "--version")) {
             printf("kudacc %s (device compiler: kfe -> GLSL/rv_c -> "
-                   "sm_87 cubin / Adreno q8b / V3D v3d / RV64 rvk -> kfatbin)\n", KUDACC_VERSION);
+                   "sm_87 cubin / Adreno / V3D v3d / RV64 rvk -> kfatbin)\n", KUDACC_VERSION);
             exit(0);
         }
         if (!strcmp(a, "--help") || !strcmp(a, "-h")) { usage(stdout); exit(0); }

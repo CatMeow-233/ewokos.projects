@@ -13,7 +13,7 @@
 #include <stdint.h>
 
 struct kudacc_image {
-    uint32_t arch;          /* 87 = sm_87, 690 = Adreno q8b */
+    uint32_t arch;          /* 87 = sm_87, 690 = Adreno */
     uint32_t kind;          /* KFATBIN_KIND_CUBIN / KFATBIN_KIND_Q8B */
     const uint8_t *data;
     size_t size;

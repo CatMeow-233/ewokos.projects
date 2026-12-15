@@ -39,9 +39,9 @@ GEN_SRC  = src/codegen/glsl.c \
 PACK_SRC = src/kfatbin_pack.c
 
 # qc backend: shared pglcompiler frontend + Adreno A690 adrenocompiler, built
-# with the q8b kuda host-oracle recipe (hardwares/qcom/8gen3/system/libs/kuda/
+# with the Adreno kuda host-oracle recipe (hardwares/qcom/8gen3/system/libs/kuda/
 # tools/Makefile.host): the same archives + host_config.h/host_support.c its
-# generate.c flow uses.  Emits one q8b image (q8b_kuda_header + records + a6xx
+# generate.c flow uses.  Emits one Adreno image (q8b_kuda_header + records + a6xx
 # adreno_prog_blob_t payloads) driven by the kmeta sidecar.
 QCOMP   = $(ROOT)/hardwares/qcom/8gen3/system/libs
 QBE     = $(QCOMP)/adrenocompiler
@@ -173,7 +173,7 @@ bin/ops_coverage: tests/ops_coverage.c $(KFE_SRC) $(GEN_SRC)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/ops_coverage.c $(KFE_SRC) $(GEN_SRC)
 
 # Host artifact verifiers: parse a kudacc cubin with the real kuda cubin_parse
-# (verify_multi) / validate a q8b image against the qcom8gen3 loader contract
+# (verify_multi) / validate an Adreno image against the qcom8gen3 loader contract
 # (verify_q8b).  Both cross-check kernel names against the kmeta sidecar.
 bin/verify_multi: tests/verify_multi.c $(KUDA_SRC)/cubin.c src/kmeta.h
 	mkdir -p bin

@@ -6,7 +6,7 @@
  * Lowering model
  * --------------
  *  - identifiers: scalar kernel params become default-block uniforms "p<ord>"
- *    (the q8b/nv reflection matches them by name); every local symbol is
+ *    (the Adreno/nv reflection matches them by name); every local symbol is
  *    renamed "s<sym>" (collision-free, never a GLSL reserved word).
  *  - pointers: a CUDA pointer lowers to a uint BYTE OFFSET into one std430
  *    SSBO.  Each pointer expression carries a statically-known binding (the

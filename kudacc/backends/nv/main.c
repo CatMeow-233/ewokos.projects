@@ -15,7 +15,7 @@
  * existing cuLaunchKernel pack path (launch.c -> cubin_pack_params -> cb0)
  * writes each argument exactly where the kernel reads it.
  *
- * gridDim: codegen emits u_gdimx/y/z uniforms (the q8b backend needs them);
+ * gridDim: codegen emits u_gdimx/y/z uniforms (the Adreno backend needs them);
  * here they are rewritten to load_num_workgroups, which the backend reads
  * from the QMD grid fields at c[0][0x0c] - no runtime uniform wiring needed.
  */

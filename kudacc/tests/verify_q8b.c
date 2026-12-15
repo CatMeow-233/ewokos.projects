@@ -1,4 +1,4 @@
-/* Host check: validate a kudacc q8b image against the EXACT structural contract
+/* Host check: validate a kudacc Adreno image against the EXACT structural contract
  * the qcom8gen3 module loader applies (hardwares/qcom/8gen3/system/libs/kuda/
  * src/image.c q8b_module_parse with upload=0).  image.c itself pulls device
  * headers (g2dclient / ewokos), so this mirrors its validation verbatim using

@@ -9,7 +9,7 @@
  *
  * Layout (all little-endian, payloads 8-byte aligned):
  *   header: u32 magic 'KFAT', u16 version, u16 entry_count, u32 total_bytes
- *   entry:  u32 arch (87 = sm_87 cubin, 690 = Adreno q8b image,
+ *   entry:  u32 arch (87 = sm_87 cubin, 690 = Adreno image,
  *                   71 = V3D 7.1 v3d image, 900 = RV64 rvk image),
  *           u32 kind, u32 offset (from image start), u32 size,
  *           u32 flags (0 in v1), u32 reserved

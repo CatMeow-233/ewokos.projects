@@ -1,14 +1,14 @@
 /*
- * kudacc-qc - kudacc backend executable: kmeta sidecar -> Adreno 690 q8b image.
+ * kudacc-qc - kudacc backend executable: kmeta sidecar -> Adreno 690 image.
  *
  * Compiles each kernel's embedded GLSL ES 3.10 compute shader through the
  * shared pglcompiler frontend + the A690 adrenocompiler (ir3) backend, then
- * packs all kernels into one q8b image (q8b_kuda_header + records + a6xx
+ * packs all kernels into one Adreno image (q8b_kuda_header + records + a6xx
  * adreno_prog_blob_t payloads) that the qcom8gen3 kuda module loader + libkuda
  * consume unchanged - the same container tools/generate.c emits, but driven by
  * kfe metadata instead of a hand-written kernel_spec[] table.
  *
- * Parameter placement mirrors generate.c / the q8b launch path (backend.c):
+ * Parameter placement mirrors generate.c / the Adreno launch path (backend.c):
  *   pointer arg -> SSBO binding in pointer-ordinal order (UAV slot == linked
  *                  block, remapped through pglc_fe_ssbo_binding); the launcher
  *                  binds the buffer VA by declared binding.
@@ -22,13 +22,13 @@
  * Here, as in kudacc-nv, they are rewritten to load_num_workgroups, which ir3
  * lowers to the IR3_DP_CS(num_work_groups_x) driver param the g2dd daemon
  * already fills from the dispatch grid (adreno_3d.c).  No runtime uniform
- * wiring and no record-format change are needed: the q8b image stays v1.
+ * wiring and no record-format change are needed: the Adreno image stays v1.
  *
  * blockDim: codegen emits u_bdimx/y/z uniforms.  They are rewritten to
  * load_workgroup_size as well, but WITHOUT info.workgroup_size_variable, so
  * nir_lower_compute_system_values() folds them to the shader's declared
- * local_size.  That is the correct value here: the q8b blob carries a fixed
- * local_size (adreno_backend.c rejects a variable-size variant) and the q8b
+ * local_size.  That is the correct value here: the Adreno blob carries a fixed
+ * local_size (adreno_backend.c rejects a variable-size variant) and the Adreno
  * launcher reshapes every dispatch to rec->local_size, so the constant is
  * exactly the workgroup size the hardware runs with -- the same value
  * gl_WorkGroupSize produced before.  The u_bdim slots stay reserved in the

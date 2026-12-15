@@ -8,7 +8,7 @@
  * payloads) that the raspi5 kuda module loader + libkuda consume through the
  * g2d CL transport (CL_PROGRAM / CL_DISPATCH).
  *
- * Parameter placement mirrors the q8b backend (backends/qc/main.c):
+ * Parameter placement mirrors the Adreno backend (backends/qc/main.c):
  *   pointer arg -> SSBO binding in pointer-ordinal order (dense 0..n-1, the
  *                  codegen's declared layout(binding)); v3d_pglc.cpp remaps
  *                  the QUNIFORM_SSBO_OFFSET slots to declared bindings and

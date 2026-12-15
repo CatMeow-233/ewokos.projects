@@ -3,7 +3,7 @@
 # aggregation TU with the in-house kudacc compiler (no NVIDIA toolchain).
 #
 # ops.kfatbin holds both the sm_87 (Orin Nano / GA10B) cubin and the Adreno 690
-# q8b image; libkuda selects the entry matching the active backend at load time.
+# image; libkuda selects the entry matching the active backend at load time.
 #
 # Usage: projects/kuda/scripts/build_kfatbin.sh [extra kudacc flags...]
 set -eu

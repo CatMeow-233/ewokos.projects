@@ -3,7 +3,7 @@
 `kudacc` compiles the KUDA CUDA subset (the `extern "C"` C-style kernels in
 `projects/kuda/libs/kuda/ops/*.cu`) to per-platform device binaries **without
 any NVIDIA toolchain**. One CUDA source produces an NVIDIA `sm_87` cubin
-(Orin Nano / GA10B), a Qualcomm Adreno 690 `q8b` image (8gen3) **and** an
+(Orin Nano / GA10B), a Qualcomm Adreno 690 `ops.q8b` image (8gen3) **and** an
 RV64+RVV `.rvk` PIC image (SpacemiT K3 A100 cores, or generic RVV 1.0),
 unified by the KUDA `kfatbin` container that `libkuda` selects from at load
 time by backend arch.
@@ -19,10 +19,10 @@ in `hardwares/qcom/8gen3/system/libs/kuda/tools/generate.c` with a real frontend
     ── kfe        CUDA C parser (fork of opencl clc) → AST
     ── codegen    GLSL ES 3.10 compute per kernel + kmeta sidecar   (GPU path)
     ── kudacc-nv  pglcompiler FE + nvcompiler   → sm_87 SASS → cubin
-    ── kudacc-qc  pglcompiler FE + adrenocompiler → ir3/a6xx → q8b image
+    ── kudacc-qc  pglcompiler FE + adrenocompiler → ir3/a6xx → Adreno image
     ── codegen    freestanding RV64/RVV C99 per kernel + rvmeta sidecar (RV path)
     ── kudacc-rv  RISC-V cross cc + ld.lld → zero-relocation PIC → .rvk image
-    ── kfatbin pack {sm_87 entry, q8b entry, rvk entry}
+    ── kfatbin pack {sm_87 entry, adreno entry, rvk entry}
 libkuda: kfatbin probe/select by backend arch → existing module_load_image paths
 ```
 
@@ -61,7 +61,7 @@ make check-rv   # RV end-to-end: ops + 57 custom CUDA kernels under QEMU (VLEN 1
 
 - `bin/verify_multi` parses the cubin with the **real** `projects/kuda`
   `cubin_parse` and checks every kernel's text/reg/exit/param-window fit.
-- `bin/verify_q8b` validates the q8b image against the exact structural contract
+- `bin/verify_q8b` validates the Adreno image against the exact structural contract
   of the qcom8gen3 module loader (`kuda/src/image.c q8b_module_parse`).
 
 Numerical on-device parity is hardware-gated (no Adreno model in QEMU; the
@@ -121,7 +121,7 @@ bin/kudacc -o ops.kfatbin projects/kuda/scripts/ops_all.cu
 
 # single target
 bin/kudacc --target orin.nano  -cubin -o ops.cubin ops.cu   # sm_87 cubin
-bin/kudacc --target qcom8gen3        -o ops.q8b   ops.cu   # Adreno q8b image
+bin/kudacc --target qcom8gen3        -o ops.q8b   ops.cu   # Adreno image
 bin/kudacc --target spacemit.k3      -o ops_rv.kfatbin ops.cu  # K3 A100 (VLEN=1024 + IME2)
 bin/kudacc --target riscv64 --rvk    -o ops.rvk   ops.cu   # portable RV64+RVV PIC image
 
@@ -166,7 +166,7 @@ launcher already fills:
 
 `blockDim` (`gl_WorkGroupSize`) is constant-folded from the baked `local_size`,
 so it needs no runtime wiring. This uses the *existing* grid fields on both
-targets — no q8b record-format bump or launch-path change is required, and
+targets — no Adreno record-format bump or launch-path change is required, and
 `generate.c` v1 images keep loading unchanged.
 
 ## Milestones
@@ -197,7 +197,7 @@ src/codegen/targets/spacemit_ime2.c   SpacemiT IME2 target lowering
 src/kmeta.h           shared kernel-metadata sidecar format
 src/kfatbin_pack.c    kudacc-side kfatbin packer
 backends/nv/main.c    kmeta → sm_87 multi-kernel cubin
-backends/qc/main.c    kmeta → Adreno 690 q8b image
+backends/qc/main.c    kmeta → Adreno 690 image
 backends/rv/main.c    rvmeta → RV64+RVV zero-relocation PIC .rvk image
 include/              freestanding stub headers (stdint/math/float/…)
 include/rv/           RV runtime + SpacemiT IME2 intrinsics headers
