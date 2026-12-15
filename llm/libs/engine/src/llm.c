@@ -720,14 +720,16 @@ static int q4e_config(void)
 }
 
 /* forward declarations for quantized GEMV availability checked at upload */
-static CUfunction f_q5k_gemv, f_q8_0_gemv, f_q8_0_row;
+static CUfunction f_q5k_gemv, f_q8_0_gemv, f_q8_0_row, f_q4_0_gemv, f_q4_1_gemv;
 
 /* tensors converted to F32 rows at upload: no GEMV kernel reads them as is */
 static int f32_on_device(uint32_t type)
 {
     return type == GGML_TYPE_F32 || type == GGML_TYPE_BF16 ||
+           (type == GGML_TYPE_Q4_0 && !f_q4_0_gemv) ||
+           (type == GGML_TYPE_Q4_1 && !f_q4_1_gemv) ||
            (type == GGML_TYPE_Q8_0 && !f_q8_0_gemv) ||
-           (type == GGML_TYPE_Q5_K && is_q35() && !f_q5k_gemv);
+           (type == GGML_TYPE_Q5_K && !f_q5k_gemv);
 }
 
 static int g4_config(void)
