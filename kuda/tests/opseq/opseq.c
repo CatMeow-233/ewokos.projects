@@ -1568,8 +1568,8 @@ int main(int argc, char **argv)
             }
             ref[i] = a; ref_add[i] = b;
         }
-        const char *kn[13] = { "p_dbl_cst", "p_dbl_rt", "p_dbl_one", "p_dbl_seed", "p_dbl_add", "p_h2f_fixbreak", "p_h2f_bounded", "p_h2f_noguard", "p_flat", "p_if", "p_outer", "p_if_warp", "p_multi11" };
-        for (int t = 0; t < 13; t++) {
+        const char *kn[15] = { "p_dbl_cst", "p_dbl_rt", "p_dbl_one", "p_dbl_seed", "p_dbl_obs", "p_dbl_two", "p_dbl_add", "p_h2f_fixbreak", "p_h2f_bounded", "p_h2f_noguard", "p_flat", "p_if", "p_outer", "p_if_warp", "p_multi11" };
+        for (int t = 0; t < 15; t++) {
             struct ctx c;
             ctx_init(&c);
             c.name = kn[t];

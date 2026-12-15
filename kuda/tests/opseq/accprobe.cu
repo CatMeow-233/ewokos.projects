@@ -38,6 +38,45 @@ __global__ void p_dbl_rt(const float *W, const float *x, float *y, int N, int K)
     y[i] = (float)a;
 }
 
+/* fp64 bisect 6: TWO live doubles, no fp64 arithmetic at all.  Separates
+ * "two live 64-bit values break allocation" from "the ALU op breaks it". */
+__global__ void p_dbl_two(const float *W, const float *x, float *y, int N, int K)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    double a = 1.0;
+    double v = (double)W[(size_t)i * K];
+    if (i == 0) {
+        y[0] = (float)a;
+        y[1] = (float)v;
+        y[2] = (float)a;
+        y[3] = (float)v;
+    }
+}
+
+/* fp64 bisect 5: observe both operands AT the add, then the result.
+ * y0 = acc before, y1 = the converted addend, y2 = acc after.  If y1 is right
+ * and y2 is zero the add is broken with correct inputs; if y1 is already wrong
+ * the operand register is clobbered between the conversion and the add. */
+__global__ void p_dbl_obs(const float *W, const float *x, float *y, int N, int K)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    double a = 0.0;
+    double v = (double)W[(size_t)i * K];
+    float before = (float)a;
+    float addend = (float)v;
+    a += v;
+    float after = (float)a;
+    /* only lane 0 writes: any other thread writing y[1..3] would race */
+    if (i == 0) {
+        y[0] = before;
+        y[1] = addend;
+        y[2] = after;
+        y[3] = (float)v;
+    }
+}
+
 /* fp64 bisect 4: seeded accumulator -- distinguishes a no-op DADD from a
  * DADD that returns zero. */
 __global__ void p_dbl_seed(const float *W, const float *x, float *y, int N, int K)
