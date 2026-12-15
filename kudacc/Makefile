@@ -7,7 +7,7 @@
 CC       ?= cc
 CFLAGS   ?= -std=c99 -O2 -Wall
 KUDA_SRC  = ../kuda/libs/kuda/src
-CPPFLAGS  = -Isrc -Isrc/kfe -I$(KUDA_SRC)
+CPPFLAGS  = -D_GNU_SOURCE -Isrc -Isrc/kfe -I$(KUDA_SRC)
 
 # nv backend: shared pglcompiler frontend + GA10B nvcompiler, built with the
 # nvcompiler host-oracle recipe (same archives its tests/host flow uses).
@@ -31,7 +31,11 @@ NVFLAGS   = $(NVINC) -include $(NVCOMP)/tests/host/host_config.h \
 
 KFE_SRC  = src/kfe/kfe_lex.c src/kfe/kfe_parse.c src/kfe/kfe_types.c \
            src/kfe/kfe_builtins.c
-GEN_SRC  = src/codegen/glsl.c
+GEN_SRC  = src/codegen/glsl.c \
+           src/codegen/rv_analysis.c src/codegen/rv_emit_base.c \
+           src/codegen/rv_pass_sm.c src/codegen/rv_pass_spmd.c \
+           src/codegen/rv_pass_red.c src/codegen/rv_pass_qdot.c \
+           src/codegen/rv_driver.c src/codegen/targets/spacemit_ime2.c
 PACK_SRC = src/kfatbin_pack.c
 
 # qc backend: shared pglcompiler frontend + Adreno A690 adrenocompiler, built
@@ -57,14 +61,22 @@ QCINC   = -I$(FE)/include -I$(FE)/mesa/include -I$(FE)/mesa/src \
 QCFLAGS = $(QCINC) -include $(QADRENO)/shaders/host_config.h \
  -O2 -DNDEBUG -D_GNU_SOURCE -w
 
-.PHONY: all test check-ops clean
+.PHONY: all rv test check-ops check-rv check-passes clean
 
-all: bin/kudacc bin/kudacc-nv bin/kudacc-qc
+all: bin/kudacc bin/kudacc-nv bin/kudacc-qc bin/kudacc-rv
+
+rv: bin/kudacc bin/kudacc-rv
 
 bin/kudacc: src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC) \
-            src/kfe/kfe.h src/codegen/glsl.h src/kmeta.h src/kfatbin_pack.h
+            src/kfe/kfe.h src/codegen/glsl.h src/codegen/rv_c.h \
+            src/codegen/rv_target.h src/codegen/rv_analysis.h src/codegen/rv_c_internal.h \
+            src/kmeta.h src/kfatbin_pack.h $(KUDA_SRC)/rvk_image.h
 	mkdir -p bin
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC)
+
+bin/kudacc-rv: backends/rv/main.c src/codegen/rv_c.h $(KUDA_SRC)/rvk_image.h
+	mkdir -p bin
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ backends/rv/main.c
 
 bin/kudacc-nv: backends/nv/main.c src/kmeta.h \
                $(NVCOMP)/nv_backend.c $(NVCOMP)/nv_sass.c \
@@ -130,6 +142,35 @@ bin/verify_q8b: tests/verify_q8b.c src/kmeta.h
 	mkdir -p bin
 	$(CC) $(CFLAGS) -Isrc -I$(QKUDA)/include -I$(QADRENO)/include \
 	 -o $@ tests/verify_q8b.c
+
+RV_CC    ?= riscv64-unknown-linux-gnu-gcc
+RV_MARCH ?= rv64gcv_zfh_zvfh_zba_zbb_zbs_zicbop_zicond
+QEMU_RV      ?= qemu-riscv64
+QEMU_CPU     ?= rva23s64,vlen=1024,zfh=true,zvfh=true
+QEMU_CPU_256 ?= rva23s64,vlen=256,zfh=true,zvfh=true
+
+bin/verify_rv: tests/verify_rv.c $(KUDA_SRC)/kfatbin.c $(KUDA_SRC)/kfatbin.h $(KUDA_SRC)/rvk_image.h
+	mkdir -p bin
+	$(RV_CC) -std=c99 -O2 -Wall -D_GNU_SOURCE -static -march=$(RV_MARCH) -mabi=lp64d \
+	 -I$(KUDA_SRC) -o $@ tests/verify_rv.c $(KUDA_SRC)/kfatbin.c -lm
+
+# CI Pass-Hit & ABI-Contract Assertions (prevents silent fallback regressions)
+check-passes: rv
+	python3 tests/check_rv_passes.py
+
+# End-to-end RISC-V compilation + QEMU VLEN=1024 (A100) & VLEN=256 (X100) verification
+check-rv: rv bin/verify_rv check-passes
+	mkdir -p bin/rv-check
+	./bin/kudacc --target spacemit.k3 -v -o bin/rv-check/ops_rv.kfatbin $(OPS_ALL)
+	$(QEMU_RV) -cpu $(QEMU_CPU) ./bin/verify_rv bin/rv-check/ops_rv.kfatbin
+	$(QEMU_RV) -cpu $(QEMU_CPU_256) ./bin/verify_rv bin/rv-check/ops_rv.kfatbin
+	./bin/kudacc --target spacemit.k3 -v -o bin/rv-check/custom_rv.kfatbin tests/test_rv_custom.cu
+	$(QEMU_RV) -cpu $(QEMU_CPU) ./bin/verify_rv bin/rv-check/custom_rv.kfatbin
+	$(QEMU_RV) -cpu $(QEMU_CPU_256) ./bin/verify_rv bin/rv-check/custom_rv.kfatbin
+	./bin/kudacc --target spacemit.k3 --strict-fp32 -v -o bin/rv-check/custom_strict_rv.kfatbin tests/test_rv_custom.cu
+	$(QEMU_RV) -cpu $(QEMU_CPU) ./bin/verify_rv bin/rv-check/custom_strict_rv.kfatbin
+	./bin/kudacc --target riscv64 -v -o bin/rv-check/custom_generic_rv.kfatbin tests/test_rv_custom.cu
+	$(QEMU_RV) -cpu $(QEMU_CPU_256) ./bin/verify_rv bin/rv-check/custom_generic_rv.kfatbin
 
 # End-to-end: compile the real ops TU for BOTH targets and validate each
 # artifact (numerical on-device parity is hardware-gated; this proves the
