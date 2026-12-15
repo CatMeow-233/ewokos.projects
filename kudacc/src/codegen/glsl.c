@@ -1619,6 +1619,8 @@ static int ecall_builtin(gctx *c, kfe_expr *e)
     }
     case BI_SYNCWARP:
         DECLINE("syncwarp (extension section)");
+    case BI_DP4A:
+        DECLINE("dp4a (extension section)");
 
     default:
         DECLINE("unsupported CUDA builtin");

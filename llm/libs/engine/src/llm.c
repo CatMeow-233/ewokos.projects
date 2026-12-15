@@ -796,7 +796,9 @@ static int q4e_config(void)
     return 1;
 }
 
-static CUfunction f_q8_0_gemv, f_q5k_gemv, f_q8_0_row, f_q5k_row;
+/* forward declarations for quantized GEMV availability checked at upload */
+static CUfunction f_q8_0_gemv, f_q5k_gemv, f_q8_0_row, f_q5k_row,
+                  f_q4_0_gemv, f_q4_1_gemv;
 static int packed_gemv;
 
 /* The GGUF type stays available for host reads. Upload and device consumers
@@ -808,6 +810,11 @@ static uint32_t device_weight_type(const gguf_tensor_info *ti)
         return GGML_TYPE_F32;
     if (is_q4e() && type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q6_K &&
         q4e_expert_type(type))
+        return GGML_TYPE_F32;
+    /* Q4_0/Q4_1 stay packed only when their GEMV kernel is present. */
+    if (type == GGML_TYPE_Q4_0 && !f_q4_0_gemv)
+        return GGML_TYPE_F32;
+    if (type == GGML_TYPE_Q4_1 && !f_q4_1_gemv)
         return GGML_TYPE_F32;
     if (type != GGML_TYPE_Q8_0 && type != GGML_TYPE_Q5_K)
         return type;
@@ -821,8 +828,7 @@ static uint32_t device_weight_type(const gguf_tensor_info *ti)
         return GGML_TYPE_F32;
     CUfunction gemv = type == GGML_TYPE_Q8_0 ? f_q8_0_gemv : f_q5k_gemv;
     CUfunction row = type == GGML_TYPE_Q8_0 ? f_q8_0_row : f_q5k_row;
-    return gemv && (ti != w_emb.ti || row) ? type : GGML_TYPE_F32;
-}
+    return gemv && (ti != w_emb.ti || row) ? type : GGML_TYPE_F32;}
 
 static int g4_config(void)
 {

@@ -2,8 +2,9 @@
  * add_rmsnorm.cu - residual add fused with the RMS norm that always follows
  * it in a pre-norm transformer block, for one row (decode):
  *     s = a + b;   y = gamma * s / sqrt(mean(s^2) + eps)
- * s and y must not alias a, b or each other.  Launch one block (the kernel
- * reduces over the block; further blocks return at once).
+ * s may alias a or b (pass 2 reads s after the block barrier); y must not
+ * alias s.  Launch one block (the kernel reduces over the block; further
+ * blocks return at once).
  * add_rmsnorm_rows is the same operator for T rows in one launch, one block
  * per row (blockIdx.x is the row).
  * Single source: nvcc -arch=sm_87 -cubin (GPU) or cc -x c -DKUDA_SIM (sim).
@@ -91,17 +92,17 @@ __global__ void add_rmsnorm(const float *a, const float *b, float *s,
         tot += red[w];
     float inv = rsqrtf(tot / (float)cols + eps);
     if (vec) {
-        const float4 *a4 = (const float4 *)a, *b4 = (const float4 *)b;
+        const float4 *s4 = (const float4 *)s;
         const float4 *g4 = (const float4 *)gamma;
         float4 *y4 = (float4 *)y;
         for (int j = tid; j < cols >> 2; j += blockDim.x) {
-            float4 u = a4[j], v = b4[j], g = g4[j];
-            y4[j] = make_float4((u.x + v.x) * inv * g.x, (u.y + v.y) * inv * g.y,
-                                (u.z + v.z) * inv * g.z, (u.w + v.w) * inv * g.w);
+            float4 w = s4[j], g = g4[j];
+            y4[j] = make_float4(w.x * inv * g.x, w.y * inv * g.y,
+                                w.z * inv * g.z, w.w * inv * g.w);
         }
     } else {
         for (int j = tid; j < cols; j += blockDim.x)
-            y[j] = gamma[j] * (a[j] + b[j]) * inv;
+            y[j] = gamma[j] * s[j] * inv;
     }
 }
 
@@ -146,17 +147,17 @@ __global__ void add_rmsnorm_rows(const float *a, const float *b, float *s,
         tot += red[w];
     float inv = rsqrtf(tot / (float)cols + eps);
     if (vec) {
-        const float4 *a4 = (const float4 *)pa, *b4 = (const float4 *)pb;
+        const float4 *s4 = (const float4 *)ps;
         const float4 *g4 = (const float4 *)gamma;
         float4 *y4 = (float4 *)py;
         for (int j = tid; j < cols >> 2; j += blockDim.x) {
-            float4 u = a4[j], v = b4[j], g = g4[j];
-            y4[j] = make_float4((u.x + v.x) * inv * g.x, (u.y + v.y) * inv * g.y,
-                                (u.z + v.z) * inv * g.z, (u.w + v.w) * inv * g.w);
+            float4 w = s4[j], g = g4[j];
+            y4[j] = make_float4(w.x * inv * g.x, w.y * inv * g.y,
+                                w.z * inv * g.z, w.w * inv * g.w);
         }
     } else {
         for (int j = tid; j < cols; j += blockDim.x)
-            py[j] = gamma[j] * (pa[j] + pb[j]) * inv;
+            py[j] = gamma[j] * ps[j] * inv;
     }
 }
 #endif

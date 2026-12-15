@@ -33,6 +33,33 @@ extern "C" {
 __device__ static inline float q4k_row_dot(const uint8_t *row, const float *x,
                                            int nb)
 {
+#ifdef KUDACC_PORTABLE
+    float acc = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * 144;
+        float d = qk_h2f(qk_rd16(blk));
+        float dmin = qk_h2f(qk_rd16(blk + 2));
+        const uint8_t *sc = blk + 4;
+        const uint8_t *qs = blk + 16;
+        const float *xb = x + (size_t)b * 256;
+        for (int p = 0; p < 4; p++) {
+            float s0, m0, s1, m1;
+            qk_scale_min(sc, 2 * p, &s0, &m0);
+            qk_scale_min(sc, 2 * p + 1, &s1, &m1);
+            float ds0 = d * s0, dm0 = dmin * m0;
+            float ds1 = d * s1, dm1 = dmin * m1;
+            const uint8_t *q = qs + p * 32;
+            const float *x0 = xb + p * 64;
+            const float *x1 = x0 + 32;
+            for (int l = 0; l < 32; l++) {
+                uint8_t ql = q[l];
+                acc += (ds0 * (float)(ql & 0xFu) - dm0) * x0[l]
+                     + (ds1 * (float)(ql >> 4)   - dm1) * x1[l];
+            }
+        }
+    }
+    return acc;
+#else
     float acc = 0.0f;
     for (int b = 0; b < nb; b++) {
         const uint8_t *blk = row + b * 144;
@@ -57,6 +84,7 @@ __device__ static inline float q4k_row_dot(const uint8_t *row, const float *x,
         }
     }
     return acc;
+#endif
 }
 
 __device__ static inline float q4kr_row_dot(const uint8_t *W, const float *x,
