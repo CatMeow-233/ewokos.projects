@@ -137,18 +137,18 @@ extern "C" __global__ void acc(const float *x, float *y, int n)
 CU
 # orin.nano has native fp64 (DADD/DMUL/DFMA) and carries double end to end;
 # the Adreno path has none, so it must still declare the narrowing.
-if KUDACC_FP64=1 "$kudacc" --target orin.nano -o "$work/fp64nv.kfatbin" "$work/fp64.cu" \
+if "$kudacc" --target orin.nano -o "$work/fp64nv.kfatbin" "$work/fp64.cu" \
     >"$work/flognv" 2>&1 && ! grep -q "narrowed.*fp64" "$work/flognv"; then
-    ok "orin.nano carries double end to end under KUDACC_FP64=1"
+    ok "orin.nano carries double end to end by default"
 else
-    bad "orin.nano must carry double under KUDACC_FP64=1"; tail -3 "$work/flognv"
+    bad "orin.nano must carry double by default"; tail -3 "$work/flognv"
 fi
-# default stays narrowed: the fp64 accumulation is not board-correct yet
-if "$kudacc" --target orin.nano -o "$work/fp64def.kfatbin" "$work/fp64.cu" \
+# KUDACC_FP64=0 is the documented opt-out back to the declared narrowing
+if KUDACC_FP64=0 "$kudacc" --target orin.nano -o "$work/fp64def.kfatbin" "$work/fp64.cu" \
     >"$work/flogdef" 2>&1 && grep -q "narrowed.*fp64" "$work/flogdef"; then
-    ok "orin.nano default keeps the declared fp64 narrowing"
+    ok "KUDACC_FP64=0 restores the declared fp64 narrowing"
 else
-    bad "orin.nano default must still narrow fp64"; tail -3 "$work/flogdef"
+    bad "KUDACC_FP64=0 must narrow fp64"; tail -3 "$work/flogdef"
 fi
 if "$kudacc" --target qcom8gen3 -o "$work/fp64qc.kfatbin" "$work/fp64.cu" \
     >"$work/flogqc" 2>&1 && grep -q "narrowed.*fp64" "$work/flogqc"; then
@@ -166,7 +166,7 @@ extern "C" __global__ void accdiv(const float *x, float *y, int n)
     y[i] = (float)(s / (double)n);
 }
 CU
-if KUDACC_FP64=1 "$kudacc" --target orin.nano -o "$work/fp64d.kfatbin" "$work/fp64div.cu" \
+if "$kudacc" --target orin.nano -o "$work/fp64d.kfatbin" "$work/fp64div.cu" \
     >"$work/flogd" 2>&1 && grep -q "narrowed.*fp64" "$work/flogd"; then
     ok "double division keeps the declared narrowing"
 else

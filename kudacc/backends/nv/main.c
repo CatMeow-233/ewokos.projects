@@ -166,12 +166,19 @@ static void emit_caps(void)
     c.warp_lanes = 32;              /* CUDA logical warp */
     c.subgroup_lanes = 32;          /* GA10B physical warp */
 
-    /* int64/fp64/fp16: SASS has the instructions, but no lowering path is
-     * wired through codegen -> NIR -> backend, so compiler/runtime/tested
-     * stay 0. */
+    /* int64/fp16: SASS has the instructions, but no lowering path is wired
+     * through codegen -> NIR -> backend, so compiler/runtime/tested stay 0. */
     c.feat[KCAP_INT64].hw = 1;
-    c.feat[KCAP_FP64].hw = 1;
     c.feat[KCAP_FP16].hw = 1;
+    /* fp64 arithmetic and conversions are implemented, run and board-verified
+     * (route_topk bit-exact against nvcc; accprobe's double probes exact).
+     * FP64 is variable-latency and carries the MIO write scoreboard.  A double
+     * DIVISION is not lowered yet, so such kernels keep the declared
+     * narrowing -- this declares the arithmetic path, not all of fp64. */
+    c.feat[KCAP_FP64].hw = 1;
+    c.feat[KCAP_FP64].compiler = 1;
+    c.feat[KCAP_FP64].runtime = 1;
+    c.feat[KCAP_FP64].tested = 1;
     /* Integer SSBO atomicAdd emits (ATOMG), runs on GA10B and is bit-exact
      * against nvcc in the board parity suite (atomic_hist).  Float atomics
      * are still declined with attribution, so this declares the integer

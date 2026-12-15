@@ -59,8 +59,12 @@ qc = by['qcom8gen3']
 ck(qc['arch'] == 'a690' and qc['container'] == 'q8b', "qcom8gen3: a690 q8b")
 # a hardware bit alone must never read as supported
 ck(not any(s['compiler'] for n, s in nv['features'].items()
-           if n in ('int64', 'fp64', 'fp16', 'wmma')),
-   "orin.nano: numeric/WMMA hardware bits do not claim implementation")
+           if n in ('int64', 'fp16', 'wmma')),
+   "orin.nano: int64/fp16/WMMA hardware bits do not claim implementation")
+# fp64 arithmetic landed and is board bit-exact; double division is not lowered
+f64 = nv['features']['fp64']
+ck(f64['compiler'] and f64['runtime'] and f64['tested'],
+   "orin.nano: fp64 arithmetic declared implemented, run and tested")
 # Integer atomics landed: the claim must be backed all the way to a board
 # bit-exact result, not just a hardware bit.  Float atomics stay declined.
 at = nv['features']['atomics']

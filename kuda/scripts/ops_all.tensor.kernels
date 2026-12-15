@@ -82,7 +82,7 @@ add_rmsnorm_rows                 emit                       emit
 silu_mul                         emit                       emit
 rope_qk                          emit                       emit
 argmax_f32                       emit                       emit
-route_topk                       diverge:fp64               diverge:fp64
+route_topk                       emit               diverge:fp64
 ssm_conv_silu                    emit                       emit
 gdn_step                         emit                       emit
 rope_neox_part                   emit                       emit

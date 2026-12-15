@@ -613,13 +613,14 @@ int main(int argc, char **argv)
      * compile to false and the frontend accepts ES versions only.  ES 3.20
      * is the highest profile it supports. */
     tr[0].profile = KMETA_GLSL_ES320;
-    /* GA10B has DADD/DMUL/DFMA/DSETP and the whole path is wired, but the
-     * emitted fp64 accumulation is not yet numerically correct on board
-     * (route_topk goes from 3 ULP to maxrel=1), so carrying double stays
-     * opt-in until that is localized.  The Adreno path has no fp64 at all. */
+    /* GA10B has DADD/DMUL/DFMA and the path is board-verified: route_topk is
+     * bit-exact against nvcc with double carried end to end.  A kernel that
+     * divides in double still keeps the declared narrowing (no fp64 reciprocal
+     * refinement yet); that decision is per kernel, in codegen.  The Adreno
+     * path has no fp64 at all.  KUDACC_FP64=0 forces the old narrowing. */
     {
         const char *e = getenv("KUDACC_FP64");
-        tr[0].fp64 = (e && e[0] == '1') ? 1 : 0;
+        tr[0].fp64 = (e && e[0] == '0') ? 0 : 1;
     }
     tr[1].want = o.want_qc; tr[1].name = "qcom8gen3"; tr[1].exe = qcpath;
     tr[1].profile = KMETA_GLSL_ES320;
