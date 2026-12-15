@@ -56,16 +56,18 @@ __global__ void gdn_step(const float *qkv, const float *alpha,
         float b = 1.0f / (1.0f + expf(-beta[t * Hv + h]));
         float sk = 0.0f;
         for (int i = 0; i < S; i++) {
-            col[i] *= decay;
-            sk += col[i] * (k[i] * kn);
+            float ci = col[i] * decay;
+            col[i] = ci;
+            sk += ci * k[i];
         }
-        float d = (v - sk) * b;
+        float kd = (v - sk * kn) * b * kn;
         float o = 0.0f;
         for (int i = 0; i < S; i++) {
-            col[i] += (k[i] * kn) * d;
-            o += col[i] * (q[i] * qn);
+            float ci = col[i] + k[i] * kd;
+            col[i] = ci;
+            o += ci * q[i];
         }
-        out[(size_t)t * Hv * S + id] = o * scale;
+        out[(size_t)t * Hv * S + id] = o * (qn * scale);
         if (snap && t + 1 < T)
             for (int i = 0; i < S; i++)
                 snap[((size_t)t * Hv * S + id) * S + i] = col[i];

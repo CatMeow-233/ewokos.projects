@@ -18,6 +18,9 @@
 
 __device__ static inline float qk_h2f(uint16_t h)
 {
+#ifdef KUDACC_PORTABLE
+    return qk_h2f_hw(h);
+#else
     uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
     uint32_t exp = (h >> 10) & 0x1fu;
     uint32_t mant = h & 0x3ffu;
@@ -42,11 +45,16 @@ __device__ static inline float qk_h2f(uint16_t h)
     union { uint32_t u; float f; } cvt;
     cvt.u = x;
     return cvt.f;
+#endif
 }
 
 __device__ static inline uint16_t qk_rd16(const uint8_t *p)
 {
+#ifdef KUDACC_PORTABLE
+    return *(const uint16_t *)p;
+#else
     return (uint16_t)(p[0] | (p[1] << 8));
+#endif
 }
 
 /* 6-bit packed scale/min of Q4_K sub-block j (0..7) from the 12 scale bytes */

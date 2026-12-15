@@ -28,6 +28,9 @@
 
 #define KFATBIN_KIND_CUBIN 1u /* NVIDIA cubin (KUDA ELF), arch = SM */
 #define KFATBIN_KIND_Q8B   2u /* q8b_kuda image, arch = Q8B_KUDA_ARCH */
+#define KFATBIN_KIND_RV64  3u /* RISC-V RV64+RVV PIC image (.rvk), arch = KUDA_ARCH_RV64 */
+
+#define KUDA_ARCH_RV64     900u
 
 #define KFATBIN_OK            0
 #define KFATBIN_ERR_IMAGE     (-1) /* malformed container / truncated entry */

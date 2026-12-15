@@ -32,6 +32,41 @@ extern "C" {
 __device__ static inline float q6k_row_dot(const uint8_t *row, const float *x,
                                            int nb)
 {
+#ifdef KUDACC_PORTABLE
+    float acc = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * 210;
+        float d = qk_h2f(qk_rd16(blk + 208));
+        const float *xb = x + (size_t)b * 256;
+        for (int n = 0; n < 256; n += 128) {
+            const uint8_t *ql = blk + n / 2;
+            const uint8_t *qh = blk + 128 + n / 4;
+            const int8_t *sc = (const int8_t *)(blk + 192) + n / 16;
+            for (int is = 0; is < 2; is++) {
+                float s0 = d * (float)sc[is];
+                float s1 = d * (float)sc[is + 2];
+                float s2 = d * (float)sc[is + 4];
+                float s3 = d * (float)sc[is + 6];
+                const uint8_t *ql0 = ql + is * 16;
+                const uint8_t *ql1 = ql0 + 32;
+                const uint8_t *qhp = qh + is * 16;
+                const float *x0 = xb + n + is * 16;
+                for (int l = 0; l < 16; l++) {
+                    uint8_t b0 = ql0[l], b1 = ql1[l], bh = qhp[l];
+                    int q0 = ((int)(b0 & 0xFu) | (((int)(bh)      & 3) << 4)) - 32;
+                    int q1 = ((int)(b1 & 0xFu) | (((int)(bh >> 2) & 3) << 4)) - 32;
+                    int q2 = ((int)(b0 >> 4)   | (((int)(bh >> 4) & 3) << 4)) - 32;
+                    int q3 = ((int)(b1 >> 4)   | (((int)(bh >> 6) & 3) << 4)) - 32;
+                    acc += (s0 * (float)q0) * x0[l]
+                         + (s1 * (float)q1) * x0[l + 32]
+                         + (s2 * (float)q2) * x0[l + 64]
+                         + (s3 * (float)q3) * x0[l + 96];
+                }
+            }
+        }
+    }
+    return acc;
+#else
     float acc = 0.0f;
     for (int b = 0; b < nb; b++) {
         const uint8_t *blk = row + b * 210;
@@ -52,6 +87,7 @@ __device__ static inline float q6k_row_dot(const uint8_t *row, const float *x,
         }
     }
     return acc;
+#endif
 }
 
 __device__ static inline float q6kr_row_dot(const uint8_t *W, const float *x,

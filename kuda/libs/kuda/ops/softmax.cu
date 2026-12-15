@@ -95,12 +95,15 @@ __global__ void softmax(const float *x, float *y, int rows, int cols)
         m = fmaxf(m, xr[j]);
     m = sm_block_reduce(m, red, 1);
     float s = 0.0f;
-    for (int j = tid; j < cols; j += blockDim.x)
-        s += expf(xr[j] - m);
+    for (int j = tid; j < cols; j += blockDim.x) {
+        float e = expf(xr[j] - m);
+        yr[j] = e;
+        s += e;
+    }
     s = sm_block_reduce(s, red, 0);
     float inv = 1.0f / s;
     for (int j = tid; j < cols; j += blockDim.x)
-        yr[j] = expf(xr[j] - m) * inv;
+        yr[j] *= inv;
 }
 #endif
 
