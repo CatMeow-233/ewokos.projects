@@ -172,9 +172,11 @@ static void emit_caps(void)
     c.feat[KCAP_FP16].hw = 1;
     /* fp64 arithmetic and conversions are implemented, run and board-verified
      * (route_topk bit-exact against nvcc; accprobe's double probes exact).
-     * FP64 is variable-latency and carries the MIO write scoreboard.  A double
-     * DIVISION is not lowered yet, so such kernels keep the declared
-     * narrowing -- this declares the arithmetic path, not all of fp64. */
+     * FP64 is variable-latency and carries the MIO write scoreboard.  Double
+     * division is lowered too (RCP64 + DFMA refinement) and is exact on the
+     * isolation probe, but idx_scores still shows a bounded 6-ULP residual
+     * against nvcc that lives in the float sqrtf path, so it stays declared
+     * divergent rather than bit-exact. */
     c.feat[KCAP_FP64].hw = 1;
     c.feat[KCAP_FP64].compiler = 1;
     c.feat[KCAP_FP64].runtime = 1;

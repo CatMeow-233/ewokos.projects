@@ -38,6 +38,15 @@ __global__ void p_dbl_rt(const float *W, const float *x, float *y, int N, int K)
     y[i] = (float)a;
 }
 
+/* fp64 division: divide by a runtime integer converted to double. */
+__global__ void p_dbl_div(const float *W, const float *x, float *y, int N, int K)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    double a = (double)W[(size_t)i * K];
+    y[i] = (float)(a / (double)K);
+}
+
 /* fp64 bisect 6: TWO live doubles, no fp64 arithmetic at all.  Separates
  * "two live 64-bit values break allocation" from "the ALU op breaks it". */
 __global__ void p_dbl_two(const float *W, const float *x, float *y, int N, int K)

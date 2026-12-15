@@ -1568,8 +1568,8 @@ int main(int argc, char **argv)
             }
             ref[i] = a; ref_add[i] = b;
         }
-        const char *kn[16] = { "p_dbl_cst", "p_dbl_rt", "p_dbl_one", "p_dbl_seed", "p_dbl_obs", "p_dbl_two", "p_dbl_add", "p_h2f_fixbreak", "p_h2f_bounded", "p_h2f_noguard", "p_flat", "p_if", "p_outer", "p_if_warp", "p_multi11", "p_dbl_fma" };
-        for (int t = 0; t < 16; t++) {
+        const char *kn[17] = { "p_dbl_cst", "p_dbl_rt", "p_dbl_one", "p_dbl_seed", "p_dbl_obs", "p_dbl_two", "p_dbl_div", "p_dbl_add", "p_h2f_fixbreak", "p_h2f_bounded", "p_h2f_noguard", "p_flat", "p_if", "p_outer", "p_if_warp", "p_multi11", "p_dbl_fma" };
+        for (int t = 0; t < 17; t++) {
             struct ctx c;
             ctx_init(&c);
             c.name = kn[t];
@@ -1608,7 +1608,7 @@ int main(int argc, char **argv)
                     if (((float *)c.hout[strcmp(kn[t], "p_multi11") == 0 ? 1 : 2])[i] != snap[i]) nd = 1;
             }
             printf("  %-10s y0=%.6f ref0=%.6f y1=%.6f y2=%.6f y3=%.6f%s\n",
-                   kn[t], g[0], strcmp(kn[t],"p_dbl_add")==0 ? ref_add[0] : strcmp(kn[t],"p_dbl_cst")==0 ? 3.5 : (strcmp(kn[t],"p_dbl_rt")==0||strcmp(kn[t],"p_dbl_one")==0) ? (double)W[0] : strcmp(kn[t],"p_dbl_seed")==0 ? (double)W[0]+1.0 : ref[0], g[1], g[2], g[3],
+                   kn[t], g[0], strcmp(kn[t],"p_dbl_add")==0 ? ref_add[0] : strcmp(kn[t],"p_dbl_cst")==0 ? 3.5 : (strcmp(kn[t],"p_dbl_rt")==0||strcmp(kn[t],"p_dbl_one")==0) ? (double)W[0] : strcmp(kn[t],"p_dbl_seed")==0 ? (double)W[0]+1.0 : strcmp(kn[t],"p_dbl_div")==0 ? (double)W[0]/(double)K : ref[0], g[1], g[2], g[3],
                    nd ? "  NONDET" : "");
             ctx_free(&c);
         }

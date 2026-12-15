@@ -156,7 +156,7 @@ if "$kudacc" --target qcom8gen3 -o "$work/fp64qc.kfatbin" "$work/fp64.cu" \
 else
     bad "qcom8gen3 must compile and declare narrowing"; tail -3 "$work/flogqc"
 fi
-# a double DIVISION is not lowered yet, so orin.nano keeps the narrowing there
+# double division is lowered too (RCP64 + cubic/linear DFMA refinement)
 cat > "$work/fp64div.cu" <<'CU'
 extern "C" __global__ void accdiv(const float *x, float *y, int n)
 {
@@ -167,10 +167,10 @@ extern "C" __global__ void accdiv(const float *x, float *y, int n)
 }
 CU
 if "$kudacc" --target orin.nano -o "$work/fp64d.kfatbin" "$work/fp64div.cu" \
-    >"$work/flogd" 2>&1 && grep -q "narrowed.*fp64" "$work/flogd"; then
-    ok "double division keeps the declared narrowing"
+    >"$work/flogd" 2>&1 && ! grep -q "narrowed.*fp64" "$work/flogd"; then
+    ok "double division is carried, not narrowed"
 else
-    bad "double division must still declare narrowing"; tail -3 "$work/flogd"
+    bad "double division must be carried"; tail -3 "$work/flogd"
 fi
 # a kernel with no 64-bit types must not claim any narrowing
 cat > "$work/clean.cu" <<'CU'
