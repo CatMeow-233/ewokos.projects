@@ -290,6 +290,10 @@ init_context(struct gl_context *ctx, unsigned glsl_version, bool is_es,
    /* Adreno 6xx runs f16 ALU at twice the f32 rate; the GEMV inner loops
     * are ALU-bound once several x columns share one weight read. */
    ctx->Extensions.AMD_gpu_shader_half_float = true;
+   /* GA10B has native FP64 (DADD/DMUL/DFMA/DSETP).  Accept `double` so a target
+    * that declares fp64 can carry it end to end; targets without it keep
+    * narrowing in codegen and never emit the type. */
+   ctx->Extensions.ARB_gpu_shader_fp64 = true;
    /* Hardware subgroup shuffle for the compute route: kudacc lowers CUDA
     * warp shuffles to GL_KHR_shader_subgroup_shuffle (the nv backend emits
     * SHFL, ir3 lowers subgroup ops).  Enable the feature/stage bits the
