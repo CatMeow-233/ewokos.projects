@@ -26,17 +26,13 @@ __device__ static inline float qk_h2f(uint16_t h)
     uint32_t mant = h & 0x3ffu;
     uint32_t x;
     if (exp == 0) {
-        if (mant == 0) {
-            x = sign;
-        } else {
-            exp = 127 - 15 + 1;
-            while (!(mant & 0x400u)) {
-                mant <<= 1;
-                exp--;
-            }
-            mant &= 0x3ffu;
-            x = sign | (exp << 23) | (mant << 13);
+        exp = 127 - 15 + 1;
+        while (mant != 0 && !(mant & 0x400u)) {
+            mant <<= 1;
+            exp--;
         }
+        uint32_t sub = sign | (exp << 23) | ((mant & 0x3ffu) << 13);
+        x = mant == 0 ? sign : sub;
     } else if (exp == 0x1f) {
         x = sign | 0x7f800000u | (mant << 13);
     } else {
@@ -54,6 +50,27 @@ __device__ static inline uint16_t qk_rd16(const uint8_t *p)
     return *(const uint16_t *)p;
 #else
     return (uint16_t)(p[0] | (p[1] << 8));
+#endif
+}
+
+__device__ static inline float qk_packed_h2f(uint16_t h)
+{
+#ifdef KUDA_SIM
+    return qk_h2f(h);
+#elif defined(__NVCC__)
+    return qk_h2f_hw(h);
+#else
+    /* kudacc's portable path avoids a normalization loop and the
+     * vector half-unpack operation unsupported by the sm_87 backend. */
+    uint32_t exp = (h >> 10) & 31u, fraction = h & 1023u;
+    uint32_t sign = (uint32_t)(h & 32768u) << 16;
+    uint32_t normal_mask = 0u - (uint32_t)(exp != 0);
+    uint32_t wide_exp = exp + 112u + 112u * (uint32_t)(exp == 31);
+    union { uint32_t u; float f; } value, subnormal;
+    subnormal.f = (float)fraction * 5.9604644775390625e-8f;  /* 2^-24 */
+    value.u = sign | ((((wide_exp << 23) | (fraction << 13)) & normal_mask) |
+                      (subnormal.u & ~normal_mask));
+    return value.f;
 #endif
 }
 

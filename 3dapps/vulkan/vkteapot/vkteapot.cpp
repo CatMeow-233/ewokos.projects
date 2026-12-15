@@ -136,6 +136,12 @@ static int g_gpu = 0;
 static int  mouse_x = 0, mouse_y = 0;
 static bool mouse_buttons[3] = { false, false, false };    /* left, right, mid */
 static bool key_ctrl = false, key_shift = false, key_alt = false, key_super = false;
+/* overlay visibility: a clean tap outside the HUD window toggles it */
+static bool g_show_ui = true;
+/* deferred quit: the Exit button runs inside the repaint callback (which holds
+ * the server painting lock), so it must NOT call xwin_close there or it
+ * deadlocks.  It sets this flag; loop() performs the close in main-loop context. */
+static bool g_quit = false;
 static ImGuiKey KeyCodeToImGuiKey(int keycode);
 
 /* present callback: blit the rendered swapchain image into the window graph. */
@@ -1151,6 +1157,10 @@ static void update_scene(float dt)
     memcpy(T.ubo.map, mvp, 64);
 }
 
+/* argv[2]=="nohud" skips the ImGui overlay (mirrors the GL twin's argv[4]
+ * knob) to A/B-measure its cost. */
+static int g_nohud = 0;
+
 /* record + submit + present one frame into swapchain image `idx`. */
 static void render_frame(uint32_t idx, float dt)
 {
@@ -1212,7 +1222,8 @@ static void render_frame(uint32_t idx, float dt)
     /* Draw the ImGui overlay into the same render pass, on top of the teapot.
      * The backend records its own pipeline binds / indexed draws into T.cmd,
      * so the overlay is presented by the identical swapchain blit. */
-    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), T.cmd);
+    if (!g_nohud)
+        ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), T.cmd);
 
     vkCmdEndRenderPass(T.cmd);
     if (vkEndCommandBuffer(T.cmd) != VK_SUCCESS) return;
@@ -1236,6 +1247,12 @@ static void render_frame(uint32_t idx, float dt)
 
 static void on_event(xwin_t *xwin, xevent_t *ev)
 {
+    if (g_nohud) {   /* no ImGui context: only the ESC quit path remains */
+        if (ev->type == XEVT_IM && ev->value.im.value == 27 &&
+            ev->state == XIM_STATE_PRESS)
+            xwin_close(xwin);
+        return;
+    }
     ImGuiIO& io = ImGui::GetIO();
 
     if (ev->type == XEVT_IM) {
@@ -1265,8 +1282,14 @@ static void on_event(xwin_t *xwin, xevent_t *ev)
 
         mouse_x = pos.x;
         mouse_y = pos.y;
-        if (button == MOUSE_BUTTON_LEFT)
+        if (button == MOUSE_BUTTON_LEFT) {
             mouse_buttons[0] = down;
+            /* a clean tap (CLICK, not a drag) outside the HUD toggles the
+             * overlay; when hidden, WantCaptureMouse is false everywhere so
+             * the next tap brings it back */
+            if (state == MOUSE_STATE_CLICK && !io.WantCaptureMouse)
+                g_show_ui = !g_show_ui;
+        }
         else if (button == MOUSE_BUTTON_RIGHT)
             mouse_buttons[1] = down;
         else if (button == MOUSE_BUTTON_MID)
@@ -1277,6 +1300,10 @@ static void on_event(xwin_t *xwin, xevent_t *ev)
 /* ---- fps accounting ------------------------------------------------------ */
 static int   fps_count = 0, fps = 0;
 static uint32_t last_tic = 0, last_frame_tic = 0;
+/* Optional FPS log path from argv[1], mirroring projects/3dapps/opengl/teapot:
+ * the exec channel does not forward stdout, so on-target FPS is measured by
+ * having the app write it to a device file once per second. */
+static const char* g_fpslog = NULL;
 
 static float frame_dt(void)
 {
@@ -1298,6 +1325,10 @@ static void update_fps(void)
         last_tic = low;
         fps = fps_count;   /* consumed by the ImGui overlay readout */
         fps_count = 0;
+        if (g_fpslog) {
+            FILE* fp = fopen(g_fpslog, "w");
+            if (fp) { fprintf(fp, "%d\n", fps); fclose(fp); }
+        }
     }
     fps_count++;
 }
@@ -1439,10 +1470,13 @@ static void process_imgui_frame(void)
     ImGuiIO& io = ImGui::GetIO();
 
     io.DisplaySize  = ImVec2((float)T.width, (float)T.height);
-    io.MousePos     = ImVec2((float)mouse_x, (float)mouse_y);
-    io.MouseDown[0] = mouse_buttons[0];
-    io.MouseDown[1] = mouse_buttons[1];
-    io.MouseDown[2] = mouse_buttons[2];
+    /* ImGui >= 1.87 ignores the legacy io.MousePos / io.MouseDown[] fields;
+     * the backend must queue events, otherwise no widget is ever clickable
+     * and io.WantCaptureMouse stays false. */
+    io.AddMousePosEvent((float)mouse_x, (float)mouse_y);
+    io.AddMouseButtonEvent(0, mouse_buttons[0]);
+    io.AddMouseButtonEvent(1, mouse_buttons[1]);
+    io.AddMouseButtonEvent(2, mouse_buttons[2]);
     io.KeyCtrl      = key_ctrl;
     io.KeyShift     = key_shift;
     io.KeyAlt       = key_alt;
@@ -1451,15 +1485,21 @@ static void process_imgui_frame(void)
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
 
-    ImGui::SetNextWindowPos(ImVec2(8.0f, 8.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowBgAlpha(0.55f);
-    ImGui::Begin("vkteapot", NULL,
-                 ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize);
-    ImGui::Text("FPS: %d", fps);
-    ImGui::TextColored(g_gpu ? ImVec4(0.40f, 1.00f, 0.55f, 1.0f)
-                             : ImVec4(1.00f, 0.70f, 0.30f, 1.0f),
-                       "Renderer: %s", g_gpu ? "GPU" : "CPU");
-    ImGui::End();
+    if (g_show_ui) {
+        ImGui::SetNextWindowPos(ImVec2(8.0f, 8.0f), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowBgAlpha(0.55f);
+        ImGui::Begin("vkteapot", NULL,
+                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::Text("FPS: %d", fps);
+        ImGui::TextColored(g_gpu ? ImVec4(0.40f, 1.00f, 0.55f, 1.0f)
+                                 : ImVec4(1.00f, 0.70f, 0.30f, 1.0f),
+                           "Renderer: %s", g_gpu ? "GPU" : "CPU");
+        if (ImGui::Button("Exit"))
+            g_quit = true;   /* closed by loop(), not here (repaint holds lock) */
+        ImGui::SameLine();
+        ImGui::TextUnformatted("(click outside to hide)");
+        ImGui::End();
+    }
 }
 
 static void on_repaint(xwin_t *xwin, graph_t *g)
@@ -1485,14 +1525,21 @@ static void on_repaint(xwin_t *xwin, graph_t *g)
     dt = frame_dt();
     /* Build and finish the ImGui frame first so its draw data is ready for
      * render_frame() to record into the scene command buffer. */
-    process_imgui_frame();
-    ImGui::Render();
+    if (!g_nohud) {
+        process_imgui_frame();
+        ImGui::Render();
+    }
     render_frame(idx, dt);
     update_fps();
 }
 
 static void loop(void *p)
 {
+    /* deferred Exit-button close: safe here (main-loop context, no paint lock) */
+    if (g_quit) {
+        xwin_close((xwin_t *)p);
+        return;
+    }
     xwin_repaint((xwin_t *)p);
     /* xwin_repaint already blocks on the server present handshake, so the loop
      * needs no frame-rate sleep of its own.  16ms here throttled vkteapot to
@@ -1536,7 +1583,8 @@ int main(int argc, char *argv[])
 {
     x_t x;
     xwin_t *xwin;
-    (void)argc; (void)argv;
+    if (argc > 1) g_fpslog = argv[1];   /* optional FPS log path (see g_fpslog) */
+    if (argc > 2 && strcmp(argv[2], "nohud") == 0) g_nohud = 1;
 
     if (build_teapot_geometry() != 0)
         return -1;
@@ -1549,7 +1597,7 @@ int main(int argc, char *argv[])
 
     /* ImGui's Vulkan backend reuses the scene device/queue/render pass, so it is
      * initialised only after init_vulkan() has populated T. */
-    init_imgui();
+    if (!g_nohud) init_imgui();
 
     x_init(&x, NULL);
     x.on_loop = loop;
@@ -1571,8 +1619,10 @@ int main(int argc, char *argv[])
     x_run(&x, xwin);
 
     /* Tear ImGui down before the Vulkan device it borrows is destroyed. */
-    ImGui_ImplVulkan_Shutdown();
-    ImGui::DestroyContext();
+    if (!g_nohud) {
+        ImGui_ImplVulkan_Shutdown();
+        ImGui::DestroyContext();
+    }
 
     xwin_destroy(xwin);
     cleanup_vulkan();

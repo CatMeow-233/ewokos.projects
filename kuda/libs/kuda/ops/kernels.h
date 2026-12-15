@@ -27,6 +27,9 @@ void attention_decode(const float *q, const float *K, const float *V,
                       float scale);
 
 void q4k_gemv(const uint8_t *W, const float *x, float *y, int N, int K);
+void q8_0_gemv(const uint8_t *W, const float *x, float *y, int N, int K);
+void q5k_gemv(const uint8_t *W, const float *x, float *y, int N, int K);
+void q8_0_row(const uint8_t *W, float *y, int row, int K);
 void q4k_gemvr(const uint8_t *W, const float *x, float *y, int N, int K);
 void q4k_gemv2r(const uint8_t *W, const float *x, float *y, int N, int K);
 void q4k_gemvc3r(const uint8_t *W, const float *x, float *y, int N, int K);
@@ -188,6 +191,14 @@ void rope_qk(float *xq, int rows_q, int heads_q, float *xk, int rows_k,
              int heads_k, int cols, int pos0, float base, const float *ff,
              int neox);
 void argmax_f32(const float *x, int n, int *out);
+/* MoE router selection on device (q4o moe.cpp route_topk): softmax (float
+ * probs, double ascending sum, float inv) -> top-k (strict >, lowest index
+ * wins ties) -> renorm with the 6.103515625e-5 weight-sum floor.  Emits the k
+ * selected ids + k normalized weights so decode reads back 2*k*4 bytes, not
+ * n_expert logits.  Bit-exact to the host q4e_route_topk; n_expert<=256,
+ * k<=16 (caller falls back to host selection outside that range). */
+void route_topk(const float *logits, int n_expert, int k,
+                int *ids, float *weights);
 
 /* Qwen3.5 linear attention (gated delta net) and gated full attention */
 void ssm_conv_silu(const float *x, float *state, const float *w, float *y,
@@ -198,5 +209,23 @@ void gdn_step(const float *qkv, const float *alpha, const float *beta,
 void rope_neox_part(float *x, int rows, int cols, int heads, int pos0,
                     float base, int n_rot);
 void sigmoid_mul(const float *x, const float *g, float *y, int n);
+
+/* QSA lightning indexer (q4o attention.cpp / kernels.metal idx_pool +
+ * idx_pool_rope / idx_scores).  idx_pool: thread b pools block p0+b from
+ * raw + b*kpool*D (the block's kpool contiguous RAW key rows) into
+ * pooled + (p0+b)*D: float mean -> grouped RMSnorm (double sum of squares,
+ * float inv, x*inv*w) -> partial NeoX rope at (p0+b)*kpool with theta
+ * accumulated by powf(base,-2/rot).  idx_scores: per-head index_q_norm +
+ * rope on the projected query q[IH*D] (normed+roped rows to qout), then
+ * score[p] = sum_h relu(q_h.pooled_p)*w, w pre-scaled 1/sqrt(D); IH*D <=
+ * 2048 (caller falls back to host outside that range).  Both bit-exact to
+ * the host q4e_idx_pool / q4e_idx_attend scoring (same FP order). */
+void idx_pool(const float *raw, const float *kn, float *pooled,
+              int D, int kpool, int rot, int p0, int n_blocks,
+              float base, float eps);
+void idx_scores(const float *q, const float *qn, float *qout,
+                const float *pooled, float *scores,
+                int D, int IH, int rot, int pos, int n_pool,
+                float base, float eps, float w);
 
 #endif /* KUDA_OPS_KERNELS_H */

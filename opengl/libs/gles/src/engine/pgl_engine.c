@@ -32,9 +32,9 @@
 #include "../glsl/glsl.h"
 #include "gles_gl_values.h"
 #include "gles_engine.h"
-#ifdef GLES_NEON_JIT
+#ifdef GLES_SHADER_JIT
 #include <stdlib.h>
-#include "neoncompiler.h"   /* CPU NEON shader JIT (neon_abi.h + pglcompiler.h) */
+#include "shaderjit.h"   /* CPU shader JIT (sjit_abi.h + pglcompiler.h) */
 #endif
 #include <ewoksys/klog.h>   /* slog: loud GPU-decline diagnostic (/dev/log) */
 
@@ -207,13 +207,13 @@ static int    g_active_unit = 0;
 /* Direct 1:1 fullscreen textured-blit fast-path (defined below).  Returns 1
  * when it fully handled the draw, 0 to fall through to the interpreter. */
 static int cpu_try_direct_blit(GLenum mode, GLint first, GLsizei count);
-#ifdef GLES_NEON_JIT
-static void neon_draw_prepare(void);
-static int neon_try_fullscreen(GLenum mode, GLint first, GLsizei count);
+#ifdef GLES_SHADER_JIT
+static void sjit_draw_prepare(void);
+static int sjit_try_fullscreen(GLenum mode, GLint first, GLsizei count);
 #endif
 static void interp_registry_fini(void);
-#ifdef GLES_NEON_JIT
-static void neon_registry_fini(void);
+#ifdef GLES_SHADER_JIT
+static void sjit_registry_fini(void);
 #endif
 
 #ifdef PGL_G3D
@@ -1290,9 +1290,9 @@ static void engine_draw_arrays(GEenum mode, GEint first, GEint count)
      * GPU-eligible, so the CPU draws them there too). */
     if (cpu_try_direct_blit(EMAP(prim_map, mode), first, count))
         return;
-#ifdef GLES_NEON_JIT
-    neon_draw_prepare();
-    if (neon_try_fullscreen(EMAP(prim_map, mode), first, count)) return;
+#ifdef GLES_SHADER_JIT
+    sjit_draw_prepare();
+    if (sjit_try_fullscreen(EMAP(prim_map, mode), first, count)) return;
 #endif
     pgl_DrawArrays(EMAP(prim_map, mode), first, count);
 }
@@ -1319,8 +1319,8 @@ static void engine_draw_elements(GEenum mode, GEint count, GEenum type, const vo
         return;
     gles_engine_gpu_flush();
 #endif
-#ifdef GLES_NEON_JIT
-    neon_draw_prepare();
+#ifdef GLES_SHADER_JIT
+    sjit_draw_prepare();
 #endif
     pgl_DrawElements(EMAP(prim_map, mode), count, EMAP(type_map, type), indices);
 }
@@ -1421,52 +1421,52 @@ typedef struct {
     int            st_time_off;   /* ublock offset of iGlobalTime             */
     int            st_res_off;    /* ublock offset of iResolution (vec3)      */
     int            st_ch_off[3];  /* ublock offsets of iChannel0..2, -1 absent */
-#ifdef GLES_NEON_JIT
+#ifdef GLES_SHADER_JIT
     /* CPU NEON shader-JIT fast-path (neoncompiler): the linked GLSL is
-     * compiled on-device to aarch64 NEON machine code and the FS runs as a
+     * compiled on-device to SIMD machine code (NEON or SSE2) and the FS runs as a
      * 4-lane kernel through portablegl's span-shader hook (see
      * pglSetProgramSpanShader).  Tried at link time for every program the
      * hand-written native matchers above did not claim; a decline keeps the
      * interpreter / native shadertoy port, so this can never mis-render.
-     * GPU-level tolerance, not bit-identity (neon_abi.h contract). */
-    int            neon_fs;          /* FS kernel attached (span hook live)   */
-    neon_fs_kernel neon_fs_fn;       /* JIT entry (== mapping base)           */
-    uint32_t       neon_fs_words;    /* code words, for neon_jit_free         */
-    neon_vs_kernel neon_vs_fn;
-    uint32_t       neon_vs_words;
-    uint32_t      *neon_vs_unif;
-    int            neon_vs_dirty;
-    int            neon_vs_attr[NEON_MAX_IO];
-    int            neon_vs_vary[NEON_MAX_IO];
-    int            neon_vs_uniform[GLSL_MAX_UNIFORMS];
-    struct pglc_program neon_prog;   /* owns code + bindings + stage meta     */
-    struct pglc_program neon_compute_prog;
-    neon_cs_kernel neon_cs_fn;
-    uint32_t *neon_cs_unif;
-    int neon_cs_attempted;
-    int neon_cs_uniform[GLSL_MAX_UNIFORMS];
-    uint32_t      *neon_unif_blob;   /* per-draw uniform dwords, packed by name */
-    uint32_t       neon_unif_dwords;
-    int            neon_unif_dirty;  /* set by glUniform* (notify_uniform_write) */
-    int            neon_npack;
+     * GPU-level tolerance, not bit-identity (sjit_abi.h contract). */
+    int            sjit_fs;          /* FS kernel attached (span hook live)   */
+    sjit_fs_kernel sjit_fs_fn;       /* JIT entry (== mapping base)           */
+    uint32_t       sjit_fs_words;    /* code words, for sjit_jit_free         */
+    sjit_vs_kernel sjit_vs_fn;
+    uint32_t       sjit_vs_words;
+    uint32_t      *sjit_vs_unif;
+    int            sjit_vs_dirty;
+    int            sjit_vs_attr[SJIT_MAX_IO];
+    int            sjit_vs_vary[SJIT_MAX_IO];
+    int            sjit_vs_uniform[GLSL_MAX_UNIFORMS];
+    struct pglc_program sjit_prog;   /* owns code + bindings + stage meta     */
+    struct pglc_program sjit_compute_prog;
+    sjit_cs_kernel sjit_cs_fn;
+    uint32_t *sjit_cs_unif;
+    int sjit_cs_attempted;
+    int sjit_cs_uniform[GLSL_MAX_UNIFORMS];
+    uint32_t      *sjit_unif_blob;   /* per-draw uniform dwords, packed by name */
+    uint32_t       sjit_unif_dwords;
+    int            sjit_unif_dirty;  /* set by glUniform* (notify_uniform_write) */
+    int            sjit_npack;
     struct {
-        uint32_t dword_off;          /* offset in the NEON uniform blob       */
+        uint32_t dword_off;          /* offset in the JIT uniform blob       */
         int      ublock_off;         /* float offset in the interpreter ublock */
         int      ncomp;
-    } neon_pack[GLSL_MAX_UNIFORMS];
-    int            neon_nsamplers;
-    int            neon_sampler_off[NEON_MAX_SAMPLERS]; /* sampler idx -> ublock cell */
-    neon_samp_ctx  neon_samp;
-    int            neon_nin;
+    } sjit_pack[GLSL_MAX_UNIFORMS];
+    int            sjit_nsamplers;
+    int            sjit_sampler_off[SJIT_MAX_SAMPLERS]; /* sampler idx -> ublock cell */
+    sjit_samp_ctx  sjit_samp;
+    int            sjit_nin;
     struct {
-        int kind;                    /* NEON_IN_* below                       */
+        int kind;                    /* SJIT_IN_* below                       */
         int slot;                    /* SoA slot in the kernel input planes   */
         int ncomp;
         int vary;                    /* interpreter varying slot (VARYING kind) */
-    } neon_in[NEON_MAX_IO];
-    int            neon_color_slot;  /* output SoA slot of gl_FragColor, -1 none */
-    int            neon_color_ncomp;
-    int            neon_depth_slot;  /* output SoA slot of gl_FragDepth, -1 none */
+    } sjit_in[SJIT_MAX_IO];
+    int            sjit_color_slot;  /* output SoA slot of gl_FragColor, -1 none */
+    int            sjit_color_ncomp;
+    int            sjit_depth_slot;  /* output SoA slot of gl_FragDepth, -1 none */
 #endif
 } interp_entry;
 
@@ -1531,8 +1531,8 @@ static void bridge_tex_sample(int unit, int dim, const float *coord,
     out_rgba[0] = c.x; out_rgba[1] = c.y; out_rgba[2] = c.z; out_rgba[3] = c.w;
 }
 
-#ifdef GLES_NEON_JIT
-static int neon_vertex(interp_entry *e, float *out, vec4 *attrs,
+#ifdef GLES_SHADER_JIT
+static int sjit_vertex(interp_entry *e, float *out, vec4 *attrs,
                        Shader_Builtins *b);
 #endif
 
@@ -1544,8 +1544,8 @@ static void interp_vert(float *vs_output, vec4 *vertex_attribs,
     int i, n;
     (void)uniforms;
     if (!e || !e->gp) return;
-#ifdef GLES_NEON_JIT
-    if (neon_vertex(e, vs_output, vertex_attribs, builtins)) return;
+#ifdef GLES_SHADER_JIT
+    if (sjit_vertex(e, vs_output, vertex_attribs, builtins)) return;
 #endif
 #ifdef PGL_G3D
     if (e->rw_native_vs) {
@@ -1610,8 +1610,8 @@ static void interp_registry_fini(void)
     int i;
     for (i = 0; i < GLES_MAX_INTERP; ++i)
         interp_free_executors(&g_reg[i]);
-#ifdef GLES_NEON_JIT
-    neon_registry_fini();
+#ifdef GLES_SHADER_JIT
+    sjit_registry_fini();
 #endif
 }
 
@@ -1683,82 +1683,82 @@ static void ff_shadertoy_frag(float *fs_input, Shader_Builtins *builtins, void *
 }
 
 /* ------------------------------------------------------------------ *
- * CPU NEON shader-JIT fast-path (GLES_NEON_JIT, aarch64 CPU targets)
+ * CPU shader-JIT fast-path (GLES_SHADER_JIT, aarch64/x86 CPU targets)
  *
- * The linked GLSL pair is compiled on-device to aarch64 NEON machine code
+ * The linked GLSL pair is compiled on-device to SIMD machine code (NEON or SSE2)
  * (neoncompiler, isomorphic to the raspi5 GLSL->NIR->V3D route) and the FS
  * runs as a 4-lane kernel through portablegl's span-shader hook.  Tried at
  * link time for every program the hand-written native matchers did not
  * claim; any decline keeps the interpreter / native shadertoy port.
- * GPU-level tolerance, not bit-identity (neon_abi.h).
+ * GPU-level tolerance, not bit-identity (sjit_abi.h).
  * ------------------------------------------------------------------ */
-#ifdef GLES_NEON_JIT
+#ifdef GLES_SHADER_JIT
 
 /* NIR semantic locations (vendored mesa shader_enums.h; this TU cannot
  * include mesa headers, so the few values it needs are spelled out). */
-#define NEON_VARYING_POS   0   /* VARYING_SLOT_POS: gl_FragCoord            */
-#define NEON_VARYING_FACE  24  /* VARYING_SLOT_FACE: gl_FrontFacing         */
-#define NEON_VARYING_PNTC  25  /* VARYING_SLOT_PNTC: gl_PointCoord          */
-#define NEON_VARYING_VAR0  32  /* VARYING_SLOT_VAR0: first user varying     */
-#define NEON_FRAG_DEPTH    0   /* FRAG_RESULT_DEPTH                         */
-#define NEON_FRAG_COLOR    2   /* FRAG_RESULT_COLOR (single-target alias)   */
-#define NEON_FRAG_DATA0    4   /* FRAG_RESULT_DATA0: gl_FragColor           */
+#define SJIT_VARYING_POS   0   /* VARYING_SLOT_POS: gl_FragCoord            */
+#define SJIT_VARYING_FACE  24  /* VARYING_SLOT_FACE: gl_FrontFacing         */
+#define SJIT_VARYING_PNTC  25  /* VARYING_SLOT_PNTC: gl_PointCoord          */
+#define SJIT_VARYING_VAR0  32  /* VARYING_SLOT_VAR0: first user varying     */
+#define SJIT_FRAG_DEPTH    0   /* FRAG_RESULT_DEPTH                         */
+#define SJIT_FRAG_COLOR    2   /* FRAG_RESULT_COLOR (single-target alias)   */
+#define SJIT_FRAG_DATA0    4   /* FRAG_RESULT_DATA0: gl_FragColor           */
 
 /* input plane kinds */
-enum { NEON_IN_FRAGCOORD = 0, NEON_IN_VARYING, NEON_IN_FACE, NEON_IN_PNTC };
+enum { SJIT_IN_FRAGCOORD = 0, SJIT_IN_VARYING, SJIT_IN_FACE, SJIT_IN_PNTC };
 
 /* per-lane texture bridge: sampler_index -> the sampler uniform's ublock
  * cell (.i holds the texture unit, exactly what the interpreter's ci()
  * reads) -> portablegl texture name -> the engine's own 2D sampler. */
-static void neon_tex_sample(void *user, uint32_t unit, float u, float v,
+static void sjit_tex_sample(void *user, uint32_t unit, float u, float v,
                             float rgba[4])
 {
     interp_entry *e = (interp_entry *)user;
-    int off = (unit < NEON_MAX_SAMPLERS) ? e->neon_sampler_off[unit] : -1;
+    int off = (unit < SJIT_MAX_SAMPLERS) ? e->sjit_sampler_off[unit] : -1;
     int tunit = (off >= 0) ? e->ublock[off].i : 0;
     vec4 c = texture2D(gles_engine_texture_for_unit(tunit), u, v);
     rgba[0] = c.x; rgba[1] = c.y; rgba[2] = c.z; rgba[3] = c.w;
 }
 
-/* Release everything the NEON path owns for an entry (JIT mapping, uniform
+/* Release everything the JIT path owns for an entry (JIT mapping, uniform
  * blob, compiler result).  Safe on an entry that never attached. */
-static void neon_detach(interp_entry *e)
+static void sjit_detach(interp_entry *e)
 {
-    if (e->neon_cs_fn)
-        neon_jit_free((void *)e->neon_cs_fn,
-                      e->neon_compute_prog.stage[PGLC_STAGE_COMPUTE].code_words);
-    e->neon_cs_fn = NULL;
-    free(e->neon_cs_unif);
-    e->neon_cs_unif = NULL;
-    neonc_program_free(&e->neon_compute_prog);
-    if (e->neon_vs_fn)
-        neon_jit_free((void *)e->neon_vs_fn, e->neon_vs_words);
-    e->neon_vs_fn = NULL;
-    free(e->neon_vs_unif);
-    e->neon_vs_unif = NULL;
-    if (e->neon_fs_fn) {
-        neon_jit_free((void *)e->neon_fs_fn, e->neon_fs_words);
-        e->neon_fs_fn = NULL;
+    if (e->sjit_cs_fn)
+        sjit_jit_free((void *)e->sjit_cs_fn,
+                      e->sjit_compute_prog.stage[PGLC_STAGE_COMPUTE].code_words);
+    e->sjit_cs_fn = NULL;
+    free(e->sjit_cs_unif);
+    e->sjit_cs_unif = NULL;
+    sjit_program_free(&e->sjit_compute_prog);
+    if (e->sjit_vs_fn)
+        sjit_jit_free((void *)e->sjit_vs_fn, e->sjit_vs_words);
+    e->sjit_vs_fn = NULL;
+    free(e->sjit_vs_unif);
+    e->sjit_vs_unif = NULL;
+    if (e->sjit_fs_fn) {
+        sjit_jit_free((void *)e->sjit_fs_fn, e->sjit_fs_words);
+        e->sjit_fs_fn = NULL;
     }
-    free(e->neon_unif_blob);
-    e->neon_unif_blob = NULL;
-    neonc_program_free(&e->neon_prog);
-    e->neon_fs = 0;
+    free(e->sjit_unif_blob);
+    e->sjit_unif_blob = NULL;
+    sjit_program_free(&e->sjit_prog);
+    e->sjit_fs = 0;
 }
 
-/* Context teardown: release every entry's NEON resources. */
-static void neon_registry_fini(void)
+/* Context teardown: release every entry's JIT resources. */
+static void sjit_registry_fini(void)
 {
     int i;
     for (i = 0; i < GLES_MAX_INTERP; ++i)
         if (g_reg[i].in_use)
-            neon_detach(&g_reg[i]);
+            sjit_detach(&g_reg[i]);
 }
 
 /* The span-shader trampoline: AoS varyings -> SoA input planes, lazy uniform
  * blob repack, one 4-lane FS kernel call, SoA outputs -> per-lane colour /
  * depth / alive.  Killed lanes' outputs are never read. */
-static void neon_span_frag(void *user, int n,
+static void sjit_span_frag(void *user, int n,
                            const float *const fs_in[4],
                            const float fragcoord[4][4],
                            int front_facing,
@@ -1767,35 +1767,35 @@ static void neon_span_frag(void *user, int n,
                            unsigned *alive)
 {
     interp_entry *e = (interp_entry *)user;
-    /* slot stride is 4 planes of 4 lanes (neon_abi.h) */
-    float in_planes[NEON_MAX_IO * 16];
-    float out_planes[NEON_MAX_IO * 16];
+    /* slot stride is 4 planes of 4 lanes (sjit_abi.h) */
+    float in_planes[SJIT_MAX_IO * 16];
+    float out_planes[SJIT_MAX_IO * 16];
     uint32_t lane_mask = (1u << n) - 1u;
     uint32_t alive_k = 0;
     int i, l, cc;
 
     *alive = 0;
-    if (!e || !e->neon_fs_fn || n < 1 || n > 4) return;
+    if (!e || !e->sjit_fs_fn || n < 1 || n > 4) return;
 
-    if (e->neon_unif_dirty) {
-        memset(e->neon_unif_blob, 0, (size_t)e->neon_unif_dwords * 4);
-        for (i = 0; i < e->neon_npack; ++i)
-            memcpy((char *)e->neon_unif_blob + e->neon_pack[i].dword_off * 4,
-                   &e->ublock[e->neon_pack[i].ublock_off],
-                   (size_t)e->neon_pack[i].ncomp * 4);
-        e->neon_unif_dirty = 0;
+    if (e->sjit_unif_dirty) {
+        memset(e->sjit_unif_blob, 0, (size_t)e->sjit_unif_dwords * 4);
+        for (i = 0; i < e->sjit_npack; ++i)
+            memcpy((char *)e->sjit_unif_blob + e->sjit_pack[i].dword_off * 4,
+                   &e->ublock[e->sjit_pack[i].ublock_off],
+                   (size_t)e->sjit_pack[i].ncomp * 4);
+        e->sjit_unif_dirty = 0;
     }
 
     memset(in_planes, 0, sizeof(in_planes));
-    for (i = 0; i < e->neon_nin; ++i) {
-        float *base = in_planes + e->neon_in[i].slot * 16;
+    for (i = 0; i < e->sjit_nin; ++i) {
+        float *base = in_planes + e->sjit_in[i].slot * 16;
         for (l = 0; l < n; ++l) {
-            for (cc = 0; cc < e->neon_in[i].ncomp; ++cc) {
+            for (cc = 0; cc < e->sjit_in[i].ncomp; ++cc) {
                 float v;
-                switch (e->neon_in[i].kind) {
-                case NEON_IN_FRAGCOORD: v = fragcoord[l][cc]; break;
-                case NEON_IN_VARYING:   v = fs_in[l][e->neon_in[i].vary * 4 + cc]; break;
-                case NEON_IN_FACE: {
+                switch (e->sjit_in[i].kind) {
+                case SJIT_IN_FRAGCOORD: v = fragcoord[l][cc]; break;
+                case SJIT_IN_VARYING:   v = fs_in[l][e->sjit_in[i].vary * 4 + cc]; break;
+                case SJIT_IN_FACE: {
                     uint32_t bits = front_facing ? 1u : 0u;
                     memcpy(&v, &bits, sizeof(v));
                     break;
@@ -1807,16 +1807,16 @@ static void neon_span_frag(void *user, int n,
         }
     }
 
-    e->neon_fs_fn(in_planes, e->neon_unif_blob,
-                  e->neon_nsamplers ? &e->neon_samp : NULL,
+    e->sjit_fs_fn(in_planes, e->sjit_unif_blob,
+                  e->sjit_nsamplers ? &e->sjit_samp : NULL,
                   out_planes, lane_mask, &alive_k);
 
     *alive = alive_k & lane_mask;
     for (l = 0; l < n; ++l) {
         if (!(alive_k & (1u << l))) continue;
-        if (e->neon_color_slot >= 0) {
-            const float *cb = out_planes + e->neon_color_slot * 16;
-            int nc = e->neon_color_ncomp;
+        if (e->sjit_color_slot >= 0) {
+            const float *cb = out_planes + e->sjit_color_slot * 16;
+            int nc = e->sjit_color_ncomp;
             fragcolor[l][0] = cb[0 * 4 + l];
             fragcolor[l][1] = (nc > 1) ? cb[1 * 4 + l] : 0.0f;
             fragcolor[l][2] = (nc > 2) ? cb[2 * 4 + l] : 0.0f;
@@ -1825,8 +1825,8 @@ static void neon_span_frag(void *user, int n,
             fragcolor[l][0] = fragcolor[l][1] = fragcolor[l][2] = 0.0f;
             fragcolor[l][3] = 1.0f;
         }
-        fragdepth[l] = (e->neon_depth_slot >= 0)
-                     ? out_planes[e->neon_depth_slot * 16 + l]
+        fragdepth[l] = (e->sjit_depth_slot >= 0)
+                     ? out_planes[e->sjit_depth_slot * 16 + l]
                      : fragcoord[l][2];
     }
 }
@@ -1834,11 +1834,11 @@ static void neon_span_frag(void *user, int n,
 /* Without coordinate derivatives, LOD-zero sampling is equivalent only when
  * minification and magnification use the same non-mipmapped filter. Recheck
  * every draw because texture bindings and sampler uniforms are mutable. */
-static int neon_sampling_safe(const interp_entry *e)
+static int sjit_sampling_safe(const interp_entry *e)
 {
     int i;
-    for (i = 0; i < e->neon_nsamplers; ++i) {
-        int unit = e->ublock[e->neon_sampler_off[i]].i;
+    for (i = 0; i < e->sjit_nsamplers; ++i) {
+        int unit = e->ublock[e->sjit_sampler_off[i]].i;
         GLuint name = gles_engine_texture_for_unit(unit);
         const glTexture *t;
         if (!name || name >= (GLuint)g_ctx.textures.size) return 0;
@@ -1849,26 +1849,26 @@ static int neon_sampling_safe(const interp_entry *e)
     return 1;
 }
 
-static void neon_draw_prepare(void)
+static void sjit_draw_prepare(void)
 {
     interp_entry *e = g_active;
-    if (e && e->neon_fs)
-        pglSetProgramSpanShader(e->pgl_id, neon_sampling_safe(e) ? neon_span_frag : NULL, e);
+    if (e && e->sjit_fs)
+        pglSetProgramSpanShader(e->pgl_id, sjit_sampling_safe(e) ? sjit_span_frag : NULL, e);
 }
 
 /* Vertex inputs and linked outputs are matched by identifier, never by the
  * frontend's compacted locations. Unsupported builtins keep the interpreter. */
-static void neon_attach_vs(interp_entry *e)
+static void sjit_attach_vs(interp_entry *e)
 {
-    const struct pglc_stage *st = &e->neon_prog.stage[PGLC_STAGE_VERTEX];
-    const neon_stage_meta *m = st->backend;
+    const struct pglc_stage *st = &e->sjit_prog.stage[PGLC_STAGE_VERTEX];
+    const sjit_stage_meta *m = st->backend;
     glsl_program *gp = e->gp;
     unsigned i;
     int k, position = 0;
-    if (getenv("NEON_JIT_LOG")) {
-        fprintf(stderr, "NEONJIT GL VS: words=%u inputs=%u outputs=%u uniforms=%u %s\n",
+    if (getenv("SJIT_JIT_LOG")) {
+        fprintf(stderr, "SHADERJIT GL VS: words=%u inputs=%u outputs=%u uniforms=%u %s\n",
                 st->code_words, m ? m->num_inputs : 0, m ? m->num_outputs : 0,
-                st->num_uniform_bindings, e->neon_prog.log);
+                st->num_uniform_bindings, e->sjit_prog.log);
         if (m) {
             for (i = 0; i < m->num_inputs; ++i)
                 fprintf(stderr, "  input %s loc=%u comps=%u\n", m->inputs[i].name,
@@ -1881,20 +1881,20 @@ static void neon_attach_vs(interp_entry *e)
     if (!st->code_words || !m || m->num_samplers ||
         st->num_uniform_bindings > GLSL_MAX_UNIFORMS) return;
     for (i = 0; i < m->num_inputs; ++i) {
-        const neon_io_map *io = &m->inputs[i];
+        const sjit_io_map *io = &m->inputs[i];
         int loc = -1;
-        if (io->slot >= NEON_MAX_IO || io->num_components > 4) return;
+        if (io->slot >= SJIT_MAX_IO || io->num_components > 4) return;
         for (k = 0; k < gp->nattribs; ++k)
             if (!strcmp(io->name, gp->attribs[k].name))
                 loc = gp->attribs[k].loc;
         if (loc < 0 || loc >= GLSL_MAX_ATTRIBS) return;
-        e->neon_vs_attr[i] = loc;
+        e->sjit_vs_attr[i] = loc;
     }
     for (i = 0; i < m->num_outputs; ++i) {
-        const neon_io_map *io = &m->outputs[i];
+        const sjit_io_map *io = &m->outputs[i];
         int vary = -1;
-        if (io->slot >= NEON_MAX_IO || io->num_components > 4) return;
-        if (io->location == NEON_VARYING_POS) {
+        if (io->slot >= SJIT_MAX_IO || io->num_components > 4) return;
+        if (io->location == SJIT_VARYING_POS) {
             if (io->num_components != 4) return;
             position = 1;
         } else if (io->location == 12 && io->num_components == 1) {
@@ -1904,7 +1904,7 @@ static void neon_attach_vs(interp_entry *e)
                 if (!strcmp(io->name, gp->varyings[k].name)) vary = k;
             if (vary < 0) return;
         }
-        e->neon_vs_vary[i] = vary;
+        e->sjit_vs_vary[i] = vary;
     }
     if (!position) return;
     for (i = 0; i < st->num_uniform_bindings; ++i) {
@@ -1914,67 +1914,67 @@ static void neon_attach_vs(interp_entry *e)
             b->num_components != (unsigned)gp->uniforms[k].ncomp ||
             b->dword_offset + b->num_components > st->uniform_blob_dwords)
             return;
-        e->neon_vs_uniform[i] = gp->uniforms[k].offset;
+        e->sjit_vs_uniform[i] = gp->uniforms[k].offset;
     }
-    e->neon_vs_unif = calloc(st->uniform_blob_dwords ? st->uniform_blob_dwords : 1, 4);
-    if (!e->neon_vs_unif) return;
-    e->neon_vs_fn = (neon_vs_kernel)neon_jit_load(st->code, st->code_words, NULL, 0);
-    if (!e->neon_vs_fn) {
-        free(e->neon_vs_unif);
-        e->neon_vs_unif = NULL;
+    e->sjit_vs_unif = calloc(st->uniform_blob_dwords ? st->uniform_blob_dwords : 1, 4);
+    if (!e->sjit_vs_unif) return;
+    e->sjit_vs_fn = (sjit_vs_kernel)sjit_jit_load(st->code, st->code_words, NULL, 0);
+    if (!e->sjit_vs_fn) {
+        free(e->sjit_vs_unif);
+        e->sjit_vs_unif = NULL;
         return;
     }
-    e->neon_vs_words = st->code_words;
-    e->neon_vs_dirty = 1;
+    e->sjit_vs_words = st->code_words;
+    e->sjit_vs_dirty = 1;
 }
 
-static int neon_vertex(interp_entry *e, float *out, vec4 *attrs,
+static int sjit_vertex(interp_entry *e, float *out, vec4 *attrs,
                        Shader_Builtins *b)
 {
     const struct pglc_stage *st;
-    const neon_stage_meta *m;
-    float in[NEON_MAX_IO * 16] = {0}, result[NEON_MAX_IO * 16] = {0};
+    const sjit_stage_meta *m;
+    float in[SJIT_MAX_IO * 16] = {0}, result[SJIT_MAX_IO * 16] = {0};
     unsigned i, cc;
-    if (!e->neon_vs_fn) return 0;
-    st = &e->neon_prog.stage[PGLC_STAGE_VERTEX];
+    if (!e->sjit_vs_fn) return 0;
+    st = &e->sjit_prog.stage[PGLC_STAGE_VERTEX];
     m = st->backend;
-    if (e->neon_vs_dirty) {
+    if (e->sjit_vs_dirty) {
         for (i = 0; i < st->num_uniform_bindings; ++i) {
             const struct pglc_uniform_binding *u = &st->uniform_bindings[i];
-            memcpy(e->neon_vs_unif + u->dword_offset,
-                   e->ublock + e->neon_vs_uniform[i], u->num_components * 4);
+            memcpy(e->sjit_vs_unif + u->dword_offset,
+                   e->ublock + e->sjit_vs_uniform[i], u->num_components * 4);
         }
-        e->neon_vs_dirty = 0;
+        e->sjit_vs_dirty = 0;
     }
     for (i = 0; i < m->num_inputs; ++i)
         for (cc = 0; cc < m->inputs[i].num_components; ++cc)
             in[m->inputs[i].slot * 16 + cc * 4] =
-                (&attrs[e->neon_vs_attr[i]].x)[cc];
-    e->neon_vs_fn(in, e->neon_vs_unif, result, 1);
+                (&attrs[e->sjit_vs_attr[i]].x)[cc];
+    e->sjit_vs_fn(in, e->sjit_vs_unif, result, 1);
     memset(out, 0, e->gp->nvaryings * 4 * sizeof(float));
     for (i = 0; i < m->num_outputs; ++i) {
         /* PortableGL, like the interpreter bridge, uses fixed point size. */
-        if (e->neon_vs_vary[i] == -2) continue;
-        float *dst = e->neon_vs_vary[i] == -1 ? &b->gl_Position.x
-                                             : out + e->neon_vs_vary[i] * 4;
+        if (e->sjit_vs_vary[i] == -2) continue;
+        float *dst = e->sjit_vs_vary[i] == -1 ? &b->gl_Position.x
+                                             : out + e->sjit_vs_vary[i] * 4;
         for (cc = 0; cc < m->outputs[i].num_components; ++cc)
             dst[cc] = result[m->outputs[i].slot * 16 + cc * 4];
     }
     return 1;
 }
 
-/* Compile + reflect + attach the NEON FS for a freshly created interpreted
+/* Compile + reflect + attach the JIT FS for a freshly created interpreted
  * program.  Returns 1 on success (span hook live), 0 on any decline (the
  * caller keeps its existing path; nothing is left attached). */
-static int neon_attach_fs(interp_entry *e, GLuint id)
+static int sjit_attach_fs(interp_entry *e, GLuint id)
 {
     glsl_program *gp = e->gp;
-    struct pglc_program *res = &e->neon_prog;
+    struct pglc_program *res = &e->sjit_prog;
     const struct pglc_stage *fs;
-    const neon_stage_meta *meta;
+    const sjit_stage_meta *meta;
     int i, k, nsamp;
 
-    const char *enabled = getenv("NEON_JIT");
+    const char *enabled = getenv("SJIT_JIT");
     if (enabled && !strcmp(enabled, "0")) return 0;
     if (!gp->vs || !gp->fs || !gp->vs->source || !gp->fs->source) return 0;
 
@@ -1986,27 +1986,27 @@ static int neon_attach_fs(interp_entry *e, GLuint id)
              gp->vs->globals[i].type == T_SAMPLERCUBE))
             return 0;
 
-    if (!neonc_compile_glsl(gp->vs->source, gp->fs->source, res)) {
-        slog("NEONJIT: prog %d decline: %s\n", id, res->log);
-        neonc_program_free(res);
+    if (!sjit_compile_glsl(gp->vs->source, gp->fs->source, res)) {
+        slog("SHADERJIT: prog %d decline: %s\n", id, res->log);
+        sjit_program_free(res);
         return 0;
     }
-    neon_attach_vs(e);
+    sjit_attach_vs(e);
     fs = &res->stage[PGLC_STAGE_FRAGMENT];
     if (fs->code_words == 0 || !fs->backend) goto decline;
-    meta = (const neon_stage_meta *)fs->backend;
+    meta = (const sjit_stage_meta *)fs->backend;
 
     /* outputs: exactly gl_FragColor (+ optional gl_FragDepth) */
-    e->neon_color_slot = -1;
-    e->neon_color_ncomp = 0;
-    e->neon_depth_slot = -1;
+    e->sjit_color_slot = -1;
+    e->sjit_color_ncomp = 0;
+    e->sjit_depth_slot = -1;
     for (i = 0; i < (int)meta->num_outputs; ++i) {
-        const neon_io_map *m = &meta->outputs[i];
-        if (m->location == NEON_FRAG_DATA0 || m->location == NEON_FRAG_COLOR) {
-            e->neon_color_slot = (int)m->slot;
-            e->neon_color_ncomp = (int)m->num_components;
-        } else if (m->location == NEON_FRAG_DEPTH) {
-            e->neon_depth_slot = (int)m->slot;
+        const sjit_io_map *m = &meta->outputs[i];
+        if (m->location == SJIT_FRAG_DATA0 || m->location == SJIT_FRAG_COLOR) {
+            e->sjit_color_slot = (int)m->slot;
+            e->sjit_color_ncomp = (int)m->num_components;
+        } else if (m->location == SJIT_FRAG_DEPTH) {
+            e->sjit_depth_slot = (int)m->slot;
         } else {
             goto decline;   /* MRT / stencil out: portablegl has no route */
         }
@@ -2015,19 +2015,19 @@ static int neon_attach_fs(interp_entry *e, GLuint id)
     /* inputs: gl_FragCoord, user varyings BY NAME (the NIR linker compacts
      * unused producer outputs, so generic slot indices need not match the
      * interpreter's declaration-order slots), gl_FrontFacing, gl_PointCoord */
-    e->neon_nin = 0;
+    e->sjit_nin = 0;
     for (i = 0; i < (int)meta->num_inputs; ++i) {
-        const neon_io_map *m = &meta->inputs[i];
+        const sjit_io_map *m = &meta->inputs[i];
         int kind, vary = -1;
-        if (m->slot >= NEON_MAX_IO || m->num_components > 4 || m->flat) goto decline;
-        if (m->location == NEON_VARYING_POS) {
-            kind = NEON_IN_FRAGCOORD;
-        } else if (m->location == NEON_VARYING_FACE) {
-            kind = NEON_IN_FACE;
-        } else if (m->location == NEON_VARYING_PNTC) {
-            kind = NEON_IN_PNTC;
-        } else if (m->location >= NEON_VARYING_VAR0) {
-            kind = NEON_IN_VARYING;
+        if (m->slot >= SJIT_MAX_IO || m->num_components > 4 || m->flat) goto decline;
+        if (m->location == SJIT_VARYING_POS) {
+            kind = SJIT_IN_FRAGCOORD;
+        } else if (m->location == SJIT_VARYING_FACE) {
+            kind = SJIT_IN_FACE;
+        } else if (m->location == SJIT_VARYING_PNTC) {
+            kind = SJIT_IN_PNTC;
+        } else if (m->location >= SJIT_VARYING_VAR0) {
+            kind = SJIT_IN_VARYING;
             for (k = 0; k < gp->nvaryings; ++k)
                 if (!strcmp(gp->varyings[k].name, m->name)) { vary = k; break; }
             if (vary < 0) goto decline;
@@ -2035,11 +2035,11 @@ static int neon_attach_fs(interp_entry *e, GLuint id)
         } else {
             goto decline;
         }
-        e->neon_in[e->neon_nin].kind = kind;
-        e->neon_in[e->neon_nin].slot = (int)m->slot;
-        e->neon_in[e->neon_nin].ncomp = (int)m->num_components;
-        e->neon_in[e->neon_nin].vary = vary;
-        e->neon_nin++;
+        e->sjit_in[e->sjit_nin].kind = kind;
+        e->sjit_in[e->sjit_nin].slot = (int)m->slot;
+        e->sjit_in[e->sjit_nin].ncomp = (int)m->num_components;
+        e->sjit_in[e->sjit_nin].vary = vary;
+        e->sjit_nin++;
     }
 
     /* Match sampler identity after linker compaction, not declaration order. */
@@ -2048,64 +2048,64 @@ static int neon_attach_fs(interp_entry *e, GLuint id)
         int u = glsl_uniform_index(gp, meta->sampler_names[i]);
         if (u < 0 || !gp->uniforms[u].is_sampler || gp->uniforms[u].array_len > 0)
             goto decline;
-        e->neon_sampler_off[i] = gp->uniforms[u].offset;
+        e->sjit_sampler_off[i] = gp->uniforms[u].offset;
     }
-    e->neon_nsamplers = nsamp;
-    e->neon_samp.user = e;
-    e->neon_samp.sample2D = neon_tex_sample;
+    e->sjit_nsamplers = nsamp;
+    e->sjit_samp.user = e;
+    e->sjit_samp.sample2D = sjit_tex_sample;
 
-    /* uniform blob pack map: NEON binding name -> interpreter ublock offset.
+    /* uniform blob pack map: JIT binding name -> interpreter ublock offset.
      * Array uniforms keep per-element interpreter entries the single mesa
      * binding cannot address; decline them (the interpreter handles them). */
     if (fs->num_uniform_bindings > GLSL_MAX_UNIFORMS) goto decline;
-    e->neon_npack = 0;
+    e->sjit_npack = 0;
     for (i = 0; i < (int)fs->num_uniform_bindings; ++i) {
         const struct pglc_uniform_binding *b = &fs->uniform_bindings[i];
         int u = glsl_uniform_index(gp, b->name);
         if (u < 0) goto decline;
         if (gp->uniforms[u].array_len > 0) goto decline;
         if ((int)b->num_components != gp->uniforms[u].ncomp) goto decline;
-        e->neon_pack[e->neon_npack].dword_off = b->dword_offset;
-        e->neon_pack[e->neon_npack].ublock_off = gp->uniforms[u].offset;
-        e->neon_pack[e->neon_npack].ncomp = gp->uniforms[u].ncomp;
-        e->neon_npack++;
+        e->sjit_pack[e->sjit_npack].dword_off = b->dword_offset;
+        e->sjit_pack[e->sjit_npack].ublock_off = gp->uniforms[u].offset;
+        e->sjit_pack[e->sjit_npack].ncomp = gp->uniforms[u].ncomp;
+        e->sjit_npack++;
     }
-    e->neon_unif_dwords = fs->uniform_blob_dwords;
-    e->neon_unif_blob = (uint32_t *)calloc(e->neon_unif_dwords ? e->neon_unif_dwords : 1, 4);
-    if (!e->neon_unif_blob) goto decline;
-    e->neon_unif_dirty = 1;
+    e->sjit_unif_dwords = fs->uniform_blob_dwords;
+    e->sjit_unif_blob = (uint32_t *)calloc(e->sjit_unif_dwords ? e->sjit_unif_dwords : 1, 4);
+    if (!e->sjit_unif_blob) goto decline;
+    e->sjit_unif_dirty = 1;
 
-    /* helper addresses were patched in-process by neonc_compile_glsl; the
+    /* helper addresses were patched in-process by sjit_compile_glsl; the
      * loader only maps RW -> copies -> RX -> cache-sync. */
-    e->neon_fs_fn = (neon_fs_kernel)neon_jit_load(fs->code, fs->code_words, NULL, 0);
-    if (!e->neon_fs_fn) goto decline;
-    e->neon_fs_words = fs->code_words;
+    e->sjit_fs_fn = (sjit_fs_kernel)sjit_jit_load(fs->code, fs->code_words, NULL, 0);
+    if (!e->sjit_fs_fn) goto decline;
+    e->sjit_fs_words = fs->code_words;
 
-    pglSetProgramSpanShader(id, neon_span_frag, e);
-    e->neon_fs = 1;
-    slog("NEONJIT: prog %d FS attached (%u words, %d uniforms, %d samplers)\n",
-         id, fs->code_words, e->neon_npack, nsamp);
-    if (getenv("NEON_JIT_LOG"))
-        fprintf(stderr, "NEONJIT GL: VS=%d FS=1 words=%u\n", e->neon_vs_fn != NULL, fs->code_words);
+    pglSetProgramSpanShader(id, sjit_span_frag, e);
+    e->sjit_fs = 1;
+    slog("SHADERJIT: prog %d FS attached (%u words, %d uniforms, %d samplers)\n",
+         id, fs->code_words, e->sjit_npack, nsamp);
+    if (getenv("SJIT_JIT_LOG"))
+        fprintf(stderr, "SHADERJIT GL: VS=%d FS=1 words=%u\n", e->sjit_vs_fn != NULL, fs->code_words);
     return 1;
 
 decline:
-    slog("NEONJIT: prog %d FS reflection decline\n", id);
-    free(e->neon_unif_blob);
-    e->neon_unif_blob = NULL;
-    if (!e->neon_vs_fn) neon_detach(e);
+    slog("SHADERJIT: prog %d FS reflection decline\n", id);
+    free(e->sjit_unif_blob);
+    e->sjit_unif_blob = NULL;
+    if (!e->sjit_vs_fn) sjit_detach(e);
     return 0;
 }
-#endif /* GLES_NEON_JIT */
+#endif /* GLES_SHADER_JIT */
 
-/* Called by the GLES2 uniform setters after any glUniform* write: the NEON
+/* Called by the GLES2 uniform setters after any glUniform* write: the JIT
  * per-draw uniform blob is repacked lazily on the next span batch. */
 void gles_engine_notify_uniform_write(void)
 {
-#ifdef GLES_NEON_JIT
+#ifdef GLES_SHADER_JIT
     if (g_active) {
-        g_active->neon_unif_dirty = 1;
-        g_active->neon_vs_dirty = 1;
+        g_active->sjit_unif_dirty = 1;
+        g_active->sjit_vs_dirty = 1;
     }
 #endif
 }
@@ -2149,9 +2149,9 @@ void gles_engine_delete_program(GEuint program)
     if (e) {
         if (g_active == e) pglSetVertexExecutor(NULL, NULL);
         interp_free_executors(e);
-#ifdef GLES_NEON_JIT
+#ifdef GLES_SHADER_JIT
         pglSetProgramSpanShader(program, NULL, NULL);
-        neon_detach(e);
+        sjit_detach(e);
 #endif
         e->in_use = 0;
         if (g_active == e) g_active = NULL;
@@ -2175,9 +2175,9 @@ void gles_engine_release_interpreted_program(GEuint program)
     if (e) {
         if (g_active == e) pglSetVertexExecutor(NULL, NULL);
         interp_free_executors(e);
-#ifdef GLES_NEON_JIT
+#ifdef GLES_SHADER_JIT
         pglSetProgramSpanShader(program, NULL, NULL);
-        neon_detach(e);
+        sjit_detach(e);
 #endif
         e->in_use = 0;
         if (g_active == e) g_active = NULL;
@@ -2681,15 +2681,15 @@ GEuint gles_engine_create_interpreted_program(struct glsl_program *gp,
     e->st_ch_off[0] = shadertoy ? st_ch[0] : -1;
     e->st_ch_off[1] = shadertoy ? st_ch[1] : -1;
     e->st_ch_off[2] = shadertoy ? st_ch[2] : -1;
-#ifdef GLES_NEON_JIT
-    /* NEON shader JIT: try every program the hand-written native matchers
+#ifdef GLES_SHADER_JIT
+    /* shader JIT: try every program the hand-written native matchers
      * did not claim (gouraud/lit-gouraud/texblit are trivial shaders whose
      * native C is already optimal, and the direct-blit repack keys on
      * e->texblit).  On success the FS span hook supersedes the interpreter
      * AND the native shadertoy port for triangle fill; points/lines keep
      * the registered frag_func.  A decline leaves everything as it was. */
     if (!gouraud && !litgou && !texblit)
-        neon_attach_fs(e, id);
+        sjit_attach_fs(e, id);
 #endif
     return id;
 }
@@ -2733,23 +2733,23 @@ static int blit_read_attrib(const glVertex_Attrib *v, GLsizei vi, float *out, in
     return 1;
 }
 
-#ifdef GLES_NEON_JIT
+#ifdef GLES_SHADER_JIT
 /* Fullscreen compute is selected from actual transformed geometry and render
  * state, with no shader identity, application name, or tuning constants. */
-static int neon_try_fullscreen(GLenum mode, GLint first, GLsizei count)
+static int sjit_try_fullscreen(GLenum mode, GLint first, GLsizei count)
 {
     interp_entry *e = g_active;
-    const neon_stage_meta *fm, *vm, *cm;
+    const sjit_stage_meta *fm, *vm, *cm;
     const glVertex_Attrib *va;
     const struct pglc_stage *cs;
     vec4 attrs[GLSL_MAX_ATTRIBS];
     float vary[GL_MAX_VERTEX_OUTPUT_COMPONENTS], zw[2] = {0};
     int corners[6], tri[2] = {0}, missing[2], extent[2];
     unsigned i, k, ids[7] = {0}, local_count;
-    void *ssbo[NEON_MAX_SSBOS] = {0};
-    const char *enabled = getenv("NEON_FULLSCREEN");
-    if ((enabled && !strcmp(enabled, "0")) || !e || !e->neon_fs_fn || !e->neon_vs_fn ||
-        !neon_sampling_safe(e) || first < 0) return 0;
+    void *ssbo[SJIT_MAX_SSBOS] = {0};
+    const char *enabled = getenv("SJIT_FULLSCREEN");
+    if ((enabled && !strcmp(enabled, "0")) || !e || !e->sjit_fs_fn || !e->sjit_vs_fn ||
+        !sjit_sampling_safe(e) || first < 0) return 0;
     if (!((mode == GL_TRIANGLES && count == 6) ||
           ((mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) && count == 4))) return 0;
     if (g_ctx.blend || g_ctx.depth_test || g_ctx.scissor_test || g_ctx.cull_face ||
@@ -2763,18 +2763,18 @@ static int neon_try_fullscreen(GLenum mode, GLint first, GLsizei count)
     extent[0] = g_ctx.back_buffer.w; extent[1] = g_ctx.back_buffer.h;
     if (!pglGetBackBuffer() || extent[0] <= 0 || extent[1] <= 0 ||
         g_ctx.xmin || g_ctx.ymin || g_ctx.width != extent[0] || g_ctx.height != extent[1]) return 0;
-    fm = e->neon_prog.stage[PGLC_STAGE_FRAGMENT].backend;
-    vm = e->neon_prog.stage[PGLC_STAGE_VERTEX].backend;
-    if (fm->uses_discard || fm->writes_depth || e->neon_color_ncomp != 4) return 0;
+    fm = e->sjit_prog.stage[PGLC_STAGE_FRAGMENT].backend;
+    vm = e->sjit_prog.stage[PGLC_STAGE_VERTEX].backend;
+    if (fm->uses_discard || fm->writes_depth || e->sjit_color_ncomp != 4) return 0;
     for (i = 0; i < fm->num_inputs; ++i)
-        if (fm->inputs[i].location != NEON_VARYING_POS) return 0;
+        if (fm->inputs[i].location != SJIT_VARYING_POS) return 0;
     va = g_ctx.vertex_arrays.a[g_ctx.cur_vertex_array].vertex_attribs;
     for (i = 0; i < (unsigned)count; ++i) {
         Shader_Builtins b = {0};
         float x, y, z, iw;
         memset(attrs, 0, sizeof(attrs));
         for (k = 0; k < vm->num_inputs; ++k) {
-            int loc = e->neon_vs_attr[k];
+            int loc = e->sjit_vs_attr[k];
             attrs[loc] = va[loc].current_value;
             if (va[loc].enabled) {
                 attrs[loc] = make_v4(0, 0, 0, 1);
@@ -2782,7 +2782,7 @@ static int neon_try_fullscreen(GLenum mode, GLint first, GLsizei count)
                     !blit_read_attrib(&va[loc], first + (GLsizei)i, &attrs[loc].x, va[loc].size)) return 0;
             }
         }
-        if (!neon_vertex(e, vary, attrs, &b) || !(b.gl_Position.w > 0)) return 0;
+        if (!sjit_vertex(e, vary, attrs, &b) || !(b.gl_Position.w > 0)) return 0;
         iw = 1.0f / b.gl_Position.w;
         x = b.gl_Position.x * iw; y = b.gl_Position.y * iw; z = b.gl_Position.z * iw;
         if ((x != -1 && x != 1) || (y != -1 && y != 1) || !(z >= -1 && z <= 1)) return 0;
@@ -2806,10 +2806,10 @@ static int neon_try_fullscreen(GLenum mode, GLint first, GLsizei count)
         if (n != 3) return 0;
     }
     if ((missing[0] ^ missing[1]) != 3) return 0;
-    if (!e->neon_cs_attempted) {
-        e->neon_cs_attempted = 1;
-        if (!neonc_compile_compute(e->gp->fs->source, &e->neon_compute_prog)) return 0;
-        cs = &e->neon_compute_prog.stage[PGLC_STAGE_COMPUTE];
+    if (!e->sjit_cs_attempted) {
+        e->sjit_cs_attempted = 1;
+        if (!sjit_compile_compute(e->gp->fs->source, &e->sjit_compute_prog)) return 0;
+        cs = &e->sjit_compute_prog.stage[PGLC_STAGE_COMPUTE];
         cm = cs->backend;
         if (!cm || !cs->code_words || cm->num_ssbos != 1 || cm->ssbo_bindings[0] != 0 ||
             cs->num_uniform_bindings > GLSL_MAX_UNIFORMS || cm->num_samplers != fm->num_samplers)
@@ -2820,26 +2820,26 @@ static int neon_try_fullscreen(GLenum mode, GLint first, GLsizei count)
             const struct pglc_uniform_binding *u = &cs->uniform_bindings[i];
             int index = glsl_uniform_index(e->gp, u->name);
             if (u->dword_offset + u->num_components > cs->uniform_blob_dwords) return 0;
-            if (!strcmp(u->name, "neon_extent") && u->num_components == 2) index = -2;
-            else if (!strcmp(u->name, "neon_zw") && u->num_components == 2) index = -3;
+            if (!strcmp(u->name, "sjit_extent") && u->num_components == 2) index = -2;
+            else if (!strcmp(u->name, "sjit_zw") && u->num_components == 2) index = -3;
             else if (index < 0 || e->gp->uniforms[index].array_len > 0 ||
                      e->gp->uniforms[index].ncomp != (int)u->num_components) return 0;
             else index = e->gp->uniforms[index].offset;
-            e->neon_cs_uniform[i] = index;
+            e->sjit_cs_uniform[i] = index;
         }
-        e->neon_cs_unif = calloc(cs->uniform_blob_dwords ? cs->uniform_blob_dwords : 1, 4);
-        if (e->neon_cs_unif) e->neon_cs_fn = (neon_cs_kernel)neon_jit_load(cs->code, cs->code_words, NULL, 0);
-        if (getenv("NEON_JIT_LOG")) fprintf(stderr, "NEONJIT GL: fullscreen CS=%d\n", e->neon_cs_fn != NULL);
+        e->sjit_cs_unif = calloc(cs->uniform_blob_dwords ? cs->uniform_blob_dwords : 1, 4);
+        if (e->sjit_cs_unif) e->sjit_cs_fn = (sjit_cs_kernel)sjit_jit_load(cs->code, cs->code_words, NULL, 0);
+        if (getenv("SJIT_JIT_LOG")) fprintf(stderr, "SHADERJIT GL: fullscreen CS=%d\n", e->sjit_cs_fn != NULL);
     }
-    if (!e->neon_cs_fn) return 0;
-    cs = &e->neon_compute_prog.stage[PGLC_STAGE_COMPUTE]; cm = cs->backend;
+    if (!e->sjit_cs_fn) return 0;
+    cs = &e->sjit_compute_prog.stage[PGLC_STAGE_COMPUTE]; cm = cs->backend;
     local_count = cm->local_size[0] * cm->local_size[1] * cm->local_size[2];
     if (!local_count || local_count > 256 || cm->local_size[2] != 1) return 0;
     for (i = 0; i < cs->num_uniform_bindings; ++i) {
         const struct pglc_uniform_binding *u = &cs->uniform_bindings[i];
-        int off = e->neon_cs_uniform[i];
+        int off = e->sjit_cs_uniform[i];
         const void *src = off == -2 ? (const void *)extent : off == -3 ? (const void *)zw : e->ublock + off;
-        memcpy(e->neon_cs_unif + u->dword_offset, src, u->num_components * 4);
+        memcpy(e->sjit_cs_unif + u->dword_offset, src, u->num_components * 4);
     }
     ssbo[0] = pglGetBackBuffer();
     ids[4] = ((unsigned)extent[0] + cm->local_size[0] - 1) / cm->local_size[0];
@@ -2848,7 +2848,7 @@ static int neon_try_fullscreen(GLenum mode, GLint first, GLsizei count)
         for (ids[0] = 0; ids[0] < ids[4]; ++ids[0])
             for (ids[3] = 0; ids[3] < local_count; ids[3] += 4) {
                 unsigned lanes = local_count - ids[3] < 4 ? local_count - ids[3] : 4;
-                e->neon_cs_fn(e->neon_cs_unif, ssbo, e->neon_nsamplers ? &e->neon_samp : NULL,
+                e->sjit_cs_fn(e->sjit_cs_unif, ssbo, e->sjit_nsamplers ? &e->sjit_samp : NULL,
                               ids, (1u << lanes) - 1);
             }
     return 1;

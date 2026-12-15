@@ -62,7 +62,11 @@ typedef enum {
     BI_HALF_AS_USHORT,  /* __half_as_ushort(h)                                */
     BI_FDIV,            /* __fdividef(a,b): fast divide                       */
     BI_FRCP,            /* __frcp_rn / rcp                                    */
-    BI_MAKE_VEC,        /* make_floatN / make_intN / make_uintN constructors  */
+    BI_MAKE_VEC,         /* make_floatN / make_intN / make_uintN constructors  */
+    BI_IMMA,            /* inline PTX mma.sync.m16n8k64 u4/s4 (desugared asm) */
+    BI_IMMA8,           /* m16n8k32 u8/s8 or s8/s8, variant in args[11] */
+
+    /* CUDA atomics / warp votes / bitcasts / half2 (kudacc RV + GLSL) */
     BI_ATOMIC_ADD,      /* atomicAdd(ptr, val)                                */
     BI_ATOMIC_SUB,      /* atomicSub(ptr, val)                                */
     BI_ATOMIC_EXCH,     /* atomicExch(ptr, val)                               */
@@ -107,7 +111,7 @@ typedef enum {
     BI_HSUB,            /* __hsub(a, b)                                       */
     BI_HMUL,            /* __hmul(a, b)                                       */
     BI_HFMA,            /* __hfma(a, b, c)                                    */
-    BI_DP4A             /* __dp4a(a, b, c): 4-way 8-bit integer dot-add       */
+    BI_DP4A             /* __dp4a(a, b, c): 4-way 8-bit integer dot-add       */,
 } kfe_builtin;
 
 /* Resolve a builtin name to its id, or BI_NONE if the name is not a builtin.

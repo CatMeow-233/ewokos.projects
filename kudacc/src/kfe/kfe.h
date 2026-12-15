@@ -27,9 +27,9 @@ extern "C" {
 
 #define KFE_MAX_VEC     16
 #define KFE_MAX_PARAMS  32
-#define KFE_MAX_ARGS    16
+#define KFE_MAX_ARGS    24
 #define KFE_MAX_FIELDS  32
-#define KFE_MAX_SYMS    256
+#define KFE_MAX_SYMS    2048
 #define KFE_MAX_GLOBALS 64
 
 /* ---- scalar base types --------------------------------------------------- */

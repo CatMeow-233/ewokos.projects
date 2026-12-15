@@ -248,6 +248,34 @@ static int sim_abi_matches(const struct kuda_kernel_info *k,
     return off <= k->param_total;
 }
 
+/* The twin invokers read a natural-alignment window, but a compiler may place
+ * params elsewhere (kudacc puts the pointers at the top of cb0 and the ints at
+ * 0x40).  libkuda packs at the image's own offsets, so repack by ordinal into
+ * the twin's layout: the sim then validates the math for any param layout.
+ * Sizes must still agree; only placement may differ. */
+static int sim_repack(const struct kuda_kernel_info *k,
+                      const struct kuda_sim_kernel *sk,
+                      const void *window, uint8_t *out, size_t outsz)
+{
+    if (!window || k->nparams != sk->nparams)
+        return 0;
+    unsigned off = 0;
+    for (unsigned p = 0; p < sk->nparams; p++) {
+        unsigned sz = sk->param_size[p];
+        if (k->params[p].size != sz)
+            return 0;
+        if (sz == 0)
+            continue;
+        off = (off + sz - 1) & ~(sz - 1);
+        if (off + sz > outsz ||
+            (unsigned)k->params[p].offset + sz > k->param_total)
+            return 0;
+        memcpy(out + off, (const uint8_t *)window + k->params[p].offset, sz);
+        off += sz;
+    }
+    return 1;
+}
+
 static CUresult sim_launch(CUcontext ctx, CUfunction f, const struct kuda_launch_cfg *cfg)
 {
     (void)ctx;
@@ -267,8 +295,13 @@ static CUresult sim_launch(CUcontext ctx, CUfunction f, const struct kuda_launch
     }
     if (!sk)
         return KUDA_ERROR_NOT_FOUND;
-    if (from_image && !sim_abi_matches(f->kernel, sk))
-        return KUDA_ERROR_NOT_SUPPORTED;
+    uint8_t natural[512];
+    const void *params = cfg->params;
+    if (from_image && !sim_abi_matches(f->kernel, sk)) {
+        if (!sim_repack(f->kernel, sk, cfg->params, natural, sizeof(natural)))
+            return KUDA_ERROR_NOT_SUPPORTED;
+        params = natural;
+    }
 
     kuda_sim_gridDim.x = cfg->grid[0];
     kuda_sim_gridDim.y = cfg->grid[1];
@@ -282,7 +315,7 @@ static CUresult sim_launch(CUcontext ctx, CUfunction f, const struct kuda_launch
          * not inherit the last thread of a previous per-thread launch */
         kuda_sim_blockIdx.x = kuda_sim_blockIdx.y = kuda_sim_blockIdx.z = 0;
         kuda_sim_threadIdx.x = kuda_sim_threadIdx.y = kuda_sim_threadIdx.z = 0;
-        sk->invoke(cfg->params);
+        sk->invoke(params);
         return KUDA_SUCCESS;
     }
 
@@ -298,7 +331,7 @@ static CUresult sim_launch(CUcontext ctx, CUfunction f, const struct kuda_launch
                             kuda_sim_threadIdx.x = tx;
                             kuda_sim_threadIdx.y = ty;
                             kuda_sim_threadIdx.z = tz;
-                            sk->invoke(cfg->params);
+                            sk->invoke(params);
                         }
             }
     return KUDA_SUCCESS;
@@ -357,6 +390,37 @@ static CUresult sim_event_elapsed(CUevent start, CUevent end, float *ms)
     return KUDA_SUCCESS;
 }
 
+/* Graph batch: nothing to pre-build on the CPU path; exec replays the
+ * topologically ordered launches synchronously (empty nodes carry no
+ * func).  The single doorbell of the hardware path degenerates to "run
+ * them in order" here. */
+static CUresult sim_graph_instantiate(CUcontext ctx, struct CUgraphExec_st *exec,
+                                      const struct kuda_launch_cfg *launches,
+                                      size_t n)
+{
+    (void)ctx; (void)exec; (void)launches; (void)n;
+    return KUDA_SUCCESS;
+}
+
+static CUresult sim_graph_exec(CUcontext ctx, struct CUgraphExec_st *exec,
+                               const struct kuda_launch_cfg *launches, size_t n)
+{
+    (void)exec;
+    for (size_t i = 0; i < n; i++) {
+        if (!launches[i].func)
+            continue; /* empty node */
+        CUresult r = sim_launch(ctx, launches[i].func, &launches[i]);
+        if (r)
+            return r;
+    }
+    return KUDA_SUCCESS;
+}
+
+static void sim_graph_exec_destroy(CUcontext ctx, struct CUgraphExec_st *exec)
+{
+    (void)ctx; (void)exec;
+}
+
 static const struct kuda_backend sim_backend = {
     .name = "sim",
     .probe = sim_probe,
@@ -389,6 +453,9 @@ static const struct kuda_backend sim_backend = {
     .event_sync = sim_event_sync,
     .event_query = sim_event_query,
     .event_elapsed = sim_event_elapsed,
+    .graph_instantiate = sim_graph_instantiate,
+    .graph_exec = sim_graph_exec,
+    .graph_exec_destroy = sim_graph_exec_destroy,
 };
 
 const struct kuda_backend *kuda_backend_sim(void)

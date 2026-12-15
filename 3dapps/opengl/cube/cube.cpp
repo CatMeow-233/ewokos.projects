@@ -421,9 +421,20 @@ static void update_fps(void)
 
 /* ------------------------------------------------------------------ *
  * Dear ImGui overlay: the real-time FPS readout is drawn at the top of
- * the window (top-left corner, 8x8).  Display-only, so no xwin input is
- * forwarded; ESC still quits.
+ * the window (top-left corner, 8x8).  Interaction mirrors vkmatrix: a
+ * clean tap outside the HUD toggles it, the Exit button quits (deferred
+ * to loop()), ESC quits immediately.
  * ------------------------------------------------------------------ */
+/* Dear ImGui input state, latched by on_event */
+static int  mouse_x = 0, mouse_y = 0;
+static bool mouse_buttons[3] = { false, false, false };
+/* overlay visibility: a clean tap outside the HUD window toggles it */
+static bool g_show_ui = true;
+/* deferred quit: the Exit button runs inside the repaint callback (which holds
+ * the server painting lock), so it must NOT call xwin_close there or it
+ * deadlocks.  It sets this flag; loop() performs the close in main-loop context. */
+static bool g_quit = false;
+
 static void init_imgui(void)
 {
     IMGUI_CHECKVERSION();
@@ -442,22 +453,37 @@ static void process_imgui_frame(int gpu)
 {
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2((float)win_width, (float)win_height);
+    /* Mouse arrives in window coordinates; map it into the (possibly larger,
+     * stride-aligned) render coordinate space ImGui draws in.  ImGui >= 1.87
+     * ignores the legacy io.MousePos / io.MouseDown[] fields; the backend must
+     * queue events, otherwise no widget is ever clickable and
+     * io.WantCaptureMouse stays false. */
+    io.AddMousePosEvent((float)mouse_x * (float)win_width / (float)scr_width,
+                        (float)mouse_y * (float)win_height / (float)scr_height);
+    io.AddMouseButtonEvent(0, mouse_buttons[0]);
+    io.AddMouseButtonEvent(1, mouse_buttons[1]);
+    io.AddMouseButtonEvent(2, mouse_buttons[2]);
 
     ImGui_ImplGLES2_NewFrame();
     ImGui::NewFrame();
 
-    /* Top of the window: pinned, auto-sized read-only FPS meter. */
-    ImGui::SetNextWindowPos(ImVec2(8.0f, 8.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowBgAlpha(0.55f);
-    ImGui::Begin("Cube", NULL,
-                 ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize |
-                 ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove);
-    ImGui::Text("FPS: %d", fps);
-    ImGui::Text("Render %dx%d", win_width, win_height);
-    ImGui::TextColored(gpu ? ImVec4(0.40f, 1.00f, 0.55f, 1.0f)
-                          : ImVec4(1.00f, 0.70f, 0.30f, 1.0f),
-                       "Renderer: %s", gpu ? "GPU" : "CPU");
-    ImGui::End();
+    if (g_show_ui) {
+        /* Top of the window: auto-sized FPS meter. */
+        ImGui::SetNextWindowPos(ImVec2(8.0f, 8.0f), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowBgAlpha(0.55f);
+        ImGui::Begin("Cube", NULL,
+                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::Text("FPS: %d", fps);
+        ImGui::Text("Render %dx%d", win_width, win_height);
+        ImGui::TextColored(gpu ? ImVec4(0.40f, 1.00f, 0.55f, 1.0f)
+                              : ImVec4(1.00f, 0.70f, 0.30f, 1.0f),
+                           "Renderer: %s", gpu ? "GPU" : "CPU");
+        if (ImGui::Button("Exit"))
+            g_quit = true;   /* closed by loop(), not here (repaint holds lock) */
+        ImGui::SameLine();
+        ImGui::TextUnformatted("(click outside to hide)");
+        ImGui::End();
+    }
 }
 
 /* ------------------------------------------------------------------ *
@@ -552,6 +578,9 @@ static void render_frame(void)
 
 static void on_event(xwin_t* xwin, xevent_t* ev)
 {
+    /* vkmatrix-style interaction: ESC quits; a clean tap (CLICK, not a drag)
+     * outside the HUD toggles the overlay; mouse state is forwarded to ImGui
+     * so the Exit button is clickable. */
     if (ev->type == XEVT_IM) {
         int key = ev->value.im.value;
         int32_t state = ev->state;                 /* XIM_STATE_PRESS/RELEASE */
@@ -562,11 +591,33 @@ static void on_event(xwin_t* xwin, xevent_t* ev)
             return;
         }
     }
+    else if (ev->type == XEVT_MOUSE) {
+        gpos_t pos = xwin_get_inside_pos(xwin, ev->value.mouse.x, ev->value.mouse.y);
+        int32_t state  = ev->state;
+        int32_t button = ev->value.mouse.button;
+        bool down = (state == MOUSE_STATE_DOWN || state == MOUSE_STATE_DRAG);
+
+        mouse_x = pos.x;
+        mouse_y = pos.y;
+        if (button == MOUSE_BUTTON_LEFT) {
+            mouse_buttons[0] = down;
+            if (state == MOUSE_STATE_CLICK && !ImGui::GetIO().WantCaptureMouse)
+                g_show_ui = !g_show_ui;
+        }
+        else if (button == MOUSE_BUTTON_RIGHT)
+            mouse_buttons[1] = down;
+        else if (button == MOUSE_BUTTON_MID)
+            mouse_buttons[2] = down;
+    }
 }
 
 static void loop(void* p)
 {
-    (void)p;
+    /* deferred Exit-button close: safe here (main-loop context, no paint lock) */
+    if (g_quit) {
+        xwin_close((xwin_t*)p);
+        return;
+    }
     render_frame();
     /* Let whatever shares this core run, without parking: usleep(1000) is
      * tick-quantized to ~2 ms, which was up to half of every frame. */

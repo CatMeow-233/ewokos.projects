@@ -1,3 +1,7 @@
+# NEON backend of the CPU shader JIT (aarch64).  The arch-neutral contract
+# headers, frontend driver and port/ shims live in ../shaderjit and are shared
+# across ISA backends; this directory holds only the aarch64 ISA pieces:
+# emitter, transcendental helpers, exec-memory loader.
 PROJS_ROOT_DIR=../../../..
 include $(PROJS_ROOT_DIR)/make.inc
 
@@ -8,14 +12,14 @@ LIB       = $(BUILD_DIR)/lib/.gles_priv/libpglcompiler_neon.a
 
 .PHONY: all clean
 
-ifneq ($(PGL_NEON_JIT),yes)
+ifneq ($(PGL_SHADER_JIT),yes)
 
-# The NEON shader JIT is built only on CPU aarch64 targets (gles/Makefile
-# exports PGL_NEON_JIT=yes when ARCH=aarch64 and the machine has no PGL_G3D GPU
-# compiler).  Everywhere else it is a no-op and the engine keeps its scalar
-# interpreter.
+# The shader JIT is built only on CPU targets (gles/Makefile exports
+# PGL_SHADER_JIT=yes when the machine has no PGL_G3D GPU compiler and the
+# arch has a backend here).  Everywhere else it is a no-op and the engine
+# keeps its scalar interpreter.
 all:
-	@echo "neoncompiler: skipped (PGL_NEON_JIT=$(PGL_NEON_JIT) != yes)"
+	@echo "neoncompiler: skipped (PGL_SHADER_JIT=$(PGL_SHADER_JIT) != yes)"
 
 clean:
 	@true
@@ -23,17 +27,19 @@ clean:
 else
 
 # Shared mesa GLSL->NIR frontend (headers only here; the archive is built by
-# pglcompiler/Makefile with PORT_DIR=neoncompiler/port on this route).
+# pglcompiler/Makefile with PORT_DIR=shaderjit/port on this route).
 FE_DIR = ../pglcompiler
+SJ_DIR = ../shaderjit
 
 OBJDIR = $(ARCH)/$(HW)
 
 # Same include order as the frontend build: port/ first (assert.h/syslog.h
-# shims), then the frontend's contract + vendored mesa headers.  nir.h crosses
-# the FE/BE boundary with C linkage, so this backend is pure C.
+# shims), then the shared contract + frontend's vendored mesa headers.  nir.h
+# crosses the FE/BE boundary with C linkage, so this backend is pure C.
 NEONC_INC = \
-	-Iport \
-	-Iinclude \
+	-I$(SJ_DIR)/port \
+	-I$(SJ_DIR)/include \
+	-I$(SJ_DIR) \
 	-I$(FE_DIR)/include \
 	-I$(FE_DIR)/mesa/include \
 	-I$(FE_DIR)/mesa/src \
@@ -46,13 +52,15 @@ NEONC_INC = \
 # points for no-op inlines under NDEBUG; a mismatch would leave undefined
 # nir_validate_* refs).  -w: vendored-header noise.  gnu11 appended last to
 # override make.rule's c99 (mesa statement-expressions/typeof).
-CFLAGS := $(NEONC_INC) -include port/mesa_config.h $(CFLAGS) -w -DNDEBUG -std=gnu11
+CFLAGS := $(NEONC_INC) -include $(SJ_DIR)/port/mesa_config.h $(CFLAGS) -w -DNDEBUG -std=gnu11
 
-SRCS_C = neon_jit.c neon_math.c neon_emit.c neon_pglc.c
+SRCS_C = neon_jit.c neon_math.c neon_emit.c shaderjit_pglc.c
+# the shared frontend driver lives in ../shaderjit (same basename)
+vpath shaderjit_pglc.c $(SJ_DIR)
 OBJS = $(SRCS_C:%.c=$(OBJDIR)/%.o)
 
-INSTALLED_HDRS = $(BUILD_DIR)/include/neoncompiler.h \
-	$(BUILD_DIR)/include/neon_abi.h
+INSTALLED_HDRS = $(BUILD_DIR)/include/shaderjit.h \
+	$(BUILD_DIR)/include/shaderjit_abi.h
 
 all: $(LIB) $(INSTALLED_HDRS)
 
@@ -62,7 +70,7 @@ $(LIB): $(OBJS)
 	@mkdir -p $(dir $(LIB))
 	$(AR) rcs $(LIB) $(OBJS)
 
-$(BUILD_DIR)/include/%.h: include/%.h
+$(BUILD_DIR)/include/%.h: $(SJ_DIR)/include/%.h
 	@mkdir -p $(dir $@)
 	cp $< $@
 

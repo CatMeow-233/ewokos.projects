@@ -16,9 +16,10 @@
 #include "../libs/kuda/ops/attention_decode.cu"
 #include "../libs/kuda/ops/q4k_gemv.cu"
 #include "../libs/kuda/ops/q6k_gemv.cu"
+#include "../libs/kuda/ops/q8_0_gemv.cu"
+#include "../libs/kuda/ops/q5k_gemv.cu"
 #ifdef KUDACC_PORTABLE
 #include "../libs/kuda/ops/q4_0_gemv.cu"
-#include "../libs/kuda/ops/q8_0_gemv.cu"
 #endif
 #include "../libs/kuda/ops/q46k_gemv.cu"
 #include "../libs/kuda/ops/iq2s_gemv.cu"
@@ -47,10 +48,13 @@
 #include "../libs/kuda/ops/silu_mul.cu"
 #include "../libs/kuda/ops/rope_qk.cu"
 #include "../libs/kuda/ops/argmax_f32.cu"
+#include "../libs/kuda/ops/route_topk.cu"
 #include "../libs/kuda/ops/ssm_conv.cu"
 #include "../libs/kuda/ops/gated_delta.cu"
 #include "../libs/kuda/ops/rope_neox_part.cu"
 #include "../libs/kuda/ops/sigmoid_mul.cu"
+#include "../libs/kuda/ops/idx_pool.cu"
+#include "../libs/kuda/ops/idx_scores.cu"
 /* GPU-only performance kernels (shared memory / WMMA): nvcc compiles these,
  * the sim builds sequential C twins from ops/sim_perf.c instead. */
 #include "../libs/kuda/ops/gpu/tiled_gemm.cu"

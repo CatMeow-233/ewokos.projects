@@ -7,7 +7,7 @@
  *       qwen2+bias+untied head, qwen3 QK-norm, gemma, gemma2 softcaps+post
  *       norms, phi3 fused projections, qwen35 hybrid+MTP, qwen4exp wide
  *       hyper-connection residual + MoE), F32 and Q4_K/Q6_K mixes (qwen4exp
- *       also an IQ2_S routed-expert variant):
+ *       also routed-expert variants of every i-quant type):
  *       logits vs double reference + incremental KV vs batch recompute.
  *   llm --gen <model.gguf> [options]     one-shot chat-template generation
  *   llm --raw <model.gguf> --prompt ...  raw completion (BOS per policy)
@@ -18,6 +18,9 @@
 #include <llm.h>
 #include "fp16.h"
 #include "kernels.h"
+#ifdef KUDA_SIM
+#include "kuda_sim_shim.h"   /* dim3 globals: drive the sim twins directly */
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -537,7 +540,8 @@ static int syn4_write(const char *path, int quantized)
 /* Synthetic Qwen3.5: 8 layers, gated delta net except the full attention
  * layers 3 and 7; 2 key heads / 4 value heads (value heads tile the key
  * heads), 2/1 query/KV heads of 128 dims with 32 rotary dims.  The quantized
- * file mixes Q4_K, Q6_K, Q5_K and Q8_0 (the last two go to F32 on upload).
+ * file mixes Q4_K, Q6_K, Q5_K and Q8_0. An explicit embedding type also
+ * exercises tied packed heads and attention query/gate row slices.
  * mtp 1 adds the MTP block (blk.8); mtp 2 also a trimmed draft head of 64
  * rows copied from token_embd, as Tandem's make_draft_head.py builds it. */
 static uint8_t rbyte(void)
@@ -546,7 +550,8 @@ static uint8_t rbyte(void)
     return (uint8_t)(lcg >> 24);
 }
 
-static int syn35_write(const char *path, int quantized, int ctx, int mtp)
+static int syn35_write_with_embedding(const char *path, int quantized, int ctx,
+                                      int mtp, uint32_t packed_embedding)
 {
     enum { L = 8, E = 256, FF = 512, NH = 2, NKV = 1, HD = 128, ROT = 32,
            HK = 2, HV = 4, S = 64, CK = 4, V = 256, ND = 64,
@@ -561,7 +566,8 @@ static int syn35_write(const char *path, int quantized, int ctx, int mtp)
     uint32_t q6 = quantized ? GGML_TYPE_Q6_K : GGML_TYPE_F32;
     uint32_t q5 = quantized ? GGML_TYPE_Q5_K : GGML_TYPE_F32;
     uint32_t q8 = quantized ? GGML_TYPE_Q8_0 : GGML_TYPE_F32;
-    ADD("token_embd.weight", q6, 2, E, V);
+    uint32_t embedding = packed_embedding ? packed_embedding : q6;
+    ADD("token_embd.weight", embedding, 2, E, V);
     ADD("output_norm.weight", GGML_TYPE_F32, 1, E, 0);
     for (int l = 0; l < L + (mtp ? 1 : 0); l++) {
         int k = 0;
@@ -579,7 +585,7 @@ static int syn35_write(const char *path, int quantized, int ctx, int mtp)
             ADD(NM("ssm_norm.weight"), GGML_TYPE_F32, 1, S, 0); k++;
             ADD(NM("ssm_out.weight"), q5, 2, VD, E); k++;
         } else {
-            ADD(NM("attn_q.weight"), q4, 2, E, 2 * QD); k++;
+            ADD(NM("attn_q.weight"), packed_embedding ? embedding : q4, 2, E, 2 * QD); k++;
             ADD(NM("attn_k.weight"), q4, 2, E, KD); k++;
             ADD(NM("attn_v.weight"), q6, 2, E, KD); k++;
             ADD(NM("attn_output.weight"), q4, 2, QD, E); k++;
@@ -596,7 +602,7 @@ static int syn35_write(const char *path, int quantized, int ctx, int mtp)
             ADD(NM("nextn.hnorm.weight"), GGML_TYPE_F32, 1, E, 0); k++;
             ADD(NM("nextn.shared_head_norm.weight"), GGML_TYPE_F32, 1, E, 0); k++;
             if (mtp == 2) {
-                ADD(NM("nextn.draft_head.weight"), q6, 2, E, ND); k++;
+                ADD(NM("nextn.draft_head.weight"), embedding, 2, E, ND); k++;
                 ADD(NM("nextn.draft_ids.weight"), GGML_TYPE_I32, 1, ND, 0); k++;
             }
         }
@@ -648,7 +654,7 @@ static int syn35_write(const char *path, int quantized, int ctx, int mtp)
     long pos = ftell(f);
     while (pos % 32) { fputc(0, f); pos++; }
     uint8_t *emb = NULL;   /* token_embd bytes, for the draft head rows */
-    size_t emb_row = (size_t)E / ggml_block_size(q6) * ggml_type_size(q6);
+    size_t emb_row = (size_t)E / ggml_block_size(embedding) * ggml_type_size(embedding);
     for (int i = 0; i < nt; i++) {
         uint64_t ne = ts[i].d0 * (ts[i].nd > 1 ? ts[i].d1 : 1);
         uint32_t bs = ggml_block_size(ts[i].type), tsz = ggml_type_size(ts[i].type);
@@ -715,14 +721,21 @@ static int syn35_write(const char *path, int quantized, int ctx, int mtp)
     return 1;
 }
 
+static int syn35_write(const char *path, int quantized, int ctx, int mtp)
+{
+    return syn35_write_with_embedding(path, quantized, ctx, mtp, 0);
+}
+
 /* Synthetic qwen4exp (q4o Qwen4 MoE): 4 layers, layer 3 QSA full attention
  * and layers 0..2 gated delta net; hc=2 wide residual streams, low rank 64;
  * routed experts (read per token by the MoE correctness path), shared
  * expert, F32 router; PLE on layers 1/2 with the table in an EXTERNAL
  * "ngram-" shard (syn4e_shard_path), like the real model's second shard.
- * iq 0: F32 experts, 256 of tiny FF=32.  iq 1: IQ2_S routed experts (the
- * dequant -> F32 GEMV path), FF=256 so every row is a whole block, 32
- * experts to keep the file small; the PLE table shard is Q8_0 like the real
+ * iq 0: F32 experts, 256 of tiny FF=32.  Otherwise et is the routed-expert
+ * i-quant type (IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ1_S/IQ1_M/IQ4_XS/
+ * IQ4_NL; the dequant -> F32 GEMV path and the stage-9 quantized iq*_gemv
+ * path as A/B), FF=256 so every row is a whole block, 32 experts to keep
+ * the file small; the PLE table shard is Q8_0 like the real
  * ngram-Qwen4-...-Q8_0.gguf.  No feed_forward_length metadata: n_ff
  * must come from the ffn_gate_exps dims.  ctx / topk: context length and
  * indexer top_k; the long-context check shrinks topk so the lightning
@@ -746,7 +759,15 @@ static void syn4e_shard_path(const char *path, char *out, size_t cap)
         snprintf(out, cap, "ngram-%s", path);
 }
 
-static int syn4e_write(const char *path, int iq, int ctx, int topk)
+/* LLM_KEEP_SYN=1 leaves the synthetic fixtures on disk so --gen-ids and
+ * other modes can be driven against the same model the selftest used. */
+static void syn_remove(const char *path)
+{
+    if (!getenv("LLM_KEEP_SYN"))
+        remove(path);
+}
+
+static int syn4e_write(const char *path, uint32_t et, int ctx, int topk)
 {
     enum { L = 4, E = 256, HC = 2, LO = 64, HCD = HC * E,
            NH = 2, NKV = 1, HD = 128, ROT = 32,
@@ -758,9 +779,9 @@ static int syn4e_write(const char *path, int iq, int ctx, int topk)
            PD = 64, NG = 3, HPN = 2, NHDS = (NG - 1) * HPN, PCK = 3,
            PV = 64, PTROWS = NHDS * PV,
            MAXT = 6 + L * 28 };
+    const int iq = et != GGML_TYPE_F32;
     const int FF = iq ? 256 : 32;
     const int NE = iq ? 32 : 256;
-    uint32_t et = iq ? GGML_TYPE_IQ2_S : GGML_TYPE_F32;
     tsyn ts[MAXT];
     int nt = 0;
     static char names[L][28][48];
@@ -900,17 +921,27 @@ static int syn4e_write(const char *path, int iq, int ctx, int topk)
         int is_a = nl > 6 && strcmp(nm + nl - 6, ".ssm_a") == 0;
         int is_norm = strstr(nm, "_norm.weight") != NULL ||
                       strstr(nm, "ple_norm_") != NULL;
-        if (ts[i].type == GGML_TYPE_IQ2_S) {
-            /* valid pseudo-random IQ2_S blocks: every bit pattern is a
-             * legal grid index / sign mask / sub-scale, only d needs a sane
-             * f16.  The double ref dequantizes the same bytes, so both
+        if (iq && ts[i].type == et) {
+            /* valid pseudo-random i-quant blocks: for every type any bit
+             * pattern is a legal grid index / sign mask / sub-scale, only
+             * d needs a sane f16.  IQ1_M has no d field: its f16 scale is
+             * reassembled from the top nibbles of the four scale words
+             * (bytes 49/51/53/55), so those are pinned to a sane f16
+             * instead.  The double ref dequantizes the same bytes, so both
              * paths see identical weights. */
             for (uint64_t b = 0; b < ne / bs; b++) {
                 uint8_t *blk = buf + b * tsz;
                 for (uint32_t j = 0; j < tsz; j++)
                     blk[j] = rbyte();
                 uint16_t d = f2h(0.004f + (frand() + 0.5f) * 0.004f);
-                memcpy(blk, &d, 2);
+                if (et == GGML_TYPE_IQ1_M) {
+                    blk[49] = (uint8_t)((blk[49] & 0x0F) | ((d & 0xF) << 4));
+                    blk[51] = (uint8_t)((blk[51] & 0x0F) | (((d >> 4) & 0xF) << 4));
+                    blk[53] = (uint8_t)((blk[53] & 0x0F) | (((d >> 8) & 0xF) << 4));
+                    blk[55] = (uint8_t)((blk[55] & 0x0F) | (((d >> 12) & 0xF) << 4));
+                } else {
+                    memcpy(blk, &d, 2);
+                }
             }
         } else {
             float *fp = (float *)buf;
@@ -1663,44 +1694,332 @@ static void run_q4e_pool_checks(llm_engine *e, const int *tokens, int T)
     free(off); free(on); free(st); free(lr);
 }
 
-/* stage-9 IQ2_S GEMV kernel unit check (no model needed): the sim twin's
- * on-the-fly dequant dot must equal host dequant (iquant.c) followed by the
- * sequential F32 dot BIT-EXACTLY -- same dequant math, same FP order. */
+/* stage-9 i-quant GEMV kernel unit checks (no model needed): for EVERY
+ * i-quant type the sim twin's on-the-fly dequant dot must equal host
+ * dequant (iquant.c) followed by the sequential F32 dot BIT-EXACTLY --
+ * same dequant math, same FP order.  2000 random single-block rows per
+ * type plus a 4-block row (super-block stride + cross-block accumulation). */
+#ifdef KUDA_SIM
+static float iq_row_dot(uint32_t t, const uint8_t *row, const float *x, int nb)
+{
+    switch (t) {
+    case GGML_TYPE_IQ2_XXS:
+        return iq2xxs_row_dot_sim(row, x, nb, ggml_iq2xxs_grid(),
+                                  ggml_ksigns_iq2xs());
+    case GGML_TYPE_IQ2_XS:
+        return iq2xs_row_dot_sim(row, x, nb, ggml_iq2xs_grid(),
+                                 ggml_ksigns_iq2xs());
+    case GGML_TYPE_IQ2_S:
+        return iq2s_row_dot_sim(row, x, nb, ggml_iq2s_grid());
+    case GGML_TYPE_IQ3_XXS:
+        return iq3xxs_row_dot_sim(row, x, nb, ggml_iq3xxs_grid(),
+                                  ggml_ksigns_iq2xs());
+    case GGML_TYPE_IQ3_S:
+        return iq3s_row_dot_sim(row, x, nb, ggml_iq3s_grid());
+    case GGML_TYPE_IQ1_S:
+        return iq1s_row_dot_sim(row, x, nb, ggml_iq1s_grid());
+    case GGML_TYPE_IQ1_M:
+        return iq1m_row_dot_sim(row, x, nb, ggml_iq1s_grid());
+    case GGML_TYPE_IQ4_XS:
+        return iq4xs_row_dot_sim(row, x, nb, ggml_kvalues_iq4nl());
+    case GGML_TYPE_IQ4_NL:
+        return iq4nl_row_dot_sim(row, x, nb, ggml_kvalues_iq4nl());
+    }
+    return 0.0f;
+}
+
+/* one pseudo-random block with a sane f16 d (IQ1_M: pin the scale-word
+ * top nibbles that reassemble d, see syn4e_write) */
+static void iq_rand_block(uint32_t t, uint8_t *blk, uint32_t tsz)
+{
+    for (uint32_t j = 0; j < tsz; j++)
+        blk[j] = rbyte();
+    uint16_t d = f2h(0.004f + (frand() + 0.5f) * 0.004f);
+    if (t == GGML_TYPE_IQ1_M) {
+        blk[49] = (uint8_t)((blk[49] & 0x0F) | ((d & 0xF) << 4));
+        blk[51] = (uint8_t)((blk[51] & 0x0F) | (((d >> 4) & 0xF) << 4));
+        blk[53] = (uint8_t)((blk[53] & 0x0F) | (((d >> 8) & 0xF) << 4));
+        blk[55] = (uint8_t)((blk[55] & 0x0F) | (((d >> 12) & 0xF) << 4));
+    } else {
+        memcpy(blk, &d, 2);
+    }
+}
+#endif
+
 static void run_q4e_iq_gemv_checks(void)
 {
 #ifdef KUDA_SIM
-    enum { N = 6, K = 512, NB = K / 256 };
-    static uint8_t W[N * NB * 82];
-    float x[K], frow[K];
-    for (size_t i = 0; i < sizeof(W); i++)
-        W[i] = rbyte();
-    /* every bit pattern is a legal IQ2_S block; only d needs a sane f16 */
-    for (int r = 0; r < N; r++)
-        for (int b = 0; b < NB; b++) {
-            uint16_t d = f2h(0.004f + (frand() + 0.5f) * 0.004f);
-            memcpy(W + ((size_t)r * NB + b) * 82, &d, 2);
-        }
-    for (int k = 0; k < K; k++)
+    static const uint32_t types[] = {
+        GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+        GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ1_S,
+        GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL
+    };
+    float x[1024], frow[1024];
+    for (int k = 0; k < 1024; k++)
         x[k] = frand();
-    int exact = 1;
-    for (int r = 0; r < N; r++) {
-        const uint8_t *row = W + (size_t)r * NB * 82;
-        if (ggml_dequantize(GGML_TYPE_IQ2_S, row, frow, K))
+    for (unsigned ti = 0; ti < sizeof(types) / sizeof(types[0]); ti++) {
+        uint32_t t = types[ti];
+        uint32_t bs = ggml_block_size(t), ts = ggml_type_size(t);
+        uint8_t blk[4 * 136];   /* largest block: IQ4_XS, 136 B */
+        int exact = 1;
+        for (int r = 0; r < 2000 && exact; r++) {
+            iq_rand_block(t, blk, ts);
+            if (ggml_dequantize(t, blk, frow, bs)) {
+                exact = 0;
+                break;
+            }
+            float acc = 0.0f;
+            for (uint32_t k = 0; k < bs; k++)
+                acc += frow[k] * x[k];
+            if (iq_row_dot(t, blk, x, 1) != acc)
+                exact = 0;
+        }
+        /* a 4-block row: block stride and the cross-block acc chain */
+        for (int b = 0; b < 4; b++)
+            iq_rand_block(t, blk + (size_t)b * ts, ts);
+        if (ggml_dequantize(t, blk, frow, 4 * bs))
             exact = 0;
         float acc = 0.0f;
-        for (int k = 0; k < K; k++)
+        for (uint32_t k = 0; k < 4 * bs; k++)
             acc += frow[k] * x[k];
-        float got = iq2s_row_dot_sim(row, x, NB, ggml_iq2s_grid());
-        if (got != acc)
+        if (iq_row_dot(t, blk, x, 4) != acc)
             exact = 0;
+        char lbl[96];
+        snprintf(lbl, sizeof(lbl),
+                 "q4e %s GEMV twin == dequant+F32 dot (bit-exact)",
+                 ggml_type_name(t));
+        ocheck(lbl, exact);
     }
-    ocheck("q4e iq2s GEMV twin == dequant+F32 dot (bit-exact)", exact);
 #endif
 }
+
+/* stage-9 group GEMV unit check (no model): iq2s_gemv_group over count
+ * matrices at SCATTERED byte offsets in one buffer must equal count
+ * single-expert iq2s_gemv launches BIT-EXACTLY -- the q4o matvec_group
+ * encapsulation gate (the fused and per-expert kernels must never round
+ * differently, or pool/cache state would leak into the FFN result).
+ * Non-uniform w_off/x_off and a misaligned base exercise the offset
+ * addressing; the sim twins are driven directly through the shim dim3
+ * globals, exactly as backend_sim.c drives them. */
+static void run_q4e_iq_group_checks(void)
+{
+#ifdef KUDA_SIM
+    const uint8_t *grid = ggml_iq2s_grid();
+    int exact = 1;
+    for (int round = 0; round < 64 && exact; round++) {
+        int count = 1 + (round % 5);          /* 1..5 matrices per group */
+        int N = 3, K = 512, nb = K / 256;
+        uint8_t W[5 * 3 * 2 * 82 + 64];
+        uint32_t w_off[5], x_off[5];
+        float x[5 * 512 + 16];
+        size_t o = 1;                         /* misaligned: byte-wise reads */
+        for (int m = 0; m < count; m++) {
+            w_off[m] = (uint32_t)o;
+            for (int i = 0; i < N; i++)
+                for (int b = 0; b < nb; b++)
+                    iq_rand_block(GGML_TYPE_IQ2_S,
+                                  W + o + ((size_t)i * nb + b) * 82, 82);
+            o += (size_t)N * nb * 82 + 3;     /* non-uniform stride */
+            x_off[m] = (uint32_t)((m * 512 + m * 4) * 4);
+            for (int k = 0; k < K; k++)
+                x[m * 512 + m * 4 + k] = frand();
+        }
+        float yg[5 * 3], yp[5 * 3];
+        memset(yg, 0, sizeof(yg));
+        memset(yp, 0, sizeof(yp));
+        /* group: ONE launch, grid-stride warps over count*N rows */
+        kuda_sim_gridDim.x = kuda_sim_gridDim.y = kuda_sim_gridDim.z = 1;
+        kuda_sim_blockIdx.x = kuda_sim_blockIdx.y = kuda_sim_blockIdx.z = 0;
+        kuda_sim_blockDim.x = (unsigned)(count * N * 32);
+        kuda_sim_blockDim.y = kuda_sim_blockDim.z = 1;
+        for (int t = 0; t < count * N * 32; t++) {
+            kuda_sim_threadIdx.x = (unsigned)t;
+            kuda_sim_threadIdx.y = kuda_sim_threadIdx.z = 0;
+            iq2s_gemv_group(W, w_off, x, x_off, yg, N, K, count, grid);
+        }
+        /* per-expert: one launch per matrix, same rows */
+        for (int m = 0; m < count; m++) {
+            kuda_sim_blockDim.x = (unsigned)(N * 32);
+            for (int t = 0; t < N * 32; t++) {
+                kuda_sim_threadIdx.x = (unsigned)t;
+                iq2s_gemv(W + w_off[m],
+                          (const float *)((const uint8_t *)x + x_off[m]),
+                          yp + m * N, N, K, grid);
+            }
+        }
+        if (memcmp(yg, yp, sizeof(float) * (size_t)count * N) != 0)
+            exact = 0;
+    }
+    /* leave the shim indices clean for any later direct twin call */
+    memset(&kuda_sim_threadIdx, 0, sizeof(kuda_sim_threadIdx));
+    memset(&kuda_sim_blockIdx, 0, sizeof(kuda_sim_blockIdx));
+    memset(&kuda_sim_blockDim, 0, sizeof(kuda_sim_blockDim));
+    memset(&kuda_sim_gridDim, 0, sizeof(kuda_sim_gridDim));
+    ocheck("q4e IQ2_S group GEMV == per-expert (bit-exact)", exact);
+#endif
+}
+
+/* stage-9 device router unit check (no model): the route_topk sim twin must
+ * equal the host q4e_route_topk BIT-EXACTLY (ids AND weights) -- same softmax
+ * FP order (float probs / double ascending sum / float inv), same strict->
+ * lowest-index tie-break, same renorm + weight-sum floor.  Random, quantized
+ * (tie-heavy), uniform and wide-range logits over a spread of n_expert/k
+ * exercise the selection.  The twin is driven directly through the shim dim3
+ * globals exactly as backend_sim.c drives a WHOLE_LAUNCH kernel. */
+#ifdef KUDA_SIM
+static void run_q4e_dev_route_checks(void)
+{
+    int exact = 1;
+    int ids_h[16], ids_d[16];
+    float w_h[16], w_d[16];
+    float lg[256];
+    static const struct { int ne, k; } cases[] = {
+        { 16, 8 }, { 6, 3 }, { 10, 4 }, { 256, 8 }, { 32, 8 },
+        { 1, 1 }, { 2, 2 }, { 5, 3 }, { 64, 16 }, { 128, 8 }
+    };
+    for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]) && exact; c++) {
+        int ne = cases[c].ne, k = cases[c].k;
+        for (int round = 0; round < 40 && exact; round++) {
+            for (int i = 0; i < ne; i++) {
+                switch (round % 4) {
+                case 0: lg[i] = frand() * 8.0f; break;
+                case 1: lg[i] = (float)((int)(frand() * 6.0f)) * 0.5f; break;
+                case 2: lg[i] = 0.5f; break;
+                default: lg[i] = frand() * 60.0f - 30.0f; break;
+                }
+            }
+            llm_q4e_route_topk(lg, ne, k, ids_h, w_h);
+            kuda_sim_gridDim.x = kuda_sim_gridDim.y = kuda_sim_gridDim.z = 1;
+            kuda_sim_blockIdx.x = kuda_sim_blockIdx.y = kuda_sim_blockIdx.z = 0;
+            kuda_sim_blockDim.x = 32;
+            kuda_sim_blockDim.y = kuda_sim_blockDim.z = 1;
+            kuda_sim_threadIdx.x = kuda_sim_threadIdx.y =
+                kuda_sim_threadIdx.z = 0;
+            route_topk(lg, ne, k, ids_d, w_d);
+            if (memcmp(ids_h, ids_d, (size_t)k * sizeof(int)) != 0 ||
+                memcmp(w_h, w_d, (size_t)k * sizeof(float)) != 0)
+                exact = 0;
+        }
+    }
+    memset(&kuda_sim_threadIdx, 0, sizeof(kuda_sim_threadIdx));
+    memset(&kuda_sim_blockIdx, 0, sizeof(kuda_sim_blockIdx));
+    memset(&kuda_sim_blockDim, 0, sizeof(kuda_sim_blockDim));
+    memset(&kuda_sim_gridDim, 0, sizeof(kuda_sim_gridDim));
+    ocheck("q4e device route_topk == host (bit-exact ids+weights)", exact);
+}
+
+/* stage-9 device indexer unit checks (no model): the idx_pool / idx_scores
+ * sim twins must equal the host q4e_idx_pool / q4e_idx_score BIT-EXACTLY
+ * (pooled keys, normed+roped query, scores) -- same float mean / double-sum
+ * RMSnorm / accumulated-theta rope / relu-dot FP order.  The twins are
+ * driven directly through the shim dim3 globals exactly as backend_sim.c
+ * drives them (idx_pool per thread, idx_scores WHOLE_LAUNCH). */
+static void run_q4e_dev_idx_checks(void)
+{
+    int exact = 1;
+    enum { D = 8, KP = 4, ROT = 4, NB = 3, P0 = 2 };
+    float raw[NB * KP * D], kn[D], oh[NB * D], od[(P0 + NB) * D];
+    for (int i = 0; i < D; i++)
+        kn[i] = 1.0f + 0.1f * i;
+    for (int round = 0; round < 40 && exact; round++) {
+        for (int i = 0; i < NB * KP * D; i++)
+            raw[i] = round % 2 ? frand() * 4.0f
+                               : (float)((int)(frand() * 8.0f)) * 0.25f;
+        /* host: one block at a time at pos (2+b)*KP; twin: one 3-block
+         * launch with p0=2 (thread b pools block 2+b from raw+b*KP*D) */
+        for (int b = 0; b < NB; b++)
+            llm_q4e_idx_pool(raw + b * KP * D, kn, oh + b * D, D, KP,
+                             (2 + b) * KP, ROT, 10000.0f, 1e-6f);
+        kuda_sim_gridDim.x = kuda_sim_gridDim.y = kuda_sim_gridDim.z = 1;
+        kuda_sim_blockIdx.x = kuda_sim_blockIdx.y = kuda_sim_blockIdx.z = 0;
+        kuda_sim_blockDim.x = NB;
+        kuda_sim_blockDim.y = kuda_sim_blockDim.z = 1;
+        for (int t = 0; t < NB; t++) {
+            kuda_sim_threadIdx.x = t;
+            kuda_sim_threadIdx.y = kuda_sim_threadIdx.z = 0;
+            idx_pool(raw, kn, od, D, KP, ROT, P0, NB, 10000.0f, 1e-6f);
+        }
+        /* the kernel writes block P0+b at pooled+(P0+b)*D */
+        if (memcmp(oh, od + P0 * D, sizeof oh) != 0)
+            exact = 0;
+        /* single block at p0=0 (the incremental completion launch) */
+        llm_q4e_idx_pool(raw, kn, oh, D, KP, 0, ROT, 10000.0f, 1e-6f);
+        kuda_sim_blockDim.x = 1;
+        kuda_sim_threadIdx.x = 0;
+        idx_pool(raw, kn, od, D, KP, ROT, 0, 1, 10000.0f, 1e-6f);
+        if (memcmp(oh, od, (size_t)D * 4) != 0)
+            exact = 0;
+    }
+    memset(&kuda_sim_threadIdx, 0, sizeof(kuda_sim_threadIdx));
+    memset(&kuda_sim_blockIdx, 0, sizeof(kuda_sim_blockIdx));
+    memset(&kuda_sim_blockDim, 0, sizeof(kuda_sim_blockDim));
+    memset(&kuda_sim_gridDim, 0, sizeof(kuda_sim_gridDim));
+    ocheck("q4e device idx_pool == host (bit-exact pooled keys)", exact);
+    /* idx_scores: query norm + rope + scoring over a spread of shapes,
+     * positions and block counts; random, quantized (tie-heavy) and
+     * wide-range values */
+    static const struct { int D, IH, rot; } sc[] = {
+        { 8, 2, 4 }, { 64, 4, 16 }, { 128, 4, 32 }, { 32, 8, 32 }
+    };
+    float *q = malloc(1024 * 4), *qn = malloc(128 * 4);
+    float *qoh = malloc(1024 * 4), *qod = malloc(1024 * 4);
+    float *pool = malloc(100 * 128 * 4);
+    float *sh = malloc(100 * 4), *sd = malloc(100 * 4);
+    if (!q || !qn || !qoh || !qod || !pool || !sh || !sd)
+        exit(1);
+    exact = 1;
+    for (unsigned c = 0; c < sizeof(sc) / sizeof(sc[0]) && exact; c++) {
+        int d = sc[c].D, ih = sc[c].IH, rot = sc[c].rot;
+        float w = 1.0f / sqrtf((float)d);
+        for (int round = 0; round < 20 && exact; round++) {
+            int n_pool = (int[]){ 1, 5, 33, 100 }[round % 4];
+            int pos = (int[]){ 0, 7, 63, 4095 }[round % 4];
+            for (int i = 0; i < d * ih; i++)
+                q[i] = round % 3 == 0 ? frand() * 8.0f
+                    : round % 3 == 1 ? (float)((int)(frand() * 6.0f)) * 0.5f
+                                     : frand() * 60.0f - 30.0f;
+            for (int i = 0; i < d; i++)
+                qn[i] = 1.0f + 0.1f * (i % 8);
+            for (int i = 0; i < n_pool * d; i++)
+                pool[i] = round % 2 ? frand() * 4.0f : frand() * 0.01f;
+            llm_q4e_idx_scores(q, qn, qoh, pool, sh, d, ih, pos, n_pool,
+                               rot, 10000.0f, 1e-6f);
+            kuda_sim_gridDim.x = kuda_sim_gridDim.y = kuda_sim_gridDim.z = 1;
+            kuda_sim_blockIdx.x = kuda_sim_blockIdx.y =
+                kuda_sim_blockIdx.z = 0;
+            kuda_sim_blockDim.x = 32;
+            kuda_sim_blockDim.y = kuda_sim_blockDim.z = 1;
+            kuda_sim_threadIdx.x = kuda_sim_threadIdx.y =
+                kuda_sim_threadIdx.z = 0;
+            idx_scores(q, qn, qod, pool, sd, d, ih, rot, pos, n_pool,
+                       10000.0f, 1e-6f, w);
+            if (memcmp(sh, sd, (size_t)n_pool * 4) != 0 ||
+                memcmp(qoh, qod, (size_t)d * ih * 4) != 0)
+                exact = 0;
+        }
+    }
+    memset(&kuda_sim_threadIdx, 0, sizeof(kuda_sim_threadIdx));
+    memset(&kuda_sim_blockIdx, 0, sizeof(kuda_sim_blockIdx));
+    memset(&kuda_sim_blockDim, 0, sizeof(kuda_sim_blockDim));
+    memset(&kuda_sim_gridDim, 0, sizeof(kuda_sim_gridDim));
+    ocheck("q4e device idx_scores == host (bit-exact scores + normed q)",
+           exact);
+    free(q); free(qn); free(qoh); free(qod); free(pool); free(sh); free(sd);
+}
+#endif
 
 static void run_q4e_checks(llm_engine *e, const char *label, int iq)
 {
     const llm_cfg *c = llm_config(e);
+    /* group GEMV activity for THIS model/cubin (before any A/B knob) */
+    int grp_on = llm_q4e_iq_group_enabled();
+    uint64_t grp_c0 = llm_q4e_iq_group_calls();
+    /* device-router activity for THIS model/cubin (before any A/B knob) */
+    int dr_on = llm_q4e_dev_route_enabled();
+    uint64_t dr_c0 = llm_q4e_dev_route_calls();
+    /* device-indexer activity for THIS model/cubin (before any A/B knob) */
+    int idxd_on = llm_q4e_idx_dev_enabled();
+    uint64_t idxd_c0 = llm_q4e_idx_dev_calls();
     printf("== %s: wide-residual + MoE embd=%d L=%d vocab=%d ctx=%d ==\n",
            label, c->n_embd, c->n_layers, c->n_vocab, llm_ctx(e));
     int T = T_SEQ;
@@ -1767,7 +2086,47 @@ static void run_q4e_checks(llm_engine *e, const char *label, int iq)
     ocheck("q4e iq GEMV == F32 path (0 diff)",
            fdiff(lb, li + (size_t)(T - 1) * c->n_vocab, c->n_vocab) == 0.0);
     if (iq && getenv("LLM_SIM_OPS"))
-        ocheck("q4e iq2s GEMV path active (quantized upload)", iq_on);
+        ocheck("q4e iq GEMV path active (quantized upload)", iq_on);
+    /* stage-9 group GEMV A/B: one dispatch for all selected experts must
+     * equal the per-expert launches BIT-EXACTLY (the matvec_group
+     * encapsulation gate).  li above ran with the group path ON when the
+     * model/cubin supports it; LLM_Q4E_IQ_GROUP_OFF=1 forces per-expert. */
+    setenv("LLM_Q4E_IQ_GROUP_OFF", "1", 1);
+    for (int p = 0; p < T; p++)
+        llm_step(e, tokens[p], p, p == T - 1 ? lb : NULL);
+    unsetenv("LLM_Q4E_IQ_GROUP_OFF");
+    ocheck("q4e iq group GEMV == per-expert (0 diff)",
+           fdiff(lb, li + (size_t)(T - 1) * c->n_vocab, c->n_vocab) == 0.0);
+    if (grp_on && getenv("LLM_SIM_OPS"))
+        ocheck("q4e iq group GEMV path active (one dispatch)",
+               llm_q4e_iq_group_calls() > grp_c0);
+    /* stage-9 device router A/B: softmax + top-k + renorm ON THE DEVICE
+     * (read back only the k ids + k weights) must equal the host selection
+     * path BIT-EXACTLY -- li above ran with the device router ON when the
+     * kernel/model supports it; LLM_Q4E_DEV_ROUTE_OFF=1 forces host. */
+    setenv("LLM_Q4E_DEV_ROUTE_OFF", "1", 1);
+    for (int p = 0; p < T; p++)
+        llm_step(e, tokens[p], p, p == T - 1 ? lb : NULL);
+    unsetenv("LLM_Q4E_DEV_ROUTE_OFF");
+    ocheck("q4e device route == host route (0 diff)",
+           fdiff(lb, li + (size_t)(T - 1) * c->n_vocab, c->n_vocab) == 0.0);
+    if (dr_on && getenv("LLM_SIM_OPS"))
+        ocheck("q4e device route path active (k ids+weights readback)",
+               llm_q4e_dev_route_calls() > dr_c0);
+    /* stage-9 device indexer A/B: device block pooling (idx_pool) must
+     * equal the host pooling BIT-EXACTLY -- li above ran with the device
+     * indexer ON when the kernel/model supports it (identity regime here:
+     * pooling runs, the dense selection is unchanged);
+     * LLM_Q4E_IDX_DEV_OFF=1 forces the host path. */
+    setenv("LLM_Q4E_IDX_DEV_OFF", "1", 1);
+    for (int p = 0; p < T; p++)
+        llm_step(e, tokens[p], p, p == T - 1 ? lb : NULL);
+    unsetenv("LLM_Q4E_IDX_DEV_OFF");
+    ocheck("q4e device indexer == host indexer (0 diff)",
+           fdiff(lb, li + (size_t)(T - 1) * c->n_vocab, c->n_vocab) == 0.0);
+    if (idxd_on && getenv("LLM_SIM_OPS"))
+        ocheck("q4e device indexer path active (pool/score dispatch)",
+               llm_q4e_idx_dev_calls() > idxd_c0);
     /* PLE A/B: with the gather / gate / conv disabled the logits must
      * differ (a no-op stub would pass the ref checks silently) */
     setenv("LLM_Q4E_PLE_OFF", "1", 1);
@@ -1802,6 +2161,9 @@ static void run_q4e_long_checks(llm_engine *e, const char *label)
 {
     const llm_cfg *c = llm_config(e);
     int V = c->n_vocab, T = T_LONG;
+    /* device-indexer activity for THIS model/cubin (before any A/B knob) */
+    int idxd_on = llm_q4e_idx_dev_enabled();
+    uint64_t idxd_c0 = llm_q4e_idx_dev_calls();
     printf("== %s: QSA indexer long ctx=%d ==\n", label, llm_ctx(e));
     int tokens[T_LONG];
     for (int p = 0; p < T; p++)
@@ -1837,6 +2199,25 @@ static void run_q4e_long_checks(llm_engine *e, const char *label)
     ocheck("q4e long selection active (pos 99 differs from dense)",
            fdiff(li + (size_t)(T - 1) * V, ld + (size_t)(T - 1) * V, V) >
            1e-6);
+    /* stage-9 device indexer A/B: device pooling + scoring (idx_pool /
+     * idx_scores, n_pool scores read back) must equal the host indexer
+     * BIT-EXACTLY across the identity boundary and deep in the selection
+     * regime -- bit-exact scores mean the host selection picks the same
+     * cells, so the long-context selection is unchanged. */
+    setenv("LLM_Q4E_IDX_DEV_OFF", "1", 1);
+    for (int p = 0; p < T; p++)
+        llm_step(e, tokens[p], p, ld + (size_t)p * V);
+    unsetenv("LLM_Q4E_IDX_DEV_OFF");
+    m = 0;
+    for (int p = 0; p < T; p++) {
+        double d = fdiff(li + (size_t)p * V, ld + (size_t)p * V, V);
+        if (d > m)
+            m = d;
+    }
+    ocheck("q4e device indexer == host indexer (0 diff, long ctx)", m == 0.0);
+    if (idxd_on && getenv("LLM_SIM_OPS"))
+        ocheck("q4e device indexer path active (long ctx)",
+               llm_q4e_idx_dev_calls() > idxd_c0);
     /* pair==incr across the boundary and deep in the selection regime */
     static const int pat[] = { 17, 18, 62, T_LONG - 2 };
     for (size_t k = 0; k < sizeof(pat) / sizeof(pat[0]); k++) {
@@ -2256,6 +2637,7 @@ static void resolve_cubin(const char *arg, char *path, size_t cap)
 {
     size_t alen = strlen(arg);
     if ((alen > 6 && strcmp(arg + alen - 6, ".cubin") == 0) ||
+        (alen > 8 && strcmp(arg + alen - 8, ".kfatbin") == 0) ||
         (alen > 7 && strcmp(arg + alen - 7, ".fatbin") == 0) ||
         (alen > 8 && strcmp(arg + alen - 8, ".kfatbin") == 0) ||
         (alen > 4 && strcmp(arg + alen - 4, ".rvk") == 0) ||
@@ -2290,7 +2672,7 @@ static int selftest(const char *cubin_arg)
                      q ? "quantized (Q4_K/Q6_K/F32)" : "F32");
             run_checks(e, label);
             llm_free(e);
-            remove(path);
+            syn_remove(path);
         }
     }
     for (int q = 0; q < 2; q++) {
@@ -2307,7 +2689,7 @@ static int selftest(const char *cubin_arg)
         }
         run_checks(e, q ? "gemma4 quantized" : "gemma4 F32");
         llm_free(e);
-        remove(path);
+        syn_remove(path);
     }
     for (int q = 0; q < 2; q++) {
         const char *path = "llm_selftest_qwen35.gguf";
@@ -2326,21 +2708,56 @@ static int selftest(const char *cubin_arg)
         run_checks(e, lbl);
         run_mtp_checks(e, lbl);
         llm_free(e);
+        syn_remove(path);
+    }
+    const uint32_t packed_types[] = { GGML_TYPE_Q8_0, GGML_TYPE_Q5_K };
+    for (size_t i = 0; i < sizeof(packed_types) / sizeof(packed_types[0]); i++) {
+        const char *path = "llm_selftest_qwen35_packed_embedding.gguf";
+        uint32_t type = packed_types[i];
+        lcg = 777;
+        if (!syn35_write_with_embedding(path, 1, T_SEQ, 0, type))
+            return 1;
+        llm_engine *e = llm_load(path, cubin, T_SEQ);
+        if (!e) {
+            remove(path);
+            return 1;
+        }
+        run_checks(e, type == GGML_TYPE_Q8_0 ? "qwen35 Q8_0 tied head and Q/gate" :
+                                               "qwen35 Q5_K tied head and Q/gate");
+        llm_free(e);
         remove(path);
     }
-    /* qwen4exp: F32 experts and IQ2_S routed experts (stage-9 quantized
-     * iq2s_gemv path + the dequant -> F32 GEMV correctness path as A/B);
-     * the router / indexer / PLE / iq-GEMV unit checks need no model */
+    /* qwen4exp: F32 experts and every i-quant routed-expert type (stage-9
+     * quantized iq*_gemv path + the dequant -> F32 GEMV correctness path
+     * as A/B); the router / indexer / PLE / iq-GEMV unit checks need no
+     * model */
     run_q4e_route_checks();
     run_q4e_idx_checks();
     run_q4e_ple_checks();
     run_q4e_iq_gemv_checks();
-    for (int q = 0; q < 2; q++) {
+    run_q4e_iq_group_checks();
+#ifdef KUDA_SIM
+    run_q4e_dev_route_checks();
+    run_q4e_dev_idx_checks();
+#endif
+    static const struct { uint32_t t; const char *lbl; } evars[] = {
+        { GGML_TYPE_F32,     "qwen4exp F32" },
+        { GGML_TYPE_IQ2_XXS, "qwen4exp IQ2_XXS experts" },
+        { GGML_TYPE_IQ2_XS,  "qwen4exp IQ2_XS experts" },
+        { GGML_TYPE_IQ2_S,   "qwen4exp IQ2_S experts" },
+        { GGML_TYPE_IQ3_XXS, "qwen4exp IQ3_XXS experts" },
+        { GGML_TYPE_IQ3_S,   "qwen4exp IQ3_S experts" },
+        { GGML_TYPE_IQ1_S,   "qwen4exp IQ1_S experts" },
+        { GGML_TYPE_IQ1_M,   "qwen4exp IQ1_M experts" },
+        { GGML_TYPE_IQ4_XS,  "qwen4exp IQ4_XS experts" },
+        { GGML_TYPE_IQ4_NL,  "qwen4exp IQ4_NL experts" },
+    };
+    for (unsigned v = 0; v < sizeof(evars) / sizeof(evars[0]); v++) {
         const char *path = "llm_selftest_qwen4exp.gguf";
         char spath[256];
         syn4e_shard_path(path, spath, sizeof(spath));
         lcg = 777;
-        if (!syn4e_write(path, q, T_SEQ, 2048)) {
+        if (!syn4e_write(path, evars[v].t, T_SEQ, 2048)) {
             printf("cannot write %s\n", path);
             return 1;
         }
@@ -2349,10 +2766,10 @@ static int selftest(const char *cubin_arg)
             printf("load failed: %s\n", path);
             return 1;
         }
-        run_q4e_checks(e, q ? "qwen4exp IQ2_S experts" : "qwen4exp F32", q);
+        run_q4e_checks(e, evars[v].lbl, evars[v].t != GGML_TYPE_F32);
         llm_free(e);
-        remove(path);
-        remove(spath);
+        syn_remove(path);
+        syn_remove(spath);
     }
     /* qwen4exp long context: a small indexer top_k so the block selection
      * leaves its identity regime early (pos 19); F32 experts keep the sim
@@ -2362,7 +2779,7 @@ static int selftest(const char *cubin_arg)
         char spath[256];
         syn4e_shard_path(path, spath, sizeof(spath));
         lcg = 777;
-        if (!syn4e_write(path, 0, T_LONG, 16)) {
+        if (!syn4e_write(path, GGML_TYPE_F32, T_LONG, 16)) {
             printf("cannot write %s\n", path);
             return 1;
         }
@@ -2373,8 +2790,8 @@ static int selftest(const char *cubin_arg)
         }
         run_q4e_long_checks(e, "qwen4exp long top_k=16");
         llm_free(e);
-        remove(path);
-        remove(spath);
+        syn_remove(path);
+        syn_remove(spath);
     }
     T_H = 4 * T_KV;
     T_CTX = T_LONG;
@@ -2393,7 +2810,7 @@ static int selftest(const char *cubin_arg)
         run_long_checks(e, q ? "llama quantized" : "llama F32");
         run_reuse_checks(e, q ? "llama quantized" : "llama F32");
         llm_free(e);
-        remove(path);
+        syn_remove(path);
     }
     /* the recurrent state over a long sequence */
     for (int q = 0; q < 2; q++) {
@@ -2413,7 +2830,7 @@ static int selftest(const char *cubin_arg)
         run_mtp_gen_checks(e, q ? "qwen35 quantized, draft head" : "qwen35 F32");
         run_ckpt_checks(e, q ? "qwen35 quantized" : "qwen35 F32");
         llm_free(e);
-        remove(path);
+        syn_remove(path);
     }
     T_H = 4;
     T_CTX = T_SEQ;
@@ -2890,6 +3307,7 @@ int main(int argc, char **argv)
         }
         llm_engine *e = llm_load(model, cubin, ctx);
         if (!e) { printf("genids: load failed\n"); return 1; }
+        llm_set_prof(getenv("LLM_PROF") != NULL);
         llm_set_ignore_eos(1);
         p.max_tokens = gid_max;
         const char *ab = getenv("LLM_SPEC_AB");
@@ -2908,6 +3326,45 @@ int main(int argc, char **argv)
         printf("genids: rc=%d prompt=%d out=%d decode %.1f ms (%.2f tok/s)\n",
                rc, nid, nout, st.decode_ms,
                st.decode_ms > 0 ? nout * 1000.0 / st.decode_ms : 0.0);
+        printf("genids: prefill %.1f ms (%.2f tok/s), decode_steps=%d\n",
+               st.prefill_ms,
+               st.prefill_ms > 0 ? nid * 1000.0 / st.prefill_ms : 0.0,
+               st.decode_steps);
+        printf("genids: launch advisories=%lu\n", llm_launch_advisories());
+        {
+            unsigned long long db = gguf_read_bytes(), dn = gguf_read_ns();
+            printf("genids: disk read %.2f GiB in %.1f ms (%.1f MiB/s)\n",
+                   db / (1024.0 * 1024.0 * 1024.0), dn / 1e6,
+                   dn > 0 ? db / (1024.0 * 1024.0) / (dn / 1e9) : 0.0);
+        }
+        {
+            unsigned long nl = llm_launches();
+            int toks = nid + nout;
+            if (toks < 1) toks = 1;
+            printf("genids: kernel launches=%lu over %d tokens (%.1f per token,"
+                   " prefill included)\n", nl, toks, (double)nl / toks);
+        }
+        {
+            double sb = (double)llm_stream_bytes();
+            double tot_ms = st.prefill_ms + st.decode_ms;
+            printf("genids: streamed %.2f GiB in %lu GEMV launches"
+                   " (%.1f MiB/s over %.1f ms)\n",
+                   sb / (1024.0 * 1024.0 * 1024.0), llm_stream_launches(),
+                   tot_ms > 0 ? sb / (1024.0 * 1024.0) / (tot_ms / 1000.0) : 0.0,
+                   tot_ms);
+        }
+        {
+            uint64_t hits, misses, ev, rej, ins, ph, bu, bc;
+            llm_q4e_pool_stats(&hits, &misses, &ev, &rej, &ins, &ph, &bu, &bc);
+            printf("genids: pool hits=%llu misses=%llu hit_rate=%.3f "
+                   "evict=%llu rejected=%llu inserts=%llu prewarm_hits=%llu "
+                   "used=%lluKiB cap=%lluKiB\n",
+                   (unsigned long long)hits, (unsigned long long)misses,
+                   (hits + misses) ? (double)hits / (double)(hits + misses) : 0.0,
+                   (unsigned long long)ev, (unsigned long long)rej,
+                   (unsigned long long)ins, (unsigned long long)ph,
+                   (unsigned long long)(bu >> 10), (unsigned long long)(bc >> 10));
+        }
         printf("ids:");
         for (int i = 0; i < nout; i++) printf(" %d", out[i]);
         printf("\n");

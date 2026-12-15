@@ -6,11 +6,20 @@
  * convention and the plain-name #define aliases match NVIDIA's header.
  *
  * M0 scope: init/device/context, cubin module load, function query, memory
- * management, kernel launch, streams and events.  Not implemented: PTX JIT
- * (compile offline with nvcc -cubin), arrays/textures, graphics interop,
- * unified/managed memory, IPC, graphs.  Hardware paths return
+ * management, kernel launch, streams and events, graphs (kernel nodes,
+ * explicit build + stream capture, instantiate/launch).  Not implemented:
+ * PTX JIT (compile offline with nvcc -cubin), arrays/textures, graphics
+ * interop, unified/managed memory, IPC.  Hardware paths return
  * KUDA_ERROR_NOT_SUPPORTED until the nvgpu GR driver (M1) lands; the cubin
  * loader, QMD builder and API dispatch are fully functional without a GPU.
+ *
+ * Graphs deviate from NVIDIA where the EwokOS launch path makes the driver
+ * machinery unnecessary: capture is intercepted at kuLaunchKernel (no
+ * driver-side stream capture), kernel-node params are snapshotted into the
+ * kmeta parameter window at node creation, and instantiation pre-fills the
+ * hardware QMDs where the BSP supports it.  Graph node types are limited to
+ * kernel and empty nodes; memcpy/memset nodes, child graphs, host nodes,
+ * graph update and exec update are not implemented.
  *
  * Deviations from NVIDIA: the current context is process-wide, not
  * per-thread, and the library is not thread-safe; destroying a context
@@ -34,6 +43,9 @@ typedef struct CUmod_st *CUmodule;
 typedef struct CUfunc_st *CUfunction;
 typedef struct CUstream_st *CUstream;
 typedef struct CUevent_st *CUevent;
+typedef struct CUgraph_st *CUgraph;
+typedef struct CUgraphExec_st *CUgraphExec;
+typedef struct CUgraphNode_st *CUgraphNode;
 
 typedef enum kudaError_enum {
     KUDA_SUCCESS                  = 0,
@@ -56,6 +68,9 @@ typedef enum kudaError_enum {
     KUDA_ERROR_CONTEXT_IS_DESTROYED = 709,
     KUDA_ERROR_LAUNCH_FAILED      = 719,
     KUDA_ERROR_NOT_SUPPORTED      = 801,
+    KUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED = 900,
+    KUDA_ERROR_STREAM_CAPTURE_INVALIDATED = 901,
+    KUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE  = 902,
     KUDA_ERROR_UNKNOWN            = 999
 } CUresult;
 
@@ -136,6 +151,39 @@ typedef enum CUoccupancy_flags_enum {
 /* Block size -> per-block dynamic shared memory size, for kuOccupancy*. */
 typedef size_t (*CUoccupancyB2DSize)(int blockSize);
 
+/* kuStreamBeginCapture mode */
+typedef enum CUstreamCaptureMode_enum {
+    KU_STREAM_CAPTURE_MODE_GLOBAL       = 0,
+    KU_STREAM_CAPTURE_MODE_THREAD_LOCAL = 1,
+    KU_STREAM_CAPTURE_MODE_RELAXED      = 2
+} CUstreamCaptureMode;
+
+/* kuStreamGetCaptureInfo status */
+typedef enum CUstreamCaptureStatus_enum {
+    KU_STREAM_CAPTURE_STATUS_NONE        = 0,
+    KU_STREAM_CAPTURE_STATUS_ACTIVE      = 1,
+    KU_STREAM_CAPTURE_STATUS_INVALIDATED = 2
+} CUstreamCaptureStatus;
+
+typedef enum CUgraphNodeType_enum {
+    KU_GRAPH_NODE_TYPE_KERNEL = 0,
+    KU_GRAPH_NODE_TYPE_EMPTY  = 1
+} CUgraphNodeType;
+
+/* kuGraphAddKernelNode / kuGraphKernelNodeSetParams argument block.  The
+ * layout mirrors NVIDIA's CUDA_KERNEL_NODE_PARAMS; kernelParams follows the
+ * kuLaunchKernel convention (array of pointers to each argument, indexed by
+ * ordinal) and is snapshotted at the call -- the pointers need not stay
+ * valid afterwards.  extra is not supported (must be NULL). */
+typedef struct KUDA_KERNEL_NODE_PARAMS_st {
+    CUfunction func;
+    unsigned int gridDimX, gridDimY, gridDimZ;
+    unsigned int blockDimX, blockDimY, blockDimZ;
+    unsigned int sharedMemBytes;
+    void **kernelParams;
+    void **extra;
+} KUDA_KERNEL_NODE_PARAMS;
+
 CUresult kuInit(unsigned int Flags);
 CUresult kuDriverGetVersion(int *driverVersion);
 
@@ -201,6 +249,29 @@ CUresult kuEventRecord(CUevent hEvent, CUstream hStream);
 CUresult kuEventSynchronize(CUevent hEvent);
 CUresult kuEventQuery(CUevent hEvent);
 CUresult kuEventElapsedTime(float *pMilliseconds, CUevent hStart, CUevent hEnd);
+
+CUresult kuGraphCreate(CUgraph *phGraph, unsigned int flags);
+CUresult kuGraphDestroy(CUgraph hGraph);
+CUresult kuGraphAddKernelNode(CUgraphNode *phNode, CUgraph hGraph,
+                              const CUgraphNode *dependencies, size_t numDependencies,
+                              const KUDA_KERNEL_NODE_PARAMS *nodeParams);
+CUresult kuGraphAddEmptyNode(CUgraphNode *phNode, CUgraph hGraph,
+                             const CUgraphNode *dependencies, size_t numDependencies);
+CUresult kuGraphAddDependencies(CUgraph hGraph, const CUgraphNode *from,
+                                const CUgraphNode *to, size_t numDependencies);
+CUresult kuGraphGetNodes(CUgraph hGraph, CUgraphNode *nodes, size_t *numNodes);
+CUresult kuGraphKernelNodeSetParams(CUgraphNode hNode,
+                                    const KUDA_KERNEL_NODE_PARAMS *nodeParams);
+CUresult kuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph,
+                            unsigned long long flags);
+CUresult kuGraphExecDestroy(CUgraphExec hGraphExec);
+CUresult kuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream);
+
+CUresult kuStreamBeginCapture(CUstream hStream, CUstreamCaptureMode mode);
+CUresult kuStreamEndCapture(CUstream hStream, CUgraph *phGraph);
+CUresult kuStreamGetCaptureInfo(CUstream hStream, CUstreamCaptureStatus *captureStatus,
+                                unsigned long long *id);
+CUresult kuStreamIsCapturing(CUstream hStream, CUstreamCaptureStatus *captureStatus);
 
 CUresult kuGetErrorString(CUresult error, const char **pStr);
 CUresult kuGetErrorName(CUresult error, const char **pStr);

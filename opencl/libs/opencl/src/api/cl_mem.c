@@ -239,33 +239,6 @@ cl_int clGetMemObjectInfo(cl_mem memobj, cl_mem_info param_name,
     }
 }
 
-cl_int clGetSupportedImageFormats(cl_context context, cl_mem_flags flags,
-                                  cl_mem_object_type image_type, cl_uint num_entries,
-                                  cl_image_format *image_formats, cl_uint *num_image_formats)
-{
-    static const cl_channel_order orders[] = { CL_R, CL_A, CL_RG, CL_RA, CL_RGBA, CL_BGRA, CL_INTENSITY, CL_LUMINANCE };
-    static const cl_channel_type types[] = { CL_SNORM_INT8, CL_UNORM_INT8, CL_SIGNED_INT8, CL_UNSIGNED_INT8,
-                                             CL_SIGNED_INT16, CL_UNSIGNED_INT16, CL_SIGNED_INT32, CL_UNSIGNED_INT32,
-                                             CL_HALF_FLOAT, CL_FLOAT };
-    cl_uint n = (cl_uint)(sizeof(orders) / sizeof(orders[0]) * sizeof(types) / sizeof(types[0]));
-    cl_uint i = 0, oi, ti;
-    (void)flags; (void)image_type;
-    if (!context)
-        return CL_INVALID_CONTEXT;
-    for (oi = 0; oi < sizeof(orders) / sizeof(orders[0]); oi++) {
-        for (ti = 0; ti < sizeof(types) / sizeof(types[0]); ti++) {
-            if (image_formats && i < num_entries) {
-                image_formats[i].image_channel_order = orders[oi];
-                image_formats[i].image_channel_data_type = types[ti];
-            }
-            i++;
-        }
-    }
-    if (num_image_formats)
-        *num_image_formats = (num_entries && num_entries < n) ? num_entries : n;
-    return CL_SUCCESS;
-}
-
 cl_int clEnqueueMigrateMemObjects(cl_command_queue command_queue, cl_uint num_mem_objects,
                                   const cl_mem *mem_objects, cl_mem_migration_flags flags,
                                   cl_uint num_events_in_wait_list, const cl_event *event_wait_list,

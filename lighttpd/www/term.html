@@ -10,7 +10,7 @@
   [hidden] { display: none !important; }
   html, body { height: 100%; }
   body { display: flex; flex-direction: column; }
-  .menubar, .taskbar { flex: none; }
+  .taskbar { flex: none; }
   .desktop { flex: 1; min-height: 0; display: flex; flex-direction: column;
              width: 100%; max-width: 1060px; }
   .desktop .window { flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -64,6 +64,17 @@
   .window.live .livebar { display: flex; }
   .window.live #liveframe { display: block; }
 
+  /* interactive tty (vim/vi): a plain 80x24 console grid fed by a real
+     shell session on the device (webttyd, sshd-style pipes).  No chrome:
+     keys go to the device raw, the session ends when the shell exits. */
+  #ttyview { display: none; flex: 1; min-height: 0; overflow: auto;
+             background: #0f1f1d; padding: 6px 10px; cursor: text; }
+  .window.tty #scroll { display: none; }
+  .window.tty #ttyview { display: block; }
+  pre#ttygrid { margin: 0; color: #d7e6e0;
+                font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+                font-size: 12.5px; line-height: 1.5; white-space: pre; }
+
   /* login card */
   .loginwrap { flex: 1; display: flex; align-items: center; justify-content: center;
                padding: 24px 16px; }
@@ -89,26 +100,20 @@
   .loginerr { margin: 10px 0 0; min-height: 16px; font-size: 12px; color: #b3403a; }
   .loginhint { margin: 12px 0 0; font-size: 11px; color: #7a776b;
                border-top: 1px solid #ddd9cb; padding-top: 10px; }
-  .menubar .logout { font-weight: 600; color: #2f6ba3; cursor: pointer; }
+  .taskbar .logout { font-weight: 600; color: #2f6ba3; cursor: pointer; }
 </style>
 </head>
 <body>
-
-<div class="menubar">
-  <span class="brand"><span class="mark"></span>EwokOS</span>
-  <span class="menu">Web Terminal</span>
-  <span class="spacer"></span>
-  <span class="badge" id="state">SIGNED OUT</span>
-  <a class="backlink" href="/">Desktop</a>
-  <a class="logout" id="logout" hidden>logout</a>
-</div>
 
 <div class="desktop">
 
   <div class="taskbar">
     <a class="startbtn" href="/">EwokOS</a>
     <span class="task" id="taskchip">/bin/shell · web tty</span>
+    <span class="menu">Web Terminal</span>
     <span class="spacer"></span>
+    <span class="badge" id="state">SIGNED OUT</span>
+    <a class="logout" id="logout" hidden>logout</a>
     <span class="hint">served by lighttpd · TLS by wolfSSL</span>
   </div>
 
@@ -151,6 +156,8 @@
     </div>
 
     <iframe id="liveframe" title="live console view"></iframe>
+
+    <div class="winbody term" id="ttyview"><pre id="ttygrid"></pre></div>
   </div>
 
 </div>
@@ -177,18 +184,29 @@
   /* ---- plumbing ---- */
 
   function post(fields, cb) {
-    var xhr = new XMLHttpRequest();
-    xhr.open('POST', CGI, true);
-    xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
-    xhr.onreadystatechange = function () {
-      if (xhr.readyState !== 4) return;
-      if (xhr.status !== 200) { cb('ERR http ' + xhr.status, null); return; }
-      cb(xhr.responseText, xhr.getResponseHeader('X-Term-Cwd'));
-    };
-    var body = [];
-    for (var k in fields)
-      body.push(encodeURIComponent(k) + '=' + encodeURIComponent(fields[k]));
-    xhr.send(body.join('&'));
+    var attempt = 0;
+    function send() {
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', CGI, true);
+      xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+      xhr.onreadystatechange = function () {
+        if (xhr.readyState !== 4) return;
+        /* status 0 = transport drop (lighttpd restart / stale keep-alive /
+         * a lost accept). Retry once on a fresh connection for idempotent
+         * actions; never retry keystrokes or command exec (could double-apply). */
+        if (xhr.status === 0 && attempt === 0 &&
+            fields.action !== 'ttysend' && fields.action !== 'exec') {
+          attempt = 1; send(); return;
+        }
+        if (xhr.status !== 200) { cb('ERR http ' + xhr.status, null); return; }
+        cb(xhr.responseText, xhr.getResponseHeader('X-Term-Cwd'));
+      };
+      var body = [];
+      for (var k in fields)
+        body.push(encodeURIComponent(k) + '=' + encodeURIComponent(fields[k]));
+      xhr.send(body.join('&'));
+    }
+    send();
   }
 
   /* DEC special graphics (ESC ( 0): curses draws rules and panel
@@ -287,6 +305,393 @@
     }
   });
 
+  /* ---- interactive tty: real device console for vim/vi ----
+     The shell session lives on the device (webttyd, same pipe recipe as
+     sshd); this side is only a VT100/xterm-subset screen + raw keyboard.
+     80x24 matches vim's non-tty fallback geometry. */
+
+  var COLS = 80, ROWS = 24;
+  var T = { id: null, active: false, queue: '', sending: false, polling: false, fails: 0 };
+  var ttygrid = $('ttygrid');
+
+  /* cell attr bits: 1 bold, 2 reverse, 4 underline; fg idx << 3, bg idx << 7
+     (color idx 0 = default, 1..8 normal, 9..16 bright) */
+  var V = {};
+  function blankGrid() {
+    var g = [], a = [];
+    for (var r = 0; r < ROWS; r++) {
+      g.push(new Array(COLS).fill(' '));
+      a.push(new Array(COLS).fill(0));
+    }
+    return { g: g, a: a };
+  }
+  function vReset() {
+    var b = blankGrid();
+    V = { g: b.g, a: b.a, cx: 0, cy: 0, cur: 0, st: 0, sb: ROWS - 1,
+          wrap: false, pend: false, vis: true, appKeys: false, alt: false,
+          main: null, sav: null, g0: false, g1: false, gl: 0,
+          state: 0, raw: '', priv: false, oscEsc: false, csWhich: 0 };
+  }
+  vReset();
+
+  function vScroll(st, sb, n) { /* n>0: up (content moves up) */
+    if (n > 0) {
+      for (var r = st; r <= sb; r++) {
+        var src = r + n;
+        if (src <= sb) { V.g[r] = V.g[src]; V.a[r] = V.a[src]; }
+        else { V.g[r] = new Array(COLS).fill(' '); V.a[r] = new Array(COLS).fill(0); }
+      }
+    } else {
+      for (var r2 = sb; r2 >= st; r2--) {
+        var src2 = r2 + n;
+        if (src2 >= st) { V.g[r2] = V.g[src2]; V.a[r2] = V.a[src2]; }
+        else { V.g[r2] = new Array(COLS).fill(' '); V.a[r2] = new Array(COLS).fill(0); }
+      }
+    }
+  }
+  function vLF() {
+    if (V.cy === V.sb) vScroll(V.st, V.sb, 1);
+    else if (V.cy < ROWS - 1) V.cy++;
+  }
+  function vPut(ch) {
+    if (V.pend) { V.cx = 0; vLF(); V.pend = false; }
+    if (V.gl === 0 ? V.g0 : V.g1) ch = ACS[ch] || ch;
+    V.g[V.cy][V.cx] = ch;
+    V.a[V.cy][V.cx] = V.cur;
+    if (V.cx + 1 >= COLS) V.pend = V.wrap;  /* deferred wrap: row is full only
+                                               after the next char arrives */
+    else V.cx++;
+  }
+  function vErase(r, c0, c1) {
+    for (var c = c0; c <= c1; c++) { V.g[r][c] = ' '; V.a[r][c] = V.cur & 2; }
+  }
+  function vSave() { V.sav = { x: V.cx, y: V.cy, a: V.cur }; }
+  function vRestore() {
+    if (V.sav) { V.cx = V.sav.x; V.cy = V.sav.y; V.cur = V.sav.a; V.pend = false; }
+  }
+  function vAlt(on) {
+    if (on && !V.alt) {
+      V.main = { g: V.g, a: V.a }; vSave();
+      var b = blankGrid(); V.g = b.g; V.a = b.a;
+      V.alt = true; V.cx = V.cy = 0; V.pend = false;
+    } else if (!on && V.alt) {
+      V.g = V.main.g; V.a = V.main.a; V.main = null;
+      V.alt = false; vRestore();
+    }
+  }
+
+  function sgr(ps) {
+    if (ps.length === 0) ps = [0];
+    for (var i = 0; i < ps.length; i++) {
+      var p = ps[i];
+      if (p === 0) V.cur = 0;
+      else if (p === 1) V.cur |= 1;
+      else if (p === 4) V.cur |= 4;
+      else if (p === 7) V.cur |= 2;
+      else if (p === 22) V.cur &= ~1;
+      else if (p === 24) V.cur &= ~4;
+      else if (p === 27) V.cur &= ~2;
+      else if (p >= 30 && p <= 37) V.cur = (V.cur & ~(15 << 3)) | ((p - 29) << 3);
+      else if (p === 39) V.cur &= ~(15 << 3);
+      else if (p >= 40 && p <= 47) V.cur = (V.cur & ~(15 << 7)) | ((p - 39) << 7);
+      else if (p === 49) V.cur &= ~(15 << 7);
+      else if (p >= 90 && p <= 97) V.cur = (V.cur & ~(15 << 3)) | ((p - 81) << 3);
+      else if (p >= 100 && p <= 107) V.cur = (V.cur & ~(15 << 7)) | ((p - 91) << 7);
+      else if (p === 38 || p === 48) {
+        if (ps[i + 1] === 5) {
+          var n = ps[i + 2] || 0; i += 2;
+          if (n < 16) {
+            var sh = p === 38 ? 3 : 7;
+            V.cur = (V.cur & ~(15 << sh)) | ((n + 1) << sh);
+          }
+        } else if (ps[i + 1] === 2) i += 4;
+      }
+    }
+  }
+
+  function csiDispatch() {
+    var raw = V.raw, fin = raw.charAt(raw.length - 1);
+    var body = raw.slice(0, -1);
+    var priv = body.charAt(0) === '?';
+    if (priv) body = body.slice(1);
+    var ps = body === '' ? [] : body.split(';').map(function (x) { return parseInt(x, 10) || 0; });
+    var p1 = ps[0] || 0, p2 = ps[1] || 0, n = p1 || 1;
+    var r, c;
+    switch (fin) {
+      case 'H': case 'f':
+        V.cy = Math.min(ROWS - 1, Math.max(0, (p1 || 1) - 1));
+        V.cx = Math.min(COLS - 1, Math.max(0, (p2 || 1) - 1));
+        V.pend = false; break;
+      case 'A': V.cy = Math.max(V.cy >= V.st && V.cy <= V.sb ? V.st : 0, V.cy - n); V.pend = false; break;
+      case 'B': V.cy = Math.min(V.cy >= V.st && V.cy <= V.sb ? V.sb : ROWS - 1, V.cy + n); V.pend = false; break;
+      case 'C': V.cx = Math.min(COLS - 1, V.cx + n); V.pend = false; break;
+      case 'D': V.cx = Math.max(0, V.cx - n); V.pend = false; break;
+      case 'G': V.cx = Math.min(COLS - 1, Math.max(0, (p1 || 1) - 1)); V.pend = false; break;
+      case 'd': V.cy = Math.min(ROWS - 1, Math.max(0, (p1 || 1) - 1)); V.pend = false; break;
+      case 'J':
+        if (p1 === 0) { vErase(V.cy, V.cx, COLS - 1); for (r = V.cy + 1; r < ROWS; r++) vErase(r, 0, COLS - 1); }
+        else if (p1 === 1) { for (r = 0; r < V.cy; r++) vErase(r, 0, COLS - 1); vErase(V.cy, 0, V.cx); }
+        else { for (r = 0; r < ROWS; r++) vErase(r, 0, COLS - 1); }
+        break;
+      case 'K':
+        if (p1 === 0) vErase(V.cy, V.cx, COLS - 1);
+        else if (p1 === 1) vErase(V.cy, 0, V.cx);
+        else vErase(V.cy, 0, COLS - 1);
+        break;
+      case 'L':
+        if (V.cy >= V.st && V.cy <= V.sb) {
+          for (r = V.sb; r >= V.cy; r--) {
+            var sL = r - n;
+            if (sL >= V.cy) { V.g[r] = V.g[sL]; V.a[r] = V.a[sL]; }
+            else { V.g[r] = new Array(COLS).fill(' '); V.a[r] = new Array(COLS).fill(0); }
+          }
+        }
+        break;
+      case 'M':
+        if (V.cy >= V.st && V.cy <= V.sb) {
+          for (r = V.cy; r <= V.sb; r++) {
+            var sM = r + n;
+            if (sM <= V.sb) { V.g[r] = V.g[sM]; V.a[r] = V.a[sM]; }
+            else { V.g[r] = new Array(COLS).fill(' '); V.a[r] = new Array(COLS).fill(0); }
+          }
+        }
+        break;
+      case 'P':
+        for (c = V.cx; c < COLS; c++) {
+          var sP = c + n;
+          V.g[V.cy][c] = sP < COLS ? V.g[V.cy][sP] : ' ';
+          V.a[V.cy][c] = sP < COLS ? V.a[V.cy][sP] : (V.cur & 2);
+        }
+        break;
+      case '@':
+        for (c = COLS - 1; c >= V.cx; c--) {
+          var sI = c - n;
+          V.g[V.cy][c] = sI >= V.cx ? V.g[V.cy][sI] : ' ';
+          V.a[V.cy][c] = sI >= V.cx ? V.a[V.cy][sI] : (V.cur & 2);
+        }
+        break;
+      case 'X': vErase(V.cy, V.cx, Math.min(COLS - 1, V.cx + n - 1)); break;
+      case 'm': if (!priv) sgr(ps); break;
+      case 'r':
+        V.st = Math.min(ROWS - 1, Math.max(0, (p1 || 1) - 1));
+        V.sb = Math.min(ROWS - 1, Math.max(V.st, (p2 || ROWS) - 1));
+        V.cx = V.cy = 0; V.pend = false; break;
+      case 'h':
+        if (priv) {
+          if (p1 === 1049) vAlt(true);
+          else if (p1 === 1048) vSave();
+          else if (p1 === 25) V.vis = true;
+          else if (p1 === 1) V.appKeys = true;
+          else if (p1 === 7) V.wrap = true;
+        }
+        break;
+      case 'l':
+        if (priv) {
+          if (p1 === 1049) vAlt(false);
+          else if (p1 === 1048) vRestore();
+          else if (p1 === 25) V.vis = false;
+          else if (p1 === 1) V.appKeys = false;
+          else if (p1 === 7) V.wrap = false;
+        }
+        break;
+      case 'n':
+        if (p1 === 6) ttyQueue('\x1b[' + (V.cy + 1) + ';' + (V.cx + 1) + 'R');
+        else if (p1 === 5) ttyQueue('\x1b[0n');
+        break;
+      case 's': vSave(); break;
+      case 'u': vRestore(); break;
+      case 'S': vScroll(V.st, V.sb, n); break;
+      case 'T': vScroll(V.st, V.sb, -n); break;
+    }
+  }
+
+  function vFeed(bytes) {
+    for (var i = 0; i < bytes.length; i++) {
+      var b = bytes[i], ch = String.fromCharCode(b);
+      if (V.state === 2) {                 /* CSI: collect until final byte */
+        if (b >= 0x40 && b <= 0x7e) { V.raw += ch; csiDispatch(); V.state = 0; }
+        else V.raw += ch;
+        continue;
+      }
+      if (V.state === 3) {                 /* OSC: skip to BEL or ST */
+        if (b === 7) V.state = 0;
+        else if (b === 27) V.state = 4;
+        continue;
+      }
+      if (V.state === 4) { V.state = (ch === '\\') ? 0 : 3; continue; }
+      if (V.state === 5) {                 /* charset designation ESC ( / ) */
+        if (V.csWhich === 0) V.g0 = (ch === '0'); else V.g1 = (ch === '0');
+        V.state = 0; continue;
+      }
+      if (V.state === 1) {                 /* ESC */
+        V.state = 0;
+        if (ch === '[') { V.state = 2; V.raw = ''; }
+        else if (ch === ']') V.state = 3;
+        else if (ch === '(' || ch === ')') { V.state = 5; V.csWhich = ch === '(' ? 0 : 1; }
+        else if (ch === '7') vSave();
+        else if (ch === '8') vRestore();
+        else if (ch === 'M') { if (V.cy === V.st) vScroll(V.st, V.sb, -1); else if (V.cy > 0) V.cy--; }
+        else if (ch === 'D') vLF();
+        else if (ch === 'E') { V.cx = 0; vLF(); }
+        else if (ch === 'c') vReset();
+        continue;
+      }
+      /* ground */
+      if (b === 27) { V.state = 1; continue; }
+      if (b === 13) { V.cx = 0; V.pend = false; continue; }
+      if (b === 10 || b === 11 || b === 12) { vLF(); continue; }
+      if (b === 8) { if (V.cx > 0) V.cx--; V.pend = false; continue; }
+      if (b === 9) { V.cx = Math.min(COLS - 1, (V.cx + 8) & ~7); continue; }
+      if (b === 14) { V.gl = 1; continue; }
+      if (b === 15) { V.gl = 0; continue; }
+      if (b < 32) continue;                /* bell & other C0: no cell */
+      vPut(ch);
+    }
+  }
+
+  /* palette tuned to the page's terminal colors */
+  var PAL = ['#1a2c2a', '#e06c60', '#8fe0b0', '#e8b34b', '#6db3e8', '#c586d6', '#56c8d8', '#d7e6e0',
+             '#7fa89f', '#ff9d9d', '#b8f5d0', '#ffd479', '#9fd0ff', '#e0aaff', '#8ff0ff', '#ffffff'];
+  function cssFor(a) {
+    var fg = (a >> 3) & 15, bg = (a >> 7) & 15;
+    var f = fg === 0 ? '#d7e6e0' : PAL[fg - 1];
+    var b = bg === 0 ? null : PAL[bg - 1];
+    if (a & 1 && fg >= 1 && fg <= 8) f = PAL[fg + 7];   /* bold brightens */
+    if (a & 2) { var t = f; f = b || '#0f1f1d'; b = t; }
+    var s = 'color:' + f;
+    if (b) s += ';background:' + b;
+    if (a & 4) s += ';text-decoration:underline';
+    return s;
+  }
+  function esc(ch) {
+    return ch === '&' ? '&amp;' : ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : ch;
+  }
+  function vRender() {
+    var html = '';
+    for (var r = 0; r < ROWS; r++) {
+      var run = '', runA = -1;
+      for (var c = 0; c < COLS; c++) {
+        var a = V.a[r][c];
+        if (V.vis && r === V.cy && c === V.cx) a ^= 2;  /* block cursor */
+        if (a !== runA) {
+          if (run !== '') html += runA === 0 ? run : '<span style="' + cssFor(runA) + '">' + run + '</span>';
+          run = ''; runA = a;
+        }
+        run += esc(V.g[r][c]);
+      }
+      if (run !== '') html += runA === 0 ? run : '<span style="' + cssFor(runA) + '">' + run + '</span>';
+      if (r < ROWS - 1) html += '\n';
+    }
+    ttygrid.innerHTML = html;
+  }
+
+  /* ---- tty relay plumbing ---- */
+
+  var flushTimer = null;
+  function ttyQueue(s) {
+    T.queue += s;
+    /* coalesce fast typing into one request (~25ms) to keep the CGI/relay
+       connection rate low on the device */
+    if (!flushTimer) flushTimer = setTimeout(function () { flushTimer = null; ttyFlush(); }, 25);
+  }
+  function ttyFlush() {
+    if (T.sending || T.queue === '' || !T.id) return;
+    var data = T.queue; T.queue = ''; T.sending = true;
+    post({ action: 'ttysend', token: S.token, id: T.id, keys: data }, function (body) {
+      T.sending = false;
+      if ((body || '').indexOf('ERR') === 0) { endTty(true); return; }
+      ttyFlush();
+    });
+  }
+  function ttyPoll() {
+    if (!T.active || T.polling) return;
+    T.polling = true;
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', CGI, true);
+    xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+    xhr.overrideMimeType('text/plain; charset=x-user-defined'); /* binary-safe */
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState !== 4) return;
+      T.polling = false;
+      if (!T.active) return;
+      if (xhr.status !== 200) {
+        if (++T.fails > 10) endTty(true);
+        else setTimeout(ttyPoll, 500);
+        return;
+      }
+      T.fails = 0;
+      var txt = xhr.responseText || '', bytes = new Array(txt.length);
+      for (var i = 0; i < txt.length; i++) bytes[i] = txt.charCodeAt(i) & 0xff;
+      if (bytes.length) { vFeed(bytes); vRender(); }
+      if (xhr.getResponseHeader('X-Tty-Eof') === '1') { endTty(true); return; }
+      ttyPoll();
+    };
+    xhr.send('action=ttypoll&token=' + encodeURIComponent(S.token) +
+             '&id=' + encodeURIComponent(T.id) + '&wait=300');
+  }
+  function enterTty(line) {
+    function attempt(n) {
+      post({ action: 'ttyopen', token: S.token, cmd: line }, function (body) {
+        if ((body || '').indexOf('OK ') !== 0) {
+          /* transient loopback accept hiccup: retry once before surfacing */
+          if ((body || '').indexOf('ERR tty relay') === 0 && n === 0) {
+            setTimeout(function () { attempt(1); }, 300); return;
+          }
+          append((body || 'tty open failed').replace(/^ERR /, '') + '\n', 'err');
+          refreshPrompt(); cmd.focus(); pin();
+          return;
+        }
+        T.id = body.slice(3).trim();
+        T.active = true; T.queue = ''; T.fails = 0;
+        vReset(); vRender();
+        win.classList.add('tty');
+        $('taskchip').textContent = 'tty · ' + line;
+        ttyPoll();
+      });
+    }
+    attempt(0);
+  }
+  function endTty(gone) {
+    if (!T.active) return;
+    T.active = false;
+    if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+    var id = T.id; T.id = null; T.queue = '';
+    win.classList.remove('tty');
+    if (!gone && id) post({ action: 'ttyclose', token: S.token, id: id }, function () {});
+    append('— tty session ended —\n', 'dim');
+    refreshPrompt();
+    cmd.focus();
+    pin();
+  }
+
+  /* raw keyboard: everything goes to the device, incl. ESC (vim modes) */
+  document.addEventListener('keydown', function (ev) {
+    if (!T.active) return;
+    var k = ev.key, s = null;
+    if (ev.ctrlKey && !ev.altKey && !ev.metaKey && k.length === 1) {
+      var cc = k.toLowerCase().charCodeAt(0);
+      if (cc >= 97 && cc <= 122) s = String.fromCharCode(cc - 96);
+      else if (k === '[') s = '\x1b';
+      else if (k === ' ') s = '\x00';
+    }
+    else if (k === 'Escape') s = '\x1b';
+    else if (k === 'Enter') s = '\r';
+    else if (k === 'Backspace') s = '\x7f';
+    else if (k === 'Tab') s = ev.shiftKey ? '\x1b[Z' : '\t';
+    else if (k === 'ArrowUp') s = V.appKeys ? '\x1bOA' : '\x1b[A';
+    else if (k === 'ArrowDown') s = V.appKeys ? '\x1bOB' : '\x1b[B';
+    else if (k === 'ArrowRight') s = V.appKeys ? '\x1bOC' : '\x1b[C';
+    else if (k === 'ArrowLeft') s = V.appKeys ? '\x1bOD' : '\x1b[D';
+    else if (k === 'Home') s = V.appKeys ? '\x1bOH' : '\x1b[H';
+    else if (k === 'End') s = V.appKeys ? '\x1bOF' : '\x1b[F';
+    else if (k === 'PageUp') s = '\x1b[5~';
+    else if (k === 'PageDown') s = '\x1b[6~';
+    else if (k === 'Delete') s = '\x1b[3~';
+    else if (k === 'Insert') s = '\x1b[2~';
+    else if (k.length === 1 && !ev.metaKey) s = ev.altKey ? '\x1b' + k : k;
+    if (s !== null) { ev.preventDefault(); ttyQueue(s); }
+  });
+
   function atBottom() {
     return scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 24;
   }
@@ -323,6 +728,7 @@
   /* ---- session views ---- */
 
   function showLogin(msg) {
+    endTty(false);
     exitLive();
     S.token = null;
     try { sessionStorage.removeItem('webterm'); } catch (e) {}
@@ -360,7 +766,8 @@
     append('EwokOS web console — ' + S.user + ' signed in.\n', 'ok');
     append('cwd ' + S.cwd + ' · commands run on the device · Ctrl+L clears, ' +
            'Up/Down history, exit logs out.\n', 'dim');
-    append('sysinfo / svcinfo / top open their live console view · q/ESC back.\n\n', 'dim');
+    append('sysinfo / svcinfo / top open their live console view · q/ESC back.\n', 'dim');
+    append('vim / vi run as a real device console — ESC, :wq etc. work; exit leaves it.\n\n', 'dim');
   }
 
   /* ---- login / logout ---- */
@@ -407,8 +814,10 @@
     if (stick) pin();
     if (line === '') return;
     history.push(line); histAt = history.length; draft = '';
+    cmd.value = '';  /* accepted: clear input for every path (vim/clear/live too) */
     if (line === 'clear') { out.textContent = ''; return; }
     if (line === 'exit' || line === 'logout') { logout(); return; }
+    if (/^(vim|vi)(\s|$)/.test(line)) { enterTty(line); return; }
     var live = liveTarget(line);
     if (live) { enterLive(live); return; }
     S.busy = true;

@@ -57,20 +57,27 @@ else
 GPU_MERGE_LIBS =
 endif
 
-# CPU aarch64 JIT shares the GLSL frontend and NEON backend with GLES.
+# CPU shader JIT shares the GLSL frontend and the ISA backend with GLES
+# (neoncompiler/ on aarch64, x86compiler/ SSE2 on x86; contract in shaderjit/).
 # GPU hardware and 32-bit targets retain their existing build gates.
-ifeq ($(ARCH),aarch64)
+ifneq ($(filter aarch64 x86,$(ARCH)),)
 ifneq ($(PGL_G3D),yes)
-CFLAGS := -DVULKAN_NEON_JIT -I../../../opengl/libs/gles/neoncompiler/include \
+CFLAGS := -DVULKAN_SHADER_JIT -I../../../opengl/libs/gles/shaderjit/include \
           -I../../../opengl/libs/gles/pglcompiler/include $(CFLAGS)
-PGC_NEON_A = $(PRIV_GLES)/libpglcompiler_neon.a
-GPU_MERGE_LIBS += $(PGC_FE_A) $(PGC_NEON_A)
-.PHONY: neon_force
-neon_force:
-$(PGC_FE_A): neon_force
-	$(MAKE) -C ../../../opengl/libs/gles/pglcompiler PGL_NEON_JIT=yes LIB=$@
-$(PGC_NEON_A): neon_force $(PGC_FE_A)
-	$(MAKE) -C ../../../opengl/libs/gles/neoncompiler PGL_NEON_JIT=yes LIB=$@
+ifeq ($(ARCH),aarch64)
+SHADER_JIT_DIR = neoncompiler
+PGC_JIT_A = $(PRIV_GLES)/libpglcompiler_neon.a
+else
+SHADER_JIT_DIR = x86compiler
+PGC_JIT_A = $(PRIV_GLES)/libpglcompiler_x86.a
+endif
+GPU_MERGE_LIBS += $(PGC_FE_A) $(PGC_JIT_A)
+.PHONY: jit_force
+jit_force:
+$(PGC_FE_A): jit_force
+	$(MAKE) -C ../../../opengl/libs/gles/pglcompiler PGL_SHADER_JIT=yes LIB=$@
+$(PGC_JIT_A): jit_force $(PGC_FE_A)
+	$(MAKE) -C ../../../opengl/libs/gles/$(SHADER_JIT_DIR) PGL_SHADER_JIT=yes LIB=$@
 endif
 endif
 

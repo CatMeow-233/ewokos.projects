@@ -1,11 +1,11 @@
 /*
- * neon_pglc.c - frontend driver + pglc_stage packing for the CPU NEON JIT.
+ * shaderjit_pglc.c - frontend driver + pglc_stage packing for the CPU shader JIT.
  *
  * Mirrors v3d_pglc.cpp / adreno_pglc.cpp's backend-driver-frontend pattern,
  * but the product is aarch64 machine code executed IN-PROCESS: pglc_stage.code
  * holds the instruction words (helper-call relocations already patched, since
- * the neon_math helpers live in the same address space), pglc_stage.backend a
- * neon_stage_meta.  No daemon, no wire blob, no serialize.
+ * the sjit_math helpers live in the same address space), pglc_stage.backend a
+ * sjit_stage_meta.  No daemon, no wire blob, no serialize.
  *
  * The shared frontend (pglcompiler_frontend.h) already runs mesa's GLSL->NIR
  * link AND gl_nir_opts (vars->SSA, function inline, returns, the focused
@@ -13,7 +13,7 @@
  *   - compute system values -> load_* intrinsics the emitter understands,
  *   - 1-bit bools -> int32 (the emitter is a 32-bit-only machine),
  *   - a final constant-fold/dce cleanup,
- *   - NIR -> NEON emission (neon_emit.c) and stage packing.
+ *   - NIR -> SIMD emission (neon_emit.c / x86_emit.c) and stage packing.
  *
  * Decline contract: anything the emitter cannot handle leaves that stage's
  * code_words == 0 with a reason in res->log; the caller keeps its interpreter.
@@ -23,25 +23,26 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "neoncompiler.h"
-#include "neon_emit.h"
-#include "neon_pglc.h"
+#include "shaderjit.h"
+#include "shaderjit_emit.h"
+#include "shaderjit_pglc.h"
 #include "pglcompiler_frontend.h"
 
 #include "compiler/nir/nir.h"
 
 /* ---------------------------------------------------------------------------
- * NIR compiler options the frontend lowers against.  aarch64 NEON has native
- * vector fdiv/fsqrt/fma, so those stay; the focused frontend algebraic pass
- * still rewrites fdiv->fmul+frcp / fsqrt->fmul+frsq (GPU-tolerance contract,
- * matching the GPU backends), which the emitter handles via vdiv. Small loops
- * are unrolled; bounded counted loops use per-lane masks and carry phis.
+ * NIR compiler options the frontend lowers against.  The SIMD backends have
+ * native vector fdiv/fsqrt (NEON also fma), so those stay; the focused
+ * frontend algebraic pass still rewrites fdiv->fmul+frcp / fsqrt->fmul+frsq
+ * (GPU-tolerance contract, matching the GPU backends), which the emitters
+ * handle via native vector divide.  Small loops are unrolled; bounded counted
+ * loops use per-lane masks and carry phis.
  * Unbounded or unsupported control flow declines to the interpreter.
  * ------------------------------------------------------------------------- */
 static struct nir_shader_compiler_options s_nir_options;
 
 const struct nir_shader_compiler_options *
-neonc_nir_options(void)
+sjit_nir_options(void)
 {
    static bool done = false;
    if (!done) {
@@ -66,26 +67,37 @@ neonc_nir_options(void)
 }
 
 /* ---------------------------------------------------------------------------
- * Helper-call relocation patching.  The emitter leaves a 4-word movz/movk x16
- * placeholder before each helper blr; the neon_math helpers are plain AAPCS64
- * functions in THIS process, so their absolute addresses are known at compile
- * time and we patch them straight into the code stream.  neon_jit_load() then
- * needs no relocs (pass NULL/0).
+ * Helper-call relocation patching.  The emitter leaves an architecture-specific
+ * placeholder before each helper call (aarch64: 4-word movz/movk x16 sequence;
+ * x86: the imm64 of a movabs r11); the sjit_math helpers are plain functions in
+ * THIS process, so their absolute addresses are known at compile time and we
+ * patch them straight into the code stream.  sjit_jit_load() then needs no
+ * relocs (pass NULL/0).  reloc.word_offset semantics follow shaderjit_abi.h.
  * ------------------------------------------------------------------------- */
 static void
 patch_helper_relocs(uint32_t *code, uint32_t code_words,
-                    const neon_reloc *relocs, uint32_t num_relocs)
+                    const sjit_reloc *relocs, uint32_t num_relocs)
 {
    for (uint32_t i = 0; i < num_relocs; i++) {
       uint32_t at = relocs[i].word_offset;
-      if (at + 4u > code_words || relocs[i].helper >= NEON_HLP_COUNT)
+      if (relocs[i].helper >= SJIT_HLP_COUNT)
          continue;
-      uint64_t addr = (uint64_t)(uintptr_t)neon_helper_addr(relocs[i].helper);
+      uint64_t addr = (uint64_t)(uintptr_t)sjit_helper_addr(relocs[i].helper);
+#if defined(__x86_64__) || defined(__i386__)
+      /* byte offset of the movabs imm64 */
+      if (at + 8u > code_words * 4u)
+         continue;
+      memcpy((uint8_t *)code + at, &addr, 8);
+#else
+      /* aarch64 word index of the movz; rewrite the movz/movk sequence */
+      if (at + 4u > code_words)
+         continue;
       uint32_t *w = code + at;
       w[0] = 0xD2800000u | (((addr >>  0) & 0xFFFFu) << 5) | 16u;
       w[1] = 0xF2A00000u | (((addr >> 16) & 0xFFFFu) << 5) | 16u;
       w[2] = 0xF2C00000u | (((addr >> 32) & 0xFFFFu) << 5) | 16u;
       w[3] = 0xF2E00000u | (((addr >> 48) & 0xFFFFu) << 5) | 16u;
+#endif
    }
 }
 
@@ -97,7 +109,7 @@ patch_helper_relocs(uint32_t *code, uint32_t code_words,
  * and preserves its own metadata.
  * ------------------------------------------------------------------------- */
 void
-neonc_lower_for_neon(nir_shader *nir, uint32_t kind)
+sjit_lower_for_simd(nir_shader *nir, uint32_t kind)
 {
    if (kind == PGLC_STAGE_COMPUTE) {
       nir_lower_compute_system_values_options sv;
@@ -123,7 +135,7 @@ neonc_lower_for_neon(nir_shader *nir, uint32_t kind)
    /* Populate loop info (induction variables + break terminators) so the
     * emitter can derive a literal trip-count bound for masked counted loops.
     * The shared FE does not run loop analysis on the CPU route; this is a
-    * NEON-only requirement and does not affect the GPU back ends. */
+    * CPU-JIT-only requirement and does not affect the GPU back ends. */
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    if (impl)
       nir_metadata_require(impl, nir_metadata_loop_analysis, nir_var_all, 0);
@@ -134,7 +146,7 @@ neonc_lower_for_neon(nir_shader *nir, uint32_t kind)
  * opaque units densely).  The bridge is called with that binding, so the
  * NIR-index -> binding map is the identity over the used range. */
 void
-neonc_fill_samplers(nir_shader *nir, neon_stage_meta *meta)
+sjit_fill_samplers(nir_shader *nir, sjit_stage_meta *meta)
 {
    uint32_t max_index = 0;
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
@@ -149,14 +161,14 @@ neonc_fill_samplers(nir_shader *nir, neon_stage_meta *meta)
             max_index = tex->sampler_index + 1u;
       }
    }
-   if (max_index > NEON_MAX_SAMPLERS)
-      max_index = NEON_MAX_SAMPLERS;
+   if (max_index > SJIT_MAX_SAMPLERS)
+      max_index = SJIT_MAX_SAMPLERS;
    meta->num_samplers = max_index;
    for (uint32_t i = 0; i < max_index; i++)
       meta->sampler_units[i] = i;
    nir_foreach_variable_with_modes(var, nir, nir_var_uniform) {
       if (!glsl_type_is_sampler(var->type) || !var->name ||
-          var->data.binding >= NEON_MAX_SAMPLERS) continue;
+          var->data.binding >= SJIT_MAX_SAMPLERS) continue;
       snprintf(meta->sampler_names[var->data.binding],
                sizeof(meta->sampler_names[0]), "%s", var->name);
    }
@@ -166,23 +178,23 @@ neonc_fill_samplers(nir_shader *nir, neon_stage_meta *meta)
  * One stage: lower -> emit -> patch -> pack.  Returns true on success; on
  * decline/OOM returns false, appends a reason to log and leaves st zeroed.
  * Takes ownership of nothing the FE owns; st->code / st->backend are fresh
- * allocations released by neonc_program_free().
+ * allocations released by sjit_program_free().
  * ------------------------------------------------------------------------- */
 static bool
 compile_one_stage(nir_shader *nir, uint32_t kind,
                   const struct pglc_fe_shaders *sh, struct pglc_stage *st,
                   char *log, size_t logsz)
 {
-   neon_stage_meta *meta = NULL;
-   neon_emit_result er;
+   sjit_stage_meta *meta = NULL;
+   sjit_emit_result er;
    memset(&er, 0, sizeof(er));
    memset(st, 0, sizeof(*st));
 
-   neonc_lower_for_neon(nir, kind);
+   sjit_lower_for_simd(nir, kind);
 
-   meta = (neon_stage_meta *)calloc(1, sizeof(*meta));
+   meta = (sjit_stage_meta *)calloc(1, sizeof(*meta));
    if (!meta) {
-      pglc_fe_log_append(log, logsz, "neon: oom stage meta");
+      pglc_fe_log_append(log, logsz, "sjit: oom stage meta");
       return false;
    }
    meta->kind = kind;
@@ -194,8 +206,8 @@ compile_one_stage(nir_shader *nir, uint32_t kind,
       memcpy(st->local_size, meta->local_size, sizeof(st->local_size));
 
       uint32_t nblk = pglc_fe_num_ssbos(sh);
-      if (nblk > NEON_MAX_SSBOS) {
-         pglc_fe_log_append(log, logsz, "neon: too many SSBO blocks");
+      if (nblk > SJIT_MAX_SSBOS) {
+         pglc_fe_log_append(log, logsz, "sjit: too many SSBO blocks");
          goto fail;
       }
       meta->num_ssbos = nblk;
@@ -203,9 +215,9 @@ compile_one_stage(nir_shader *nir, uint32_t kind,
          meta->ssbo_bindings[i] = pglc_fe_ssbo_binding(sh, i);
    }
 
-   neonc_fill_samplers(nir, meta);
+   sjit_fill_samplers(nir, meta);
 
-   if (!neon_emit_stage(nir, kind, meta, &er, log, logsz))
+   if (!sjit_emit_stage(nir, kind, meta, &er, log, logsz))
       goto fail;   /* emitter appended the decline reason */
 
    /* helper addresses are process-local: patch now, drop the reloc table */
@@ -219,7 +231,7 @@ compile_one_stage(nir_shader *nir, uint32_t kind,
    er.code = NULL;
 
    if (!pglc_fe_build_uniform_bindings(nir, st)) {
-      pglc_fe_log_append(log, logsz, "neon: oom uniform reflection");
+      pglc_fe_log_append(log, logsz, "sjit: oom uniform reflection");
       goto fail;
    }
    return true;
@@ -269,7 +281,7 @@ prepend_version_300es(const char *s)
  * Graphics route: VS + FS, each may decline independently.
  * ------------------------------------------------------------------------- */
 bool
-neonc_compile_glsl(const char *vert_src, const char *frag_src,
+sjit_compile_glsl(const char *vert_src, const char *frag_src,
                    struct pglc_program *res)
 {
    struct pglc_fe_shaders *sh = NULL;
@@ -281,11 +293,11 @@ neonc_compile_glsl(const char *vert_src, const char *frag_src,
    memset(res, 0, sizeof(*res));
    if (!vert_src || !frag_src) {
       snprintf(res->log, sizeof(res->log),
-               "neonc_compile_glsl: both VS and FS source required");
+               "sjit_compile_glsl: both VS and FS source required");
       return false;
    }
 
-   if (!pglc_fe_compile_glsl(vert_src, frag_src, neonc_nir_options(), &sh,
+   if (!pglc_fe_compile_glsl(vert_src, frag_src, sjit_nir_options(), &sh,
                              res->log, sizeof(res->log))) {
       /* ES 1.00 parse failed on a #version-less source: retry as ES 3.00 with
        * ARB_ES3_compatibility (covers the interpreter's uint/bitwise extension
@@ -296,7 +308,7 @@ neonc_compile_glsl(const char *vert_src, const char *frag_src,
          bool ok300 = false;
          if (v300 && f300) {
             res->log[0] = '\0';
-            ok300 = pglc_fe_compile_glsl(v300, f300, neonc_nir_options(), &sh,
+            ok300 = pglc_fe_compile_glsl(v300, f300, sjit_nir_options(), &sh,
                                          res->log, sizeof(res->log));
          }
          free(v300);
@@ -311,7 +323,7 @@ neonc_compile_glsl(const char *vert_src, const char *frag_src,
    fs_nir = pglc_fe_nir(sh, PGLC_STAGE_FRAGMENT);
    if (!vs_nir || !fs_nir) {
       pglc_fe_log_append(res->log, sizeof(res->log),
-                         "neon: linked program lacks VS/FS NIR");
+                         "sjit: linked program lacks VS/FS NIR");
       goto fail;
    }
 
@@ -334,7 +346,7 @@ fail_nofree:
    {
       char keep[sizeof(res->log)];
       memcpy(keep, res->log, sizeof(keep));
-      neonc_program_free(res);
+      sjit_program_free(res);
       memcpy(res->log, keep, sizeof(keep));
    }
    return false;
@@ -355,17 +367,17 @@ compile_compute_source(const char *cs_src, struct pglc_program *res)
    memset(res, 0, sizeof(*res));
    if (!cs_src) {
       snprintf(res->log, sizeof(res->log),
-               "neonc_compile_compute: compute source required");
+               "sjit_compile_compute: compute source required");
       return false;
    }
 
-   if (!pglc_fe_compile_compute(cs_src, neonc_nir_options(), &sh,
+   if (!pglc_fe_compile_compute(cs_src, sjit_nir_options(), &sh,
                                 res->log, sizeof(res->log)))
       goto fail;
    cs_nir = pglc_fe_nir(sh, PGLC_STAGE_COMPUTE);
    if (!cs_nir) {
       pglc_fe_log_append(res->log, sizeof(res->log),
-                         "neon: linked program lacks CS NIR");
+                         "sjit: linked program lacks CS NIR");
       goto fail;
    }
 
@@ -384,7 +396,7 @@ fail_nofree:
    {
       char keep[sizeof(res->log)];
       memcpy(keep, res->log, sizeof(keep));
-      neonc_program_free(res);
+      sjit_program_free(res);
       memcpy(res->log, keep, sizeof(keep));
    }
    return false;
@@ -393,7 +405,7 @@ fail_nofree:
 static unsigned fullscreen_local_x = 4, fullscreen_local_y = 1;
 
 bool
-neonc_compile_compute(const char *frag_src, struct pglc_program *res)
+sjit_compile_compute(const char *frag_src, struct pglc_program *res)
 {
    char *cs_src;
    const char *body = frag_src;
@@ -404,25 +416,25 @@ neonc_compile_compute(const char *frag_src, struct pglc_program *res)
    static const char header[] =
       "#version 310 es\nprecision highp float;\nprecision highp int;\n"
       "layout(local_size_x=%u,local_size_y=%u) in;\n"
-      "layout(std430,binding=0) buffer NeonPixels { uint neon_px[]; };\n"
-      "uniform ivec2 neon_extent;\nuniform vec2 neon_zw;\n"
-      "vec4 neon_coord;\nvec4 neon_color=vec4(0,0,0,1);\n"
-      "#define gl_FragCoord neon_coord\n#define gl_FragColor neon_color\n"
-      "#define texture2D texture\n#define main neon_fragment_main\n#line 1\n";
+      "layout(std430,binding=0) buffer SjitPixels { uint sjit_px[]; };\n"
+      "uniform ivec2 sjit_extent;\nuniform vec2 sjit_zw;\n"
+      "vec4 sjit_coord;\nvec4 sjit_color=vec4(0,0,0,1);\n"
+      "#define gl_FragCoord sjit_coord\n#define gl_FragColor sjit_color\n"
+      "#define texture2D texture\n#define main sjit_fragment_main\n#line 1\n";
    static const char tail[] =
       "\n#undef main\nvoid main(){\n"
       "uvec2 p=gl_GlobalInvocationID.xy;\n"
-      "if(p.x>=uint(neon_extent.x)||p.y>=uint(neon_extent.y)) return;\n"
-      "neon_coord=vec4(float(p.x)+0.5,float(neon_extent.y)-float(p.y)-0.5,neon_zw);\n"
-      "neon_fragment_main();\n"
-      "uvec4 c=uvec4(clamp(neon_color,0.0,1.0)*255.0+0.5);\n"
-      "neon_px[p.y*uint(neon_extent.x)+p.x]=(c.a<<24u)|(c.r<<16u)|(c.g<<8u)|c.b;\n}\n";
+      "if(p.x>=uint(sjit_extent.x)||p.y>=uint(sjit_extent.y)) return;\n"
+      "sjit_coord=vec4(float(p.x)+0.5,float(sjit_extent.y)-float(p.y)-0.5,sjit_zw);\n"
+      "sjit_fragment_main();\n"
+      "uvec4 c=uvec4(clamp(sjit_color,0.0,1.0)*255.0+0.5);\n"
+      "sjit_px[p.y*uint(sjit_extent.x)+p.x]=(c.a<<24u)|(c.r<<16u)|(c.g<<8u)|c.b;\n}\n";
 
-   if (!frag_src || strstr(frag_src, "neon_")) {
+   if (!frag_src || strstr(frag_src, "sjit_")) {
       if (res) {
          memset(res, 0, sizeof(*res));
          snprintf(res->log, sizeof(res->log),
-                  "neonc_compile_compute: missing source or reserved identifier");
+                  "sjit_compile_compute: missing source or reserved identifier");
       }
       return false;
    }
@@ -441,7 +453,7 @@ neonc_compile_compute(const char *frag_src, struct pglc_program *res)
       if (res) {
          memset(res, 0, sizeof(*res));
          snprintf(res->log, sizeof(res->log),
-                  "neonc_compile_compute: oom building compute source");
+                  "sjit_compile_compute: oom building compute source");
       }
       return false;
    }
@@ -451,13 +463,13 @@ neonc_compile_compute(const char *frag_src, struct pglc_program *res)
 }
 
 bool
-neonc_compile_compute_raw(const char *cs_src, struct pglc_program *res)
+sjit_compile_compute_raw(const char *cs_src, struct pglc_program *res)
 {
    return compile_compute_source(cs_src, res);
 }
 
 void
-neonc_compile_set_cs_local_size(unsigned x, unsigned y)
+sjit_compile_set_cs_local_size(unsigned x, unsigned y)
 {
    if (x && y && x <= 256 && y <= 256 / x) {
       fullscreen_local_x = x;
@@ -469,13 +481,13 @@ neonc_compile_set_cs_local_size(unsigned x, unsigned y)
  * Release
  * ------------------------------------------------------------------------- */
 void
-neonc_program_free(struct pglc_program *res)
+sjit_program_free(struct pglc_program *res)
 {
    if (!res)
       return;
    for (int i = 0; i < PGLC_STAGE_COUNT; i++) {
       struct pglc_stage *st = &res->stage[i];
-      free(st->backend);          /* neon_stage_meta (NULL-safe) */
+      free(st->backend);          /* sjit_stage_meta (NULL-safe) */
       st->backend = NULL;
       pglc_fe_stage_free_common(st);   /* code + uniform_bindings, then zero */
    }

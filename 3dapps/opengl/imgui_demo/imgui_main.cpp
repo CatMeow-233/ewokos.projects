@@ -7,6 +7,8 @@
 // the ImGui demo/Hello/Another windows are unchanged, but the solid red
 // background triangle is replaced by a meshed, rotating gear cluster ported
 // from apps/gears (trimmed to three gears).
+// Interaction mirrors vkmatrix: a clean tap outside the HUD toggles it,
+// the Exit button quits (deferred to loop()), ESC quits immediately.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -99,6 +101,12 @@ static GLint loc_light = -1, loc_shade = -1;
 static int mouse_x = 0;
 static int mouse_y = 0;
 static bool mouse_buttons[3] = {false, false, false}; // left, right, middle
+// overlay visibility: a clean tap outside the HUD windows toggles them
+static bool g_show_ui = true;
+// deferred quit: the Exit button runs inside the frame draw (which holds the
+// server painting lock), so it must NOT call xwin_close there or it deadlocks.
+// It sets this flag; loop() performs the close in main-loop context.
+static bool g_quit = false;
 
 // Keyboard state
 static bool key_ctrl = false;
@@ -718,15 +726,16 @@ static void process_imgui_frame(void)
     // Update display size (in case of resize)
     io.DisplaySize = ImVec2((float)win_width, (float)win_height);
 
-    // Update mouse position (mouse arrives in window coords; map into the
-    // possibly larger, stride-aligned render space ImGui draws in).
-    io.MousePos = ImVec2((float)mouse_x * (float)win_width / (float)scr_width,
-                         (float)mouse_y * (float)win_height / (float)scr_height);
-
-    // Update mouse buttons
-    io.MouseDown[0] = mouse_buttons[0]; // left
-    io.MouseDown[1] = mouse_buttons[1]; // right
-    io.MouseDown[2] = mouse_buttons[2]; // middle
+    // Mouse arrives in window coordinates; map it into the (possibly larger,
+    // stride-aligned) render coordinate space ImGui draws in.  ImGui >= 1.87
+    // ignores the legacy io.MousePos / io.MouseDown[] fields; the backend must
+    // queue events, otherwise no widget is ever clickable and
+    // io.WantCaptureMouse stays false.
+    io.AddMousePosEvent((float)mouse_x * (float)win_width / (float)scr_width,
+                        (float)mouse_y * (float)win_height / (float)scr_height);
+    io.AddMouseButtonEvent(0, mouse_buttons[0]); // left
+    io.AddMouseButtonEvent(1, mouse_buttons[1]); // right
+    io.AddMouseButtonEvent(2, mouse_buttons[2]); // middle
 
     // Update keyboard modifiers
     io.KeyCtrl = key_ctrl;
@@ -738,44 +747,50 @@ static void process_imgui_frame(void)
     ImGui_ImplGLES2_NewFrame();
     ImGui::NewFrame();
 
-    // 1. Show the big demo window
-    if (show_demo_window)
-        ImGui::ShowDemoWindow(&show_demo_window);
+    if (g_show_ui) {
+        // 1. Show the big demo window
+        if (show_demo_window)
+            ImGui::ShowDemoWindow(&show_demo_window);
 
-    // 2. Show a simple window
-    {
-        static float f = 0.0f;
-        static int counter = 0;
+        // 2. Show a simple window
+        {
+            static float f = 0.0f;
+            static int counter = 0;
 
-        ImGui::Begin("Hello, world!");
-        ImGui::Text("This is some useful text.");
-        ImGui::Checkbox("Demo Window", &show_demo_window);
-        ImGui::Checkbox("Another Window", &show_another_window);
+            ImGui::Begin("Hello, world!");
+            ImGui::Text("This is some useful text.");
+            ImGui::Checkbox("Demo Window", &show_demo_window);
+            ImGui::Checkbox("Another Window", &show_another_window);
 
-        ImGui::SliderFloat("float", &f, 0.0f, 1.0f);
-        ImGui::ColorEdit3("clear color", (float*)&clear_color);
+            ImGui::SliderFloat("float", &f, 0.0f, 1.0f);
+            ImGui::ColorEdit3("clear color", (float*)&clear_color);
 
-        if (ImGui::Button("Button")) {
-            counter++;
-            printf("%.1f FPS\n", ImGui::GetIO().Framerate);
+            if (ImGui::Button("Button")) {
+                counter++;
+                printf("%.1f FPS\n", ImGui::GetIO().Framerate);
+            }
+            ImGui::SameLine();
+            ImGui::Text("counter = %d", counter);
+
+            ImGui::Text("Application average %.3f ms/frame (%.1f FPS) %s",
+                        1000.0f / ImGui::GetIO().Framerate, ImGui::GetIO().Framerate,
+                        gpu_active ? "GPU" : "CPU");
+            if (ImGui::Button("Exit"))
+                g_quit = true;   // closed by loop(), not here (repaint holds lock)
+            ImGui::SameLine();
+            ImGui::TextUnformatted("(click outside to hide)");
+            ImGui::End();
         }
-        ImGui::SameLine();
-        ImGui::Text("counter = %d", counter);
 
-        ImGui::Text("Application average %.3f ms/frame (%.1f FPS) %s",
-                    1000.0f / ImGui::GetIO().Framerate, ImGui::GetIO().Framerate,
-                    gpu_active ? "GPU" : "CPU");
-        ImGui::End();
-    }
-
-    // 3. Show another simple window
-    if (show_another_window)
-    {
-        ImGui::Begin("Another Window", &show_another_window);
-        ImGui::Text("Hello from another window!");
-        if (ImGui::Button("Close Me"))
-            show_another_window = false;
-        ImGui::End();
+        // 3. Show another simple window
+        if (show_another_window)
+        {
+            ImGui::Begin("Another Window", &show_another_window);
+            ImGui::Text("Hello from another window!");
+            if (ImGui::Button("Close Me"))
+                show_another_window = false;
+            ImGui::End();
+        }
     }
 }
 
@@ -907,6 +922,11 @@ static void on_event(xwin_t* xwin, xevent_t* ev)
 
         if (button == MOUSE_BUTTON_LEFT) {
             mouse_buttons[0] = (state == MOUSE_STATE_DOWN || state == MOUSE_STATE_DRAG);
+            // a clean tap (CLICK, not a drag) outside the HUD toggles the
+            // overlay; when hidden, WantCaptureMouse is false everywhere so
+            // the next tap brings it back
+            if (state == MOUSE_STATE_CLICK && !io.WantCaptureMouse)
+                g_show_ui = !g_show_ui;
         }
         else if (button == MOUSE_BUTTON_RIGHT) {
             mouse_buttons[1] = (state == MOUSE_STATE_DOWN || state == MOUSE_STATE_DRAG);
@@ -919,7 +939,11 @@ static void on_event(xwin_t* xwin, xevent_t* ev)
 
 static void loop(void* p)
 {
-    (void)p;
+    // deferred Exit-button close: safe here (main-loop context, no paint lock)
+    if (g_quit) {
+        xwin_close((xwin_t*)p);
+        return;
+    }
     render_frame();
     usleep(1000);
 }

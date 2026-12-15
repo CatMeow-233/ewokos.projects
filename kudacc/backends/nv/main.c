@@ -18,8 +18,6 @@
  * gridDim: codegen emits u_gdimx/y/z uniforms (the q8b backend needs them);
  * here they are rewritten to load_num_workgroups, which the backend reads
  * from the QMD grid fields at c[0][0x0c] - no runtime uniform wiring needed.
- *
- * SPDX-License-Identifier: MIT
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -221,6 +219,10 @@ int main(int argc, char **argv)
         memset(&be, 0, sizeof(be));
         if (!nv_be_compile_compute(cs, &be, NV_MAX_SSBO, log, sizeof(log)))
             die("%s: backend: %s", r.name, log);
+        if (be.skipped) {
+            fprintf(stderr, "%s: skipping kernel: %s\n", r.name, log);
+            continue;
+        }
 
         /* KPARAM_INFO: absolute cb0 offsets (param_base 0).  Args the
          * kernel never reads (e.g. `(void)param;`) are dead-stripped by
@@ -262,9 +264,6 @@ int main(int argc, char **argv)
             kp[pi].ordinal = p->ordinal;
             kp[pi].offset = (uint16_t)off;
             kp[pi].size = p->size;
-            if (getenv("KUDACC_DBG_PARAM") && !strcmp(rp->name, "gemv"))
-                fprintf(stderr, "[param] gemv ord=%u kind=%u binding=%d off=0x%x size=%u\n",
-                        p->ordinal, p->kind, p->binding, off, p->size);
             if (off + p->size > end) end = off + p->size;
         }
 
@@ -287,18 +286,22 @@ int main(int argc, char **argv)
         nv_be_result_free(&be);
     }
 
-    uint32_t cap = nv_cubin_build_multi(ks, h.kernel_count, NULL, 0);
+    /* skipped kernels leave holes: compact before sizing the image */
+    uint32_t ko = 0, i;
+    for (i = 0; i < h.kernel_count; i++)
+        if (ks[i].sass != NULL) ks[ko++] = ks[i];
+    uint32_t cap = nv_cubin_build_multi(ks, ko, NULL, 0);
     if (!cap) die("cubin size query failed");
     uint8_t *out = (uint8_t *)malloc(cap);
     if (!out) die("out of memory");
-    uint32_t n = nv_cubin_build_multi(ks, h.kernel_count, out, cap);
+    uint32_t n = nv_cubin_build_multi(ks, ko, out, cap);
     if (!n) die("cubin build failed");
     FILE *f = fopen(outpath, "wb");
     if (!f) die("cannot create %s", outpath);
     if (fwrite(out, 1, n, f) != n) die("short write %s", outpath);
     fclose(f);
 
-    for (uint32_t ki = 0; ki < h.kernel_count; ki++)
+    for (uint32_t ki = 0; ki < ko; ki++)
         free((void *)ks[ki].sass);
     free(ks);
     free(params);

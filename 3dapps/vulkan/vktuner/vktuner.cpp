@@ -988,12 +988,48 @@ static int render_frame(uint32_t idx, float time, int hud)
 }
 
 /* ---- input --------------------------------------------------------------- */
-/* Any key press or mouse button press quits; the HUD is display-only. */
+/* Dear ImGui input state, latched by on_event */
+static int  mouse_x = 0, mouse_y = 0;
+static bool mouse_buttons[3] = { false, false, false };
+/* overlay visibility: a clean tap outside the HUD window toggles it */
+static bool g_show_ui = true;
+/* deferred quit: the Exit button sets this flag; loop() performs the close
+ * in main-loop context, never inside the HUD draw. */
+static bool g_quit = false;
+
+/* Interaction mirrors vkmatrix: ESC quits immediately, a clean tap outside
+ * the HUD toggles it, and the HUD's Exit button quits via g_quit. */
 static void on_event(xwin_t *xwin, xevent_t *ev)
 {
-    if ((ev->type == XEVT_IM && ev->state == XIM_STATE_PRESS) ||
-        (ev->type == XEVT_MOUSE && ev->state == MOUSE_STATE_DOWN))
-        xwin_close(xwin);
+    ImGuiIO& io = ImGui::GetIO();
+
+    if (ev->type == XEVT_IM) {
+        if (ev->value.im.value == 27 && ev->state == XIM_STATE_PRESS) {
+            xwin_close(xwin);
+            return;
+        }
+    }
+    else if (ev->type == XEVT_MOUSE) {
+        gpos_t pos = xwin_get_inside_pos(xwin, ev->value.mouse.x, ev->value.mouse.y);
+        int32_t state  = ev->state;
+        int32_t button = ev->value.mouse.button;
+        bool down = (state == MOUSE_STATE_DOWN || state == MOUSE_STATE_DRAG);
+
+        mouse_x = pos.x;
+        mouse_y = pos.y;
+        if (button == MOUSE_BUTTON_LEFT) {
+            mouse_buttons[0] = down;
+            /* a clean tap (CLICK, not a drag) outside the HUD toggles the
+             * overlay; when hidden, WantCaptureMouse is false everywhere so
+             * the next tap brings it back */
+            if (state == MOUSE_STATE_CLICK && !io.WantCaptureMouse)
+                g_show_ui = !g_show_ui;
+        }
+        else if (button == MOUSE_BUTTON_RIGHT)
+            mouse_buttons[1] = down;
+        else if (button == MOUSE_BUTTON_MID)
+            mouse_buttons[2] = down;
+    }
 }
 
 /* ---- Dear ImGui overlay -------------------------------------------------- */
@@ -1050,18 +1086,30 @@ static void draw_stats(int gpu)
     uint32_t elapsed = now - imgui_time;
     io.DeltaTime = elapsed ? elapsed / 1000.0f : 0.001f;
     imgui_time = now;
+    /* ImGui >= 1.87 ignores the legacy io.MousePos / io.MouseDown[] fields;
+     * the backend must queue events, otherwise no widget is ever clickable
+     * and io.WantCaptureMouse stays false. */
+    io.AddMousePosEvent((float)mouse_x, (float)mouse_y);
+    io.AddMouseButtonEvent(0, mouse_buttons[0]);
+    io.AddMouseButtonEvent(1, mouse_buttons[1]);
+    io.AddMouseButtonEvent(2, mouse_buttons[2]);
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
-    ImGui::SetNextWindowPos(ImVec2(8.0f, 8.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowBgAlpha(0.55f);
-    ImGui::Begin("Tuner", NULL,
-                 ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize
-                 | ImGuiWindowFlags_NoInputs);
-    ImGui::Text("FPS: %.2f", fps);
-    ImGui::TextColored(gpu ? ImVec4(0.40f, 1.00f, 0.55f, 1.0f)
-                           : ImVec4(1.00f, 0.70f, 0.30f, 1.0f),
-                       "Renderer: %s", gpu ? "GPU" : "CPU");
-    ImGui::End();
+    if (g_show_ui) {
+        ImGui::SetNextWindowPos(ImVec2(8.0f, 8.0f), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowBgAlpha(0.55f);
+        ImGui::Begin("Tuner", NULL,
+                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::Text("FPS: %.2f", fps);
+        ImGui::TextColored(gpu ? ImVec4(0.40f, 1.00f, 0.55f, 1.0f)
+                               : ImVec4(1.00f, 0.70f, 0.30f, 1.0f),
+                           "Renderer: %s", gpu ? "GPU" : "CPU");
+        if (ImGui::Button("Exit"))
+            g_quit = true;   /* closed by loop(), not here */
+        ImGui::SameLine();
+        ImGui::TextUnformatted("(click outside to hide)");
+        ImGui::End();
+    }
     ImGui::Render();
 }
 
@@ -1183,6 +1231,11 @@ static void loop(void *p)
     bool dump_frame_now;
 
     if (g_closed || !T.ready) return;
+    /* deferred Exit-button close: safe here (main-loop context, no paint lock) */
+    if (g_quit) {
+        xwin_close(xwin);
+        return;
+    }
     if (vkAcquireNextImageKHR(T.device, T.swapchain, UINT64_MAX, T.acquired,
                               VK_NULL_HANDLE, &idx) != VK_SUCCESS)
         return;

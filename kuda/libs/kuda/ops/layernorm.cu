@@ -100,8 +100,15 @@ __global__ void layernorm(const float *x, const float *gamma, const float *beta,
         const float4 *x4 = (const float4 *)xr;
         for (int j = tid; j < cols >> 2; j += blockDim.x) {
             float4 v = x4[j];
-            s += v.x + v.y + v.z + v.w;
-            sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            float t = fmaf(1.0f, v.x, v.y);
+            t = fmaf(1.0f, v.z, t);
+            t = fmaf(1.0f, v.w, t);
+            s += t;
+            float q = v.y * v.y;
+            q = fmaf(v.x, v.x, q);
+            q = fmaf(v.z, v.z, q);
+            q = fmaf(v.w, v.w, q);
+            sq += q;
         }
     } else {
         for (int j = tid; j < cols; j += blockDim.x) {

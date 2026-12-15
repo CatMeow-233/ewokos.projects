@@ -468,7 +468,9 @@ static void cov_image(struct cov *c, cl_context ctx, cl_command_queue q)
     cl_image_desc desc;
     cl_mem img = NULL, img2 = NULL, buf = NULL;
     unsigned char px[4 * 4 * 4], back[4 * 4 * 4];
-    unsigned char white[4] = { 255, 255, 255, 255 };
+    const cl_float fill_color[4] = { 1.0f, 0.5f, 0.0f, 1.0f };
+    const unsigned char fill_pixel[4] = { 255, 128, 0, 255 };
+    unsigned char white = 255;
     cl_uint nfmt = 0;
     size_t w = 0, elem = 0, rp = 0, sz = 0;
     cl_sampler smp = NULL;
@@ -514,11 +516,12 @@ static void cov_image(struct cov *c, cl_context ctx, cl_command_queue q)
         memset(back, 0, sizeof(back));
         COV_OK(clEnqueueReadImage(q, img2, CL_TRUE, origin, region, 0, 0, back, 0, NULL, NULL));
         COV_TRUE(memcmp(px, back, 64) == 0);
-        COV_OK(clEnqueueFillImage(q, img2, white, origin, region, 0, NULL, NULL));
+        COV_OK(clEnqueueFillImage(q, img2, fill_color, origin, region, 0, NULL, NULL));
         COV_OK(clFinish(q));
         memset(back, 0, sizeof(back));
         COV_OK(clEnqueueReadImage(q, img2, CL_TRUE, origin, region, 0, 0, back, 0, NULL, NULL));
-        COV_TRUE(back[0] == 255 && back[1] == 255 && back[63] == 255);
+        for (i = 0; i < 64; i += sizeof(fill_pixel))
+            COV_TRUE(memcmp(back + i, fill_pixel, sizeof(fill_pixel)) == 0);
         clReleaseMemObject(img2);
     }
 
@@ -530,7 +533,7 @@ static void cov_image(struct cov *c, cl_context ctx, cl_command_queue q)
         memset(back, 0, sizeof(back));
         COV_OK(clEnqueueReadBuffer(q, buf, CL_TRUE, 0, 64, back, 0, NULL, NULL));
         COV_TRUE(memcmp(px, back, 64) == 0);
-        COV_OK(clEnqueueFillBuffer(q, buf, white, 1, 0, 64, 0, NULL, NULL));
+        COV_OK(clEnqueueFillBuffer(q, buf, &white, 1, 0, 64, 0, NULL, NULL));
         COV_OK(clEnqueueCopyBufferToImage(q, buf, img, 0, origin, region, 0, NULL, NULL));
         COV_OK(clFinish(q));
         memset(back, 0, sizeof(back));

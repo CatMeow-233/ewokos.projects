@@ -116,10 +116,15 @@ static GLuint tex_noise_med   = 0;   /* RGBA Noise Medium 256x256 */
 static float g_mx = -1.0f;
 static float g_my = -1.0f;
 
-/* Last known screen rect of the ImGui HUD panel (x0,y0,x1,y1, top-left
- * origin).  The panel is NoInputs, so a click on it is hit-tested here and
- * closes the app. */
-static float g_hud_rect[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+/* Dear ImGui input state, latched by on_event */
+static int  mouse_x = 0, mouse_y = 0;
+static bool mouse_buttons[3] = { false, false, false };
+/* overlay visibility: a clean tap outside the HUD window toggles it */
+static bool g_show_ui = true;
+/* deferred quit: the Exit button runs inside the repaint callback (which holds
+ * the server painting lock), so it must NOT call xwin_close there or it
+ * deadlocks.  It sets this flag; loop() performs the close in main-loop context. */
+static bool g_quit = false;
 
 /* A real button press inside our own session gates the look-around: the
  * window manager's synthetic focus click-drag when the window maps must not
@@ -316,10 +321,11 @@ static void init_shaders(void)
 }
 
 /* ------------------------------------------------------------------
- * Dear ImGui HUD (mirrors waterdrop): a display-only stats window drawn on
- * top of the grass scene.  ImGui's texcol program blends on the GPU over the
- * fb the fullscreen scene wrote.  The HUD is read-only, so it is
- * marked NoInputs and no xwin input is forwarded to it.
+ * Dear ImGui HUD (mirrors waterdrop): a stats window drawn on top of the
+ * grass scene.  ImGui's texcol program blends on the GPU over the fb the
+ * fullscreen scene wrote.  Interaction mirrors vkmatrix: a clean tap
+ * outside the HUD toggles it, the Exit button quits (deferred to loop()),
+ * ESC quits; drags outside the HUD still steer the look-around.
  * ------------------------------------------------------------------ */
 static void init_imgui(void)
 {
@@ -337,28 +343,39 @@ static void process_imgui_frame(int gpu)
 {
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2((float)win_width, (float)win_height);
+    /* Mouse arrives in window coordinates; map it into the (possibly larger,
+     * stride-aligned) render coordinate space ImGui draws in.  ImGui >= 1.87
+     * ignores the legacy io.MousePos / io.MouseDown[] fields; the backend must
+     * queue events, otherwise no widget is ever clickable and
+     * io.WantCaptureMouse stays false. */
+    io.AddMousePosEvent((float)mouse_x * (float)win_width / (float)scr_width,
+                        (float)mouse_y * (float)win_height / (float)scr_height);
+    io.AddMouseButtonEvent(0, mouse_buttons[0]);
+    io.AddMouseButtonEvent(1, mouse_buttons[1]);
+    io.AddMouseButtonEvent(2, mouse_buttons[2]);
 
     ImGui_ImplGLES2_NewFrame();
     ImGui::NewFrame();
 
-    ImGui::SetNextWindowPos(ImVec2(8.0f, 8.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowBgAlpha(0.55f);
-    ImGui::Begin("Grass", NULL,
-                 ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize
-                 | ImGuiWindowFlags_NoInputs);
-    ImVec2 wp = ImGui::GetWindowPos();
-    ImVec2 ws = ImGui::GetWindowSize();
-    g_hud_rect[0] = wp.x;          g_hud_rect[1] = wp.y;
-    g_hud_rect[2] = wp.x + ws.x;   g_hud_rect[3] = wp.y + ws.y;
-    ImGui::Text("FPS: %d", fps);
+    if (g_show_ui) {
+        ImGui::SetNextWindowPos(ImVec2(8.0f, 8.0f), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowBgAlpha(0.55f);
+        ImGui::Begin("Grass", NULL,
+                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::Text("FPS: %d", fps);
 #ifdef PGL_G3D
-    if (gpu && g_scale > 1)
-        ImGui::Text("Scale: 1/%d res", g_scale);
+        if (gpu && g_scale > 1)
+            ImGui::Text("Scale: 1/%d res", g_scale);
 #endif
-    ImGui::TextColored(gpu ? ImVec4(0.40f, 1.00f, 0.55f, 1.0f)
-                           : ImVec4(1.00f, 0.70f, 0.30f, 1.0f),
-                       "Renderer: %s", gpu ? "GPU" : "CPU");
-    ImGui::End();
+        ImGui::TextColored(gpu ? ImVec4(0.40f, 1.00f, 0.55f, 1.0f)
+                               : ImVec4(1.00f, 0.70f, 0.30f, 1.0f),
+                           "Renderer: %s", gpu ? "GPU" : "CPU");
+        if (ImGui::Button("Exit"))
+            g_quit = true;   /* closed by loop(), not here (repaint holds lock) */
+        ImGui::SameLine();
+        ImGui::TextUnformatted("(click outside to hide)");
+        ImGui::End();
+    }
 }
 
 static int init_egl(xwin_t* xwin)
@@ -478,20 +495,39 @@ static void render_frame(void)
 
 static void on_event(xwin_t* xwin, xevent_t* ev)
 {
-    /* ESC quits, and so does a click on the HUD panel (hit-tested against its
-     * last known rect because the panel itself is NoInputs).  The look-around
-     * follows ShaderToy iMouse: only drags steer, bottom-left origin. */
+    /* vkmatrix-style interaction: ESC quits; a clean tap (CLICK, not a drag)
+     * outside the HUD toggles the overlay; the Exit button quits via g_quit.
+     * The look-around still follows ShaderToy iMouse: only drags steer,
+     * bottom-left origin -- gated on !WantCaptureMouse so HUD presses never
+     * yank the camera. */
+    ImGuiIO& io = ImGui::GetIO();
+
     if (ev->type == XEVT_IM) {
         if (ev->state == XIM_STATE_PRESS && ev->value.im.value == KEY_ESC)
             xwin_close(xwin);
     }
     else if (ev->type == XEVT_MOUSE) {
-        if (ev->state == MOUSE_STATE_DOWN) {
+        gpos_t pos = xwin_get_inside_pos(xwin, ev->value.mouse.x, ev->value.mouse.y);
+        int32_t state  = ev->state;
+        int32_t button = ev->value.mouse.button;
+        bool down = (state == MOUSE_STATE_DOWN || state == MOUSE_STATE_DRAG);
+
+        mouse_x = pos.x;
+        mouse_y = pos.y;
+        if (button == MOUSE_BUTTON_LEFT) {
+            mouse_buttons[0] = down;
+            if (state == MOUSE_STATE_CLICK && !io.WantCaptureMouse)
+                g_show_ui = !g_show_ui;
+        }
+        else if (button == MOUSE_BUTTON_RIGHT)
+            mouse_buttons[1] = down;
+        else if (button == MOUSE_BUTTON_MID)
+            mouse_buttons[2] = down;
+
+        if (io.WantCaptureMouse)
+            return;
+        if (state == MOUSE_STATE_DOWN) {
             float px = (float)ev->value.mouse.x;
-            float py = (float)ev->value.mouse.y;
-            if (px >= g_hud_rect[0] && px <= g_hud_rect[2] &&
-                py >= g_hud_rect[1] && py <= g_hud_rect[3])
-                xwin_close(xwin);
             g_mdown = 1;
             /* anchor the drag at the current view: an untouched look starts
              * from the reference default, later drags continue from where
@@ -503,10 +539,10 @@ static void on_event(xwin_t* xwin, xevent_t* ev)
             g_base_mx = (g_mx < 0.0f) ? (win_width  * 0.5f) / rx : g_mx;
             g_base_my = (g_my < 0.0f) ? (win_height * 0.7f) / ry : g_my;
         }
-        else if (ev->state == MOUSE_STATE_UP) {
+        else if (state == MOUSE_STATE_UP) {
             g_mdown = 0;
         }
-        else if (ev->state == MOUSE_STATE_DRAG) {
+        else if (state == MOUSE_STATE_DRAG) {
             /* iMouse space: the GPU route feeds the shader the scaled compute
              * size as iResolution, so window-pixel events are divided back
              * into that space in render_frame.  Steer by the travel from the
@@ -532,7 +568,11 @@ static void on_event(xwin_t* xwin, xevent_t* ev)
 
 static void loop(void* p)
 {
-    (void)p;
+    /* deferred Exit-button close: safe here (main-loop context, no paint lock) */
+    if (g_quit) {
+        xwin_close((xwin_t*)p);
+        return;
+    }
     render_frame();
     usleep(1000);
 }

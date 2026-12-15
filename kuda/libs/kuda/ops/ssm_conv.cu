@@ -35,7 +35,8 @@ __global__ void ssm_conv_silu(const float *x, float *state, const float *w,
         float s = 0.0f;
         for (int k = 0; k < K; k++)
             s += win[t + k] * w[c * K + k];
-        y[t * C + c] = s / (1.0f + expf(-s));
+        float d = 1.0f + expf(-s);
+        y[t * C + c] = d == INFINITY ? s * 0.0f : s / d;
         if (snap && t + 1 < T)
             for (int k = 0; k < km; k++)
                 snap[(t * C + c) * km + k] = win[t + 1 + k];

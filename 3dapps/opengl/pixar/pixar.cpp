@@ -140,9 +140,15 @@ static GLuint tex_wood        = 0;   /* Wood           1024x1024   */
 static float g_mx = -1.0f;
 static float g_my = -1.0f;
 
-/* Last known screen rect of the ImGui HUD panel (top-left origin).  The
- * panel is NoInputs, so a click on it is hit-tested here and closes the app. */
-static float g_hud_rect[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+/* Dear ImGui input state, latched by on_event */
+static int  mouse_x = 0, mouse_y = 0;
+static bool mouse_buttons[3] = { false, false, false };
+/* overlay visibility: a clean tap outside the HUD window toggles it */
+static bool g_show_ui = true;
+/* deferred quit: the Exit button runs inside the repaint callback (which holds
+ * the server painting lock), so it must NOT call xwin_close there or it
+ * deadlocks.  It sets this flag; loop() performs the close in main-loop context. */
+static bool g_quit = false;
 
 static uint32_t start_time = 0;
 static float    iGlobalTime = 0.0f;
@@ -477,29 +483,40 @@ static void process_imgui_frame(int gpu)
 {
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2((float)win_width, (float)win_height);
+    /* Mouse arrives in window coordinates; map it into the (possibly larger,
+     * stride-aligned) render coordinate space ImGui draws in.  ImGui >= 1.87
+     * ignores the legacy io.MousePos / io.MouseDown[] fields; the backend must
+     * queue events, otherwise no widget is ever clickable and
+     * io.WantCaptureMouse stays false. */
+    io.AddMousePosEvent((float)mouse_x * (float)win_width / (float)scr_width,
+                        (float)mouse_y * (float)win_height / (float)scr_height);
+    io.AddMouseButtonEvent(0, mouse_buttons[0]);
+    io.AddMouseButtonEvent(1, mouse_buttons[1]);
+    io.AddMouseButtonEvent(2, mouse_buttons[2]);
 
     ImGui_ImplGLES2_NewFrame();
     ImGui::NewFrame();
 
-    ImGui::SetNextWindowPos(ImVec2(8.0f, 8.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowBgAlpha(0.55f);
-    ImGui::Begin("Pixar - Luxo Jr", NULL,
-                 ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize
-                 | ImGuiWindowFlags_NoInputs);
-    ImVec2 wp = ImGui::GetWindowPos();
-    ImVec2 ws = ImGui::GetWindowSize();
-    g_hud_rect[0] = wp.x;          g_hud_rect[1] = wp.y;
-    g_hud_rect[2] = wp.x + ws.x;   g_hud_rect[3] = wp.y + ws.y;
-    ImGui::Text("FPS: %d", fps);
-    ImGui::Text("Steps: %d / Shadow: %d", g_steps, g_shsteps);
+    if (g_show_ui) {
+        ImGui::SetNextWindowPos(ImVec2(8.0f, 8.0f), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowBgAlpha(0.55f);
+        ImGui::Begin("Pixar - Luxo Jr", NULL,
+                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::Text("FPS: %d", fps);
+        ImGui::Text("Steps: %d / Shadow: %d", g_steps, g_shsteps);
 #ifdef PGL_G3D
-    if (gpu && g_scale > 1)
-        ImGui::Text("Scale: 1/%d res", g_scale);
+        if (gpu && g_scale > 1)
+            ImGui::Text("Scale: 1/%d res", g_scale);
 #endif
-    ImGui::TextColored(gpu ? ImVec4(0.40f, 1.00f, 0.55f, 1.0f)
-                           : ImVec4(1.00f, 0.70f, 0.30f, 1.0f),
-                       "Renderer: %s", gpu ? "GPU" : "CPU");
-    ImGui::End();
+        ImGui::TextColored(gpu ? ImVec4(0.40f, 1.00f, 0.55f, 1.0f)
+                               : ImVec4(1.00f, 0.70f, 0.30f, 1.0f),
+                           "Renderer: %s", gpu ? "GPU" : "CPU");
+        if (ImGui::Button("Exit"))
+            g_quit = true;   /* closed by loop(), not here (repaint holds lock) */
+        ImGui::SameLine();
+        ImGui::TextUnformatted("(click outside to hide)");
+        ImGui::End();
+    }
 }
 
 static int init_egl(xwin_t* xwin)
@@ -596,22 +613,36 @@ static void render_frame(void)
 
 static void on_event(xwin_t* xwin, xevent_t* ev)
 {
-    /* ESC quits; a click on the HUD panel closes the app.  The camera
-     * look-around follows ShaderToy iMouse: only drags steer, bottom-left
-     * origin. */
+    /* vkmatrix-style interaction: ESC quits; a clean tap (CLICK, not a drag)
+     * outside the HUD toggles the overlay; the Exit button quits via g_quit.
+     * The camera look-around still follows ShaderToy iMouse: only drags
+     * steer, bottom-left origin -- gated on !WantCaptureMouse so HUD presses
+     * never yank the camera. */
+    ImGuiIO& io = ImGui::GetIO();
+
     if (ev->type == XEVT_IM) {
         if (ev->state == XIM_STATE_PRESS && ev->value.im.value == KEY_ESC)
             xwin_close(xwin);
     }
     else if (ev->type == XEVT_MOUSE) {
-        if (ev->state == MOUSE_STATE_DOWN) {
-            float px = (float)ev->value.mouse.x;
-            float py = (float)ev->value.mouse.y;
-            if (px >= g_hud_rect[0] && px <= g_hud_rect[2] &&
-                py >= g_hud_rect[1] && py <= g_hud_rect[3])
-                xwin_close(xwin);
+        gpos_t pos = xwin_get_inside_pos(xwin, ev->value.mouse.x, ev->value.mouse.y);
+        int32_t state  = ev->state;
+        int32_t button = ev->value.mouse.button;
+        bool down = (state == MOUSE_STATE_DOWN || state == MOUSE_STATE_DRAG);
+
+        mouse_x = pos.x;
+        mouse_y = pos.y;
+        if (button == MOUSE_BUTTON_LEFT) {
+            mouse_buttons[0] = down;
+            if (state == MOUSE_STATE_CLICK && !io.WantCaptureMouse)
+                g_show_ui = !g_show_ui;
         }
-        else if (ev->state == MOUSE_STATE_DRAG) {
+        else if (button == MOUSE_BUTTON_RIGHT)
+            mouse_buttons[1] = down;
+        else if (button == MOUSE_BUTTON_MID)
+            mouse_buttons[2] = down;
+
+        if (state == MOUSE_STATE_DRAG && !io.WantCaptureMouse) {
             g_mx = (float)ev->value.mouse.x;
             g_my = (float)(scr_height - ev->value.mouse.y);
         }
@@ -620,7 +651,11 @@ static void on_event(xwin_t* xwin, xevent_t* ev)
 
 static void loop(void* p)
 {
-    (void)p;
+    /* deferred Exit-button close: safe here (main-loop context, no paint lock) */
+    if (g_quit) {
+        xwin_close((xwin_t*)p);
+        return;
+    }
     render_frame();
     usleep(1000);
 }

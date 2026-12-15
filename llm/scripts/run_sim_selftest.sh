@@ -1,38 +1,30 @@
 #!/bin/sh
-# Host selftest for the generic libllm engine through the libkuda CPU sim
-# backend and the real nvcc sm_87 cubin (KPARAM packing).  Synthetic tiny
-# GGUF per architecture family, F32 + Q4_K/Q6_K mixes, logits vs double
-# reference + incremental KV vs batch recompute.
-set -e
-cd "$(dirname "$0")/.."
-LLM_ROOT=$(pwd)
-PROJS=$(dirname "$LLM_ROOT")
-SYS=$(dirname "$PROJS")/system
-KUDA="$PROJS/kuda"
-ORIN_BSP="$(dirname "$PROJS")/hardwares/nvidia/orin.nano/system/libs/kuda"
-if [ ! -f "$KUDA/cubin/ops.cubin" ]; then
-    echo "llm selftest: $KUDA/cubin/ops.cubin absent; run kuda/scripts/build_cubins.sh first" >&2
-    exit 1
+# Host CPU simulation through real CUDA operator images or the C descriptor
+# (LLM_SIM_OPS=1). With no arguments, test the staged cubin and fatbin.
+set -eu
+scripts=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+images="$scripts/../../kuda/cubin"
+if [ "$#" -eq 0 ]; then
+    set -- "$images/ops.cubin"
+    if [ -z "${LLM_SIM_OPS:-}" ] && [ -f "$images/ops.fatbin" ]; then
+        set -- "$@" "$images/ops.fatbin"
+    fi
 fi
-cc -x c -std=c99 -Wall -Wextra -O2 -DKUDA_SIM -DLLM_HOST \
-   -D_GNU_SOURCE -D_DARWIN_C_SOURCE \
-   -Itests/host/shim \
-   -Iinclude -I"$KUDA/include" -I"$KUDA/libs/kuda/src" -I"$KUDA/libs/kuda/ops" \
-   -I"$ORIN_BSP/include" \
-   -I"$SYS/basic/libs/tinyjson/include" \
-   -I"$SYS/basic/libc/libewoksys/ewoksys/include" \
-   bin/llm/llm.c bin/llm_server/llm_server.c \
-   libs/engine/src/llm.c libs/tok/src/tok.c \
-   libs/gguf/src/gguf.c libs/gguf/src/dequant.c libs/gguf/src/iquant.c \
-   libs/gguf/src/quant.c \
-   "$KUDA"/libs/kuda/src/*.c "$KUDA"/libs/kuda/ops/*.cu \
-   "$KUDA"/libs/kuda/ops/sim_kernels.c "$KUDA"/libs/kuda/ops/sim_perf.c \
-   "$ORIN_BSP/src/image.c" "$ORIN_BSP/src/ga10b_model.c" \
-   "$SYS/basic/libs/tinyjson/src/tinyjson.c" \
-   "$SYS/basic/libc/libewoksys/ewoksys/src/mstr.c" \
-   tests/host/vfs_shim.c \
-   -lm -lpthread -o tests/llm_selftest.bin
-tests/llm_selftest.bin --selftest "$KUDA/cubin"
-if [ -f "$KUDA/cubin/ops.fatbin" ]; then
-    tests/llm_selftest.bin --selftest "$KUDA/cubin/ops.fatbin"
+if [ -z "${LLM_SIM_OPS:-}" ]; then
+    for image do
+        if [ ! -f "$image" ]; then
+            echo "Missing operator image $image. Run kuda/scripts/build_cubins.sh first." >&2
+            exit 2
+        fi
+    done
 fi
+# Resolve relative paths before moving synthetic GGUF generation to temp.
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+"$scripts/build_host_llm.sh" "$work/llm"
+status=0
+for image do
+    case "$image" in /*) ;; *) image="$PWD/$image" ;; esac
+    (cd "$work" && ./llm --selftest "$image") || status=$?
+done
+exit "$status"

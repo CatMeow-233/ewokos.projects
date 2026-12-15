@@ -168,8 +168,3 @@ backends/qc/main.c    kmeta → Adreno 690 q8b image
 include/              freestanding stub headers (stdint/math/float/…)
 tests/                host suites + artifact verifiers (verify_multi/verify_q8b)
 ```
-
-## License
-
-MIT (see source headers). Vendored mesa frontend/backend trees keep their
-upstream licenses.

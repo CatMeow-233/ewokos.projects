@@ -365,7 +365,7 @@ __device__ static inline float t4_min(uint4 h, int t, int c)
 /* Up to three matrices against the same x in one launch (q/k/v, gate/up):
  * the digit tables are built once and the 16-row groups of the matrices are
  * simply concatenated.  Unused matrices have N = 0. */
-template<int SEG>
+template<int SEG, int DIRECTV>
 __device__ __forceinline__ void t4_run(const uint8_t *W0, float *y0, int N0,
                                        const uint8_t *W1, float *y1, int N1,
                                        const uint8_t *W2, float *y2, int N2,
@@ -406,6 +406,20 @@ __device__ __forceinline__ void t4_run(const uint8_t *W0, float *y0, int N0,
         return;
     float pw = t == 0 ? 1.0f : t == 1 ? 256.0f : t == 2 ? 65536.0f : 16777216.0f;
     int zero = 0;
+    for (int rg = warp; rg < groups; rg += nw) {
+        int N = N0, lg = rg;
+        float *y = y0;
+        if (lg >= G0) {
+            lg -= G0; y = y1; N = N1;
+            if (lg >= G1) {
+                lg -= G1; y = y2; N = N2;
+            }
+        }
+        int i0 = lg * 16 + g, i1 = i0 + 8;
+        if (t == 0 && i0 < N) y[i0] = 0.0f;
+        if (t == 0 && i1 < N) y[i1] = 0.0f;
+    }
+    __syncthreads();
     for (int sb0 = 0; sb0 < nb; sb0 += SEG) {
         int ns = nb - sb0 < SEG ? nb - sb0 : SEG;
         const float *xs0 = x + sb0 * 256;
@@ -525,10 +539,19 @@ __device__ __forceinline__ void t4_run(const uint8_t *W0, float *y0, int N0,
                         }
                     }
                 } else {
-                    if (i0 < N)
-                        y[i0] = sb0 ? y[i0] + ra0 : ra0;
-                    if (i1 < N)
-                        y[i1] = sb0 ? y[i1] + ra1 : ra1;
+                    if (rg < G0) {
+                        if (i0 < N0) y0[i0] += ra0;
+                        if (i1 < N0) y0[i1] += ra1;
+                    } else if (rg < G0 + G1) {
+                        if (i0 < N1) y1[i0] += ra0;
+                        if (i1 < N1) y1[i1] += ra1;
+                    } else if (DIRECTV && ns == nb) {
+                        if (i0 < N2) y2[i0] = ra0;
+                        if (i1 < N2) y2[i1] = ra1;
+                    } else {
+                        if (i0 < N2) y2[i0] += ra0;
+                        if (i1 < N2) y2[i1] += ra1;
+                    }
                 }
             }
         }
@@ -589,6 +612,17 @@ __device__ __forceinline__ void t4_runT(const uint8_t *W, float *y, int N,
         return;
     float pw = t == 0 ? 1.0f : t == 1 ? 256.0f : t == 2 ? 65536.0f : 16777216.0f;
     int zero = 0;
+    if (nb > SEG) {
+        for (int lg = warp; lg < groups; lg += nw) {
+            int i0 = lg * 16 + g, i1 = i0 + 8;
+            for (int c = 0; c < T; c++) {
+                float *yc = y + (size_t)c * N;
+                if (t == 0 && i0 < N) yc[i0] = 0.0f;
+                if (t == 0 && i1 < N) yc[i1] = 0.0f;
+            }
+        }
+        __syncthreads();
+    }
     for (int sb0 = 0; sb0 < nb; sb0 += SEG) {
         int ns = nb - sb0 < SEG ? nb - sb0 : SEG;
         for (int j = threadIdx.x; j < T * ns * 8; j += blockDim.x) {
@@ -643,7 +677,7 @@ __device__ __forceinline__ void t4_runT(const uint8_t *W, float *y, int N,
         for (int lg = warp; lg < groups; lg += nw) {
             int i0 = lg * 16 + g, i1 = i0 + 8;
             float ra[T][2];
-                    for (int c = 0; c < T; c++)
+            for (int c = 0; c < T; c++)
                 ra[c][0] = ra[c][1] = 0.0f;
             for (int b = 0; b < ns; b++) {
                 const uint8_t *G = W + ((size_t)lg * nb + sb0 + b) * 2304;
@@ -682,10 +716,13 @@ __device__ __forceinline__ void t4_runT(const uint8_t *W, float *y, int N,
                 a1 += __shfl_xor_sync(0xffffffffu, a1, 2);
                 if (t == 0) {
                     float *yc = y + (size_t)c * N;
-                    if (i0 < N)
-                        yc[i0] = sb0 ? yc[i0] + a0 : a0;
-                    if (i1 < N)
-                        yc[i1] = sb0 ? yc[i1] + a1 : a1;
+                    if (ns == nb) {
+                        if (i0 < N) yc[i0] = a0;
+                        if (i1 < N) yc[i1] = a1;
+                    } else {
+                        if (i0 < N) yc[i0] += a0;
+                        if (i1 < N) yc[i1] += a1;
+                    }
                 }
             }
         }
@@ -881,7 +918,7 @@ __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
 __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
-    t4_run<32>(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 0, NULL, 0);
+    t4_run<32, 0>(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 0, NULL, 0);
 }
 
 __global__ void q4k_gemv3(const uint8_t *W0, float *y0, int N0,
@@ -889,7 +926,7 @@ __global__ void q4k_gemv3(const uint8_t *W0, float *y0, int N0,
                           const uint8_t *W2, float *y2, int N2,
                           const float *x, int K)
 {
-    t4_run<32>(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 0, NULL, 0);
+    t4_run<32, 0>(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 0, NULL, 0);
 }
 
 /* Upload-time layout: [16-row group][super-block][16 headers][4 pairs of
@@ -898,7 +935,7 @@ __global__ void q4k_gemv3(const uint8_t *W0, float *y0, int N0,
 __global__ void q4k_gemvr(const uint8_t *W, const float *x, float *y,
                           int N, int K)
 {
-    t4_run<32>(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 1, NULL, 0);
+    t4_run<32, 1>(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 1, NULL, 0);
 }
 
 __global__ void q4k_gemv3r(const uint8_t *W0, float *y0, int N0,
@@ -906,7 +943,7 @@ __global__ void q4k_gemv3r(const uint8_t *W0, float *y0, int N0,
                            const uint8_t *W2, float *y2, int N2,
                            const float *x, int K)
 {
-    t4_run<32>(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 1, NULL, 0);
+    t4_run<32, 1>(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 1, NULL, 0);
 }
 
 __global__ void q4k_gemv3r_rope(const uint8_t *W0, float *y0, int N0,
@@ -915,7 +952,7 @@ __global__ void q4k_gemv3r_rope(const uint8_t *W0, float *y0, int N0,
                                 const float *x, int K,
                                 const float *cs, int hd)
 {
-    t4_run<16>(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 1, cs, hd);
+    t4_run<16, 1>(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 1, cs, hd);
 }
 
 /* Batched prefill: x holds T columns of K floats, y receives T columns of N. */
