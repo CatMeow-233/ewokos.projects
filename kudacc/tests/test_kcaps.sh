@@ -59,8 +59,16 @@ qc = by['qcom8gen3']
 ck(qc['arch'] == 'a690' and qc['container'] == 'q8b', "qcom8gen3: a690 q8b")
 # a hardware bit alone must never read as supported
 ck(not any(s['compiler'] for n, s in nv['features'].items()
-           if n in ('int64', 'fp64', 'fp16', 'atomics', 'wmma')),
+           if n in ('int64', 'fp64', 'fp16', 'wmma')),
    "orin.nano: numeric/WMMA hardware bits do not claim implementation")
+# Integer atomics landed: the claim must be backed all the way to a board
+# bit-exact result, not just a hardware bit.  Float atomics stay declined.
+at = nv['features']['atomics']
+ck(at['compiler'] and at['runtime'] and at['tested'],
+   "orin.nano: integer atomics declared implemented, run and tested")
+ck(qc['features']['atomics']['compiler'] and
+   not qc['features']['atomics']['tested'],
+   "qcom8gen3: atomics emit but stay untested without a board")
 # The declared profile must be the one codegen actually emits, and it must be
 # an ES profile: the vendored mesa never defines HAVE_OPENGL, so desktop GLSL
 # is structurally unavailable (_mesa_is_desktop_gl_* compile to false).

@@ -184,7 +184,10 @@ static void emit_caps(void)
     c.feat[KCAP_INT64].hw = 1;
     c.feat[KCAP_FP64].hw = 1;
     c.feat[KCAP_FP16].hw = 1;
+    /* Integer SSBO atomicAdd emits for this target too, but there is no
+     * 8gen3 board available, so runtime/tested stay 0. */
     c.feat[KCAP_ATOMICS].hw = 1;
+    c.feat[KCAP_ATOMICS].compiler = 1;
     /* Divergent-flow shuffle lowering is a configuration decision, not a
      * fixed target property: declare what this build actually does. */
     c.feat[KCAP_DIV_SHFL].hw = 1;

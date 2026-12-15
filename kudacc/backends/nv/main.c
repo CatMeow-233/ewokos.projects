@@ -168,11 +168,18 @@ static void emit_caps(void)
 
     /* int64/fp64/fp16: SASS has the instructions, but no lowering path is
      * wired through codegen -> NIR -> backend, so compiler/runtime/tested
-     * stay 0.  Atomics: no codegen emission at all. */
+     * stay 0. */
     c.feat[KCAP_INT64].hw = 1;
     c.feat[KCAP_FP64].hw = 1;
     c.feat[KCAP_FP16].hw = 1;
+    /* Integer SSBO atomicAdd emits (ATOMG), runs on GA10B and is bit-exact
+     * against nvcc in the board parity suite (atomic_hist).  Float atomics
+     * are still declined with attribution, so this declares the integer
+     * path only. */
     c.feat[KCAP_ATOMICS].hw = 1;
+    c.feat[KCAP_ATOMICS].compiler = 1;
+    c.feat[KCAP_ATOMICS].runtime = 1;
+    c.feat[KCAP_ATOMICS].tested = 1;
     /* shuffle: emitted as subgroupShuffle, but the CUDA mask/width are
      * dropped, so the semantics are not preserved end to end. */
     /* Divergent-flow shuffle lowering is a configuration decision, not a
