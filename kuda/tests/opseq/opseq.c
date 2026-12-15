@@ -892,6 +892,41 @@ static void case_q6k_row(struct ctx *c)
     free(W); free(y);
 }
 
+/* Device-scope fence: every thread stores p[t], fences, then reads a peer's
+ * slot.  Without the fence the peer read can observe the pre-store value. */
+static void case_fence_probe(struct ctx *c)
+{
+    enum { N = 64 };
+    int *un = (int *)malloc(4);
+    int *p = (int *)malloc((size_t)N * 4);
+    int *q = (int *)malloc((size_t)N * 4);
+    un[0] = 0;
+    memset(p, 0, (size_t)N * 4);
+    memset(q, 0, (size_t)N * 4);
+    c->name = "fence_probe";
+    c->block[0] = 64; c->grid[0] = 1;
+    buf(c, un, 4, 0);
+    buf(c, p, (size_t)N * 4, 1);
+    buf(c, q, (size_t)N * 4, 1);
+    si(c, N);
+    free(un); free(p); free(q);
+}
+
+static int ref_fence_probe(struct ctx *c)
+{
+    int n = (int)c->scal[0];
+    const int *q = (const int *)c->hout[2];
+    for (int i = 0; i < n; i++) {
+        int s = i ^ 1;
+        int want = (s < n ? s : i) * 3 + 1;
+        if (q[i] != want) {
+            printf("  fence q[%d]=%d want %d\n", i, q[i], want);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int q6q(const uint8_t *ql, const uint8_t *qh, int l, int slot)
 {
     uint8_t byte = ql[l + (slot & 1) * 32];
@@ -1323,6 +1358,7 @@ static const struct case_def cases[] = {
     { "q4k_row_s32",  case_q4k_row_s32,  ref_q4k_row },
     { "q4k_row_s63",  case_q4k_row_s63,  ref_q4k_row },
     { "q4k_row_s10",  case_q4k_row_s10,  ref_q4k_row },
+    { "fence_probe",   case_fence_probe,   ref_fence_probe },
     { "q6k_row",      case_q6k_row,      ref_q6k_row },
     { "rope_neox",    case_rope_neox,   NULL },
     { "rope_qk_gqa",  case_rope_qk_gqa, NULL },

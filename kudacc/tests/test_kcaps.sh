@@ -75,6 +75,12 @@ ck(qc['features']['atomics']['compiler'] and
 ip = nv['features']['inline_ptx']
 ck(ip['compiler'] and ip['runtime'] and ip['tested'],
    "orin.nano: whitelisted mma.sync PTX declared implemented, run and tested")
+tf = nv['features']['threadfence']
+ck(tf['compiler'] and tf['runtime'] and tf['tested'],
+   "orin.nano: __threadfence declared tested (fence_probe bit-exact on board)")
+ck(qc['features']['threadfence']['compiler'] and
+   not qc['features']['threadfence']['tested'],
+   "qcom8gen3: __threadfence emits but stays untested without a board")
 ck(not nv['features']['wmma']['compiler'],
    "orin.nano: WMMA C++ API still unimplemented (mma.h stub)")
 # The declared profile must be the one codegen actually emits, and it must be

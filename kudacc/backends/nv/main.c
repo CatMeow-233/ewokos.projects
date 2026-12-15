@@ -205,11 +205,13 @@ static void emit_caps(void)
     c.feat[KCAP_INLINE_PTX].runtime = 1;
     c.feat[KCAP_INLINE_PTX].tested = 1;
     /* __threadfence(): MEMBAR at device scope, encoding verified bit-exact
-     * against nvcc sm_87 (opcode 0x992, scope 2).  Not yet exercised by a
-     * board parity case, so tested stays 0. */
+     * against nvcc sm_87 (opcode 0x992, scope 2).  The fence_probe parity case
+     * orders a global store before a peer-thread read and is bit-exact against
+     * both nvcc and the host reference on GA10B. */
     c.feat[KCAP_THREADFENCE].hw = 1;
     c.feat[KCAP_THREADFENCE].compiler = 1;
     c.feat[KCAP_THREADFENCE].runtime = 1;
+    c.feat[KCAP_THREADFENCE].tested = 1;
     kcaps_emit_json(&c, stdout);
 }
 

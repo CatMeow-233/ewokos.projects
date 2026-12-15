@@ -289,7 +289,7 @@ extern "C" __global__ void fence_probe(int *p, int *q)
 }
 CU
 if "$kudacc" --target all -o "$work/tf.kfatbin" "$work/tf.cu" >"$work/tflog" 2>&1; then
-    ok "__threadfence emits for both targets (MEMBAR scope 2 bit-exact vs nvcc sm_87)"
+    ok "__threadfence emits for both targets (MEMBAR scope 2 bit-exact; fence_probe board-verified)"
 else
     bad "__threadfence must emit: MEMBAR encoding is validated"
     tail -2 "$work/tflog"
