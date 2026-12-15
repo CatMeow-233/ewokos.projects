@@ -1575,7 +1575,7 @@ int main(int argc, char **argv)
             c.name = kn[t];
             c.block[0] = 256; c.grid[0] = 16;
             memset(y, 0, (size_t)N * 4);
-            if (t == 7) {
+            if (strcmp(kn[t], "p_multi11") == 0) {
                 buf(&c, W, (size_t)N * K * 4, 0);
                 buf(&c, y, (size_t)N * 4, 1);
                 si(&c, N);
@@ -1598,14 +1598,14 @@ int main(int argc, char **argv)
                 ctx_free(&c);
                 continue;
             }
-            float *g = (float *)c.hout[t == 7 ? 1 : 2];
+            float *g = (float *)c.hout[strcmp(kn[t], "p_multi11") == 0 ? 1 : 2];
             float snap[4];
             for (int i = 0; i < 4; i++) snap[i] = g[i];
             int nd = 0;
             for (int r = 0; r < 3; r++) {
                 if (run(&c, mp) != 0) break;
                 for (int i = 0; i < 4; i++)
-                    if (((float *)c.hout[t == 7 ? 1 : 2])[i] != snap[i]) nd = 1;
+                    if (((float *)c.hout[strcmp(kn[t], "p_multi11") == 0 ? 1 : 2])[i] != snap[i]) nd = 1;
             }
             printf("  %-10s y0=%.6f ref0=%.6f y1=%.6f y2=%.6f y3=%.6f%s\n",
                    kn[t], g[0], strcmp(kn[t],"p_dbl_add")==0 ? ref_add[0] : strcmp(kn[t],"p_dbl_cst")==0 ? 3.5 : (strcmp(kn[t],"p_dbl_rt")==0||strcmp(kn[t],"p_dbl_one")==0) ? (double)W[0] : strcmp(kn[t],"p_dbl_seed")==0 ? (double)W[0]+1.0 : ref[0], g[1], g[2], g[3],
