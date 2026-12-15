@@ -76,7 +76,7 @@ attention_decode_gqa             emit                       emit
 attention_decode_gqa_rows        emit                       emit
 attention_decode_gqa2            emit                       emit
 attention_decode_gqa_sc          emit                       emit
-attention_decode_gqa3            decline:shared_cap         decline:shared_cap
+attention_decode_gqa3            emit                       decline:shared_cap
 add_rmsnorm                      emit                       emit
 add_rmsnorm_rows                 emit                       emit
 silu_mul                         emit                       emit
