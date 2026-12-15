@@ -162,6 +162,12 @@ static int is_float_base(kfe_base b)
 }
 static int is_float_t(kfe_type t) { return is_float_base(t.base); }
 
+/* Set per target by the driver before each codegen run: a target whose backend
+ * has native fp64 carries `double` end to end, the rest keep the declared
+ * narrowing to float. */
+static int s_fp64;        /* effective for the kernel being emitted */
+static int s_fp64_target; /* the target's backend capability */
+
 /* Map to the GLSL value type name.  64-bit types are narrowed to 32 bits
  * because no int64/fp64 lowering path exists yet (kcaps compiler=0).  The
  * narrowing is recorded in c->narrow and reported per kernel, so it is an
@@ -177,12 +183,15 @@ static int tname(gctx *c, const kfe_type *t, char *out, size_t n)
         c->narrow |= 1;
         break;
     case KFE_DOUBLE:
-        c->narrow |= 2;
+        if (!s_fp64) c->narrow |= 2;
         break;
     default: break;
     }
     switch (t->base) {
-    case KFE_FLOAT: case KFE_DOUBLE: case KFE_HALF:
+    case KFE_DOUBLE:
+        if (s_fp64) { s1 = "double"; sn = "dvec"; break; }
+        /* fall through: narrowed target */
+    case KFE_FLOAT: case KFE_HALF:
         s1 = "float"; sn = "vec"; break;
     case KFE_INT: case KFE_LONG: case KFE_SHORT: case KFE_CHAR:
     case KFE_PTRDIFF_T:
@@ -261,6 +270,18 @@ static const char *ssbo_elem_name(int kind)
 }
 
 /* ---- literals ------------------------------------------------------------ */
+/* full precision plus the ES fp64 literal suffix: a float literal wrapped in
+ * double() would round through 24 bits first */
+static void edoublelit(gctx *c, double d)
+{
+    char tmp[64];
+    snprintf(tmp, sizeof(tmp), "%.17g", d);
+    if (!strchr(tmp, '.') && !strchr(tmp, 'e') && !strchr(tmp, 'E') &&
+        !strchr(tmp, 'n') && !strchr(tmp, 'i'))
+        snprintf(tmp + strlen(tmp), sizeof(tmp) - strlen(tmp), ".0");
+    gf(c, "%slf", tmp);
+}
+
 static void efloatlit(gctx *c, double d)
 {
     char tmp[64];
@@ -301,6 +322,11 @@ static int pred_stmt(gctx *c, kfe_stmt *s, int ind, int *handled);
 #define VK_INT   2
 #define VK_UINT  4
 #define VK_FLOAT 8
+#define VK_DOUBLE 16
+/* Set per target by the driver before each codegen run: a target whose backend
+ * has native fp64 carries `double` end to end, the rest keep the declared
+ * narrowing to float. */
+void kudacc_glsl_set_fp64(int on) { s_fp64_target = on ? 1 : 0; s_fp64 = s_fp64_target; }
 static int base_vkind(kfe_base b);
 static int glsl_vkind(gctx *c, kfe_expr *e);
 static int eexpr_kind(gctx *c, kfe_expr *e, int kind);
@@ -1941,7 +1967,10 @@ static int eexpr(gctx *c, kfe_expr *e)
 
     switch (e->kind) {
     case E_CONST_INT:   eintlit(c, e); return 0;
-    case E_CONST_FLOAT: efloatlit(c, e->ld); return 0;
+    case E_CONST_FLOAT:
+        if (s_fp64 && e->type.base == KFE_DOUBLE) edoublelit(c, e->ld);
+        else efloatlit(c, e->ld);
+        return 0;
 
     case E_VAR:
         if (e->cuda_builtin != KFE_CVAR_NONE) return ecvar(c, e);
@@ -2120,7 +2149,8 @@ static int base_vkind(kfe_base b)
 {
     switch (b) {
     case KFE_BOOL: return VK_BOOL;
-    case KFE_FLOAT: case KFE_DOUBLE: case KFE_HALF: return VK_FLOAT;
+    case KFE_DOUBLE: return s_fp64 ? VK_DOUBLE : VK_FLOAT;
+    case KFE_FLOAT: case KFE_HALF: return VK_FLOAT;
     case KFE_UINT: case KFE_ULONG: case KFE_USHORT: case KFE_UCHAR:
     case KFE_SIZE_T: return VK_UINT;
     default: return VK_INT;
@@ -2184,12 +2214,14 @@ static int eexpr_kind(gctx *c, kfe_expr *e, int kind)
     if (e->kind == E_CONST_INT) {
         if (kind == VK_UINT && e->li >= 0) { gf(c, "%lluu", e->li); return 0; }
         if (kind == VK_FLOAT) { efloatlit(c, (double)e->li); return 0; }
+        if (kind == VK_DOUBLE) { edoublelit(c, (double)e->li); return 0; }
     }
     {
         kfe_type t; char tn[24];
         memset(&t, 0, sizeof t);
         t.vec = e->type.vec;
-        t.base = (kind == VK_FLOAT) ? KFE_FLOAT : (kind == VK_UINT) ? KFE_UINT :
+        t.base = (kind == VK_DOUBLE) ? KFE_DOUBLE :
+                 (kind == VK_FLOAT) ? KFE_FLOAT : (kind == VK_UINT) ? KFE_UINT :
                  (kind == VK_BOOL)  ? KFE_BOOL  : KFE_INT;
         if (tname(c, &t, tn, sizeof tn) != 0) return -1;
         gf(c, "%s(", tn);
@@ -3171,6 +3203,44 @@ static int stmt_div_taint(kfe_program *p, kfe_stmt *s, int depth)
            stmt_div_taint(p, s->sbody, depth);
 }
 
+/* Does this kernel divide in double?  The backend has DADD/DMUL/DFMA but no
+ * fp64 reciprocal refinement yet, so such a kernel keeps the declared
+ * narrowing instead of failing to build. */
+static int stmt_ddiv(kfe_program *p, kfe_stmt *s, int depth);
+static int expr_ddiv(kfe_program *p, kfe_expr *e, int depth)
+{
+    kfe_expr *kids[KFE_MAX_ARGS + KFE_MAX_VEC + 3];
+    int nk, i;
+    if (!e) return 0;
+    if ((e->kind == E_BINOP && e->op == OP_DIV) ||
+        (e->kind == E_ASSIGN && e->op == OP_DIV_ASG)) {
+        if (e->type.base == KFE_DOUBLE ||
+            (e->a && e->a->type.base == KFE_DOUBLE) ||
+            (e->b && e->b->type.base == KFE_DOUBLE))
+            return 1;
+    }
+    if (e->kind == E_CALL && !e->is_builtin && e->callee &&
+        e->callee->is_device && e->callee->body && depth < 8)
+        if (stmt_ddiv(p, e->callee->body, depth + 1)) return 1;
+    expr_children(e, kids, &nk);
+    for (i = 0; i < nk; i++)
+        if (expr_ddiv(p, kids[i], depth)) return 1;
+    return 0;
+}
+static int stmt_ddiv(kfe_program *p, kfe_stmt *s, int depth)
+{
+    int i;
+    if (!s) return 0;
+    if (expr_ddiv(p, s->init, depth) || expr_ddiv(p, s->expr, depth) ||
+        expr_ddiv(p, s->cond, depth) || expr_ddiv(p, s->scond, depth) ||
+        expr_ddiv(p, s->sinc, depth))
+        return 1;
+    for (i = 0; i < s->nbody; i++)
+        if (stmt_ddiv(p, s->body[i], depth)) return 1;
+    return stmt_ddiv(p, s->thenb, depth) || stmt_ddiv(p, s->elseb, depth) ||
+           stmt_ddiv(p, s->sinit, depth) || stmt_ddiv(p, s->sbody, depth);
+}
+
 static int stmt_has_jump(kfe_stmt *s)
 {
     int i;
@@ -3596,6 +3666,7 @@ char *kudacc_glsl_kernel(kfe_program *prog, kfe_function *kernel,
 
     if (err && errsz) err[0] = '\0';
     if (!kernel || !meta) return NULL;
+    s_fp64 = s_fp64_target && !stmt_ddiv(prog, kernel->body, 0);
     memset(&c, 0, sizeof(c));
     /* These recursion guards are file-scope, so a decline that unwinds through
      * an early return can leave them elevated and poison every later kernel

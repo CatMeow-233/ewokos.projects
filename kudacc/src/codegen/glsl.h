@@ -15,6 +15,10 @@
 extern "C" {
 #endif
 
+/* Select fp64 carrying for the target about to be generated: 1 keeps `double`
+ * end to end (backend has native fp64), 0 keeps the declared narrowing. */
+void kudacc_glsl_set_fp64(int on);
+
 /* Emit GLSL for one kernel.  Returns malloc'd shader text (caller frees) or
  * NULL with a diagnostic in err.  Fills *meta (name, params, local_size,
  * shared_size, rows_per_group, grid_dim_present, ...).  uniform_dword and

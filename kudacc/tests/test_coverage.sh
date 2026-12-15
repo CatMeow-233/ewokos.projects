@@ -135,11 +135,42 @@ extern "C" __global__ void acc(const float *x, float *y, int n)
     y[i] = (float)s;
 }
 CU
-if "$kudacc" --target all -o "$work/fp64.kfatbin" "$work/fp64.cu" \
-    >"$work/flog" 2>&1 && grep -q "narrowed.*fp64" "$work/flog"; then
-    ok "double kernel compiles and declares the narrowing"
+# orin.nano has native fp64 (DADD/DMUL/DFMA) and carries double end to end;
+# the Adreno path has none, so it must still declare the narrowing.
+if KUDACC_FP64=1 "$kudacc" --target orin.nano -o "$work/fp64nv.kfatbin" "$work/fp64.cu" \
+    >"$work/flognv" 2>&1 && ! grep -q "narrowed.*fp64" "$work/flognv"; then
+    ok "orin.nano carries double end to end under KUDACC_FP64=1"
 else
-    bad "double kernel must compile and declare narrowing"; tail -3 "$work/flog"
+    bad "orin.nano must carry double under KUDACC_FP64=1"; tail -3 "$work/flognv"
+fi
+# default stays narrowed: the fp64 accumulation is not board-correct yet
+if "$kudacc" --target orin.nano -o "$work/fp64def.kfatbin" "$work/fp64.cu" \
+    >"$work/flogdef" 2>&1 && grep -q "narrowed.*fp64" "$work/flogdef"; then
+    ok "orin.nano default keeps the declared fp64 narrowing"
+else
+    bad "orin.nano default must still narrow fp64"; tail -3 "$work/flogdef"
+fi
+if "$kudacc" --target qcom8gen3 -o "$work/fp64qc.kfatbin" "$work/fp64.cu" \
+    >"$work/flogqc" 2>&1 && grep -q "narrowed.*fp64" "$work/flogqc"; then
+    ok "qcom8gen3 still declares the fp64 narrowing"
+else
+    bad "qcom8gen3 must compile and declare narrowing"; tail -3 "$work/flogqc"
+fi
+# a double DIVISION is not lowered yet, so orin.nano keeps the narrowing there
+cat > "$work/fp64div.cu" <<'CU'
+extern "C" __global__ void accdiv(const float *x, float *y, int n)
+{
+    double s = 0.0;
+    int i = threadIdx.x;
+    for (int j = 0; j < n; j++) s += (double)x[j];
+    y[i] = (float)(s / (double)n);
+}
+CU
+if KUDACC_FP64=1 "$kudacc" --target orin.nano -o "$work/fp64d.kfatbin" "$work/fp64div.cu" \
+    >"$work/flogd" 2>&1 && grep -q "narrowed.*fp64" "$work/flogd"; then
+    ok "double division keeps the declared narrowing"
+else
+    bad "double division must still declare narrowing"; tail -3 "$work/flogd"
 fi
 # a kernel with no 64-bit types must not claim any narrowing
 cat > "$work/clean.cu" <<'CU'

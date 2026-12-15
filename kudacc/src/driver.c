@@ -419,6 +419,7 @@ struct target_run {
     uint8_t    *img;
     size_t      img_n;
     unsigned    profile;    /* GLSL profile this target's frontend expects */
+    int         fp64;       /* backend has native fp64: carry double, do not narrow */
 };
 
 /* ---- fail-closed coverage gate --------------------------------------------- */
@@ -612,6 +613,14 @@ int main(int argc, char **argv)
      * compile to false and the frontend accepts ES versions only.  ES 3.20
      * is the highest profile it supports. */
     tr[0].profile = KMETA_GLSL_ES320;
+    /* GA10B has DADD/DMUL/DFMA/DSETP and the whole path is wired, but the
+     * emitted fp64 accumulation is not yet numerically correct on board
+     * (route_topk goes from 3 ULP to maxrel=1), so carrying double stays
+     * opt-in until that is localized.  The Adreno path has no fp64 at all. */
+    {
+        const char *e = getenv("KUDACC_FP64");
+        tr[0].fp64 = (e && e[0] == '1') ? 1 : 0;
+    }
     tr[1].want = o.want_qc; tr[1].name = "qcom8gen3"; tr[1].exe = qcpath;
     tr[1].profile = KMETA_GLSL_ES320;
     for (t = 0; t < 2; t++) {
@@ -686,6 +695,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "# kfe[%s]: %d functions parsed\n",
                     r->name, r->prog->nfuncs);
 
+        kudacc_glsl_set_fp64(r->fp64);
         r->sc = kudacc_glsl_sidecar_ex(r->prog, &r->sc_n, err, sizeof err,
                                        &r->declines, &r->ndeclines,
                                        notes, sizeof notes, r->profile);
