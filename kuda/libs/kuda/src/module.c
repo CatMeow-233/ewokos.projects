@@ -194,6 +194,9 @@ CUresult kuModuleLoad(CUmodule *module, const char *fname)
         return r;
     if (!module || !fname)
         return KUDA_ERROR_INVALID_VALUE;
+    /* EwokOS vfs opens "" successfully; an empty path is never a module. */
+    if (fname[0] == '\0')
+        return KUDA_ERROR_FILE_NOT_FOUND;
     FILE *f = fopen(fname, "rb");
     if (!f)
         return KUDA_ERROR_FILE_NOT_FOUND;

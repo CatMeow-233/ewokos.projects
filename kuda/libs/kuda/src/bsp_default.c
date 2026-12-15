@@ -7,7 +7,10 @@
  * the archive link order / -u contract that makes the strong definitions win.
  */
 #include "internal.h"
+#include "cubin.h"
 #include <kuda_sim.h>
+#include <stdlib.h>
+#include <string.h>
 
 __attribute__((weak)) const struct kuda_backend *kuda_backend_bsp(void)
 {
@@ -64,14 +67,64 @@ __attribute__((weak)) int kuda_sim_arch_ok(int arch)
     return 1;
 }
 
+/* Core-only fallback for binary images: parse an NVIDIA cubin into the
+ * format-neutral kernel table with the machine-independent parser.  Nothing is
+ * uploaded and no CPU twin is registered, so metadata queries and
+ * kuModuleGetFunction work while a launch still resolves through the (empty)
+ * ops registry and reports NOT_FOUND.  A BSP overrides this to load its own
+ * image format and to gate the accepted archs. */
 __attribute__((weak)) CUresult kuda_sim_module_load_image(CUmodule mod,
                                                           const void *image,
                                                           size_t size_hint)
 {
-    (void)mod;
-    (void)image;
-    (void)size_hint;
-    return KUDA_ERROR_NOT_SUPPORTED; /* no BSP: no binary image parser */
+    size_t size = cubin_image_size(image, size_hint);
+    if (size == 0)
+        return KUDA_ERROR_INVALID_IMAGE;
+    uint8_t *copy = (uint8_t *)malloc(size);
+    if (!copy)
+        return KUDA_ERROR_OUT_OF_MEMORY;
+    memcpy(copy, image, size);
+
+    /* ~80KB of kernel descriptors: heap, not the caller's stack. */
+    struct cubin_image *img = (struct cubin_image *)calloc(1, sizeof(*img));
+    if (!img) {
+        free(copy);
+        return KUDA_ERROR_OUT_OF_MEMORY;
+    }
+    img->data = copy;
+    img->size = size;
+    int prc = cubin_parse(img, copy, size);
+    if (prc != KUBIN_OK || img->nkernels < 0 ||
+        img->nkernels > KUDA_MAX_KERNELS) {
+        free(img);
+        free(copy);
+        return KUDA_ERROR_INVALID_IMAGE;
+    }
+
+    mod->image_copy = copy;
+    mod->image_size = size;
+    mod->arch = img->sm;
+    mod->nkernels = img->nkernels;
+    for (int i = 0; i < img->nkernels; i++) {
+        const struct cubin_kernel *k = &img->kernels[i];
+        struct kuda_kernel_info *ki = &mod->kernels[i];
+        strncpy(ki->name, k->name, KUDA_NAME_MAX - 1);
+        ki->name[KUDA_NAME_MAX - 1] = '\0';
+        ki->nparams = k->nparams;
+        for (unsigned p = 0; p < k->nparams; p++) {
+            ki->params[p].ordinal = k->params[p].ordinal;
+            ki->params[p].offset = k->params[p].offset;
+            ki->params[p].size = k->params[p].size;
+        }
+        ki->param_base = k->param_base;
+        ki->param_total = k->param_total;
+        ki->shared_size = k->shared_size;
+        ki->frame_size = k->frame_size;
+        ki->reg_count = k->reg_count;
+        ki->cbank0_size = k->cbank[0].size;
+    }
+    free(img);
+    return KUDA_SUCCESS;
 }
 
 static const struct kuda_sim_kernel no_kernels[1];

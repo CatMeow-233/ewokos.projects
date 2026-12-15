@@ -390,6 +390,37 @@ static CUresult sim_event_elapsed(CUevent start, CUevent end, float *ms)
     return KUDA_SUCCESS;
 }
 
+/* Graph batch: nothing to pre-build on the CPU path; exec replays the
+ * topologically ordered launches synchronously (empty nodes carry no
+ * func).  The single doorbell of the hardware path degenerates to "run
+ * them in order" here. */
+static CUresult sim_graph_instantiate(CUcontext ctx, struct CUgraphExec_st *exec,
+                                      const struct kuda_launch_cfg *launches,
+                                      size_t n)
+{
+    (void)ctx; (void)exec; (void)launches; (void)n;
+    return KUDA_SUCCESS;
+}
+
+static CUresult sim_graph_exec(CUcontext ctx, struct CUgraphExec_st *exec,
+                               const struct kuda_launch_cfg *launches, size_t n)
+{
+    (void)exec;
+    for (size_t i = 0; i < n; i++) {
+        if (!launches[i].func)
+            continue; /* empty node */
+        CUresult r = sim_launch(ctx, launches[i].func, &launches[i]);
+        if (r)
+            return r;
+    }
+    return KUDA_SUCCESS;
+}
+
+static void sim_graph_exec_destroy(CUcontext ctx, struct CUgraphExec_st *exec)
+{
+    (void)ctx; (void)exec;
+}
+
 static const struct kuda_backend sim_backend = {
     .name = "sim",
     .probe = sim_probe,
@@ -422,6 +453,9 @@ static const struct kuda_backend sim_backend = {
     .event_sync = sim_event_sync,
     .event_query = sim_event_query,
     .event_elapsed = sim_event_elapsed,
+    .graph_instantiate = sim_graph_instantiate,
+    .graph_exec = sim_graph_exec,
+    .graph_exec_destroy = sim_graph_exec_destroy,
 };
 
 const struct kuda_backend *kuda_backend_sim(void)
