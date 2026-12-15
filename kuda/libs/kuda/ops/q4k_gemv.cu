@@ -30,10 +30,88 @@
 extern "C" {
 #endif
 
+#ifdef KUDACC_PORTABLE
+/* one 16-byte quad = 4 words = 16 low-nibble weights (x0) + 16 high-nibble
+ * weights (x1).  The 16-step loop is past the compiler's unroll cap, so it
+ * stays rolled with one word live at a time (unrolled word-dot bodies spill
+ * to TMU scratch on V3D). */
+__device__ static inline float q4k_quad_dot(uint32_t w0, uint32_t w1,
+                                            uint32_t w2, uint32_t w3,
+                                            float ds0, float dm0,
+                                            float ds1, float dm1,
+                                            const float *x0, const float *x1)
+{
+    /* Affine factoring: ds0/dm0/ds1/dm1 are constant across the quad, so
+     * accumulate the raw nibble-dot and the x-sum separately and apply the
+     * scale/min once at the end:
+     *   sum (ds*q - dm)*x  ==  ds*sum(q*x) - dm*sum(x).
+     * Per weight pair this drops the two scale multiplies and two min
+     * subtracts of the expanded form, leaving one mul (q*x) plus cheap adds
+     * -- the ALU lever on compute-bound V3D dequant.  The loop stays rolled
+     * with one word live at a time (unrolled bodies spill to TMU scratch). */
+    float dot0 = 0.0f, dot1 = 0.0f, sx0 = 0.0f, sx1 = 0.0f;
+    for (int k = 0; k < 16; k++) {
+        uint32_t v = k < 4 ? w0 : k < 8 ? w1 : k < 12 ? w2 : w3;
+        uint32_t qb8 = (v >> (8 * (k & 3))) & 0xffu;
+        float x0k = x0[k], x1k = x1[k];
+        dot0 += (float)(qb8 & 0xFu) * x0k;
+        dot1 += (float)(qb8 >> 4) * x1k;
+        sx0 += x0k;
+        sx1 += x1k;
+    }
+    return ds0 * dot0 - dm0 * sx0 + ds1 * dot1 - dm1 * sx1;
+}
+
+/* Word/vector-load twin of the byte-wise dequant-dot below: the 144-byte
+ * super-block is 4-byte aligned whenever the row base is (144 = 4*36), so
+ * the header loads as one uint4 and the 128 quant bytes as eight uint4.
+ * On SSBO byte buffers kudacc lowers those to whole-word loads (36 per
+ * block instead of ~150 byte extracts), the throughput lever on TMU-bound
+ * targets like V3D 7.1.  One runtime-bound loop walks every 16-byte quad
+ * of the row so it stays rolled: only one uint4 is live at a time.  Math
+ * is identical: quad byte k is quant byte 16g+k, its low nibble feeds
+ * x[16g+k], its high nibble x[16g+k+32]. */
+__device__ static inline float q4k_row_dot_w(const uint8_t *row, const float *x,
+                                             int nb)
+{
+    float acc = 0.0f;
+    float d = 0.0f, dmin = 0.0f;
+    uint32_t sy = 0, sz = 0, sw = 0;
+    for (int g = 0; g < nb * 8; g++) {
+        int b = g >> 3, q = g & 7;
+        const uint8_t *blk = row + (size_t)b * 144;
+        if (q == 0) {
+            uint4 h = *(const uint4 *)blk;
+            d = qk_h2f((uint16_t)(h.x & 0xffffu));
+            dmin = qk_h2f((uint16_t)(h.x >> 16));
+            sy = h.y; sz = h.z; sw = h.w;
+        }
+        int p = q >> 1;                 /* 32-byte pair of sub-blocks */
+        float s0, m0, s1, m1;
+        qk_scale_min_w(sy, sz, sw, 2 * p, &s0, &m0);
+        qk_scale_min_w(sy, sz, sw, 2 * p + 1, &s1, &m1);
+        float ds0 = d * s0, dm0 = dmin * m0;
+        float ds1 = d * s1, dm1 = dmin * m1;
+        uint4 qv = *(const uint4 *)(blk + 16 + q * 16);
+        /* chunk p = q>>1 owns x[p*64 .. p*64+64): its low nibbles fill the
+         * first 32 slots, high nibbles the second; quad q is half a chunk */
+        const float *x0 = x + (size_t)b * 256 + (q >> 1) * 64 + (q & 1) * 16;
+        const float *x1 = x0 + 32;
+        acc += q4k_quad_dot(qv.x, qv.y, qv.z, qv.w,
+                            ds0, dm0, ds1, dm1, x0, x1);
+    }
+    return acc;
+}
+#endif
+
 __device__ static inline float q4k_row_dot(const uint8_t *row, const float *x,
                                            int nb)
 {
 #ifdef KUDACC_PORTABLE
+    /* alignment probe: kudacc emits the real low byte-offset bits for &1/&2
+     * over SSBO pointers; unaligned rows keep the byte-wise path */
+    if ((((uintptr_t)row & 1u) | ((uintptr_t)row & 2u)) == 0u)
+        return q4k_row_dot_w(row, x, nb);
     float acc = 0.0f;
     for (int b = 0; b < nb; b++) {
         const uint8_t *blk = row + (size_t)b * 144;
@@ -905,6 +983,7 @@ extern "C" {
  * (kudacc defines KUDACC_PORTABLE): one thread per row, grid-stride, using
  * the same q4k_row_dot dequant-dot as the mma path's alignment fallback.
  * The mma wrappers below stay the nvcc fast path. */
+// v3d_grid_stride
 __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {

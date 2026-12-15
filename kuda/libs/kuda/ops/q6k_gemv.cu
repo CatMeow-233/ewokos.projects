@@ -743,6 +743,7 @@ extern "C" {
 #ifdef KUDACC_PORTABLE
 /* Portable scalar path (kudacc): one thread per row, grid-stride, same
  * q6k_row_dot dequant-dot as the mma path's alignment fallback. */
+// v3d_grid_stride
 __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {

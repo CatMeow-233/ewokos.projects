@@ -42,7 +42,7 @@ typedef struct {
     int          extern_c_depth;   /* open extern "C" { } blocks            */
     int          pending_reqd_wg[3];/* __launch_bounds__ awaiting its kernel */
     int          has_pending_wg;
-    struct { int line; int rows; } pragmas[64]; /* q8b_rows_per_group scan   */
+    struct { int line; int rows; int grid_stride; } pragmas[64]; /* pragma scan */
     int          npragmas;
     /* ---- function templates (constant integer parameters only) ---------- */
     struct {
@@ -2340,9 +2340,20 @@ static void scan_pragmas(Parser *P, const char *source)
             if (isdigit((unsigned char)*p) && P->npragmas < 64) {
                 P->pragmas[P->npragmas].line = line;
                 P->pragmas[P->npragmas].rows = atoi(p);
+                P->pragmas[P->npragmas].grid_stride = 0;
                 P->npragmas++;
             }
             s = p;
+            continue;
+        }
+        if (strncmp(s, "v3d_grid_stride", 15) == 0) {
+            if (P->npragmas < 64) {
+                P->pragmas[P->npragmas].line = line;
+                P->pragmas[P->npragmas].rows = 0;
+                P->pragmas[P->npragmas].grid_stride = 1;
+                P->npragmas++;
+            }
+            s += 15;
             continue;
         }
         s++;
@@ -2362,7 +2373,10 @@ static void assign_pragmas(Parser *P)
                 (!best || f->start_line < best->start_line))
                 best = f;
         }
-        if (best) best->rows_per_group = P->pragmas[i].rows;
+        if (best) {
+            if (P->pragmas[i].rows) best->rows_per_group = P->pragmas[i].rows;
+            if (P->pragmas[i].grid_stride) best->grid_stride = 1;
+        }
     }
 }
 

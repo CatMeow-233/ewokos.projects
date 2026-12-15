@@ -912,7 +912,7 @@ static int emit_ptr_read(gctx *c, int binding, kfe_expr *base, kfe_expr *index,
         gf(c, " / 4u]");
         return 0;
     }
-    if (kind == KMETA_ELEM_UINT8) {
+    if (kind == KMETA_ELEM_UINT8 && esz == 1) {
         /* A signed pointee (int8_t) viewed over a byte buffer must sign-extend
          * after the mask; emitting the raw masked uint silently zero-extends
          * and corrupts e.g. the Q6_K int8 scales. */
@@ -926,7 +926,11 @@ static int emit_ptr_read(gctx *c, int binding, kfe_expr *base, kfe_expr *index,
         if (sgn) gf(c, ") << 24) >> 24)");
         return 0;
     }
-    if (kind == KMETA_ELEM_UINT16) {
+    if (kind == KMETA_ELEM_UINT16 ||
+        (kind == KMETA_ELEM_UINT8 && pt.vec == 1 && esz == 2)) {
+        /* a halfword pointee reads 16 bits even over a byte buffer (e.g.
+           qk_rd16's *(const uint16_t *)p over the Q4_K byte stream); the
+           byte-extract below would drop the high byte of every scale pair */
         int sgn = (pt.base == KFE_SHORT);
         if (sgn) gf(c, "((int(");
         gf(c, "(b%d[", binding);
@@ -3341,20 +3345,78 @@ static int stmt_has_shfl(kfe_stmt *s)
            stmt_has_shfl(s->sinit) || stmt_has_shfl(s->sbody);
 }
 
-static int prog_uses_shfl(kfe_program *p, kfe_stmt *body, int depth)
+/* Reachability scan: only device functions actually called (transitively)
+ * from this kernel count.  ops_all.cu links every operator into one TU, so
+ * a TU-wide scan would flag vec_add because an unrelated q4k helper
+ * shuffles.  The seen-list keeps recursive call chains linear. */
+struct shfl_ctx {
+    kfe_function **seen;
+    int nseen;
+};
+
+static int stmt_uses_shfl(kfe_stmt *s, struct shfl_ctx *c);
+
+static int fn_uses_shfl(kfe_function *f, struct shfl_ctx *c)
 {
     int i;
-    (void)depth;
-    if (stmt_has_shfl(body)) return 1;
-    /* One pass over the device functions.  The old form recursed into every
-     * device function at every level, but each level re-checks the same bodies,
-     * so depth >= 1 added nothing while costing O(nfuncs^depth) -- with a dozen
-     * helpers that is hundreds of millions of calls and looks like a hang. */
-    for (i = 0; i < p->nfuncs; i++)
-        if (p->funcs[i]->is_device && p->funcs[i]->body &&
-            stmt_has_shfl(p->funcs[i]->body))
-            return 1;
+    for (i = 0; i < c->nseen; i++)
+        if (c->seen[i] == f) return 0;
+    c->seen[c->nseen++] = f;
+    return stmt_uses_shfl(f->body, c);
+}
+
+static int expr_uses_shfl(kfe_expr *e, struct shfl_ctx *c)
+{
+    kfe_expr *kids[KFE_MAX_ARGS + KFE_MAX_VEC + 3];
+    int nk, i;
+    if (!e) return 0;
+    if (e->kind == E_CALL && e->is_builtin &&
+        (e->builtin_id == BI_SHFL || e->builtin_id == BI_SHFL_XOR ||
+         e->builtin_id == BI_SHFL_DOWN || e->builtin_id == BI_SHFL_UP))
+        return 1;
+    if (e->kind == E_CALL && !e->is_builtin && e->callee &&
+        e->callee->is_device && e->callee->body &&
+        fn_uses_shfl(e->callee, c))
+        return 1;
+    expr_children(e, kids, &nk);
+    for (i = 0; i < nk; i++)
+        if (expr_uses_shfl(kids[i], c)) return 1;
     return 0;
+}
+
+static int stmt_uses_shfl(kfe_stmt *s, struct shfl_ctx *c)
+{
+    int i;
+    if (!s) return 0;
+    if (expr_uses_shfl(s->init, c) || expr_uses_shfl(s->expr, c) ||
+        expr_uses_shfl(s->cond, c) || expr_uses_shfl(s->scond, c) ||
+        expr_uses_shfl(s->sinc, c))
+        return 1;
+    for (i = 0; i < s->nbody; i++)
+        if (stmt_uses_shfl(s->body[i], c)) return 1;
+    return stmt_uses_shfl(s->thenb, c) || stmt_uses_shfl(s->elseb, c) ||
+           stmt_uses_shfl(s->sinit, c) || stmt_uses_shfl(s->sbody, c);
+}
+
+static int prog_uses_shfl(kfe_program *p, kfe_stmt *body, int depth)
+{
+    struct shfl_ctx c;
+    int i, r;
+    (void)depth;
+    c.seen = (kfe_function **)calloc((size_t)p->nfuncs + 1, sizeof *c.seen);
+    c.nseen = 0;
+    if (!c.seen) {
+        /* no scratch: fall back to the conservative TU-wide answer */
+        if (stmt_has_shfl(body)) return 1;
+        for (i = 0; i < p->nfuncs; i++)
+            if (p->funcs[i]->is_device && p->funcs[i]->body &&
+                stmt_has_shfl(p->funcs[i]->body))
+                return 1;
+        return 0;
+    }
+    r = stmt_uses_shfl(body, &c);
+    free(c.seen);
+    return r;
 }
 
 /* ---- parameter classification -------------------------------------------- */
@@ -3369,6 +3431,7 @@ static int classify_params(gctx *c)
     snprintf(m->name, sizeof m->name, "%s", fn->name);
     m->nparams = fn->nparams;
     m->rows_per_group = (uint16_t)fn->rows_per_group;
+    m->grid_stride = (uint16_t)fn->grid_stride;
 
     for (i = 0; i < fn->nparams && i < (int)KMETA_MAX_PARAMS; i++) {
         kfe_type t = fn->syms[i].type;

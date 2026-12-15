@@ -37,6 +37,7 @@ __device__ static inline float q4_0_row_dot(const uint8_t *row, const float *x,
     return acc;
 }
 
+// v3d_grid_stride
 __global__ void q4_0_gemv(const uint8_t *W, const float *x, float *y,
                           int N, int K)
 {

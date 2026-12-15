@@ -161,6 +161,17 @@ __device__ static void gqa_body(const float *q, const float *K,
                                 int kv_heads, int hd, int plen,
                                 float scale, float cap)
 {
+#ifdef KUDACC_PORTABLE
+    /* V3D / portable: no shared memory on the CSD CL route, so one thread
+     * per query head runs the three-pass scalar softmax.  Grid-stride over
+     * heads: any 1D launch covers every head and the launcher may collapse
+     * the dispatch grid. */
+    int stride = gridDim.x * blockDim.x;
+    for (int h = blockIdx.x * blockDim.x + threadIdx.x; h < heads;
+         h += stride)
+        gqa_head_scalar(q, K, V, out, h, heads, kv_heads, hd, plen,
+                        scale, cap);
+#else
     if (gqa_block_per_head(heads, hd, plen)) {
         __shared__ float sc[GQA_MAX_PLEN];
         __shared__ __align__(16) float qh[GQA_MAX_HD];
@@ -298,6 +309,7 @@ __device__ static void gqa_body(const float *q, const float *K,
     if (h >= heads)
         return;
     gqa_head_scalar(q, K, V, out, h, heads, kv_heads, hd, plen, scale, cap);
+#endif /* KUDACC_PORTABLE */
 }
 
 /* T rows in one launch: blockIdx.x is (row * heads + head).  Same shape as the
@@ -379,6 +391,7 @@ __device__ static void gqa_rows_body(const float *q, const float *K,
 }
 #endif
 
+// v3d_grid_stride
 __global__ void attention_decode_gqa(const float *q, const float *K,
                                      const float *V, float *out, int heads,
                                      int kv_heads, int hd, int plen,

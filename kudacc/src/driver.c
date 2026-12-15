@@ -2,12 +2,14 @@
  * driver.c - kudacc: nvcc-compatible device compiler driver (M1).
  *
  * Pipeline (mirrors nvcc's phase design; backends are separate executables
- * because nvcompiler and adrenocompiler both define the pglc_* contract):
+ * because nvcompiler, adrenocompiler and v3dcompiler each define the pglc_*
+ * contract):
  *
  *   .cu -> host cc -E -nostdinc (stub headers in ../include)
  *       -> kfe parse -> GLSL ES 3.10 + kmeta sidecar
  *       -> bin/kudacc-nv <sidecar> -o <cubin>   (sm_87 SASS -> cubin)
  *       -> bin/kudacc-qc <sidecar> -o <q8b>     (ir3 -> q8b image)
+ *       -> bin/kudacc-v3d <sidecar> -o <v3d>    (QPU -> v3d image)
  *       -> kfatbin pack (default) / plain cubin (-cubin) / fatbin (-fatbin)
  *
  * M1 is device compilation only: -c / default host link mode is M2, -ptx is
@@ -33,6 +35,7 @@
 #define KUDACC_VERSION "0.1.0"
 #define ARCH_NV 87
 #define ARCH_QC 690
+#define ARCH_V3D 71
 #define ARCH_RV KUDA_ARCH_RV64
 
 enum mode { MODE_KFATBIN, MODE_CUBIN, MODE_FATBIN, MODE_RVK, MODE_E };
@@ -45,7 +48,7 @@ struct opts {
     const char *rv_target;
     const char *rv_march;
     int mode;
-    int want_nv, want_qc, want_rv, target_set;
+    int want_nv, want_qc, want_rv, want_v3d, target_set;
     int strict_fp32;
     int keep, verbose, dryrun;
     const char *std;
@@ -80,8 +83,9 @@ static void usage(FILE *out)
 "Usage: kudacc [options] <file.cu>\n"
 "\n"
 "Device compilation of the KUDA CUDA subset to per-target binaries.\n"
-"Default output is a .kfatbin holding both sm_87 (NVIDIA) and q8b (Adreno)\n"
-"images; libkuda selects the entry matching the active backend.\n"
+"Default output is a .kfatbin holding sm_87 (NVIDIA), q8b (Adreno) and\n"
+"v3d (VideoCore VII) images; libkuda selects the entry matching the active\n"
+"backend.\n"
 "\n"
 "Options:\n"
 "  -o <file>            output path (default: input base + mode extension)\n"
@@ -90,7 +94,7 @@ static void usage(FILE *out)
 "  --rvk                emit RISC-V RV64+RVV .rvk image only\n"
 "  --kfatbin            emit KUDA multi-arch container (default)\n"
 "  -E                   preprocess only (like nvcc -E)\n"
-"  --target <t>         qcom8gen3 | orin.nano | riscv64 | spacemit.k3 | all\n"
+"  --target <t>         qcom8gen3 | orin.nano | raspi5 | riscv64 | spacemit.k3 | all\n"
 "  --rv-march=<isa>     override RISC-V -march for kudacc-rv\n"
 "  -arch=sm_87          accepted; other architectures are declined\n"
 "  -gencode arch=compute_87,code=sm_87   accepted (sm_87 only)\n"
@@ -98,7 +102,7 @@ static void usage(FILE *out)
 "  -std=c++11|14|17     preprocessor language mode\n"
 "  -O0..3               accepted (fixed optimization pipeline in M1)\n"
 "  -Xcompiler <opt>     forwarded to the preprocessor/host cc\n"
-"  -keep                retain intermediates (.i/.kmeta/.glsl/.cubin/.q8b)\n"
+"  -keep                retain intermediates (.i/.kmeta/.glsl/.cubin/.q8b/.v3d)\n"
 "  --trace-passes       trace per-kernel RV64 pass match/reject decisions\n"
 "  -v / --dryrun        trace phases / print commands without running\n"
 "  --version            print version\n"
@@ -261,20 +265,22 @@ static void parse_target(struct opts *o, const char *v)
 {
     o->target_set = 1;
     if (!strcmp(v, "orin.nano")) {
-        o->want_nv = 1; o->want_qc = 0; o->want_rv = 0;
+        o->want_nv = 1; o->want_qc = 0; o->want_rv = 0; o->want_v3d = 0;
     } else if (!strcmp(v, "qcom8gen3")) {
-        o->want_nv = 0; o->want_qc = 1; o->want_rv = 0;
+        o->want_nv = 0; o->want_qc = 1; o->want_rv = 0; o->want_v3d = 0;
+    } else if (!strcmp(v, "raspi5")) {
+        o->want_nv = 0; o->want_qc = 0; o->want_rv = 0; o->want_v3d = 1;
     } else if (!strcmp(v, "riscv64")) {
-        o->want_nv = 0; o->want_qc = 0; o->want_rv = 1;
+        o->want_nv = 0; o->want_qc = 0; o->want_rv = 1; o->want_v3d = 0;
         o->rv_target = "riscv64";
     } else if (!strcmp(v, "spacemit.k3") || !strcmp(v, "k3")) {
-        o->want_nv = 0; o->want_qc = 0; o->want_rv = 1;
+        o->want_nv = 0; o->want_qc = 0; o->want_rv = 1; o->want_v3d = 0;
         o->rv_target = "spacemit.k3";
     } else if (!strcmp(v, "all")) {
-        o->want_nv = 1; o->want_qc = 1; o->want_rv = 1;
+        o->want_nv = 1; o->want_qc = 1; o->want_rv = 1; o->want_v3d = 1;
         o->rv_target = "spacemit.k3";
     } else {
-        die("unknown --target '%s' (qcom8gen3 | orin.nano | riscv64 | spacemit.k3 | all)", v);
+        die("unknown --target '%s' (qcom8gen3 | orin.nano | raspi5 | riscv64 | spacemit.k3 | all)", v);
     }
 }
 
@@ -285,12 +291,13 @@ static void parse_args(int argc, char **argv, struct opts *o)
     o->mode = MODE_KFATBIN;
     o->want_nv = o->want_qc = 1;
     o->want_rv = 0;
+    o->want_v3d = 0;
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         const char *val;
         if (!strcmp(a, "--version")) {
             printf("kudacc %s (device compiler: kfe -> GLSL/rv_c -> "
-                   "sm_87 cubin / Adreno q8b / RV64 rvk -> kfatbin)\n", KUDACC_VERSION);
+                   "sm_87 cubin / Adreno q8b / V3D v3d / RV64 rvk -> kfatbin)\n", KUDACC_VERSION);
             exit(0);
         }
         if (!strcmp(a, "--help") || !strcmp(a, "-h")) { usage(stdout); exit(0); }
@@ -344,7 +351,7 @@ static void parse_args(int argc, char **argv, struct opts *o)
         }
         if (!strncmp(a, "--target", 8)) {
             val = a[8] == '=' ? a + 9 : (i + 1 < argc ? argv[++i] : NULL);
-            if (!val) die("--target needs qcom8gen3 | orin.nano | all");
+            if (!val) die("--target needs qcom8gen3 | orin.nano | raspi5 | all");
             parse_target(o, val);
             continue;
         }
@@ -390,6 +397,7 @@ static void parse_args(int argc, char **argv, struct opts *o)
         o->want_nv = 1;
         o->want_qc = 0;
         o->want_rv = 0;
+        o->want_v3d = 0;
     }
     if (o->mode == MODE_RVK) {
         if (o->target_set && !o->want_rv)
@@ -397,6 +405,7 @@ static void parse_args(int argc, char **argv, struct opts *o)
         o->want_nv = 0;
         o->want_qc = 0;
         o->want_rv = 1;
+        o->want_v3d = 0;
     }
 }
 
@@ -426,13 +435,14 @@ int main(int argc, char **argv)
     const char *dir;
     char incdir[PATH_MAX], rvincdir[PATH_MAX + 16], kudasrc[PATH_MAX];
     char nvpath[PATH_MAX], qcpath[PATH_MAX], rvpath[PATH_MAX + 16];
+    char v3dpath[PATH_MAX];
     char work[PATH_MAX], base[128];
     char pp[PATH_MAX], kmeta[PATH_MAX], rvmeta[PATH_MAX + 160];
-    char cubin[PATH_MAX], q8b[PATH_MAX], rvk[PATH_MAX + 160];
+    char cubin[PATH_MAX], q8b[PATH_MAX], rvk[PATH_MAX + 160], v3d[PATH_MAX];
     char defout[256];
     uint8_t *src, *sc = NULL, *rvsc = NULL;
-    uint8_t *nv_img = NULL, *qc_img = NULL, *rv_img = NULL;
-    size_t src_n = 0, sc_n = 0, rvsc_n = 0, nv_n = 0, qc_n = 0, rv_n = 0;
+    uint8_t *nv_img = NULL, *qc_img = NULL, *rv_img = NULL, *v3d_img = NULL;
+    size_t src_n = 0, sc_n = 0, rvsc_n = 0, nv_n = 0, qc_n = 0, rv_n = 0, v3d_n = 0;
     kfe_program *prog;
     char err[512];
     int st;
@@ -447,11 +457,14 @@ int main(int argc, char **argv)
     snprintf(nvpath, sizeof nvpath, "%s/kudacc-nv", dir);
     snprintf(qcpath, sizeof qcpath, "%s/kudacc-qc", dir);
     snprintf(rvpath, sizeof rvpath, "%s/kudacc-rv", dir);
+    snprintf(v3dpath, sizeof v3dpath, "%s/kudacc-v3d", dir);
 
-    /* When --target was not explicitly set, also include RV64 if kudacc-rv
-     * is built alongside kudacc. */
+    /* When --target was not explicitly set, also include RV64 / V3D if their
+     * backends are built alongside kudacc. */
     if (!o.target_set && o.mode == MODE_KFATBIN && access(rvpath, X_OK) == 0)
         o.want_rv = 1;
+    if (!o.target_set && o.mode == MODE_KFATBIN && access(v3dpath, X_OK) == 0)
+        o.want_v3d = 1;
 
     base_name(o.input, base, sizeof base);
     if (o.keep) snprintf(work, sizeof work, ".");
@@ -465,6 +478,7 @@ int main(int argc, char **argv)
     snprintf(cubin, sizeof cubin, "%s/%s.cubin", work, base);
     snprintf(q8b, sizeof q8b, "%s/%s.q8b", work, base);
     snprintf(rvk, sizeof rvk, "%s/%s.rvk", work, base);
+    snprintf(v3d, sizeof v3d, "%s/%s.v3d", work, base);
 
     /* phase 1: preprocess with the freestanding stub headers.  KUDA_SIM is
      * deliberately NOT defined: kudacc always compiles the GPU branch. */
@@ -473,6 +487,10 @@ int main(int argc, char **argv)
         int n = 0, j;
         av[n++] = "cc";
         av[n++] = "-E";
+        /* -C keeps comments: the frontend lexes them away, but scan_pragmas
+         * reads launch-shaping pragmas (q8b_rows_per_group / v3d_grid_stride)
+         * from the preprocessed text, so they must survive preprocessing. */
+        av[n++] = "-C";
         av[n++] = "-nostdinc";
         av[n++] = "-x";
         av[n++] = "c++";
@@ -521,8 +539,8 @@ int main(int argc, char **argv)
     if (o.verbose)
         fprintf(stderr, "# kfe: %d functions parsed\n", prog->nfuncs);
 
-    /* phase 3a: GLSL + metadata sidecar (for GPU targets: nv / qc) */
-    if (o.want_nv || o.want_qc) {
+    /* phase 3a: GLSL + metadata sidecar (for GPU targets: nv / qc / v3d) */
+    if (o.want_nv || o.want_qc || o.want_v3d) {
         sc = kudacc_glsl_sidecar(prog, &sc_n, err, sizeof err);
         if (!sc)
             die("%s: %s", o.input, err);
@@ -577,6 +595,15 @@ int main(int argc, char **argv)
         if (st != 0) die("kudacc-qc failed (status %d)", st);
         if (!o.dryrun) qc_img = read_file(q8b, &qc_n);
     }
+    if (o.want_v3d) {
+        const char *av[5];
+        if (!o.dryrun && access(v3dpath, X_OK) != 0)
+            die("backend %s not found (build it: make -C projects/kudacc)", v3dpath);
+        av[0] = v3dpath; av[1] = kmeta; av[2] = "-o"; av[3] = v3d; av[4] = NULL;
+        st = run_cmd((char *const *)av, &o);
+        if (st != 0) die("kudacc-v3d failed (status %d)", st);
+        if (!o.dryrun) v3d_img = read_file(v3d, &v3d_n);
+    }
     if (o.want_rv) {
         const char *av[20];
         int n = 0;
@@ -626,7 +653,7 @@ int main(int argc, char **argv)
             write_file(o.output, w, wn);
             free(w);
         } else {
-            struct kudacc_image images[3];
+            struct kudacc_image images[4];
             size_t pn = 0;
             uint8_t *packed;
             int ni = 0;
@@ -651,6 +678,13 @@ int main(int argc, char **argv)
                 images[ni].size = rv_n;
                 ni++;
             }
+            if (v3d_img) {
+                images[ni].arch = ARCH_V3D;
+                images[ni].kind = KFATBIN_KIND_V3D;
+                images[ni].data = v3d_img;
+                images[ni].size = v3d_n;
+                ni++;
+            }
             packed = kudacc_kfatbin_pack(images, ni, &pn);
             if (!packed) die("kfatbin pack failed");
             write_file(o.output, packed, pn);
@@ -668,6 +702,7 @@ int main(int argc, char **argv)
         if (nv_img) unlink(cubin);
         if (qc_img) unlink(q8b);
         if (rv_img) unlink(rvk);
+        if (v3d_img) unlink(v3d);
         rmdir(work);
     } else if (o.keep && !o.dryrun && o.verbose) {
         fprintf(stderr, "# intermediates kept in %s\n", work);
@@ -678,6 +713,7 @@ int main(int argc, char **argv)
     free(nv_img);
     free(qc_img);
     free(rv_img);
+    free(v3d_img);
     kfe_program_free(prog);
     return 0;
 }

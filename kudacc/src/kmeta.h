@@ -71,6 +71,7 @@ struct kmeta_kernel {
     uint16_t pointer_count;
     uint16_t scalar_count;
     uint16_t rows_per_group;         /* "// q8b_rows_per_group N", 0 = none    */
+    uint16_t grid_stride;            /* "// v3d_grid_stride": collapsible grid */
     uint16_t grid_dim_present;       /* kernel reads gridDim -> u_gdim{xyz}    */
     uint16_t null_mask_present;      /* q8b_null_mask uniform emitted          */
     uint16_t uses_shuffle;           /* warp shuffle -> shared emulation       */

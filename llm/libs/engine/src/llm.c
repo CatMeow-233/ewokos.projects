@@ -2129,6 +2129,9 @@ static int gpu_greedy, greedy_tok;
  * 83 at 512, same-boot A/B) with decode unchanged; N=8192 shapes were
  * previously capped at 128 of 512 row-groups. */
 static int gemv_warp_cap = 256;
+/* device workgroup ceiling: launch1d clamps block to this so the warps==128
+ * -> 512-thread heuristic stays valid on backends capped at 256 (V3D CSD). */
+static int launch_block_max = 1024;
 static CUdeviceptr dK, dV;   /* [L, ctx_max, n_head_kv, hd] each */
 static CUdeviceptr dx, dxn, dq, dqkv, dao, dao2, dx2, dxn2,
                    dgate, d_up, dgu, dhid, dff, dxa, dxb, dlogits, d_greedy,
@@ -2210,6 +2213,8 @@ static void prof_report(void)
 
 static void launch1d(CUfunction f, int n, int block, void **p)
 {
+    if (block > launch_block_max)
+        block = launch_block_max;
     double t0 = prof_on ? now_ms() : 0;
     llm_launch_n++;
     if (llm_launch_n <= 20)
@@ -8088,6 +8093,12 @@ static int kuda_setup(const char *cubin_path)
     char name[128];
     CHECK(kuDeviceGetName(name, sizeof(name), dev));
     printf("llm: device 0: %s\n", name);
+    {
+        int max_block = 0;
+        if (kuDeviceGetAttribute(&max_block, KU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+                                 dev) == KUDA_SUCCESS && max_block > 0)
+            launch_block_max = max_block;
+    }
     if (!cap || !*cap) {
         int warp_size = 0;
         if (kuDeviceGetAttribute(&warp_size, KU_DEVICE_ATTRIBUTE_WARP_SIZE, dev) == KUDA_SUCCESS &&

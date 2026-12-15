@@ -1,8 +1,8 @@
 # kudacc - host-built nvcc-compatible device compiler (not part of the
 # EwokOS target image; host clang/gcc only, like the other Makefile.host
-# flows).  `make` builds bin/kudacc + bin/kudacc-nv + bin/kudacc-qc;
-# `make test` runs the host suites.  The driver spawns the backends from
-# its own directory.
+# flows).  `make` builds bin/kudacc + bin/kudacc-nv + bin/kudacc-qc +
+# bin/kudacc-v3d; `make test` runs the host suites.  The driver spawns the
+# backends from its own directory.
 
 CC       ?= cc
 CFLAGS   ?= -std=c99 -O2 -Wall
@@ -27,7 +27,7 @@ NVINC     = -I$(FE)/include -I$(FE)/mesa/include -I$(FE)/mesa/src \
  -I$(ROOT)/system/gui/libs/g2dclient/include \
  -I$(ROOT)/system/basic/libc/libewoksys/ewoksys/include
 NVFLAGS   = $(NVINC) -include $(NVCOMP)/tests/host/host_config.h \
- -O2 -DNDEBUG -D_GNU_SOURCE -w
+ -O2 -DNDEBUG -D_GNU_SOURCE -w -MMD -MP
 
 KFE_SRC  = src/kfe/kfe_lex.c src/kfe/kfe_parse.c src/kfe/kfe_types.c \
            src/kfe/kfe_builtins.c
@@ -59,11 +59,31 @@ QCINC   = -I$(FE)/include -I$(FE)/mesa/include -I$(FE)/mesa/src \
  -I$(QADRENO)/include -I$(QKUDA)/include \
  -I$(ROOT)/system/basic/libc/libewoksys/ewoksys/include
 QCFLAGS = $(QCINC) -include $(QADRENO)/shaders/host_config.h \
- -O2 -DNDEBUG -D_GNU_SOURCE -w
+ -O2 -DNDEBUG -D_GNU_SOURCE -w -MMD -MP
+
+# v3d backend: shared pglcompiler frontend + VideoCore VII v3dcompiler, built
+# with the raspi5 kuda host shims (hardwares/raspi5/system/libs/kuda/tools:
+# host_config.h/host_support.c/host_inc, mirroring the adreno ones).  Emits one
+# v3d image (v3d_kuda_header + records + compute-only g2d_pgl_program_blob_t
+# payloads) driven by the kmeta sidecar.
+V3DCOMP = $(ROOT)/hardwares/raspi5/system/libs/v3dcompiler
+V3DKUDA = $(ROOT)/hardwares/raspi5/system/libs/kuda
+V3DOUT  = $(CURDIR)/bin/v3d-host
+V3DINC  = -I$(V3DCOMP)/port -I$(V3DCOMP) \
+ -I$(FE)/include -I$(FE)/mesa/include -I$(FE)/mesa/src \
+ -I$(V3DCOMP)/mesa/src -I$(V3DCOMP)/mesa/src/broadcom \
+ -I$(FE)/mesa/src/compiler -I$(FE)/mesa/src/compiler/glsl \
+ -I$(FE)/mesa/src/compiler/nir -I$(FE)/mesa/src/mesa \
+ -I$(FE)/mesa/src/mesa/main -I$(FE)/mesa/src/util \
+ -I$(V3DKUDA)/include -I$(V3DKUDA)/tools/host_inc \
+ -I$(ROOT)/system/gui/libs/g2dclient/include \
+ -I$(ROOT)/system/basic/libc/libewoksys/ewoksys/include
+V3DFLAGS = $(V3DINC) -include $(V3DKUDA)/tools/host_config.h \
+ -O2 -DNDEBUG -D_GNU_SOURCE -w -MMD -MP
 
 .PHONY: all rv test check-ops check-rv check-passes clean
 
-all: bin/kudacc bin/kudacc-nv bin/kudacc-qc bin/kudacc-rv
+all: bin/kudacc bin/kudacc-nv bin/kudacc-qc bin/kudacc-rv bin/kudacc-v3d
 
 rv: bin/kudacc bin/kudacc-rv
 
@@ -110,6 +130,27 @@ bin/kudacc-qc: backends/qc/main.c src/kmeta.h
 	 $(QCOUT)/libbackend.a $(QCOUT)/libfrontend.a $(QCOUT)/libbackend.a \
 	 -pthread -lm -o $@
 
+bin/kudacc-v3d: backends/v3d/main.c src/kmeta.h $(V3DKUDA)/include/v3d_kuda_image.h \
+               $(V3DCOMP)/v3d_backend.c $(V3DCOMP)/v3d_pglc.cpp $(V3DCOMP)/v3d_blob.c
+	mkdir -p bin
+	$(MAKE) -C $(FE) -f Makefile -f $(V3DKUDA)/tools/host_deps.mk \
+	 HOST_SHADER_DIR=$(V3DKUDA)/tools ARCH=aarch64 HW=raspi5 PGL_G3D=yes \
+	 PGL_G3D_COMPILER_DIR=$(V3DCOMP) OBJDIR=$(V3DOUT)/frontend BUILD_DIR=$(V3DOUT) \
+	 LIB=$(V3DOUT)/libfrontend.a EWOKOS_GLUE_C= \
+	 CC=$(HOST_CC) CXX=$(HOST_CXX) AR=ar \
+	 CFLAGS='$(V3DFLAGS) -std=gnu11' CXXFLAGS='$(V3DFLAGS) -std=gnu++17'
+	$(MAKE) -C $(V3DCOMP) -f Makefile -f $(V3DKUDA)/tools/host_deps.mk \
+	 HOST_SHADER_DIR=$(V3DKUDA)/tools ARCH=aarch64 HW=raspi5 PGLC_FE_DIR=$(FE) \
+	 OBJDIR=$(V3DOUT)/backend LIB=$(V3DOUT)/libbackend.a \
+	 CC=$(HOST_CC) CXX=$(HOST_CXX) AR=ar \
+	 CFLAGS='$(V3DFLAGS) -std=gnu11' CXXFLAGS='$(V3DFLAGS) -std=gnu++17'
+	$(HOST_CC) $(V3DFLAGS) -std=gnu11 -c $(V3DKUDA)/tools/host_support.c \
+	 -o $(V3DOUT)/host_support.o
+	$(HOST_CXX) $(V3DFLAGS) -std=gnu++17 -Isrc backends/v3d/main.c \
+	 $(V3DOUT)/host_support.o \
+	 $(V3DOUT)/libbackend.a $(V3DOUT)/libfrontend.a $(V3DOUT)/libbackend.a \
+	 -pthread -lm -o $@
+
 bin/test_kfe: tests/test_kfe.c $(KFE_SRC)
 	mkdir -p bin
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/test_kfe.c $(KFE_SRC)
@@ -142,6 +183,13 @@ bin/verify_q8b: tests/verify_q8b.c src/kmeta.h
 	mkdir -p bin
 	$(CC) $(CFLAGS) -Isrc -I$(QKUDA)/include -I$(QADRENO)/include \
 	 -o $@ tests/verify_q8b.c
+
+bin/verify_v3d: tests/verify_v3d.c src/kmeta.h $(V3DKUDA)/include/v3d_kuda_image.h
+	mkdir -p bin
+	$(CC) $(CFLAGS) -Isrc -I$(V3DKUDA)/include -I$(V3DKUDA)/tools/host_inc \
+	 -I$(ROOT)/system/gui/libs/g2dclient/include \
+	 -I$(ROOT)/system/basic/libc/libewoksys/ewoksys/include \
+	 -o $@ tests/verify_v3d.c
 
 RV_CC    ?= riscv64-unknown-linux-gnu-gcc
 RV_MARCH ?= rv64gcv_zfh_zvfh_zba_zbb_zbs_zicbop_zicond
@@ -176,12 +224,13 @@ check-rv: rv bin/verify_rv check-passes
 # artifact (numerical on-device parity is hardware-gated; this proves the
 # device-compilation pipeline + loader contracts for all in-subset kernels).
 OPS_ALL = $(ROOT)/projects/kuda/scripts/ops_all.cu
-check-ops: all bin/verify_multi bin/verify_q8b
+check-ops: all bin/verify_multi bin/verify_q8b bin/verify_v3d
 	mkdir -p bin/ops-check
 	cd bin/ops-check && $(CURDIR)/bin/kudacc --target all -keep \
 	 -o ops.kfatbin $(OPS_ALL)
 	./bin/verify_multi bin/ops-check/ops_all.cubin bin/ops-check/ops_all.kmeta
 	./bin/verify_q8b bin/ops-check/ops_all.q8b bin/ops-check/ops_all.kmeta
+	./bin/verify_v3d bin/ops-check/ops_all.v3d bin/ops-check/ops_all.kmeta
 
 test: bin/test_kfe bin/test_scope bin/test_codegen bin/test_pack
 	./bin/test_kfe
