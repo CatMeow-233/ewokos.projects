@@ -192,10 +192,18 @@ static void emit_caps(void)
     c.feat[KCAP_WARP_SHUFFLE].hw = 1;
     c.feat[KCAP_WARP_SHUFFLE].compiler = 1;
     c.feat[KCAP_WARP_SHUFFLE].runtime = 1;
-    /* WMMA/ldmatrix/cp.async/inline PTX: mma.h is a stub and kfe rejects
-     * inline asm, so only the hardware dimension is set. */
+    /* WMMA/ldmatrix/cp.async: mma.h is a stub, so the C++ API is not
+     * implemented even though the hardware has the instructions. */
     c.feat[KCAP_WMMA].hw = 1;
+    /* Inline PTX is accepted for a whitelisted subset, not generally: kfe
+     * parses asm volatile only for mma.sync m16n8k64 u4/s4 and m16n8k32
+     * u8/s8 and s8/s8, lowers them to IMMA, and rejects every other template
+     * with an explicit error.  That subset is what the quantized GEMV path
+     * runs on, and it is bit-exact against nvcc on GA10B. */
     c.feat[KCAP_INLINE_PTX].hw = 1;
+    c.feat[KCAP_INLINE_PTX].compiler = 1;
+    c.feat[KCAP_INLINE_PTX].runtime = 1;
+    c.feat[KCAP_INLINE_PTX].tested = 1;
     kcaps_emit_json(&c, stdout);
 }
 

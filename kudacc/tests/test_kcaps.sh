@@ -69,6 +69,14 @@ ck(at['compiler'] and at['runtime'] and at['tested'],
 ck(qc['features']['atomics']['compiler'] and
    not qc['features']['atomics']['tested'],
    "qcom8gen3: atomics emit but stay untested without a board")
+# Inline PTX is a whitelisted subset (three mma.sync forms lowered to IMMA),
+# not general PTX; the subset is what the quantized GEMV path runs and is
+# board-verified.  WMMA's C++ API stays unimplemented (mma.h is a stub).
+ip = nv['features']['inline_ptx']
+ck(ip['compiler'] and ip['runtime'] and ip['tested'],
+   "orin.nano: whitelisted mma.sync PTX declared implemented, run and tested")
+ck(not nv['features']['wmma']['compiler'],
+   "orin.nano: WMMA C++ API still unimplemented (mma.h stub)")
 # The declared profile must be the one codegen actually emits, and it must be
 # an ES profile: the vendored mesa never defines HAVE_OPENGL, so desktop GLSL
 # is structurally unavailable (_mesa_is_desktop_gl_* compile to false).
