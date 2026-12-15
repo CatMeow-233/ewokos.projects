@@ -35,6 +35,33 @@ __global__ void q6k_row(const uint8_t *W, float *y, int row, int K)
     }
 }
 
+#if defined(KUDACC_PORTABLE) || defined(KUDA_SIM)
+/* 212-byte padded layout (engine q6k_repack_pad): same byte-wise dequant,
+ * block stride 212 keeps every block 4-byte aligned for the gemv twin */
+__global__ void q6k_roww(const uint8_t *W, float *y, int row, int K)
+{
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    int nb = K / 256;
+    if (b >= nb)
+        return;
+    const uint8_t *blk = W + ((size_t)row * nb + b) * 212;
+    float d = qk_h2f(qk_rd16(blk + 208));
+    float *yb = y + b * 256;
+    for (int n = 0; n < 256; n += 128) {
+        const uint8_t *ql = blk + n / 2;
+        const uint8_t *qh = blk + 128 + n / 4;
+        const int8_t *sc = (const int8_t *)(blk + 192) + n / 16;
+        for (int l = 0; l < 32; l++) {
+            int is = l / 16;
+            yb[n + l]      = d * (float)sc[is]     * (float)qk_q6q(ql, qh, l, 0);
+            yb[n + l + 32] = d * (float)sc[is + 2] * (float)qk_q6q(ql, qh, l, 1);
+            yb[n + l + 64] = d * (float)sc[is + 4] * (float)qk_q6q(ql, qh, l, 2);
+            yb[n + l + 96] = d * (float)sc[is + 6] * (float)qk_q6q(ql, qh, l, 3);
+        }
+    }
+}
+#endif
+
 __global__ void q6k_rowr(const uint8_t *W, float *y, int row, int K)
 {
     int b = blockIdx.x * blockDim.x + threadIdx.x;

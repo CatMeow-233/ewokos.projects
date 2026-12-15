@@ -38,6 +38,9 @@ void q4k_gemvc8r(const uint8_t *W, const float *x, float *y, int N, int K);
 void q4k_gemvc8r2(const uint8_t *W, const float *x, float *y, int N, int K);
 void q4k_gemvc7r(const uint8_t *W, const float *x, float *y, int N, int K);
 void q6k_gemv(const uint8_t *W, const float *x, float *y, int N, int K);
+/* q6k_gemvw / q6k_roww read the 212-byte padded Q6_K layout (2 zero pad
+ * bytes per 210-byte block, engine q6k_repack_pad); portable/sim only */
+void q6k_gemvw(const uint8_t *W, const float *x, float *y, int N, int K);
 void q6k_gemvr(const uint8_t *W, const float *x, float *y, int N, int K);
 void q6k_gemv2r(const uint8_t *W, const float *x, float *y, int N, int K);
 void q6k_gemvc3r(const uint8_t *W, const float *x, float *y, int N, int K);
@@ -47,6 +50,7 @@ void q6k_gemvc7r(const uint8_t *W, const float *x, float *y, int N, int K);
 void q4k_row(const uint8_t *W, float *y, int row, int K);
 void q4k_rowr(const uint8_t *W, float *y, int row, int K);
 void q6k_row(const uint8_t *W, float *y, int row, int K);
+void q6k_roww(const uint8_t *W, float *y, int row, int K);
 void q6k_rowr(const uint8_t *W, float *y, int row, int K);
 void q5k_row(const uint8_t *W, float *y, int row, int K);
 void scale_f32(float *x, const float *scale, int n);
