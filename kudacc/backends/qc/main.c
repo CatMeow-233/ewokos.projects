@@ -188,6 +188,10 @@ static void emit_caps(void)
      * 8gen3 board available, so runtime/tested stay 0. */
     c.feat[KCAP_ATOMICS].hw = 1;
     c.feat[KCAP_ATOMICS].compiler = 1;
+    /* __threadfence(): ir3 lowers the device-scope memory barrier itself;
+     * no board available, so runtime/tested stay 0. */
+    c.feat[KCAP_THREADFENCE].hw = 1;
+    c.feat[KCAP_THREADFENCE].compiler = 1;
     /* Divergent-flow shuffle lowering is a configuration decision, not a
      * fixed target property: declare what this build actually does. */
     c.feat[KCAP_DIV_SHFL].hw = 1;

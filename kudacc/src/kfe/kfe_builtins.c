@@ -93,6 +93,7 @@ static const bi_entry g_builtins[] = {
 
     /* ---- CUDA-only intrinsics ----------------------------------------- */
     { "__syncthreads", BI_BARRIER },
+    { "__threadfence", BI_THREADFENCE },
     { "__syncwarp", BI_SYNCWARP },
     { "atomicAdd", BI_ATOMIC_ADD },
     { "atomicMin", BI_ATOMIC_MIN },

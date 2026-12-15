@@ -18,7 +18,7 @@ static const char *const feat_names[KCAP_FEATURE_COUNT] = {
     "wmma", "int64", "fp64", "fp16", "atomics", "templates", "references",
     "device_malloc", "dynamic_parallelism", "printf", "rdc", "recursion",
     "indirect_call", "aggregate_ptr", "dynamic_shared", "pointer_model",
-    "fp_residual", "divergent_shuffle"
+    "fp_residual", "divergent_shuffle", "threadfence"
 };
 
 const char *kcap_feature_name(int f)

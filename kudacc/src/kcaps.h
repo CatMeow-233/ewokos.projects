@@ -52,6 +52,7 @@ enum kcap_feature {
     KCAP_POINTER_MODEL,      /* pointer index whose buffer binding is unknown */
     KCAP_FP_RESIDUAL,        /* emitted; bounded ULP residual vs nvcc, not bit-exact */
     KCAP_DIV_SHFL,           /* shuffle lowered inside lane-divergent control flow */
+    KCAP_THREADFENCE,        /* __threadfence() device-scope memory fence   */
     KCAP_FEATURE_COUNT
 };
 

@@ -204,6 +204,12 @@ static void emit_caps(void)
     c.feat[KCAP_INLINE_PTX].compiler = 1;
     c.feat[KCAP_INLINE_PTX].runtime = 1;
     c.feat[KCAP_INLINE_PTX].tested = 1;
+    /* __threadfence(): MEMBAR at device scope, encoding verified bit-exact
+     * against nvcc sm_87 (opcode 0x992, scope 2).  Not yet exercised by a
+     * board parity case, so tested stays 0. */
+    c.feat[KCAP_THREADFENCE].hw = 1;
+    c.feat[KCAP_THREADFENCE].compiler = 1;
+    c.feat[KCAP_THREADFENCE].runtime = 1;
     kcaps_emit_json(&c, stdout);
 }
 

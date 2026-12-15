@@ -1516,6 +1516,7 @@ static int ecall_builtin(gctx *c, kfe_expr *e)
 {
     switch (e->builtin_id) {
     case BI_BARRIER:    gf(c, "barrier()"); return 0;
+    case BI_THREADFENCE: gf(c, "memoryBarrierBuffer()"); return 0;
     case BI_FMA: case BI_MAD: return efma(c, e);
     case BI_MAKE_VEC:   return emake_vec(c, e);
 

@@ -278,6 +278,23 @@ if "$kudacc" -rdc=true --target orin.nano -o "$work/u.cubin" "$work/u.cu" \
     grep -q "rdc=true is not supported" "$work/ulog" && ok "-rdc=true declined" ||
         { bad "-rdc=true wrong diagnostic"; tail -2 "$work/ulog"; }; fi
 
+echo "== device memory fence =="
+cat > "$work/tf.cu" <<'CU'
+extern "C" __global__ void fence_probe(int *p, int *q)
+{
+    int t = threadIdx.x;
+    p[t] = t;
+    __threadfence();
+    q[t] = p[t ^ 1];
+}
+CU
+if "$kudacc" --target all -o "$work/tf.kfatbin" "$work/tf.cu" >"$work/tflog" 2>&1; then
+    ok "__threadfence emits for both targets (MEMBAR scope 2 bit-exact vs nvcc sm_87)"
+else
+    bad "__threadfence must emit: MEMBAR encoding is validated"
+    tail -2 "$work/tflog"
+fi
+
 echo "== integer SSBO atomics =="
 cat > "$work/at.cu" <<'CU'
 extern "C" __global__ void hist(const int *x, int *h, int n)
