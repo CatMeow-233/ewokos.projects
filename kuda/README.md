@@ -7,8 +7,10 @@ sources compile against it largely unchanged.
 
 ## M0 scope
 
-Implemented: init / device / context, **cubin module load**, function
-query, memory management, kernel launch, streams and events, occupancy,
+Implemented: init / device / context, **module load** in the formats the
+back end supports (cubin / fatbin / kfatbin, plus the RV64+RVV `.rvk` PIC
+image, `rvk_image` v5), function query, memory management, kernel launch,
+streams and events, occupancy,
 and **CUDA-compatible graphs** (`kuGraph*` build/instantiate/launch plus
 `kuStreamBeginCapture`/`EndCapture` stream capture); the cubin loader,
 QMD builder and API dispatch are fully functional without a GPU.
@@ -27,6 +29,14 @@ replays the batch with one doorbell. The Adreno 690 BSP
 through their own regular launch dispatch (driver batching included on
 Adreno), so one `kuGraphLaunch` runs the whole batch in order. See wiki
 chapter 32 (`docs/wiki/32-kuda-graph.md`) for the full graph walkthrough.
+
+The K3 BSP also loads **kudacc-compiled CUDA modules**: `.rvk` / `.kfatbin`
+RV64+RVV PIC images (ABI v5 `hw_caps` probes IME2 at load time and falls
+back to plain RVV on older BSPs), executed on the 8× A100 cores with
+FDT-discovered TCM and an IME2 weight tile cache; `k3_rvk_check` verifies
+the operator set on board and `projects/llm` runs GGUF inference on the
+same images. See the
+[K3 Quickstart](../../hardwares/spacemit/k3/docs/QUICKSTART.md).
 
 Deviations from NVIDIA: the current context is process-wide (not
 per-thread) and the library is not thread-safe.
@@ -51,8 +61,9 @@ the shared SDK tree.
 ## Consumers
 
 `projects/llm`'s inference engine dispatches compute through KUDA to the
-GA10B GPU (orin.nano via gpud). Background and handover details:
-`projects/llm/docs/handover.md`.
+GA10B GPU (orin.nano via gpud), the Adreno 690 (8gen3) and the SpacemiT
+K3 A100 RVV cores (`.rvk`/`.kfatbin` compiled modules). Background and
+handover details: `projects/llm/docs/handover.md`.
 
 ## Host conformance tests
 
