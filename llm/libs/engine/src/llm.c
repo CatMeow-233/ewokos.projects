@@ -2655,7 +2655,10 @@ static void w_gemv(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
             int warps = (nr + rpw - 1) / rpw;
             if (warps > gemv_warp_cap)
                 warps = gemv_warp_cap;
-            launch1d(f, warps * 32, warps == 128 ? 512 : 256, p);
+            /* 512 threads maximises resident warps: these kernels are
+             * limited to one block per SM, so a 256-thread block halves
+             * occupancy for no benefit */
+            launch1d(f, warps * 32, 512, p);
         }
     }
 }
