@@ -33,8 +33,6 @@
  * exactly the workgroup size the hardware runs with -- the same value
  * gl_WorkGroupSize produced before.  The u_bdim slots stay reserved in the
  * uniform blob, like u_gdim's.
- *
- * SPDX-License-Identifier: MIT
  */
 #include <stdio.h>
 #include <stdlib.h>

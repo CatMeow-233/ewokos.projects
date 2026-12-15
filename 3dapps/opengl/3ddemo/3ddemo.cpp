@@ -367,6 +367,12 @@ static void reshape(int width, int height)
 static int  mouse_x = 0, mouse_y = 0;
 static bool mouse_buttons[3] = { false, false, false };    /* left, right, mid */
 static bool key_ctrl = false, key_shift = false, key_alt = false, key_super = false;
+/* overlay visibility: a clean tap outside the HUD window toggles it */
+static bool g_show_ui = true;
+/* deferred quit: the Exit button runs inside the repaint callback (which holds
+ * the server painting lock), so it must NOT call xwin_close there or it
+ * deadlocks.  It sets this flag; loop() performs the close in main-loop context. */
+static bool g_quit = false;
 
 static void init_imgui(void)
 {
@@ -469,12 +475,15 @@ static void process_imgui_frame(int gpu)
 
     io.DisplaySize  = ImVec2((float)win_width, (float)win_height);
     /* Mouse arrives in window coordinates; map it into the (possibly larger,
-     * stride-aligned) render coordinate space ImGui draws in. */
-    io.MousePos     = ImVec2((float)mouse_x * (float)win_width / (float)scr_width,
-                             (float)mouse_y * (float)win_height / (float)scr_height);
-    io.MouseDown[0] = mouse_buttons[0];
-    io.MouseDown[1] = mouse_buttons[1];
-    io.MouseDown[2] = mouse_buttons[2];
+     * stride-aligned) render coordinate space ImGui draws in.  ImGui >= 1.87
+     * ignores the legacy io.MousePos / io.MouseDown[] fields; the backend must
+     * queue events, otherwise no widget is ever clickable and
+     * io.WantCaptureMouse stays false. */
+    io.AddMousePosEvent((float)mouse_x * (float)win_width / (float)scr_width,
+                        (float)mouse_y * (float)win_height / (float)scr_height);
+    io.AddMouseButtonEvent(0, mouse_buttons[0]);
+    io.AddMouseButtonEvent(1, mouse_buttons[1]);
+    io.AddMouseButtonEvent(2, mouse_buttons[2]);
     io.KeyCtrl      = key_ctrl;
     io.KeyShift     = key_shift;
     io.KeyAlt       = key_alt;
@@ -483,15 +492,21 @@ static void process_imgui_frame(int gpu)
     ImGui_ImplGLES2_NewFrame();
     ImGui::NewFrame();
 
-    ImGui::SetNextWindowPos(ImVec2(8.0f, 8.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowBgAlpha(0.55f);
-    ImGui::Begin("3D F22 Demo", NULL,
-                 ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize);
-    ImGui::Text("FPS: %d", fps);
-    ImGui::TextColored(gpu ? ImVec4(0.40f, 1.00f, 0.55f, 1.0f)
-                           : ImVec4(1.00f, 0.70f, 0.30f, 1.0f),
-                       "Renderer: %s", gpu ? "GPU" : "CPU");
-    ImGui::End();
+    if (g_show_ui) {
+        ImGui::SetNextWindowPos(ImVec2(8.0f, 8.0f), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowBgAlpha(0.55f);
+        ImGui::Begin("3D F22 Demo", NULL,
+                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::Text("FPS: %d", fps);
+        ImGui::TextColored(gpu ? ImVec4(0.40f, 1.00f, 0.55f, 1.0f)
+                               : ImVec4(1.00f, 0.70f, 0.30f, 1.0f),
+                           "Renderer: %s", gpu ? "GPU" : "CPU");
+        if (ImGui::Button("Exit"))
+            g_quit = true;   /* closed by loop(), not here (repaint holds lock) */
+        ImGui::SameLine();
+        ImGui::TextUnformatted("(click outside to hide)");
+        ImGui::End();
+    }
 }
 
 static void render_frame(void)
@@ -566,8 +581,14 @@ static void on_event(xwin_t* xwin, xevent_t* ev)
 
         mouse_x = pos.x;
         mouse_y = pos.y;
-        if (button == MOUSE_BUTTON_LEFT)
+        if (button == MOUSE_BUTTON_LEFT) {
             mouse_buttons[0] = down;
+            /* a clean tap (CLICK, not a drag) outside the HUD toggles the
+             * overlay; when hidden, WantCaptureMouse is false everywhere so
+             * the next tap brings it back */
+            if (state == MOUSE_STATE_CLICK && !io.WantCaptureMouse)
+                g_show_ui = !g_show_ui;
+        }
         else if (button == MOUSE_BUTTON_RIGHT)
             mouse_buttons[1] = down;
         else if (button == MOUSE_BUTTON_MID)
@@ -577,7 +598,11 @@ static void on_event(xwin_t* xwin, xevent_t* ev)
 
 static void loop(void* p)
 {
-    (void)p;
+    /* deferred Exit-button close: safe here (main-loop context, no paint lock) */
+    if (g_quit) {
+        xwin_close((xwin_t*)p);
+        return;
+    }
     render_frame();
     /* Let whatever shares this core run, without parking: usleep(1000) is
      * tick-quantized to ~2 ms, which was up to half of every frame. */

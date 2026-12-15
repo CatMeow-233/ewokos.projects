@@ -2285,8 +2285,17 @@ static void server_main_loop (server * const srv) {
 		log_con_jqueue = sentinel;
 		server_run_con_queue(joblist, sentinel);
 
-		if (fdevent_poll(srv->ev, log_con_jqueue != sentinel ? 0 : 1000) > 0)
+		/* EwokOS: a positive-timeout fdevent_poll() spins inside vfs_poll's
+		 * multi-fd block (the generic park returns instantly on latched
+		 * registration wakes), burning ~45% CPU even fully idle. Poll
+		 * non-blocking (timeout 0 = single readiness check, no block) and
+		 * impose the idle cadence here instead; active work stays immediate. */
+		const int idle = (log_con_jqueue == sentinel);
+		const int n = fdevent_poll(srv->ev, 0);
+		if (n > 0)
 			last_active_ts = log_monotonic_secs;
+		else if (idle)
+			usleep(20000);
 	}
 }
 

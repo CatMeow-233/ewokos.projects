@@ -228,12 +228,22 @@ static void init_shaders(void)
 }
 
 /* ------------------------------------------------------------------
- * Dear ImGui HUD: a display-only stats window drawn on top of the ocean
- * scene.  ImGui is C++ and renders through the GLES2 backend; its texcol
- * program blends on the GPU over the fb the fullscreen scene wrote.  The
- * HUD is read-only, so no xwin input is forwarded and the window is marked
- * NoInputs.
+ * Dear ImGui HUD: a stats window drawn on top of the ocean scene.
+ * ImGui is C++ and renders through the GLES2 backend; its texcol
+ * program blends on the GPU over the fb the fullscreen scene wrote.
+ * Interaction mirrors vkmatrix: a clean tap outside the HUD toggles it,
+ * the Exit button quits (deferred to loop()), ESC quits immediately.
  * ------------------------------------------------------------------ */
+/* Dear ImGui input state, latched by on_event */
+static int  mouse_x = 0, mouse_y = 0;
+static bool mouse_buttons[3] = { false, false, false };
+/* overlay visibility: a clean tap outside the HUD window toggles it */
+static bool g_show_ui = true;
+/* deferred quit: the Exit button runs inside the repaint callback (which holds
+ * the server painting lock), so it must NOT call xwin_close there or it
+ * deadlocks.  It sets this flag; loop() performs the close in main-loop context. */
+static bool g_quit = false;
+
 static void init_imgui(void)
 {
     IMGUI_CHECKVERSION();
@@ -246,30 +256,42 @@ static void init_imgui(void)
     io.Fonts->AddFontFromFileTTF("/usr/system/fonts/system.ttf", 16.0f);
 }
 
-/* Build one ImGui frame: lay out the read-only stats window.  `gpu` is the
+/* Build one ImGui frame: lay out the stats window.  `gpu` is the
  * route the ocean program used this frame, queried while it was bound. */
 static void process_imgui_frame(int gpu)
 {
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2((float)win_width, (float)win_height);
+    /* ImGui >= 1.87 ignores the legacy io.MousePos / io.MouseDown[] fields;
+     * the backend must queue events, otherwise no widget is ever clickable
+     * and io.WantCaptureMouse stays false. */
+    io.AddMousePosEvent((float)mouse_x, (float)mouse_y);
+    io.AddMouseButtonEvent(0, mouse_buttons[0]);
+    io.AddMouseButtonEvent(1, mouse_buttons[1]);
+    io.AddMouseButtonEvent(2, mouse_buttons[2]);
 
     ImGui_ImplGLES2_NewFrame();
     ImGui::NewFrame();
 
-    ImGui::SetNextWindowPos(ImVec2(8.0f, 8.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowBgAlpha(0.55f);
-    ImGui::Begin("Ocean", NULL,
-                 ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize
-                 | ImGuiWindowFlags_NoInputs);
-    ImGui::Text("FPS: %d", fps);
+    if (g_show_ui) {
+        ImGui::SetNextWindowPos(ImVec2(8.0f, 8.0f), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowBgAlpha(0.55f);
+        ImGui::Begin("Ocean", NULL,
+                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::Text("FPS: %d", fps);
 #ifdef PGL_G3D
-    if (gpu && g_scale > 1)
-        ImGui::Text("Scale: 1/%d res", g_scale);
+        if (gpu && g_scale > 1)
+            ImGui::Text("Scale: 1/%d res", g_scale);
 #endif
-    ImGui::TextColored(gpu ? ImVec4(0.40f, 1.00f, 0.55f, 1.0f)
-                           : ImVec4(1.00f, 0.70f, 0.30f, 1.0f),
-                       "Renderer: %s", gpu ? "GPU" : "CPU");
-    ImGui::End();
+        ImGui::TextColored(gpu ? ImVec4(0.40f, 1.00f, 0.55f, 1.0f)
+                               : ImVec4(1.00f, 0.70f, 0.30f, 1.0f),
+                           "Renderer: %s", gpu ? "GPU" : "CPU");
+        if (ImGui::Button("Exit"))
+            g_quit = true;   /* closed by loop(), not here (repaint holds lock) */
+        ImGui::SameLine();
+        ImGui::TextUnformatted("(click outside to hide)");
+        ImGui::End();
+    }
 }
 
 static int init_egl(xwin_t* xwin)
@@ -351,25 +373,41 @@ static void render_frame(void)
 
 static void on_event(xwin_t* xwin, xevent_t* ev)
 {
-    /* Screensaver-style exit: any key press or mouse button press quits, so
-     * the demo closes on the first sign of user activity (matching waterdrop /
-     * glmatrix).  The HUD is read-only, so there is no interaction to preserve
-     * and no event needs forwarding.  Only the initial MOUSE_STATE_DOWN (not a
-     * DRAG continuation) triggers the exit, so a press-and-move does not race
-     * xwin_close against further motion. */
+    /* vkmatrix-style interaction: ESC quits; a clean tap (CLICK, not a drag)
+     * outside the HUD toggles the overlay; mouse state is forwarded to ImGui
+     * so the Exit button is clickable.  When hidden, WantCaptureMouse is
+     * false everywhere so the next tap brings the HUD back. */
     if (ev->type == XEVT_IM) {
-        if (ev->state == XIM_STATE_PRESS)
+        if (ev->value.im.value == 27 && ev->state == XIM_STATE_PRESS)
             xwin_close(xwin);
     }
     else if (ev->type == XEVT_MOUSE) {
-        if (ev->state == MOUSE_STATE_DOWN)
-            xwin_close(xwin);
+        gpos_t pos = xwin_get_inside_pos(xwin, ev->value.mouse.x, ev->value.mouse.y);
+        int32_t state  = ev->state;
+        int32_t button = ev->value.mouse.button;
+        bool down = (state == MOUSE_STATE_DOWN || state == MOUSE_STATE_DRAG);
+
+        mouse_x = pos.x;
+        mouse_y = pos.y;
+        if (button == MOUSE_BUTTON_LEFT) {
+            mouse_buttons[0] = down;
+            if (state == MOUSE_STATE_CLICK && !ImGui::GetIO().WantCaptureMouse)
+                g_show_ui = !g_show_ui;
+        }
+        else if (button == MOUSE_BUTTON_RIGHT)
+            mouse_buttons[1] = down;
+        else if (button == MOUSE_BUTTON_MID)
+            mouse_buttons[2] = down;
     }
 }
 
 static void loop(void* p)
 {
-    (void)p;
+    /* deferred Exit-button close: safe here (main-loop context, no paint lock) */
+    if (g_quit) {
+        xwin_close((xwin_t*)p);
+        return;
+    }
     render_frame();
     usleep(1000);
 }

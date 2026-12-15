@@ -3787,47 +3787,24 @@ static void q35_layer(int l, int T, int pos0, int snap)
         CUdeviceptr Vc = dV + (size_t)q35_slot[l] * kv_layer_stride() * 4;
         CUdeviceptr kt = Kc + (size_t)pos0 * KD * 4;
         CUdeviceptr vt = Vc + (size_t)pos0 * KD * 4;
-        if (T == 1) {
-            const weight *ws[3] = { &w_q[l], &w_k[l], &w_v[l] };
-            CUdeviceptr ys[3] = { bq, kt, vt };
-            int ns[3] = { QD, KD, KD };
-            w_gemv_n(ws, ys, ns, 3, bxn, E_, -1);
-            w_gemvN(&w_qg[l], bxn, bqg35, QD, E_, 1);
-        } else {
-            w_gemvN(&w_q[l], bxn, bq, QD, E_, T);
-            w_gemvN(&w_qg[l], bxn, bqg35, QD, E_, T);
-            w_gemvN(&w_k[l], bxn, kt, KD, E_, T);
-            w_gemvN(&w_v[l], bxn, vt, KD, E_, T);
-        }
+        w_gemvN(&w_q[l], bxn, bq, QD, E_, T);
+        w_gemvN(&w_qg[l], bxn, bqg35, QD, E_, T);
+        w_gemvN(&w_k[l], bxn, kt, KD, E_, T);
+        w_gemvN(&w_v[l], bxn, vt, KD, E_, T);
         k_rms(bq, w_q_norm[l].ptr, bq, T * nh, hd);
         k_rms(kt, w_k_norm[l].ptr, kt, T * nkv, hd);
         k_rope_part(bq, T * nh, nh, pos0);
         k_rope_part(kt, T * nkv, nkv, pos0);
-        if (T > 1 && f_gqa_rows) {
-            k_gqa_rows(bq, Kc, Vc, bao, T, pos0);
-        } else {
-            for (int t = 0; t < T; t++)
-                k_gqa(bq + (size_t)t * QD * 4, Kc, Vc,
-                      bao + (size_t)t * QD * 4, pos0 + t + 1);
-        }
+        for (int t = 0; t < T; t++)
+            k_gqa(bq + (size_t)t * QD * 4, Kc, Vc,
+                  bao + (size_t)t * QD * 4, pos0 + t + 1);
         k_sigmoid_mul(bao, bqg35, bao, T * QD);
         w_gemvN(&w_o[l], bao, bx2, E_, QD, T);
     }
-    if (T == 1 && f_add_rms) {
-        k_add_rms(bx, bx2, bx, w_ffn_norm[l].ptr, bxn, E_);
-    } else {
-        k_add(bx, bx2, bx, T * E_);
-        k_rms(bx, w_ffn_norm[l].ptr, bxn, T, E_);
-    }
-    if (T == 1) {
-        const weight *wg[2] = { &w_gate[l], &w_up[l] };
-        CUdeviceptr yg[2] = { bg, bu };
-        int ng[2] = { FF, FF };
-        w_gemv_n(wg, yg, ng, 2, bxn, E_, -1);
-    } else {
-        w_gemvN(&w_gate[l], bxn, bg, FF, E_, T);
-        w_gemvN(&w_up[l], bxn, bu, FF, E_, T);
-    }
+    k_add(bx, bx2, bx, T * E_);
+    k_rms(bx, w_ffn_norm[l].ptr, bxn, T, E_);
+    w_gemvN(&w_gate[l], bxn, bg, FF, E_, T);
+    w_gemvN(&w_up[l], bxn, bu, FF, E_, T);
     k_silu_mul(bg, bu, bh, T * FF);
     w_gemvN(&w_down[l], bh, bf, E_, FF, T);
     k_add(bx, bf, bx, T * E_);
@@ -8483,6 +8460,50 @@ static int q35_resume(const int32_t *ids, int n_ids, int cap)
     return best;
 }
 
+typedef struct {
+    const char *text;
+    size_t len, matched;
+    size_t *fallback;
+} stop_match;
+
+static size_t stop_advance(const stop_match *stop, size_t matched, char byte)
+{
+    while (matched && stop->text[matched] != byte)
+        matched = stop->fallback[matched - 1];
+    return matched + (stop->text[matched] == byte);
+}
+
+static void stops_free(stop_match *stops, int count)
+{
+    for (int i = 0; i < count; i++)
+        free(stops[i].fallback);
+    free(stops);
+}
+
+static stop_match *stops_init(const llm_params *p)
+{
+    stop_match *stops = calloc((size_t)p->n_stop, sizeof(*stops));
+    if (!stops)
+        return NULL;
+    for (int i = 0; i < p->n_stop; i++) {
+        stop_match *stop = &stops[i];
+        stop->text = p->stop[i];
+        stop->len = strlen(stop->text);
+        if (!stop->len)
+            continue;
+        /* KMP fallback lengths let overlaps reuse earlier comparisons. */
+        stop->fallback = calloc(stop->len, sizeof(*stop->fallback));
+        if (!stop->fallback) {
+            stops_free(stops, p->n_stop);
+            return NULL;
+        }
+        for (size_t j = 1; j < stop->len; j++)
+            stop->fallback[j] = stop_advance(stop, stop->fallback[j - 1],
+                                             stop->text[j]);
+    }
+    return stops;
+}
+
 static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
                         llm_token_cb cb, void *user, llm_stats *st)
 {
@@ -8500,6 +8521,17 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
     float *logits = malloc((size_t)cfg->n_vocab * 4);
     if (!logits)
         return -1;
+    stop_match *stops = NULL;
+    for (int i = 0; i < p->n_stop; i++) {
+        if (*p->stop[i]) {
+            stops = stops_init(p);
+            if (!stops) {
+                free(logits);
+                return -1;
+            }
+            break;
+        }
+    }
     int pos = 0;
     /* Prefill column count.  A multi-column step does not round like a
      * single-column one (selftest: pair==incr), so only positions a fresh
@@ -8593,18 +8625,10 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
         spec_on = 0;
     int pend[4], npend = 0;   /* tokens already verified, not yet emitted */
 
-    /* accumulated output for stop-string matching; with stop strings we
-     * hold back max_stop-1 bytes so a stop spanning tokens is caught
-     * before its tail is emitted */
+    /* Keep the bytes from sent onward pending for stop matching. */
     size_t out_cap = 4096, out_len = 0, sent = 0;
     char *out = malloc(out_cap);
     out[0] = 0;
-    size_t max_stop = 0;
-    for (int i = 0; i < p->n_stop; i++) {
-        size_t l = strlen(p->stop[i]);
-        if (l > max_stop)
-            max_stop = l;
-    }
     int first_piece = 1;
     st->finish = LLM_FINISH_LENGTH;
     double t_dec = 0;
@@ -8650,52 +8674,71 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
             pl--;
         }
         first_piece = 0;
-        if (out_len + (size_t)pl + 1 > out_cap) {
-            while (out_len + (size_t)pl + 1 > out_cap)
+        /* Buffer the visible part of each piece for the C-string callback. */
+        size_t piece_len = stops && pl > 0 ? strlen(emit) : (size_t)pl;
+        if (out_len + piece_len + 1 > out_cap) {
+            while (out_len + piece_len + 1 > out_cap)
                 out_cap *= 2;
             out = realloc(out, out_cap);
         }
-        memcpy(out + out_len, emit, (size_t)pl);
-        out_len += (size_t)pl;
+        size_t piece_start = out_len;
+        memcpy(out + out_len, emit, piece_len);
+        out_len += piece_len;
         out[out_len] = 0;
         st->gen_tokens++;
-        int done = 0;
-        if (max_stop) {
+        size_t safe = out_len;
+        if (stops) {
+            size_t holdback = 0;
             for (int i = 0; i < p->n_stop; i++) {
-                char *hit = strstr(out, p->stop[i]);
-                if (hit) {
-                    size_t h = (size_t)(hit - out);
-                    if (cb && h > sent) {
-                        char save = out[h];
-                        out[h] = 0;
-                        cb(out + sent, tok, user);
-                        out[h] = save;
+                stop_match *stop = &stops[i];
+                if (!stop->len)
+                    continue;
+                size_t matched = stop->matched;
+                for (size_t j = piece_start; j < out_len; j++) {
+                    matched = stop_advance(stop, matched, out[j]);
+                    if (matched == stop->len) {
+                        size_t start = j + 1 - matched;
+                        if (start < safe)
+                            safe = start;
+                        break;
                     }
-                    out_len = h;
-                    out[h] = 0;
-                    sent = h;
-                    st->finish = LLM_FINISH_STOP;
-                    done = 1;
-                    break;
                 }
+                stop->matched = matched;
+                if (matched > holdback)
+                    holdback = matched;
+            }
+            if (safe < out_len) {
+                out_len = safe;
+                out[out_len] = 0;
+                st->finish = LLM_FINISH_STOP;
+            } else {
+                safe = out_len - holdback;
+            }
+            if (st->finish != LLM_FINISH_STOP && safe > sent) {
+                /* Keep a UTF-8 character pending if the cutoff splits it. */
+                size_t start = safe - 1;
+                while (start > sent && ((unsigned char)out[start] & 0xc0) == 0x80)
+                    start--;
+                unsigned char lead = (unsigned char)out[start];
+                size_t width = lead < 0xc0 ? 1 : lead < 0xe0 ? 2 :
+                               lead < 0xf0 ? 3 : 4;
+                if (safe - start < width)
+                    safe = start;
             }
         }
-        if (done)
-            break;
-        size_t safe = max_stop && out_len >= max_stop ?
-                      out_len - (max_stop - 1) : out_len;
-        if (cb && safe > sent) {
+        /* Keep cancellation points for pending text and decoded NULs. */
+        if (cb && (out_len > sent || (pl > 0 && piece_len == 0))) {
             char save = out[safe];
             out[safe] = 0;
             int ab = cb(out + sent, tok, user);
             out[safe] = save;
-            sent = safe;
             if (ab) {
                 st->finish = LLM_FINISH_ABORT;
-                done = 1;
+                break;
             }
         }
-        if (done)
+        sent = safe;
+        if (st->finish == LLM_FINISH_STOP)
             break;
         if (t + 1 < max_new) {
             if (prof_on) {
@@ -8761,11 +8804,14 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
     if (is_q35())
         q35_live = hist && exact == pos && pos <= nh ? pos : -1;
     free(hist);
-    if (st->finish != LLM_FINISH_ABORT && cb && out_len > sent)
-        cb(out + sent, -1, user);
+    if (st->finish != LLM_FINISH_ABORT && cb && out_len > sent &&
+        cb(out + sent, -1, user))
+        st->finish = LLM_FINISH_ABORT;
     st->decode_ms = t_dec;
     free(out);
     free(logits);
+    if (stops)
+        stops_free(stops, p->n_stop);
     q35_mtp_on = q35_mtp_user;
     if (prof_on)
         prof_report();

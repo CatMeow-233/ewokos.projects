@@ -83,8 +83,9 @@ SYSINFO_CGI = $(TARGET_DIR)/www/cgi-bin/sysinfo.cgi
 TOP_CGI = $(TARGET_DIR)/www/cgi-bin/top.cgi
 SVCINFO_CGI = $(TARGET_DIR)/www/cgi-bin/svcinfo.cgi
 TERM_CGI = $(TARGET_DIR)/www/cgi-bin/term.cgi
+WEBTTYD = $(TARGET_DIR)/sbin/webttyd
 
-all: $(TASK) $(SYSINFO_CGI) $(TOP_CGI) $(SVCINFO_CGI) $(TERM_CGI) install-data
+all: $(TASK) $(SYSINFO_CGI) $(TOP_CGI) $(SVCINFO_CGI) $(TERM_CGI) $(WEBTTYD) install-data
 
 # SDK prerequisites: wolfssl/socket come from the system network libs (build
 # them on demand like projects/git does for libtinyhttpsc); libz/libewoksys
@@ -161,11 +162,20 @@ $(SVCINFO_CGI): $(PORT)/svcinfo.cgi.c $(BUILD_DIR)/lib/libewoksys.a
 	chmod 755 $@
 
 # web terminal backend: sessiond auth + per-request /bin/shell -c with a
-# session-file cwd (see port/ewokos/term.cgi.c and www/term.html).
-$(TERM_CGI): $(PORT)/term.cgi.c $(BUILD_DIR)/lib/libewoksys.a
+# session-file cwd (see port/ewokos/term.cgi.c and www/term.html).  The
+# tty* actions talk to webttyd over loopback, hence -lsocket.
+$(TERM_CGI): $(PORT)/term.cgi.c $(BUILD_DIR)/lib/libewoksys.a $(BUILD_DIR)/lib/libsocket.a
 	@mkdir -p $(dir $@) $(ARCH)
 	$(CC) $(CFLAGS) -c -o $(ARCH)/term.cgi.o $(PORT)/term.cgi.c
-	$(LD) -Ttext=100 $(ARCH)/term.cgi.o -o $@ $(LDFLAGS) $(EWOK_LIBC)
+	$(LD) -Ttext=100 $(ARCH)/term.cgi.o -o $@ $(LDFLAGS) -lsocket $(EWOK_LIBC)
+	chmod 755 $@
+
+# webttyd: sshd-style resident shell-session relay for interactive console
+# apps (vim & friends) in the web terminal; loopback-only listener on 7681.
+$(WEBTTYD): $(PORT)/webttyd.c $(BUILD_DIR)/lib/libewoksys.a $(BUILD_DIR)/lib/libsocket.a
+	@mkdir -p $(dir $@) $(ARCH)
+	$(CC) $(CFLAGS) -c -o $(ARCH)/webttyd.o $(PORT)/webttyd.c
+	$(LD) -Ttext=100 $(ARCH)/webttyd.o -o $@ $(LDFLAGS) -lsocket $(EWOK_LIBC)
 	chmod 755 $@
 
 # Runtime data: config, docroot and a demo TLS certificate (wolfSSL test
@@ -187,7 +197,7 @@ install-data:
 
 clean:
 	rm -rf $(ARCH)
-	rm -f $(TASK) $(SYSINFO_CGI) $(TOP_CGI) $(SVCINFO_CGI) $(TERM_CGI)
+	rm -f $(TASK) $(SYSINFO_CGI) $(TOP_CGI) $(SVCINFO_CGI) $(TERM_CGI) $(WEBTTYD)
 	rm -f $(TARGET_DIR)/etc/lighttpd.conf $(TARGET_DIR)/www/index.html \
 		$(TARGET_DIR)/www/style.css $(TARGET_DIR)/www/term.html \
 		$(TARGET_DIR)/www/sysinfo.html $(TARGET_DIR)/www/svcinfo.html \
