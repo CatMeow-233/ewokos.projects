@@ -42,6 +42,7 @@
 #include <stdarg.h>
 
 #include "kmeta.h"
+#include "kcaps.h"
 #include "pglcompiler.h"
 #include "pglcompiler_frontend.h"
 #include "adreno_backend.h"
@@ -165,16 +166,56 @@ static int align_records(FILE *out, uint32_t *offset)
     return 1;
 }
 
+/* The single capability declaration for this target.  warp_lanes is the CUDA
+ * logical warp the source programs against; subgroup_lanes stays 0 until this
+ * backend declares its physical wave, so the two are never conflated. */
+static void emit_caps(void)
+{
+    struct kcaps c;
+    memset(&c, 0, sizeof c);
+    c.target = "qcom8gen3";
+    c.arch = "a690";
+    c.backend = "kudacc-qc";
+    c.container = "q8b";
+    c.glsl_profile = "320 es";
+    c.pointer_bytes = 8;
+    c.param_base = KMETA_PARAM_BASE;
+    c.max_params = Q8B_KUDA_MAX_PARAMS;
+    c.max_ssbo = Q8B_KUDA_MAX_SSBO;
+    c.warp_lanes = 32;
+    c.feat[KCAP_INT64].hw = 1;
+    c.feat[KCAP_FP64].hw = 1;
+    c.feat[KCAP_FP16].hw = 1;
+    c.feat[KCAP_ATOMICS].hw = 1;
+    /* Divergent-flow shuffle lowering is a configuration decision, not a
+     * fixed target property: declare what this build actually does. */
+    c.feat[KCAP_DIV_SHFL].hw = 1;
+    {
+        const char *e = getenv("KUDACC_DIV_SHFL");
+        c.feat[KCAP_DIV_SHFL].compiler = (e && e[0] == '1') ? 1 : 0;
+    }
+    c.feat[KCAP_WARP_SHUFFLE].hw = 1;
+    c.feat[KCAP_WARP_SHUFFLE].compiler = 1;
+    c.feat[KCAP_WARP_SHUFFLE].runtime = 1;
+    kcaps_emit_json(&c, stdout);
+}
+
 int main(int argc, char **argv)
 {
-    const char *inpath = NULL, *outpath = NULL;
+    const char *inpath = NULL, *outpath = NULL, *reportpath = NULL;
+    struct kcap_list report;
+    memset(&report, 0, sizeof report);
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "-o") && i + 1 < argc) outpath = argv[++i];
+        if (!strcmp(argv[i], "--caps")) { emit_caps(); return 0; }
+        else if (!strcmp(argv[i], "-o") && i + 1 < argc) outpath = argv[++i];
+        else if (!strcmp(argv[i], "--report") && i + 1 < argc)
+            reportpath = argv[++i];
         else if (!inpath) inpath = argv[i];
         else die("unexpected argument %s", argv[i]);
     }
     if (!inpath || !outpath)
-        die("usage: kudacc-qc <sidecar.kmeta> -o <out.q8b>");
+        die("usage: kudacc-qc <sidecar.kmeta> -o <out.q8b> "
+            "[--report <file>] [--caps]");
 
     size_t sc_n = 0;
     uint8_t *sc = read_file(inpath, &sc_n);
@@ -221,8 +262,10 @@ int main(int argc, char **argv)
 
         char log[4096] = {0};
         struct pglc_fe_shaders *sh = NULL;
-        if (!pglc_fe_compile_compute(src, adreno_be_nir_options(), &sh,
-                                     log, sizeof(log)))
+        /* QC profile: GLSL ES 3.20, with the target's declared SSBO limits. */
+        if (!pglc_fe_compile_compute_profile(src, adreno_be_nir_options(),
+                                             320, true, Q8B_KUDA_MAX_SSBO,
+                                             1u << 27, &sh, log, sizeof(log)))
             die("%s: frontend: %s", r.name, log);
         nir_shader *cs = pglc_fe_nir(sh, PGLC_STAGE_COMPUTE);
         if (!cs) die("%s: no compute NIR", r.name);
@@ -342,6 +385,9 @@ int main(int argc, char **argv)
             rec->null_mask_present = 1;
         }
         memcpy(rec->local_size, ps->local_size, sizeof rec->local_size);
+        /* ak is the backend's own blob kernel, so this is ir3's true shared
+         * requirement -- not the sidecar's source-declared accounting, which
+         * omits scratch that lowering adds.  The launcher allocates from here. */
         rec->shared_size = ak->shared_size;
         rec->frame_size = ak->pvtmem_size;
         rec->reg_count = (uint32_t)ak->max_reg + 1u;
@@ -393,6 +439,7 @@ int main(int argc, char **argv)
         free(st.uniform_bindings);
         pglc_fe_shaders_free(sh);
         free(src);
+        kcap_list_add(&report, r.name, KCAP_EMIT, -1, NULL);
     }
 
     header.total_bytes = offset;
@@ -411,6 +458,9 @@ int main(int argc, char **argv)
         remove(outpath);
         die("output finalize failed");
     }
+    if (reportpath && kcap_report_write(&report, reportpath))
+        die("cannot write report %s", reportpath);
+    kcap_list_free(&report);
     printf("%s: %u kernels, %u bytes\n", outpath, h.kernel_count, offset);
     return 0;
 }

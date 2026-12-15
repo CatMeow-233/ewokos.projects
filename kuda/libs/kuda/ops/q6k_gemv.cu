@@ -705,15 +705,46 @@ __device__ __forceinline__ void t6_run(const uint8_t *W0, float *y0, int N0,
 extern "C" {
 
 #ifdef KUDACC_PORTABLE
-/* Portable scalar path (kudacc): one thread per row, grid-stride, same
- * q6k_row_dot dequant-dot as the mma path's alignment fallback. */
+/* Portable path (kudacc): one warp per row, grid-stride.  Lane L takes
+ * element L of each 32-lane group, so ql/qh and the four activation runs are
+ * contiguous across the warp; the one-thread-per-row form read a byte at a
+ * time with rows nb*210 apart.  blockDim.x must be a multiple of 32. */
 __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
     int nb = K / 256;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N;
-         i += gridDim.x * blockDim.x)
-        y[i] = q6k_row_dot(W + (size_t)i * nb * 210, x, nb);
+    int lane = threadIdx.x & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int is = lane >> 4;
+    for (int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; row < N;
+         row += nw) {
+        const uint8_t *rowp = W + (size_t)row * nb * 210;
+        float acc = 0.0f;
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *blk = rowp + b * 210;
+            float d = qk_h2f(qk_rd16(blk + 208));
+            const float *xb = x + b * 256;
+            for (int n = 0; n < 256; n += 128) {
+                const uint8_t *ql = blk + n / 2;
+                const uint8_t *qh = blk + 128 + n / 4;
+                const int8_t *sc = (const int8_t *)(blk + 192) + n / 16;
+                int b0 = ql[lane], b1 = ql[lane + 32], h = qh[lane];
+                int v0 = ((b0 & 0xF) | ((h & 3) << 4)) - 32;
+                int v1 = ((b1 & 0xF) | (((h >> 2) & 3) << 4)) - 32;
+                int v2 = ((b0 >> 4) | (((h >> 4) & 3) << 4)) - 32;
+                int v3 = ((b1 >> 4) | (((h >> 6) & 3) << 4)) - 32;
+                float dot = (float)sc[is] * (float)v0 * xb[n + lane]
+                          + (float)sc[is + 2] * (float)v1 * xb[n + lane + 32]
+                          + (float)sc[is + 4] * (float)v2 * xb[n + lane + 64]
+                          + (float)sc[is + 6] * (float)v3 * xb[n + lane + 96];
+                acc += d * dot;
+            }
+        }
+        for (int k = 16; k > 0; k >>= 1)
+            acc += __shfl_down_sync(0xffffffffu, acc, k);
+        if (lane == 0)
+            y[row] = acc;
+    }
 }
 #else
 

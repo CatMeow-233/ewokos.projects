@@ -886,10 +886,12 @@ pglc_fe_fragment_to_compute_source(const char *frag_src)
 }
 
 extern "C" bool
-pglc_fe_compile_compute(const char *cs_src,
-                        const struct nir_shader_compiler_options *opts,
-                        struct pglc_fe_shaders **out,
-                        char *log, size_t logsz)
+pglc_fe_compile_compute_profile(const char *cs_src,
+                                const struct nir_shader_compiler_options *opts,
+                                unsigned version, bool is_es,
+                                unsigned max_ssbo, unsigned max_ssbo_block,
+                                struct pglc_fe_shaders **out,
+                                char *log, size_t logsz)
 {
    if (out)
       *out = NULL;
@@ -902,11 +904,22 @@ pglc_fe_compile_compute(const char *cs_src,
       return false;
    }
 
-   /* Compute requires GLSL ES 3.10 (glsl_parser_extras: is_version(430, 310)). */
-   struct pglc_fe_shaders *sh = shaders_create(310, true, opts, log, logsz);
+   /* The source #version must match this profile: glsl_parser_extras checks
+    * is_version() against the context, so a mismatch is a compile error. */
+   struct pglc_fe_shaders *sh = shaders_create(version, is_es, opts, log, logsz);
    if (!sh)
       return false;
    struct gl_context *ctx = sh->ctx;
+   /* Override after default init: the desktop branch resets these to 4/4096.
+    * The link-time check uses the PER-STAGE MaxShaderStorageBlocks, not the
+    * global binding count, so both must be raised together. */
+   if (max_ssbo) {
+      ctx->Const.MaxShaderStorageBufferBindings = max_ssbo;
+      ctx->Const.MaxCombinedShaderStorageBlocks = max_ssbo;
+      ctx->Const.Program[MESA_SHADER_COMPUTE].MaxShaderStorageBlocks = max_ssbo;
+   }
+   if (max_ssbo_block)
+      ctx->Const.MaxShaderStorageBlockSize = max_ssbo_block;
    struct gl_shader_program *prog = sh->prog;
 
    struct gl_shader *cs =
@@ -946,4 +959,14 @@ pglc_fe_compile_compute(const char *cs_src,
 fail:
    pglc_fe_shaders_free(sh);
    return false;
+}
+
+extern "C" bool
+pglc_fe_compile_compute(const char *cs_src,
+                        const struct nir_shader_compiler_options *opts,
+                        struct pglc_fe_shaders **out,
+                        char *log, size_t logsz)
+{
+   return pglc_fe_compile_compute_profile(cs_src, opts, 310, true, 0, 0,
+                                          out, log, logsz);
 }

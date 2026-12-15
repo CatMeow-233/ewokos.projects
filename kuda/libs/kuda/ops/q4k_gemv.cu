@@ -873,17 +873,51 @@ __device__ __forceinline__ void t4_runT2(const uint8_t *W, float *y, int N,
 extern "C" {
 
 #ifdef KUDACC_PORTABLE
-/* Portable scalar path for device compilers without tensor-core lowering
- * (kudacc defines KUDACC_PORTABLE): one thread per row, grid-stride, using
- * the same q4k_row_dot dequant-dot as the mma path's alignment fallback.
- * The mma wrappers below stay the nvcc fast path. */
+/* Portable path for device compilers without tensor-core lowering (kudacc
+ * defines KUDACC_PORTABLE): one warp per row, grid-stride.  Lane L owns quant
+ * bytes [4L,4L+4) of the super-block, so a warp reads all 128 quant bytes and
+ * all 256 activations as contiguous runs; the one-thread-per-row form made
+ * adjacent threads read rows nb*144 apart, one byte at a time.  The mma
+ * wrappers below stay the nvcc fast path.  blockDim.x must be a multiple
+ * of 32. */
 __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
     int nb = K / 256;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N;
-         i += gridDim.x * blockDim.x)
-        y[i] = q4k_row_dot(W + (size_t)i * nb * 144, x, nb);
+    int lane = threadIdx.x & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int p = lane >> 3, off = (lane & 7) * 4;
+    for (int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; row < N;
+         row += nw) {
+        const uint8_t *rowp = W + (size_t)row * nb * 144;
+        float acc = 0.0f;
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *blk = rowp + b * 144;
+            float d = qk_h2f(qk_rd16(blk));
+            float dmin = qk_h2f(qk_rd16(blk + 2));
+            uint32_t q = *(const uint32_t *)(blk + 16 + lane * 4);
+            float s0, m0, s1, m1;
+            qk_scale_min(blk + 4, 2 * p, &s0, &m0);
+            qk_scale_min(blk + 4, 2 * p + 1, &s1, &m1);
+            float ds0 = d * s0, mm0 = dmin * m0;
+            float ds1 = d * s1, mm1 = dmin * m1;
+            const float *xb = x + b * 256 + 64 * p + off;
+            float4 a = *(const float4 *)xb;
+            float4 c = *(const float4 *)(xb + 32);
+            acc += (ds0 * (float)(q & 0xFu) - mm0) * a.x;
+            acc += (ds1 * (float)((q >> 4) & 0xFu) - mm1) * c.x;
+            acc += (ds0 * (float)((q >> 8) & 0xFu) - mm0) * a.y;
+            acc += (ds1 * (float)((q >> 12) & 0xFu) - mm1) * c.y;
+            acc += (ds0 * (float)((q >> 16) & 0xFu) - mm0) * a.z;
+            acc += (ds1 * (float)((q >> 20) & 0xFu) - mm1) * c.z;
+            acc += (ds0 * (float)((q >> 24) & 0xFu) - mm0) * a.w;
+            acc += (ds1 * (float)(q >> 28) - mm1) * c.w;
+        }
+        for (int k = 16; k > 0; k >>= 1)
+            acc += __shfl_down_sync(0xffffffffu, acc, k);
+        if (lane == 0)
+            y[row] = acc;
+    }
 }
 #else
 

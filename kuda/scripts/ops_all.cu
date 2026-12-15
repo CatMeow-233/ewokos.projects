@@ -57,3 +57,4 @@
 #include "../libs/kuda/ops/gpu/tiled_gemm.cu"
 #include "../libs/kuda/ops/gpu/wmma_gemm.cu"
 #include "../libs/kuda/ops/gpu/tf32rate_gemm.cu"  /* research rate probe (lossy) */
+#include "../libs/kuda/ops/atomic_hist.cu"      /* integer SSBO atomic probe */

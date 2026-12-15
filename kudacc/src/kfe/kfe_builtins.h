@@ -56,6 +56,9 @@ typedef enum {
     BI_SHFL_DOWN,       /* __shfl_down_sync(mask,v,delta)                     */
     BI_SHFL_UP,         /* __shfl_up_sync(mask,v,delta)                       */
     BI_SYNCWARP,        /* __syncwarp(mask)                                   */
+    BI_ATOMIC_ADD,      /* atomicAdd(ptr, val)  — integer SSBO atomics        */
+    BI_ATOMIC_MIN,      /* atomicMin(ptr, val)                                */
+    BI_ATOMIC_MAX,      /* atomicMax(ptr, val)                                */
     BI_H2F,             /* __half2float(h)                                    */
     BI_F2H,             /* __float2half(f) / __float2half_rn                  */
     BI_USHORT_AS_HALF,  /* __ushort_as_half(u): bit reinterpret               */

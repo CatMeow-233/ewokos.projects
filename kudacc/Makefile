@@ -57,28 +57,30 @@ QCINC   = -I$(FE)/include -I$(FE)/mesa/include -I$(FE)/mesa/src \
 QCFLAGS = $(QCINC) -include $(QADRENO)/shaders/host_config.h \
  -O2 -DNDEBUG -D_GNU_SOURCE -w
 
-.PHONY: all test check-ops clean
+.PHONY: all test test-coverage test-kcaps check-ops clean
 
 all: bin/kudacc bin/kudacc-nv bin/kudacc-qc
 
-bin/kudacc: src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC) \
-            src/kfe/kfe.h src/codegen/glsl.h src/kmeta.h src/kfatbin_pack.h
+bin/kudacc: src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC) src/kcaps.c \
+            src/kfe/kfe.h src/codegen/glsl.h src/kmeta.h src/kfatbin_pack.h src/kcaps.h
 	mkdir -p bin
-	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC) src/kcaps.c
 
-bin/kudacc-nv: backends/nv/main.c src/kmeta.h \
+bin/kudacc-nv: backends/nv/main.c src/kmeta.h src/kcaps.h src/kcaps.c \
+               $(NVCOMP)/nv_meta.h \
                $(NVCOMP)/nv_backend.c $(NVCOMP)/nv_sass.c \
                $(NVCOMP)/nv_cubin.c $(NVCOMP)/nv_tex.c
 	mkdir -p bin
 	$(MAKE) -C $(NVCOMP) -f tests/host/Makefile.host compiler OUT=$(NVOUT)
 	$(HOST_CC) $(NVFLAGS) -std=gnu11 -c $(NVCOMP)/tests/host/host_support.c \
 	    -o $(NVOUT)/host_support.o
-	$(HOST_CXX) $(NVFLAGS) -std=gnu++17 -Isrc backends/nv/main.c \
+	$(HOST_CXX) $(NVFLAGS) -std=gnu++17 -Isrc backends/nv/main.c src/kcaps.c \
 	    $(NVOUT)/host_support.o \
 	    $(NVOUT)/libbackend.a $(NVOUT)/libfrontend.a $(NVOUT)/libbackend.a \
 	    -pthread -lm -o $@
 
-bin/kudacc-qc: backends/qc/main.c src/kmeta.h
+bin/kudacc-qc: backends/qc/main.c src/kmeta.h src/kcaps.h src/kcaps.c \
+               $(QKUDA)/include/q8b_kuda_image.h
 	mkdir -p bin
 	$(MAKE) -C $(FE) -f Makefile -f $(QADRENO)/shaders/host_deps.mk \
 	 HOST_SHADER_DIR=$(QADRENO)/shaders ARCH=aarch64 HW=qcom8gen3 PGL_G3D=yes \
@@ -93,7 +95,7 @@ bin/kudacc-qc: backends/qc/main.c src/kmeta.h
 	 CFLAGS='$(QCFLAGS) -std=gnu11' CXXFLAGS='$(QCFLAGS) -std=gnu++17'
 	$(HOST_CC) $(QCFLAGS) -std=gnu11 -c $(QADRENO)/shaders/host_support.c \
 	 -o $(QCOUT)/host_support.o
-	$(HOST_CXX) $(QCFLAGS) -std=gnu++17 -Isrc backends/qc/main.c \
+	$(HOST_CXX) $(QCFLAGS) -std=gnu++17 -Isrc backends/qc/main.c src/kcaps.c \
 	 $(QCOUT)/host_support.o \
 	 $(QCOUT)/libbackend.a $(QCOUT)/libfrontend.a $(QCOUT)/libbackend.a \
 	 -pthread -lm -o $@
@@ -122,9 +124,9 @@ bin/ops_coverage: tests/ops_coverage.c $(KFE_SRC) $(GEN_SRC)
 # Host artifact verifiers: parse a kudacc cubin with the real kuda cubin_parse
 # (verify_multi) / validate a q8b image against the qcom8gen3 loader contract
 # (verify_q8b).  Both cross-check kernel names against the kmeta sidecar.
-bin/verify_multi: tests/verify_multi.c $(KUDA_SRC)/cubin.c src/kmeta.h
+bin/verify_multi: tests/verify_multi.c $(KUDA_SRC)/cubin.c src/kmeta.h src/kcaps.c
 	mkdir -p bin
-	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/verify_multi.c $(KUDA_SRC)/cubin.c
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/verify_multi.c $(KUDA_SRC)/cubin.c src/kcaps.c
 
 bin/verify_q8b: tests/verify_q8b.c src/kmeta.h
 	mkdir -p bin
@@ -135,12 +137,25 @@ bin/verify_q8b: tests/verify_q8b.c src/kmeta.h
 # artifact (numerical on-device parity is hardware-gated; this proves the
 # device-compilation pipeline + loader contracts for all in-subset kernels).
 OPS_ALL = $(ROOT)/projects/kuda/scripts/ops_all.cu
-check-ops: all bin/verify_multi bin/verify_q8b
+OPS_EXPECT = $(ROOT)/projects/kuda/scripts/ops_all.kernels
+# Positive and negative cases for the fail-closed coverage gate: a gate that
+# only ever passes proves nothing, so the negative cases tamper with the
+# ledger and require a non-zero exit with no container published.
+test-coverage: all
+	./tests/test_coverage.sh
+
+# The capability declaration is the single source the frontend, codegen and
+# the consistency tests consume: its ABI fields must agree with kmeta.
+test-kcaps: all
+	./tests/test_kcaps.sh
+
+check-ops: all bin/verify_multi bin/verify_q8b test-coverage test-kcaps
 	mkdir -p bin/ops-check
 	cd bin/ops-check && $(CURDIR)/bin/kudacc --target all -keep \
-	 -o ops.kfatbin $(OPS_ALL)
-	./bin/verify_multi bin/ops-check/ops_all.cubin bin/ops-check/ops_all.kmeta
-	./bin/verify_q8b bin/ops-check/ops_all.q8b bin/ops-check/ops_all.kmeta
+	 --expect $(OPS_EXPECT) -o ops.kfatbin $(OPS_ALL)
+	./bin/verify_multi bin/ops-check/ops_all.cubin bin/ops-check/ops_all.nv.kmeta \
+	 bin/ops-check/ops_all.nvreport
+	./bin/verify_q8b bin/ops-check/ops_all.q8b bin/ops-check/ops_all.qc.kmeta
 
 test: bin/test_kfe bin/test_scope bin/test_codegen bin/test_pack
 	./bin/test_kfe

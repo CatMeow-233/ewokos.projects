@@ -211,6 +211,13 @@ typedef struct kfe_global {
 } kfe_global;
 
 /* ---- program (translation unit) ----------------------------------------- */
+/* A __global__ declaration the frontend could not parse.  Coverage accounting
+ * needs the kernel name, not just a line number in a warning string. */
+typedef struct kfe_dropped {
+    char *name;
+    char *reason;
+} kfe_dropped;
+
 struct kfe_program {
     kfe_function **funcs;
     int            nfuncs;
@@ -220,6 +227,8 @@ struct kfe_program {
     int            nglobals;
     /* constant expressions folded at parse time are baked into the AST */
     char          *warnings;   /* skipped out-of-subset declarations, or NULL */
+    kfe_dropped   *dropped;    /* __global__ declarations lost in the frontend */
+    int            ndropped;
 };
 
 /* ---- value model (interpreter temporaries) ------------------------------ */

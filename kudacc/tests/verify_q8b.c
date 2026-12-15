@@ -61,7 +61,17 @@ int main(int argc, char **argv) {
             for (uint32_t j = 0; j < hdr.kernel_count; j++) {
                 const struct q8b_kuda_record *r = (const struct q8b_kuda_record *)
                     (buf + sizeof hdr + (size_t)j * sizeof(*r));
-                if (!strcmp(r->name, k->name)) { found = 1; break; }
+                if (!strcmp(r->name, k->name)) {
+                    found = 1;
+                    /* The launcher allocates shared from the record, so it must
+                     * never be less than the source-declared requirement. */
+                    if (r->shared_size < k->shared_size) {
+                        fprintf(stderr, "FAIL %s: record shared %u < sidecar %u\n",
+                                k->name, r->shared_size, k->shared_size);
+                        exit(1);
+                    }
+                    break;
+                }
             }
             CK(found);
         }

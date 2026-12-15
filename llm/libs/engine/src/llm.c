@@ -2640,9 +2640,6 @@ static void w_gemv(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
             int nr = N - row < chunk ? N - row : chunk;
             CUdeviceptr wr = wp + weight_row_offset(w, row, K);
             CUdeviceptr yr = y + (size_t)row * 4;
-            int warps = (nr + 15) / 16;
-            if (warps > gemv_warp_cap)
-                warps = gemv_warp_cap;
             void *p[5] = { &wr, &x, &yr, &nr, &K };
             /* R8S1 wins on large-N short-K Q4_K rows (gemma gate/up/q, head
              * chunks); long-K down and small N keep the R4S2 baseline */
@@ -2651,6 +2648,13 @@ static void w_gemv(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
                       (K <= 2560 && nr >= 4096 && f_q4k_r8s1 ?
                        f_q4k_r8s1 : f_q4k_gemv)) :
                      (q6_packed ? f_q6k_gemvr : f_q6k_gemv);
+            /* The portable build compiles one row per warp, the mma build
+             * sixteen; q4k_gemv3/q6k_gemv3 exist only in the mma build. */
+            int rpw = (!f_q4k_gemv3 && !f_q6k_gemv3 &&
+                       (f == f_q4k_gemv || f == f_q6k_gemv)) ? 1 : 16;
+            int warps = (nr + rpw - 1) / rpw;
+            if (warps > gemv_warp_cap)
+                warps = gemv_warp_cap;
             launch1d(f, warps * 32, warps == 128 ? 512 : 256, p);
         }
     }

@@ -9,6 +9,7 @@
 #include "kfe.h"
 #include "kfe_lex.h"
 #include "kfe_builtins.h"
+#include "../kmeta.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -861,6 +862,13 @@ static kfe_expr *parse_primary(Parser *P)
                     }
                 }
             }
+        /* CUDA device-side launch <<<grid, block>>>: the lexer splits it into
+         * '<<' '<', so it never reaches the call path.  Diagnose it here. */
+        if (is_punct(P, P_SHL) && tkn(P,1)->kind == TK_PUNCT &&
+            tkn(P,1)->punct == P_LT) {
+            perr(P, "dynamic parallelism not implemented (dynamic_parallelism)");
+            return NULL;
+        }
         /* function/builtin call? */
         if (is_punct(P, P_LPAREN)) {
             kfe_expr *e = new_expr(E_CALL);
@@ -877,6 +885,14 @@ static kfe_expr *parse_primary(Parser *P)
                 }
             }
             expect_punct(P, P_RPAREN, "')'");
+            /* CUDA device-side launch <<<grid, block>>>: dynamic parallelism is
+             * out of scope this period.  Hard-diagnose with the capability it
+             * needs rather than letting the kernel drop as a parse warning. */
+            if (is_punct(P, P_SHL) && tkn(P,1)->kind == TK_PUNCT &&
+                tkn(P,1)->punct == P_LT) {
+                perr(P, "dynamic parallelism not implemented (dynamic_parallelism)");
+                return NULL;
+            }
             /* resolve builtin vs user function */
             if (tmpl_fn) {
                 e->callee = tmpl_fn;
@@ -1326,6 +1342,9 @@ static kfe_type kfe_builtin_result_type(Parser *P, int id, kfe_expr **args, int 
     /* ---- CUDA intrinsics ---- */
     case BI_SYNCWARP:
         return mk_scalar(KFE_VOID);
+    case BI_ATOMIC_ADD: case BI_ATOMIC_MIN: case BI_ATOMIC_MAX:
+        /* result is the old value: same scalar type as the value argument */
+        return (nargs > 1 && args[1]) ? args[1]->type : mk_scalar(KFE_INT);
     case BI_F2I_RN:
         return mk_scalar(KFE_INT);
     case BI_BYTE_PERM:
@@ -1827,9 +1846,14 @@ static void free_function(kfe_function *f);
 
 /* recover from a failed top-level declaration: warn, drop any partially
  * registered functions, reset per-function parser state, skip the rest of
- * the declaration and keep parsing the TU. */
-static void recover_top(Parser *P, int nfuncs_before)
+ * the declaration and keep parsing the TU.  When the declaration carried a
+ * __global__ kernel, record its name and the diagnostic so the driver can
+ * account for the loss instead of silently shrinking the kernel set. */
+static void recover_top(Parser *P, int nfuncs_before, int decl_start)
 {
+    int start = decl_start, end, i;
+    char reason[512];
+    snprintf(reason, sizeof reason, "%s", P->err);
     pwarn(P, "skipping out-of-subset declaration: %s", P->err);
     while (P->prog->nfuncs > nfuncs_before)
         free_function(P->prog->funcs[--P->prog->nfuncs]);
@@ -1842,6 +1866,42 @@ static void recover_top(Parser *P, int nfuncs_before)
     P->has_err = 0;
     P->err[0] = 0;
     skip_declaration(P);
+    end = P->L->pos;
+
+    /* find "__global__ [void] [__launch_bounds__(...)] <name>" in the span */
+    for (i = start; i < end; i++) {
+        kfe_token *t = &P->L->toks[i];
+        int j = i + 1;
+        if (t->kind != TK_IDENT || strcmp(t->text, "__global__")) continue;
+        while (j < end && P->L->toks[j].kind == TK_IDENT &&
+               !strcmp(P->L->toks[j].text, "void")) j++;
+        while (j < end && P->L->toks[j].kind == TK_IDENT &&
+               (!strcmp(P->L->toks[j].text, "__launch_bounds__") ||
+                !strcmp(P->L->toks[j].text, "__attribute__"))) {
+            int depth = 0;
+            j++;
+            while (j < end) {
+                kfe_token *q = &P->L->toks[j];
+                if (q->kind == TK_PUNCT && q->punct == P_LPAREN) depth++;
+                else if (q->kind == TK_PUNCT && q->punct == P_RPAREN) {
+                    depth--;
+                    if (depth == 0) { j++; break; }
+                }
+                j++;
+            }
+        }
+        if (j < end && P->L->toks[j].kind == TK_IDENT) {
+            kfe_dropped *nd = (kfe_dropped *)realloc(
+                P->prog->dropped,
+                (size_t)(P->prog->ndropped + 1) * sizeof(*nd));
+            if (!nd) return;
+            P->prog->dropped = nd;
+            nd[P->prog->ndropped].name = strdup(P->L->toks[j].text);
+            nd[P->prog->ndropped].reason = strdup(reason);
+            P->prog->ndropped++;
+        }
+        break;
+    }
 }
 
 static int capture_reqd_wg(Parser *P, kfe_function *f)
@@ -1904,7 +1964,7 @@ static kfe_function *parse_function_rest(Parser *P, int is_kernel, int is_device
             if (!parse_type(P,&pt,&c)) { perr(P,"bad parameter type"); break; }
             pn = (tk(P)->kind==TK_IDENT) ? expect_ident(P,"parameter name") : dupstr("_");
             sz = kfe_type_size(&pt);
-            if (sz <= 0) sz = (int)sizeof(void*);
+            if (sz <= 0) sz = (int)KMETA_PTR_BYTES;
             if (add_symbol(P, pn, pt, 0, sz, 1) < 0) break;
             f->nparams++;
             if (!eat_punct(P,P_COMMA)) break;
@@ -2330,15 +2390,18 @@ kfe_program *kfe_parse(const char *source, char *errbuf, size_t errsz)
 
     {
         int nfuncs_before = prog->nfuncs;
+        int decl_start = P.L->pos;
         while (tk(&P)->kind != TK_EOF) {
             int is_kernel = 0, is_device = 0;
             kfe_type ret; int c = 0;
             char *name;
             if (P.has_err) {
-                recover_top(&P, nfuncs_before);
+                recover_top(&P, nfuncs_before, decl_start);
                 nfuncs_before = prog->nfuncs;
+                decl_start = P.L->pos;
                 continue;
             }
+            decl_start = P.L->pos;
             nfuncs_before = prog->nfuncs;
             /* extern "C" [ { ] linkage specification */
             if (is_ident(&P,"extern") && tkn(&P,1)->kind == TK_STRING) {
@@ -2458,7 +2521,7 @@ kfe_program *kfe_parse(const char *source, char *errbuf, size_t errsz)
             }
         }
         if (P.has_err)
-            recover_top(&P, nfuncs_before);
+            recover_top(&P, nfuncs_before, decl_start);
     }
 
     if (P.warn[0])
@@ -2521,6 +2584,11 @@ void kfe_program_free(kfe_program *p)
     for (i = 0; i < p->nglobals; i++) { free(p->globals[i].name); free(p->globals[i].data); }
     free(p->globals);
     free(p->warnings);
+    for (i = 0; i < p->ndropped; i++) {
+        free(p->dropped[i].name);
+        free(p->dropped[i].reason);
+    }
+    free(p->dropped);
     free(p);
 }
 

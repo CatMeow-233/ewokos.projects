@@ -1,16 +1,19 @@
 /* Host check: parse a kudacc multi-kernel cubin with the real projects/kuda
  * cubin parser and validate the launch contract for every kernel.
  *
- *   verify_multi <out.cubin> [sidecar.kmeta]
+ *   verify_multi <out.cubin> [sidecar.kmeta] [backend-report]
  *
- * With a sidecar, cross-checks that every cubin kernel came from the sidecar;
- * the backend may omit kernels whose resource use exceeds the target limits.
+ * Coverage is exact, never a subset: with a report, the cubin kernel set must
+ * equal the report's emitted set and every sidecar kernel must have an outcome;
+ * without one, the cubin must carry every sidecar kernel.  A backend that drops
+ * a kernel therefore fails this check instead of passing it.
  * For each kernel validates sm_87, no relocs,
  * text/reg/exit sanity, the cbank0 param-window fit (the cubin.c launch
  * check), and packs dummy args through the real cubin_pack_params path.
  */
 #include "cubin.h"
 #include "kmeta.h"
+#include "kcaps.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +50,44 @@ int main(int argc, char** argv) {
                 if (!strcmp(img.kernels[i].name, k->name)) break;
             }
             CK(j < h.kernel_count);
+        }
+        if (argc >= 4) {
+            struct kcap_list rep; char err[512];
+            memset(&rep, 0, sizeof rep);
+            if (kcap_report_read(&rep, argv[3], err, sizeof err)) {
+                fprintf(stderr, "FAIL %s\n", err); exit(1);
+            }
+            /* every sidecar kernel has an outcome, and the cubin carries
+             * exactly the emitted ones */
+            uint32_t nem = 0;
+            for (uint32_t j = 0; j < h.kernel_count; j++) {
+                const struct kmeta_kernel* k = (const struct kmeta_kernel*)
+                    (sc + sizeof h + (size_t)j * sizeof(struct kmeta_kernel));
+                const struct kcap_entry* e = kcap_list_find(&rep, k->name);
+                if (!e) {
+                    fprintf(stderr, "FAIL sidecar kernel %s has no outcome\n",
+                            k->name);
+                    exit(1);
+                }
+                if (e->state == KCAP_EMIT) nem++;
+            }
+            if ((uint32_t)img.nkernels != nem) {
+                fprintf(stderr, "FAIL cubin has %d kernels, report emits %u\n",
+                        img.nkernels, nem);
+                exit(1);
+            }
+            for (int i = 0; i < img.nkernels; i++) {
+                const struct kcap_entry* e =
+                    kcap_list_find(&rep, img.kernels[i].name);
+                if (!e || e->state != KCAP_EMIT) {
+                    fprintf(stderr, "FAIL cubin kernel %s not emitted per report\n",
+                            img.kernels[i].name);
+                    exit(1);
+                }
+            }
+            kcap_list_free(&rep);
+        } else {
+            CK((uint32_t)img.nkernels == h.kernel_count);
         }
         free(sc);
     }

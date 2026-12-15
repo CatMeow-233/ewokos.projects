@@ -123,6 +123,45 @@ static void case_argmax(struct ctx *c)
     free(x);
 }
 
+static void case_route_topk(struct ctx *c)
+{
+    enum { NE = 128, K = 8 };
+    float *lg = falloc(NE);
+    int ids[K]; float w[K];
+    for (int i = 0; i < NE; i++)
+        lg[i] = (float)(xr() % 10000) * 1e-3f - 5.0f;
+    memset(ids, 0, sizeof ids); memset(w, 0, sizeof w);
+    c->name = "route_topk";
+    c->grid[0] = 1; c->block[0] = 32; c->shared = 1408;
+    buf(c, lg, NE * 4, 0);
+    si(c, NE);
+    si(c, K);
+    buf(c, ids, K * 4, 1);
+    buf(c, w, K * 4, 1);
+    free(lg);
+}
+
+static void case_idx_scores(struct ctx *c)
+{
+    enum { D = 64, IH = 8, NP = 16 };
+    float *q = falloc(IH * D), *qn = falloc(D), *qo = falloc(IH * D);
+    float *pl = falloc(NP * D), *sc = falloc(NP);
+    for (int i = 0; i < IH * D; i++) q[i] = (float)(xr() % 2000) * 1e-3f - 1.0f;
+    for (int i = 0; i < D; i++) qn[i] = 0.5f + (float)(xr() % 1000) * 1e-3f;
+    for (int i = 0; i < NP * D; i++) pl[i] = (float)(xr() % 2000) * 1e-3f - 1.0f;
+    memset(qo, 0, (size_t)IH * D * 4); memset(sc, 0, (size_t)NP * 4);
+    c->name = "idx_scores";
+    c->grid[0] = 1; c->block[0] = 32; c->shared = 8192;
+    buf(c, q, (size_t)IH * D * 4, 0);
+    buf(c, qn, (size_t)D * 4, 0);
+    buf(c, qo, (size_t)IH * D * 4, 1);
+    buf(c, pl, (size_t)NP * D * 4, 0);
+    buf(c, sc, (size_t)NP * 4, 1);
+    si(c, D); si(c, IH); si(c, D); si(c, 3); si(c, NP);
+    sf(c, 10000.0f); sf(c, 1e-6f); sf(c, 0.5f);
+    free(q); free(qn); free(qo); free(pl); free(sc);
+}
+
 #define ELEM_CASE(NAME, FN)                                        \
 static void case_##FN(struct ctx *c)                               \
 {                                                                  \
@@ -346,6 +385,60 @@ static void case_q4k_ffn_an(struct ctx *c)
     buf(c, s, (size_t)K * 4, 1); buf(c, gamma, (size_t)K * 4, 0);
     si(c, K); sf(c, 1e-5f);
     free(wg); free(wu); free(res); free(add); free(s); free(gamma); free(h);
+}
+
+/* Fused GEMV+RMSNorm+RoPE entries (ROPE_AN_PARAMS, 17 args).  W0/W1 are q4k
+ * (2304 B per 16-row x 256-K block); W2 is q4k for the q4k entries and q6k
+ * (3360 B per block) for the q4q6k entries.  res/add/s/gamma are K-length. */
+static void rope_an_case(struct ctx *c, const char *name, int w2_q6k)
+{
+    enum { N0 = 2048, N1 = 512, N2 = 512, K = 2048, HD = 64 };
+    enum { G0 = N0 / 16, G1 = N1 / 16, G2 = N2 / 16, NB = K / 256 };
+    size_t wb0 = (size_t)G0 * NB * 2304, wb1 = (size_t)G1 * NB * 2304;
+    size_t wb2 = (size_t)G2 * NB * (w2_q6k ? 3360 : 2304);
+    uint8_t *w0 = malloc(wb0), *w1 = malloc(wb1), *w2 = malloc(wb2);
+    float *y0 = falloc(N0), *y1 = falloc(N1), *y2 = falloc(N2);
+    float *res = falloc(K), *add = falloc(K), *s = falloc(K);
+    float *gamma = falloc(K), *cs = falloc(HD);
+    for (size_t i = 0; i < wb0; i++) w0[i] = (uint8_t)(xr() & 0xff);
+    for (size_t i = 0; i < wb1; i++) w1[i] = (uint8_t)(xr() & 0xff);
+    for (size_t i = 0; i < wb2; i++) w2[i] = (uint8_t)(xr() & 0xff);
+    elem1(c, res, K); elem1(c, add, K); elem1(c, gamma, K);
+    for (int i = 0; i < HD; i++) cs[i] = 0.5f + (i & 1) * 0.25f;
+    memset(y0, 0, (size_t)N0 * 4); memset(y1, 0, (size_t)N1 * 4);
+    memset(y2, 0, (size_t)N2 * 4); memset(s, 0, (size_t)K * 4);
+    c->name = name; c->block[0] = 256; c->grid[0] = 24;
+    buf(c, w0, wb0, 0); buf(c, y0, (size_t)N0 * 4, 1); si(c, N0);
+    buf(c, w1, wb1, 0); buf(c, y1, (size_t)N1 * 4, 1); si(c, N1);
+    buf(c, w2, wb2, 0); buf(c, y2, (size_t)N2 * 4, 1); si(c, N2);
+    buf(c, res, (size_t)K * 4, 0); buf(c, add, (size_t)K * 4, 0);
+    buf(c, s, (size_t)K * 4, 1); buf(c, gamma, (size_t)K * 4, 0);
+    si(c, K); sf(c, 1e-5f);
+    buf(c, cs, (size_t)HD * 4, 0); si(c, HD);
+    free(w0); free(w1); free(w2); free(y0); free(y1); free(y2);
+    free(res); free(add); free(s); free(gamma); free(cs);
+}
+static void case_q4k_rope_an(struct ctx *c)
+{ rope_an_case(c, "q4k_gemv3r_rope_an", 0); }
+static void case_q4k_rope_an_2560(struct ctx *c)
+{ rope_an_case(c, "q4k_gemv3r_rope_an_2560", 0); }
+static void case_q4q6k_rope_an(struct ctx *c)
+{ rope_an_case(c, "q4q6k_gemv3r_rope_an", 1); }
+static void case_q4q6k_rope_an_2560(struct ctx *c)
+{ rope_an_case(c, "q4q6k_gemv3r_rope_an_2560", 1); }
+
+static void case_atomic_hist(struct ctx *c)
+{
+    enum { N = 4096, B = 64 };
+    int *x = (int *)malloc((size_t)N * 4), *h = (int *)malloc((size_t)B * 4);
+    for (int i = 0; i < N; i++) x[i] = xr() % B;
+    memset(h, 0, (size_t)B * 4);
+    c->name = "atomic_hist";
+    c->grid[0] = N / 128; c->block[0] = 128;
+    buf(c, x, (size_t)N * 4, 0);
+    buf(c, h, (size_t)B * 4, 1);
+    si(c, N);
+    free(x); free(h);
 }
 
 static void case_q4v3_actual(struct ctx *c)
@@ -1142,6 +1235,13 @@ static const struct case_def cases[] = {
     { "red_test",     case_red_test,    NULL },
     { "mma_test",     case_mma_test,    NULL },
     { "argmax_f32",   case_argmax,      NULL },
+    { "route_topk",   case_route_topk,  NULL },
+    { "idx_scores",   case_idx_scores,  NULL },
+    { "atomic_hist",  case_atomic_hist, NULL },
+    { "q4k_gemv3r_rope_an",       case_q4k_rope_an,       NULL },
+    { "q4k_gemv3r_rope_an_2560",  case_q4k_rope_an_2560,  NULL },
+    { "q4q6k_gemv3r_rope_an",     case_q4q6k_rope_an,     NULL },
+    { "q4q6k_gemv3r_rope_an_2560",case_q4q6k_rope_an_2560,NULL },
     { "vec_add",      case_vec_add,     ref_elem_add },
     { "vec_mul",      case_vec_mul,     ref_elem_mul },
     { "silu_mul",     case_silu_mul,    NULL },

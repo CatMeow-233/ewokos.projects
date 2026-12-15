@@ -28,6 +28,7 @@
 #include "codegen/glsl.h"
 #include "kfatbin_pack.h"
 #include "kfatbin.h"
+#include "kcaps.h"
 
 #define KUDACC_VERSION "0.1.0"
 #define ARCH_NV 87
@@ -42,7 +43,8 @@ struct opts {
     const char *output;
     int mode;
     int want_nv, want_qc, target_set;
-    int keep, verbose, dryrun;
+    int keep, verbose, dryrun, caps;
+    const char *expect;
     const char *std;
     const char *extra[MAX_EXTRA];   /* forwarded to cpp: -I/-D/-U/-Xcompiler */
     int nextra;
@@ -85,6 +87,8 @@ static void usage(FILE *out)
 "  --kfatbin            emit KUDA multi-arch container (default)\n"
 "  -E                   preprocess only (like nvcc -E)\n"
 "  --target <t>         qcom8gen3 | orin.nano | all (default all)\n"
+"  --caps               print backend capability declarations (JSON lines)\n"
+"  --expect <file>      kernel manifest: per-target emit | decline:<feature>\n"
 "  -arch=sm_87          accepted; other architectures are declined\n"
 "  -gencode arch=compute_87,code=sm_87   accepted (sm_87 only)\n"
 "  -I<dir> -D<def> -U<def>   forwarded to the preprocessor\n"
@@ -273,6 +277,13 @@ static void parse_args(int argc, char **argv, struct opts *o)
             exit(0);
         }
         if (!strcmp(a, "--help") || !strcmp(a, "-h")) { usage(stdout); exit(0); }
+        if (!strcmp(a, "--caps")) { o->caps = 1; continue; }
+        if (!strncmp(a, "--expect", 8)) {
+            val = a[8] == '=' ? a + 9 : (i + 1 < argc ? argv[++i] : NULL);
+            if (!val) die("--expect needs a kernel manifest path");
+            o->expect = val;
+            continue;
+        }
         if (!strcmp(a, "-v")) { o->verbose = 1; continue; }
         if (!strcmp(a, "--dryrun")) { o->dryrun = o->verbose = 1; continue; }
         if (!strcmp(a, "-keep")) { o->keep = 1; continue; }
@@ -357,7 +368,10 @@ static void parse_args(int argc, char **argv, struct opts *o)
         if (o->input) die("M1 supports one input file per invocation");
         o->input = a;
     }
-    if (!o->input) { usage(stderr); exit(1); }
+    if (!o->input) {
+        if (o->caps) return;
+        usage(stderr); exit(1);
+    }
     if ((o->mode == MODE_CUBIN || o->mode == MODE_FATBIN)) {
         if (o->target_set && !o->want_nv)
             die("-cubin/-fatbin require the orin.nano (sm_87) target");
@@ -386,19 +400,177 @@ static void keep_glsl(const uint8_t *sc, size_t n)
     }
 }
 
+/* One target's independent pipeline run: its own semantic AST, sidecar and
+ * lowering.  kfe/codegen rewrite call nodes in place while hoisting, so a
+ * shared AST would let one target's lowering leak into the other's. */
+struct target_run {
+    int         want;
+    const char *name;       /* orin.nano | qcom8gen3 */
+    const char *exe;
+    char        sc_path[PATH_MAX];
+    char        rep_path[PATH_MAX];
+    char        img_path[PATH_MAX];
+    kfe_program *prog;
+    uint8_t    *sc;
+    size_t      sc_n;
+    struct kudacc_decline *declines;
+    int         ndeclines;
+    struct kcap_list rep;
+    uint8_t    *img;
+    size_t      img_n;
+    unsigned    profile;    /* GLSL profile this target's frontend expects */
+};
+
+/* ---- fail-closed coverage gate --------------------------------------------- */
+
+#define MAX_EXPECT_KERNELS 512
+
+static int sidecar_has(const uint8_t *sc, size_t sc_n, const char *name)
+{
+    struct kmeta_header h;
+    unsigned i;
+    if (sc_n < sizeof h) return 0;
+    memcpy(&h, sc, sizeof h);
+    for (i = 0; i < h.kernel_count; i++) {
+        const struct kmeta_kernel *k = (const struct kmeta_kernel *)
+            (sc + sizeof h + (size_t)i * sizeof *k);
+        if (!strcmp(k->name, name)) return 1;
+    }
+    return 0;
+}
+
+/* Every __global__ in the TU must be accounted for on every requested target:
+ * emitted, or declined for a reason the ledger registers.  The expected list
+ * comes from an independent scan of the preprocessed text, never from the
+ * sidecar, so a frontend skip or a codegen decline cannot hide a missing
+ * kernel.  Any unaccounted kernel fails the whole compile before a container
+ * is written. */
+static void enforce_coverage(const struct opts *o, const char *src,
+                             struct target_run *tr)
+{
+    static char names[MAX_EXPECT_KERNELS][KCAP_NAME_MAX];
+    char err[512];
+    struct kcap_manifest man;
+    int n, i, t;
+    uint32_t j;
+    int nemit[2] = {0, 0}, ndecl[2] = {0, 0}, ndiv[2] = {0, 0};
+
+    memset(&man, 0, sizeof man);
+    n = kcap_scan_kernels(src, names, MAX_EXPECT_KERNELS);
+    if (n < 0) die("more than %d __global__ kernels in one TU", MAX_EXPECT_KERNELS);
+    if (n == 0) die("%s: no __global__ kernel in the preprocessed TU", o->input);
+    if (o->expect && kcap_manifest_load(&man, o->expect, err, sizeof err))
+        die("%s", err);
+
+    for (j = 0; j < man.n; j++) {
+        for (i = 0; i < n; i++)
+            if (!strcmp(man.e[j].name, names[i])) break;
+        if (i == n)
+            die("%s: ledger names '%s', not a __global__ kernel in this TU",
+                o->expect, man.e[j].name);
+    }
+
+    for (i = 0; i < n; i++) {
+        const char *name = names[i];
+        const struct kcap_expect *e = kcap_manifest_find(&man, name);
+        if (o->expect && !e)
+            die("%s: kernel '%s' is not registered in %s",
+                o->input, name, o->expect);
+        for (t = 0; t < 2; t++) {
+            struct target_run *r = &tr[t];
+            const struct kudacc_decline *cd = NULL;
+            const kfe_dropped *fd = NULL;
+            const struct kcap_entry *got;
+            int want, feat, in_sc;
+            if (!r->want) continue;
+            in_sc = sidecar_has(r->sc, r->sc_n, name);
+            want = e ? (t == 0 ? e->nv_state : e->qc_state) : KCAP_EMIT;
+            feat = e ? (t == 0 ? e->nv_feature : e->qc_feature) : -1;
+            got = kcap_list_find(&r->rep, name);
+            for (j = 0; j < (uint32_t)r->ndeclines; j++)
+                if (!strcmp(r->declines[j].name, name)) { cd = &r->declines[j]; break; }
+            for (j = 0; j < (uint32_t)r->prog->ndropped; j++)
+                if (!strcmp(r->prog->dropped[j].name, name)) {
+                    fd = &r->prog->dropped[j];
+                    break;
+                }
+            if (want == KCAP_EMIT || want == KCAP_DIVERGE) {
+                if (!in_sc) {
+                    if (fd)
+                        die("%s: kernel '%s' requested for %s but lost in the "
+                            "frontend: %s", o->input, name, r->name, fd->reason);
+                    if (cd)
+                        die("%s: kernel '%s' requested for %s but declined by "
+                            "codegen: %s", o->input, name, r->name, cd->reason);
+                    die("%s: kernel '%s' requested for %s but lost before the "
+                        "backend (frontend skip or codegen decline)",
+                        o->input, name, r->name);
+                }
+                if (!got || got->state != KCAP_EMIT)
+                    die("%s: kernel '%s' requested for %s but not emitted",
+                        o->input, name, r->name);
+                if (want == KCAP_EMIT) nemit[t]++; else ndiv[t]++;
+            } else {
+                if (got && got->state == KCAP_EMIT)
+                    die("%s: ledger stale: '%s' emitted for %s but registered "
+                        "decline:%s", o->input, name, r->name, kcap_feature_name(feat));
+                if (got) {
+                    if (got->feature != feat)
+                        die("%s: '%s' declined for %s as %s, ledger says %s",
+                            o->input, name, r->name, kcap_feature_name(got->feature),
+                            kcap_feature_name(feat));
+                } else if (cd) {
+                    int af = kcap_feature_from_reason(cd->reason);
+                    if (af < 0)
+                        die("%s: '%s' codegen decline is unattributed: %s",
+                            o->input, name, cd->reason);
+                    if (af != feat)
+                        die("%s: '%s' codegen decline is %s, ledger says %s",
+                            o->input, name, kcap_feature_name(af),
+                            kcap_feature_name(feat));
+                } else if (fd) {
+                    if (o->verbose)
+                        fprintf(stderr, "# %s: %s: frontend drop: %s\n",
+                                r->name, name, fd->reason);
+                } else {
+                    die("%s: '%s' reached the %s backend but has no outcome",
+                        o->input, name, r->name);
+                }
+                ndecl[t]++;
+            }
+        }
+    }
+
+    for (t = 0; t < 2; t++) {
+        struct target_run *r = &tr[t];
+        if (!r->want) continue;
+        for (j = 0; j < r->rep.n; j++) {
+            for (i = 0; i < n; i++)
+                if (!strcmp(r->rep.e[j].name, names[i])) break;
+            if (i == n)
+                die("%s backend reported '%s', not a __global__ kernel in this TU",
+                    r->name, r->rep.e[j].name);
+        }
+        fprintf(stderr, "# coverage %s: %d emitted, %d divergent (not supported), "
+                "%d registered declines, %d __global__ in TU\n",
+                r->name, nemit[t], ndiv[t], ndecl[t], n);
+    }
+    kcap_manifest_free(&man);
+}
+
 int main(int argc, char **argv)
 {
     struct opts o;
     const char *dir;
     char incdir[PATH_MAX], nvpath[PATH_MAX], qcpath[PATH_MAX];
     char work[PATH_MAX], base[128];
-    char pp[PATH_MAX], kmeta[PATH_MAX], cubin[PATH_MAX], q8b[PATH_MAX];
+    char pp[PATH_MAX];
     char defout[256];
-    uint8_t *src, *sc, *nv_img = NULL, *qc_img = NULL;
-    size_t src_n = 0, sc_n = 0, nv_n = 0, qc_n = 0;
-    kfe_program *prog;
+    uint8_t *src;
+    size_t src_n = 0;
     char err[512];
-    int st;
+    int st, t;
+    struct target_run tr[2];
 
     parse_args(argc, argv, &o);
 
@@ -408,6 +580,24 @@ int main(int argc, char **argv)
     snprintf(nvpath, sizeof nvpath, "%s/kudacc-nv", dir);
     snprintf(qcpath, sizeof qcpath, "%s/kudacc-qc", dir);
 
+    /* --caps: the backend declarations, one JSON object per line.  The driver
+     * forwards them verbatim so the declaration stays single-source. */
+    if (o.caps) {
+        const char *av[3];
+        av[1] = "--caps"; av[2] = NULL;
+        if (o.want_nv) {
+            av[0] = nvpath;
+            if (run_cmd((char *const *)av, &o) != 0)
+                die("kudacc-nv --caps failed");
+        }
+        if (o.want_qc) {
+            av[0] = qcpath;
+            if (run_cmd((char *const *)av, &o) != 0)
+                die("kudacc-qc --caps failed");
+        }
+        return 0;
+    }
+
     base_name(o.input, base, sizeof base);
     if (o.keep) snprintf(work, sizeof work, ".");
     else {
@@ -415,9 +605,23 @@ int main(int argc, char **argv)
         if (!mkdtemp(work)) die("mkdtemp: %s", strerror(errno));
     }
     snprintf(pp, sizeof pp, "%s/%s.i", work, base);
-    snprintf(kmeta, sizeof kmeta, "%s/%s.kmeta", work, base);
-    snprintf(cubin, sizeof cubin, "%s/%s.cubin", work, base);
-    snprintf(q8b, sizeof q8b, "%s/%s.q8b", work, base);
+    memset(tr, 0, sizeof tr);
+    tr[0].want = o.want_nv; tr[0].name = "orin.nano";  tr[0].exe = nvpath;
+    /* Desktop 450 is the design target but unreachable here: the vendored
+     * mesa never defines HAVE_OPENGL, so _mesa_is_desktop_gl_{core,compat}
+     * compile to false and the frontend accepts ES versions only.  ES 3.20
+     * is the highest profile it supports. */
+    tr[0].profile = KMETA_GLSL_ES320;
+    tr[1].want = o.want_qc; tr[1].name = "qcom8gen3"; tr[1].exe = qcpath;
+    tr[1].profile = KMETA_GLSL_ES320;
+    for (t = 0; t < 2; t++) {
+        snprintf(tr[t].sc_path, sizeof tr[t].sc_path, "%s/%s.%s.kmeta",
+                 work, base, t == 0 ? "nv" : "qc");
+        snprintf(tr[t].rep_path, sizeof tr[t].rep_path, "%s/%s.%sreport",
+                 work, base, t == 0 ? "nv" : "qc");
+        snprintf(tr[t].img_path, sizeof tr[t].img_path, "%s/%s.%s",
+                 work, base, t == 0 ? "cubin" : "q8b");
+    }
 
     /* phase 1: preprocess with the freestanding stub headers.  KUDA_SIM is
      * deliberately NOT defined: kudacc always compiles the GPU branch. */
@@ -461,51 +665,73 @@ int main(int argc, char **argv)
         if (o.mode == MODE_E) return 0;
     }
 
-    /* phase 2: CUDA frontend */
     src = read_file(pp, &src_n);
-    prog = kfe_parse((const char *)src, err, sizeof err);
-    if (!prog)
-        die("%s: %s", o.input, err);
-    if (prog->warnings)
-        fprintf(stderr, "kudacc: %s: warnings (line numbers in preprocessed TU):\n%s",
-                o.input, prog->warnings);
-    if (o.verbose)
-        fprintf(stderr, "# kfe: %d functions parsed\n", prog->nfuncs);
 
-    /* phase 3: GLSL + metadata sidecar */
-    sc = kudacc_glsl_sidecar(prog, &sc_n, err, sizeof err);
-    if (!sc)
-        die("%s: %s", o.input, err);
-    {
-        struct kmeta_header h;
-        memcpy(&h, sc, sizeof h);
-        if (h.kernel_count == 0) die("%s: no compilable kernels", o.input);
+    /* phases 2-4, per target: each requested target gets its own parse,
+     * semantic AST, sidecar and lowering, then its own backend run.  Nothing
+     * is shared across targets, so a per-target profile or lowering decision
+     * cannot leak into the other target's artifact. */
+    for (t = 0; t < 2; t++) {
+        struct target_run *r = &tr[t];
+        char notes[4096];
+        const char *av[7];
+        if (!r->want) continue;
+
+        r->prog = kfe_parse((const char *)src, err, sizeof err);
+        if (!r->prog) die("%s: %s", o.input, err);
+        if (r->prog->warnings)
+            fprintf(stderr, "kudacc: %s: %s warnings (line numbers in "
+                    "preprocessed TU):\n%s", o.input, r->name, r->prog->warnings);
         if (o.verbose)
-            fprintf(stderr, "# codegen: %u kernels, %zu bytes sidecar\n",
-                    h.kernel_count, sc_n);
-    }
-    write_file(kmeta, sc, sc_n);   /* dryrun: temp file, removed by cleanup */
-    if (o.keep && !o.dryrun) keep_glsl(sc, sc_n);
+            fprintf(stderr, "# kfe[%s]: %d functions parsed\n",
+                    r->name, r->prog->nfuncs);
 
-    /* phase 4: per-target backends (sidecar embeds the GLSL text) */
-    if (o.want_nv) {
-        const char *av[5];
-        if (!o.dryrun && access(nvpath, X_OK) != 0)
-            die("backend %s not found (build it: make -C projects/kudacc)", nvpath);
-        av[0] = nvpath; av[1] = kmeta; av[2] = "-o"; av[3] = cubin; av[4] = NULL;
+        r->sc = kudacc_glsl_sidecar_ex(r->prog, &r->sc_n, err, sizeof err,
+                                       &r->declines, &r->ndeclines,
+                                       notes, sizeof notes, r->profile);
+        if (!r->sc) die("%s: %s: %s", o.input, r->name, err);
+        {
+            struct kmeta_header h;
+            memcpy(&h, r->sc, sizeof h);
+            if (h.kernel_count == 0)
+                die("%s: %s: no compilable kernels", o.input, r->name);
+            if (o.verbose)
+                fprintf(stderr, "# codegen[%s]: %u kernels, %d declined, "
+                        "%d frontend drops, %zu bytes sidecar\n",
+                        r->name, h.kernel_count, r->ndeclines,
+                        r->prog->ndropped, r->sc_n);
+        }
+        /* declared 64->32 narrowing: never silent, always attributable */
+        if (notes[0])
+            fprintf(stderr, "kudacc: %s: %s: declared width narrowing "
+                    "(int64/fp64 not implemented):\n%s\n",
+                    o.input, r->name, notes);
+        /* every codegen decline is a capability gap: name it and its reason */
+        {
+            int di;
+            for (di = 0; di < r->ndeclines; di++)
+                fprintf(stderr, "kudacc: %s: %s: decline %s: %s\n",
+                        o.input, r->name,
+                        kcap_feature_name(kcap_feature_from_reason(
+                            r->declines[di].reason)),
+                        r->declines[di].reason);
+        }
+        write_file(r->sc_path, r->sc, r->sc_n);
+        if (o.keep && !o.dryrun) keep_glsl(r->sc, r->sc_n);
+
+        if (!o.dryrun && access(r->exe, X_OK) != 0)
+            die("backend %s not found (build it: make -C projects/kudacc)", r->exe);
+        av[0] = r->exe; av[1] = r->sc_path; av[2] = "-o"; av[3] = r->img_path;
+        av[4] = "--report"; av[5] = r->rep_path; av[6] = NULL;
         st = run_cmd((char *const *)av, &o);
-        if (st != 0) die("kudacc-nv failed (status %d)", st);
-        if (!o.dryrun) nv_img = read_file(cubin, &nv_n);
+        if (st != 0) die("%s failed (status %d)", r->exe, st);
+        if (!o.dryrun) {
+            r->img = read_file(r->img_path, &r->img_n);
+            if (kcap_report_read(&r->rep, r->rep_path, err, sizeof err))
+                die("%s", err);
+        }
     }
-    if (o.want_qc) {
-        const char *av[5];
-        if (!o.dryrun && access(qcpath, X_OK) != 0)
-            die("backend %s not found (build it: make -C projects/kudacc)", qcpath);
-        av[0] = qcpath; av[1] = kmeta; av[2] = "-o"; av[3] = q8b; av[4] = NULL;
-        st = run_cmd((char *const *)av, &o);
-        if (st != 0) die("kudacc-qc failed (status %d)", st);
-        if (!o.dryrun) qc_img = read_file(q8b, &qc_n);
-    }
+    if (!o.dryrun) enforce_coverage(&o, (const char *)src, tr);
 
     /* phase 5: container + output */
     if (!o.output) {
@@ -516,10 +742,10 @@ int main(int argc, char **argv)
     }
     if (!o.dryrun) {
         if (o.mode == MODE_CUBIN) {
-            write_file(o.output, nv_img, nv_n);
+            write_file(o.output, tr[0].img, tr[0].img_n);
         } else if (o.mode == MODE_FATBIN) {
             size_t wn = 0;
-            uint8_t *w = kudacc_fatbin_wrap(nv_img, nv_n, ARCH_NV, &wn);
+            uint8_t *w = kudacc_fatbin_wrap(tr[0].img, tr[0].img_n, ARCH_NV, &wn);
             if (!w) die("fatbin wrap failed");
             write_file(o.output, w, wn);
             free(w);
@@ -528,18 +754,18 @@ int main(int argc, char **argv)
             size_t pn = 0;
             uint8_t *packed;
             int ni = 0;
-            if (nv_img) {
+            if (tr[0].img) {
                 images[ni].arch = ARCH_NV;
                 images[ni].kind = KFATBIN_KIND_CUBIN;
-                images[ni].data = nv_img;
-                images[ni].size = nv_n;
+                images[ni].data = tr[0].img;
+                images[ni].size = tr[0].img_n;
                 ni++;
             }
-            if (qc_img) {
+            if (tr[1].img) {
                 images[ni].arch = ARCH_QC;
                 images[ni].kind = KFATBIN_KIND_Q8B;
-                images[ni].data = qc_img;
-                images[ni].size = qc_n;
+                images[ni].data = tr[1].img;
+                images[ni].size = tr[1].img_n;
                 ni++;
             }
             packed = kudacc_kfatbin_pack(images, ni, &pn);
@@ -554,17 +780,23 @@ int main(int argc, char **argv)
     /* cleanup */
     if (!o.keep) {
         unlink(pp);
-        unlink(kmeta);
-        if (nv_img) unlink(cubin);
-        if (qc_img) unlink(q8b);
+        for (t = 0; t < 2; t++) {
+            if (!tr[t].want) continue;
+            unlink(tr[t].sc_path);
+            unlink(tr[t].rep_path);
+            if (tr[t].img) unlink(tr[t].img_path);
+        }
         rmdir(work);
     } else if (o.keep && !o.dryrun && o.verbose) {
         fprintf(stderr, "# intermediates kept in %s\n", work);
     }
     free(src);
-    free(sc);
-    free(nv_img);
-    free(qc_img);
-    kfe_program_free(prog);
+    for (t = 0; t < 2; t++) {
+        free(tr[t].sc);
+        free(tr[t].img);
+        free(tr[t].declines);
+        kcap_list_free(&tr[t].rep);
+        kfe_program_free(tr[t].prog);
+    }
     return 0;
 }

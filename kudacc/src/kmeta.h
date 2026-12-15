@@ -27,9 +27,24 @@
 #define KMETA_MAGIC        0x4154454du   /* "META" little-endian */
 #define KMETA_VERSION      1u
 #define KMETA_MAX_PARAMS   32u
-#define KMETA_MAX_SSBO     8u
+#define KMETA_MAX_SSBO     16u
 #define KMETA_NAME_MAX     128u
 #define KMETA_PARAM_BASE   0x160u
+
+/* Target scalar ABI shared by the frontend type system and codegen.  These
+ * are the *target's* widths, never the host's sizeof: both current targets
+ * (sm_87, a690) use 8-byte pointers and 8-byte size_t/ptrdiff_t.  64-bit
+ * arithmetic has no lowering path yet, so codegen keeps the 32-bit mapping
+ * but declares the narrowing per kernel instead of changing width silently. */
+#define KMETA_PTR_BYTES    8u
+#define KMETA_SIZE_T_BYTES 8u
+#define KMETA_INT64_BYTES  8u
+#define KMETA_FP64_BYTES   8u
+
+/* GLSL profile codegen emits; the backend frontend context must match it. */
+#define KMETA_GLSL_ES310    0u
+#define KMETA_GLSL_DESK450  1u
+#define KMETA_GLSL_ES320    2u
 
 /* param flag bits (shared with q8b_kuda_image.h Q8B_KUDA_PARAM_ROWS) */
 #define KMETA_PARAM_ROWS   1u            /* a row count; rows_per_group launch */

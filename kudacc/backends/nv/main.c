@@ -27,6 +27,7 @@
 #include <stdarg.h>
 
 #include "kmeta.h"
+#include "kcaps.h"
 #include "pglcompiler_frontend.h"
 #include "nv_backend.h"
 #include "nv_cubin.h"
@@ -146,16 +147,69 @@ static void lower_block_dim(nir_shader *nir, const uint32_t byte[3])
     }
 }
 
+/* The single capability declaration for this target.  Status is per
+ * dimension: a hardware bit or an in-tree encoder is not "implemented", and
+ * nothing here claims a feature the pipeline does not carry end to end. */
+static void emit_caps(void)
+{
+    struct kcaps c;
+    memset(&c, 0, sizeof c);
+    c.target = "orin.nano";
+    c.arch = "sm_87";
+    c.backend = "kudacc-nv";
+    c.container = "cubin";
+    c.glsl_profile = "320 es";
+    c.pointer_bytes = 8;
+    c.param_base = KMETA_PARAM_BASE;
+    c.max_params = KMETA_MAX_PARAMS;
+    c.max_ssbo = NV_MAX_SSBO;
+    c.cb0_bytes = NV_CB0_SIZE;
+    c.shared_bytes = 48u * 1024u;   /* nv_be_compile_compute shared gate */
+    c.warp_lanes = 32;              /* CUDA logical warp */
+    c.subgroup_lanes = 32;          /* GA10B physical warp */
+
+    /* int64/fp64/fp16: SASS has the instructions, but no lowering path is
+     * wired through codegen -> NIR -> backend, so compiler/runtime/tested
+     * stay 0.  Atomics: no codegen emission at all. */
+    c.feat[KCAP_INT64].hw = 1;
+    c.feat[KCAP_FP64].hw = 1;
+    c.feat[KCAP_FP16].hw = 1;
+    c.feat[KCAP_ATOMICS].hw = 1;
+    /* shuffle: emitted as subgroupShuffle, but the CUDA mask/width are
+     * dropped, so the semantics are not preserved end to end. */
+    /* Divergent-flow shuffle lowering is a configuration decision, not a
+     * fixed target property: declare what this build actually does. */
+    c.feat[KCAP_DIV_SHFL].hw = 1;
+    {
+        const char *e = getenv("KUDACC_DIV_SHFL");
+        c.feat[KCAP_DIV_SHFL].compiler = (e && e[0] == '1') ? 1 : 0;
+    }
+    c.feat[KCAP_WARP_SHUFFLE].hw = 1;
+    c.feat[KCAP_WARP_SHUFFLE].compiler = 1;
+    c.feat[KCAP_WARP_SHUFFLE].runtime = 1;
+    /* WMMA/ldmatrix/cp.async/inline PTX: mma.h is a stub and kfe rejects
+     * inline asm, so only the hardware dimension is set. */
+    c.feat[KCAP_WMMA].hw = 1;
+    c.feat[KCAP_INLINE_PTX].hw = 1;
+    kcaps_emit_json(&c, stdout);
+}
+
 int main(int argc, char **argv)
 {
-    const char *inpath = NULL, *outpath = NULL;
+    const char *inpath = NULL, *outpath = NULL, *reportpath = NULL;
+    struct kcap_list report;
+    memset(&report, 0, sizeof report);
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "-o") && i + 1 < argc) outpath = argv[++i];
+        if (!strcmp(argv[i], "--caps")) { emit_caps(); return 0; }
+        else if (!strcmp(argv[i], "-o") && i + 1 < argc) outpath = argv[++i];
+        else if (!strcmp(argv[i], "--report") && i + 1 < argc)
+            reportpath = argv[++i];
         else if (!inpath) inpath = argv[i];
         else die("unexpected argument %s", argv[i]);
     }
     if (!inpath || !outpath)
-        die("usage: kudacc-nv <sidecar.kmeta> -o <out.cubin>");
+        die("usage: kudacc-nv <sidecar.kmeta> -o <out.cubin> "
+            "[--report <file>] [--caps]");
 
     size_t sc_n = 0;
     uint8_t *sc = read_file(inpath, &sc_n);
@@ -192,8 +246,12 @@ int main(int argc, char **argv)
 
         char log[4096] = {0};
         struct pglc_fe_shaders *sh = NULL;
-        if (!pglc_fe_compile_compute(src, nv_be_nir_options(), &sh,
-                                     log, sizeof(log)))
+        /* NV profile: GLSL ES 3.20 (desktop 450 is blocked by the vendored
+         * frontend's undefined HAVE_OPENGL).  SSBO limits are set explicitly
+         * so a future desktop profile cannot silently fall back to 4/4096. */
+        if (!pglc_fe_compile_compute_profile(src, nv_be_nir_options(),
+                                             320, true, NV_MAX_SSBO,
+                                             1u << 27, &sh, log, sizeof(log)))
             die("%s: frontend: %s", r.name, log);
         nir_shader *cs = pglc_fe_nir(sh, PGLC_STAGE_COMPUTE);
         if (!cs) die("%s: no compute NIR", r.name);
@@ -222,7 +280,13 @@ int main(int argc, char **argv)
         if (!nv_be_compile_compute(cs, &be, NV_MAX_SSBO, log, sizeof(log)))
             die("%s: backend: %s", r.name, log);
         if (be.skipped) {
-            fprintf(stderr, "%s: skipping kernel: %s\n", r.name, log);
+            /* The only skip this backend produces is the static-shared gate.
+             * Anything else is an unattributed loss and must fail the build
+             * rather than silently shrink the container. */
+            if (!strstr(log, "exceeds the 48KB"))
+                die("%s: unattributed backend skip: %s", r.name, log);
+            fprintf(stderr, "%s: decline shared_cap: %s\n", r.name, log);
+            kcap_list_add(&report, r.name, KCAP_DECLINE, KCAP_SHARED_CAP, log);
             continue;
         }
 
@@ -283,6 +347,7 @@ int main(int argc, char **argv)
         free(st.uniform_bindings);
         pglc_fe_shaders_free(sh);
         free(src);
+        kcap_list_add(&report, r.name, KCAP_EMIT, -1, NULL);
         /* be.bin ownership moves into ks[ki]; free the rest of be */
         be.bin = NULL;
         nv_be_result_free(&be);
@@ -305,6 +370,9 @@ int main(int argc, char **argv)
 
     for (uint32_t ki = 0; ki < ko; ki++)
         free((void *)ks[ki].sass);
+    if (reportpath && kcap_report_write(&report, reportpath))
+        die("cannot write report %s", reportpath);
+    kcap_list_free(&report);
     free(ks);
     free(params);
     free(out);
