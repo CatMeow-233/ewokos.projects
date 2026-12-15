@@ -148,6 +148,7 @@ struct kfe_stmt {
     kfe_expr   *init;
     int         is_array;
     int         array_len;
+    int         is_extern_shared; /* extern __shared__ T name[];             */
     int         sym;            /* assigned symbol slot                     */
 
     /* S_BLOCK */
@@ -178,6 +179,7 @@ struct kfe_symbol {
     int         is_param;
     int         is_array;   /* aggregate stored in frame; value is pointer  */
     int         array_dim1; /* 2D array inner extent (flattened); 0 = 1D    */
+    int         is_extern_shared; /* dynamic shared memory (extern __shared__) */
     int         param_index;
     int         hidden;     /* name closed by scope_leave; slot stays live  */
 };
@@ -208,6 +210,7 @@ typedef struct kfe_global {
     void       *data;       /* owned storage                                */
     int         size;
     int         is_array;
+    int         is_extern_shared; /* file-scope extern __shared__ T name[]; */
 } kfe_global;
 
 /* ---- program (translation unit) ----------------------------------------- */

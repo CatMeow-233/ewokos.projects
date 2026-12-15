@@ -484,7 +484,7 @@ static int parse_type(Parser *P, kfe_type *out, int *is_const)
                 t = td;
                 if (cconst) t.is_const = 1;
                 if (is_const) *is_const = cconst;
-                t.as = (t.pointer ? as : t.as);
+                if (as != KFE_AS_PRIVATE) t.as = as;
                 /* allow trailing '*' */
                 while (is_punct(P, P_MUL)) {
                     adv(P);
@@ -1328,6 +1328,9 @@ static kfe_type kfe_builtin_result_type(Parser *P, int id, kfe_expr **args, int 
         return mk_scalar(KFE_INT);
     case BI_BYTE_PERM:
         return mk_scalar(KFE_UINT);
+    case BI_DP4A:
+        return (nargs > 2 && args[2] && args[2]->type.base == KFE_UINT)
+               ? mk_scalar(KFE_UINT) : mk_scalar(KFE_INT);
     case BI_H2F: case BI_FDIV: case BI_FRCP:
         r = mk_scalar(KFE_FLOAT); r.vec = a0.vec; return r;
     case BI_F2H: case BI_USHORT_AS_HALF:
@@ -1339,6 +1342,51 @@ static kfe_type kfe_builtin_result_type(Parser *P, int id, kfe_expr **args, int 
         return (nargs > 1 && args[1]) ? args[1]->type : a0;
     case BI_MAKE_VEC:
         return a0;  /* concrete vector type already set at the call site */
+    case BI_ATOMIC_ADD:
+    case BI_ATOMIC_SUB:
+    case BI_ATOMIC_EXCH:
+    case BI_ATOMIC_MIN:
+    case BI_ATOMIC_MAX:
+    case BI_ATOMIC_AND:
+    case BI_ATOMIC_OR:
+    case BI_ATOMIC_XOR:
+    case BI_ATOMIC_CAS:
+        r = a0; r.pointer = 0; r.is_const = 0; return r;
+    case BI_BALLOT_SYNC:
+    case BI_ACTIVEMASK:
+    case BI_FLOAT_AS_UINT:
+    case BI_BREV:
+        return mk_scalar(KFE_UINT);
+    case BI_ANY_SYNC:
+    case BI_ALL_SYNC:
+    case BI_FLOAT_AS_INT:
+    case BI_FFS:
+    case BI_POPCLL:
+    case BI_CLZLL:
+        return mk_scalar(KFE_INT);
+    case BI_INT_AS_FLOAT:
+    case BI_UINT_AS_FLOAT:
+    case BI_LOW2FLOAT:
+    case BI_HIGH2FLOAT:
+        return mk_scalar(KFE_FLOAT);
+    case BI_LOW2HALF:
+    case BI_HIGH2HALF:
+    case BI_HADD:
+    case BI_HSUB:
+    case BI_HMUL:
+    case BI_HFMA:
+        return mk_scalar(KFE_HALF);
+    case BI_HALVES2HALF2:
+    case BI_FLOAT22HALF2:
+    case BI_FLOAT2HALF2:
+    case BI_HADD2:
+    case BI_HSUB2:
+    case BI_HMUL2:
+    case BI_HFMA2:
+    case BI_HNEG2:
+        r = mk_scalar(KFE_HALF); r.vec = 2; return r;
+    case BI_HALF22FLOAT2:
+        r = mk_scalar(KFE_FLOAT); r.vec = 2; return r;
     /* everything else: result shape follows the widest argument.  OpenCL-C
      * broadcasts scalar operands against vector ones, so a mixed call such as
      * fma(float, float4, float4) yields float4 -- not the first arg's scalar
@@ -1506,7 +1554,7 @@ static kfe_stmt *parse_local_decl(Parser *P, kfe_type base, int is_const)
     for (;;) {
         kfe_type t = base;
         char *name;
-        int is_array = 0, alen = 0, dim1 = 0, elem, bytesz, sym;
+        int is_array = 0, alen = 0, dim1 = 0, is_extern_sh = 0, elem, bytesz, sym;
         kfe_stmt *s;
         if (first) { t.pointer = base_ptr; first = 0; }
         while (is_punct(P, P_MUL)) {
@@ -1517,31 +1565,40 @@ static kfe_stmt *parse_local_decl(Parser *P, kfe_type base, int is_const)
         name = expect_ident(P, "variable name");
         if (!name) return NULL;
         if (eat_punct(P, P_LBRACK)) {
-            kfe_expr *sze; long long v;
             is_array = 1;
-            sze = parse_assignment(P);
-            if (sze && const_int(sze, &v) && v > 0 && v <= 65536) alen = (int)v;
-            else { perr(P, "array size must be a positive constant"); return NULL; }
-            expect_punct(P, P_RBRACK, "']'");
-            if (eat_punct(P, P_LBRACK)) {
-                /* 2D array: flatten to alen*dim1; indexing folds i*dim1+j */
-                kfe_expr *sze2; long long v2;
-                sze2 = parse_assignment(P);
-                if (sze2 && const_int(sze2, &v2) && v2 > 0 && v2 <= 65536) {
-                    dim1 = (int)v2; alen *= dim1;
-                } else { perr(P, "array size must be a positive constant"); return NULL; }
+            if (t.as == KFE_AS_LOCAL && is_punct(P, P_RBRACK)) {
+                /* Dynamic shared memory: extern __shared__ T name[]; */
+                adv(P);
+                is_extern_sh = 1;
+                alen = 0;
+            } else {
+                kfe_expr *sze; long long v;
+                sze = parse_assignment(P);
+                if (sze && const_int(sze, &v) && v > 0 && v <= 65536) alen = (int)v;
+                else { perr(P, "array size must be a positive constant"); return NULL; }
                 expect_punct(P, P_RBRACK, "']'");
+                if (eat_punct(P, P_LBRACK)) {
+                    /* 2D array: flatten to alen*dim1; indexing folds i*dim1+j */
+                    kfe_expr *sze2; long long v2;
+                    sze2 = parse_assignment(P);
+                    if (sze2 && const_int(sze2, &v2) && v2 > 0 && v2 <= 65536) {
+                        dim1 = (int)v2; alen *= dim1;
+                    } else { perr(P, "array size must be a positive constant"); return NULL; }
+                    expect_punct(P, P_RBRACK, "']'");
+                }
             }
         }
         elem = kfe_type_size(&t);
         if (elem <= 0) elem = 1;
-        bytesz = is_array ? elem * alen : elem;
+        bytesz = is_extern_sh ? 0 : (is_array ? elem * alen : elem);
         sym = add_symbol(P, name, t, is_array, bytesz, 0);
         if (sym < 0) return NULL;
         P->curfn->syms[sym].array_dim1 = dim1;
+        P->curfn->syms[sym].is_extern_shared = is_extern_sh;
         s = new_stmt(S_DECL);
         s->type = t; s->name = dupstr(name); s->sym = sym;
         s->is_array = is_array; s->array_len = alen;
+        s->is_extern_shared = is_extern_sh;
         if (eat_punct(P, P_ASSIGN)) {
             if (is_punct(P, P_LBRACE)) {
                 kfe_expr *e = new_expr(E_COMPOUND);
@@ -1900,7 +1957,9 @@ static void parse_global_var(Parser *P, kfe_type base, char *firstname)
                 init = parse_assignment(P);
             }
         }
-        add_global(P, name, t, is_array, bytesz, init);
+        int gi = add_global(P, name, t, is_array, bytesz, init);
+        if (gi >= 0 && t.as == KFE_AS_LOCAL && is_array && alen == 0)
+            P->prog->globals[gi].is_extern_shared = 1;
         firstname = NULL;
         if (eat_punct(P,P_COMMA)) {
             firstname = expect_ident(P,"global name");
@@ -1927,6 +1986,7 @@ static void seed_constants(Parser *P)
     add_const_int(P, "CHAR_MIN", -128);
     add_const_int(P, "CLK_LOCAL_MEM_FENCE", 1);
     add_const_int(P, "CLK_GLOBAL_MEM_FENCE", 2);
+    add_const_int(P, "warpSize", 32);
 }
 
 /* __launch_bounds__(maxThreads[, minBlocksPerSM]) -> pending reqd wg size.

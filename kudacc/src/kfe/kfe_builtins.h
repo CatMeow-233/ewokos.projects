@@ -62,7 +62,52 @@ typedef enum {
     BI_HALF_AS_USHORT,  /* __half_as_ushort(h)                                */
     BI_FDIV,            /* __fdividef(a,b): fast divide                       */
     BI_FRCP,            /* __frcp_rn / rcp                                    */
-    BI_MAKE_VEC         /* make_floatN / make_intN / make_uintN constructors  */
+    BI_MAKE_VEC,        /* make_floatN / make_intN / make_uintN constructors  */
+    BI_ATOMIC_ADD,      /* atomicAdd(ptr, val)                                */
+    BI_ATOMIC_SUB,      /* atomicSub(ptr, val)                                */
+    BI_ATOMIC_EXCH,     /* atomicExch(ptr, val)                               */
+    BI_ATOMIC_MIN,      /* atomicMin(ptr, val)                                */
+    BI_ATOMIC_MAX,      /* atomicMax(ptr, val)                                */
+    BI_ATOMIC_AND,      /* atomicAnd(ptr, val)                                */
+    BI_ATOMIC_OR,       /* atomicOr(ptr, val)                                 */
+    BI_ATOMIC_XOR,      /* atomicXor(ptr, val)                                */
+    BI_ATOMIC_CAS,      /* atomicCAS(ptr, cmp, val)                           */
+
+    /* warp vote / mask */
+    BI_BALLOT_SYNC,     /* __ballot_sync(mask, pred)                          */
+    BI_ANY_SYNC,        /* __any_sync(mask, pred)                             */
+    BI_ALL_SYNC,        /* __all_sync(mask, pred)                             */
+    BI_ACTIVEMASK,      /* __activemask()                                     */
+
+    /* bitcasts & bit manipulation */
+    BI_FLOAT_AS_INT,    /* __float_as_int(f)                                  */
+    BI_INT_AS_FLOAT,    /* __int_as_float(i)                                  */
+    BI_FLOAT_AS_UINT,   /* __float_as_uint(f)                                 */
+    BI_UINT_AS_FLOAT,   /* __uint_as_float(u)                                 */
+    BI_BREV,            /* __brev(u)                                          */
+    BI_FFS,             /* __ffs(i)                                           */
+    BI_POPCLL,          /* __popcll(ull)                                      */
+    BI_CLZLL,           /* __clzll(ll)                                        */
+
+    /* half & half2 arithmetic / pack-unpack (Zfh / Zvfh) */
+    BI_HALVES2HALF2,    /* __halves2half2(a, b)                               */
+    BI_LOW2FLOAT,       /* __low2float(h2)                                    */
+    BI_HIGH2FLOAT,      /* __high2float(h2)                                   */
+    BI_LOW2HALF,        /* __low2half(h2)                                     */
+    BI_HIGH2HALF,       /* __high2half(h2)                                    */
+    BI_FLOAT22HALF2,    /* __float22half2_rn(f2)                              */
+    BI_FLOAT2HALF2,     /* __float2half2_rn(f)                                */
+    BI_HALF22FLOAT2,    /* __half22float2(h2)                                 */
+    BI_HADD2,           /* __hadd2(a, b)                                      */
+    BI_HSUB2,           /* __hsub2(a, b)                                      */
+    BI_HMUL2,           /* __hmul2(a, b)                                      */
+    BI_HFMA2,           /* __hfma2(a, b, c)                                   */
+    BI_HNEG2,           /* __hneg2(a)                                         */
+    BI_HADD,            /* __hadd(a, b)                                       */
+    BI_HSUB,            /* __hsub(a, b)                                       */
+    BI_HMUL,            /* __hmul(a, b)                                       */
+    BI_HFMA,            /* __hfma(a, b, c)                                    */
+    BI_DP4A             /* __dp4a(a, b, c): 4-way 8-bit integer dot-add       */
 } kfe_builtin;
 
 /* Resolve a builtin name to its id, or BI_NONE if the name is not a builtin.

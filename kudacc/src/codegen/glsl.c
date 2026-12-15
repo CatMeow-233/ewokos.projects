@@ -1078,8 +1078,8 @@ static int ecall_builtin(gctx *c, kfe_expr *e)
         gf(c, "))");
         return 0;
     }
-    case BI_BYTE_PERM: case BI_SYNCWARP:
-        DECLINE("byte_perm/syncwarp (extension section)");
+    case BI_BYTE_PERM: case BI_SYNCWARP: case BI_DP4A:
+        DECLINE("byte_perm/syncwarp/dp4a (extension section)");
 
     default:
         DECLINE("unsupported CUDA builtin");
