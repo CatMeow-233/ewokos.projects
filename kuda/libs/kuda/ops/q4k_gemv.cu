@@ -302,17 +302,28 @@ __device__ static inline int t4_scale(uint4 h, int j)
 {
     if (j < 4)
         return (int)((h.y >> (8 * j)) & 63u);
-    int sh = 8 * (j - 4);
-    return (int)(((h.w >> sh) & 0xFu) | (((h.y >> sh) >> 6 & 3u) << 4));
+    /* same folding as the mins: one word shared by all four high sub-blocks */
+    uint32_t u = (h.w & 0x0f0f0f0fu) | ((h.y >> 2) & 0x30303030u);
+    return (int)((u >> (8 * (j - 4))) & 63u);
 }
 
+/* The 6-bit mins use two layouts: sub-blocks 0..3 are the low 6 bits of each
+ * h.z byte; 4..7 combine h.w's high nibble with h.z bits 6-7.  Folding both
+ * into one word lets a caller pick the layout once (t is lane-invariant)
+ * instead of computing both arms on every call. */
+__device__ static inline uint32_t t4_msrc(uint4 h, int t)
+{
+    uint32_t u = ((h.w >> 4) & 0x0f0f0f0fu) | ((h.z >> 2) & 0x30303030u);
+    return t < 2 ? h.z : u;
+}
+__device__ static inline float t4_minf(uint32_t src, int t, int c)
+{
+    return (float)((src >> (16 * (t & 1) + 8 * c)) & 63u);
+}
 /* 6-bit min of sub-block 2t+c of the lane (t = lane & 3, variable) */
 __device__ static inline float t4_min(uint4 h, int t, int c)
 {
-    int sh = 16 * (t & 1) + 8 * c;
-    uint32_t lo = (h.z >> sh) & 63u;
-    uint32_t hi = ((h.w >> sh) >> 4 & 0xFu) | (((h.z >> sh) >> 6 & 3u) << 4);
-    return (float)(t < 2 ? lo : hi);
+    return t4_minf(t4_msrc(h, t), t, c);
 }
 
 #define T4_PAIR(p) do { \
@@ -476,8 +487,9 @@ __device__ __forceinline__ void t4_run(const uint8_t *W0, float *y0, int N0,
                 T4_PAIR(2);
                 T4_PAIR(3);
                 float xa = X[b * 8 + 2 * t], xb = X[b * 8 + 2 * t + 1];
-                float mt0 = t4_min(h0, t, 0) * xa + t4_min(h0, t, 1) * xb;
-                float mt1 = t4_min(h1, t, 0) * xa + t4_min(h1, t, 1) * xb;
+                uint32_t ms0 = t4_msrc(h0, t), ms1 = t4_msrc(h1, t);
+                float mt0 = t4_minf(ms0, t, 0) * xa + t4_minf(ms0, t, 1) * xb;
+                float mt1 = t4_minf(ms1, t, 0) * xa + t4_minf(ms1, t, 1) * xb;
                 float sc = XS[b] * pw;
                 ra0 += qk_h2f_hw(h0.x & 0xffffu) * (sc * (float)acc0) -
                        qk_h2f_hw(h0.x >> 16) * mt0;
@@ -668,8 +680,9 @@ __device__ __forceinline__ void t4_runT(const uint8_t *W, float *y, int N,
                 float dm0 = qk_h2f_hw(h0.x >> 16);
                 float d1 = qk_h2f_hw(h1.x & 0xffffu);
                 float dm1 = qk_h2f_hw(h1.x >> 16);
-                float n00 = t4_min(h0, t, 0), n01 = t4_min(h0, t, 1);
-                float n10 = t4_min(h1, t, 0), n11 = t4_min(h1, t, 1);
+                uint32_t ms0 = t4_msrc(h0, t), ms1 = t4_msrc(h1, t);
+                float n00 = t4_minf(ms0, t, 0), n01 = t4_minf(ms0, t, 1);
+                float n10 = t4_minf(ms1, t, 0), n11 = t4_minf(ms1, t, 1);
                             for (int c = 0; c < T; c++) {
                     float xa = X[c * SEG * 8 + b * 8 + 2 * t];
                     float xb = X[c * SEG * 8 + b * 8 + 2 * t + 1];

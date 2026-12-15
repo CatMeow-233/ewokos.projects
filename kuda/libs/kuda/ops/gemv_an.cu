@@ -260,8 +260,9 @@ __device__ __forceinline__ void q4k_ffn_an_body(const uint8_t *Wg,
                 T4_PAIR(2);
                 T4_PAIR(3);
                 float xa = X[b * 8 + 2 * t], xb = X[b * 8 + 2 * t + 1];
-                float mt0 = t4_min(h0, t, 0) * xa + t4_min(h0, t, 1) * xb;
-                float mt1 = t4_min(h1, t, 0) * xa + t4_min(h1, t, 1) * xb;
+                uint32_t ms0 = t4_msrc(h0, t), ms1 = t4_msrc(h1, t);
+                float mt0 = t4_minf(ms0, t, 0) * xa + t4_minf(ms0, t, 1) * xb;
+                float mt1 = t4_minf(ms1, t, 0) * xa + t4_minf(ms1, t, 1) * xb;
                 float sc = XS[b] * pw;
                 ra0 += qk_h2f_hw(h0.x & 0xffffu) * (sc * (float)acc0) -
                        qk_h2f_hw(h0.x >> 16) * mt0;
