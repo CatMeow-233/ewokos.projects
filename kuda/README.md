@@ -16,12 +16,16 @@ QMD builder and API dispatch are fully functional without a GPU.
 Not implemented: PTX JIT (compile offline with the in-house `kudacc` or
 `nvcc -cubin`), arrays/textures, graphics interop, unified memory, IPC.
 
-Hardware paths: the Adreno 690 BSP (`hardwares/qcom/8gen3`) runs real GPU
-launches but has no graph callbacks, so graph instantiation there returns
-`KUDA_ERROR_NOT_SUPPORTED` (build and capture still work). The Orin Nano
-KUDA BSP (`hardwares/nvidia/orin.nano/system/libs/kuda`) fills the graph
-callbacks over the `ga10b` driver: instantiation pre-builds QMD templates
-per node and a graph exec replays the batch with one doorbell. See wiki
+Hardware paths: every shipped BSP fills the graph callbacks — no
+`NOT_SUPPORTED` degradation on any of them. The Orin Nano KUDA BSP
+(`hardwares/nvidia/orin.nano/system/libs/kuda`) does it over the `ga10b`
+driver: instantiation pre-builds QMD templates per node and a graph exec
+replays the batch with one doorbell. The Adreno 690 BSP
+(`hardwares/qcom/8gen3`), the SpacemiT K3 RVV BSP
+(`hardwares/spacemit/k3/system/libs/kuda`) and the A210 TORQ BSP
+(`hardwares/zhihe/a210/system/libs/kuda`) replay the ordered launches
+through their own regular launch dispatch (driver batching included on
+Adreno), so one `kuGraphLaunch` runs the whole batch in order. See wiki
 chapter 32 (`docs/wiki/32-kuda-graph.md`) for the full graph walkthrough.
 
 Deviations from NVIDIA: the current context is process-wide (not
