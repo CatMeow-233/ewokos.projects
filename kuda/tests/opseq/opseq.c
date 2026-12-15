@@ -1559,15 +1559,17 @@ int main(int argc, char **argv)
             W[i] = (float)((xr() % 2000) - 1000) * 0.001f;
         for (int i = 0; i < K; i++)
             x[i] = (float)((xr() % 2000) - 1000) * 0.001f;
-        double ref[4];
+        double ref[4], ref_add[4];
         for (int i = 0; i < 4; i++) {
-            double a = 0.0;
-            for (int k = 0; k < K; k++)
+            double a = 0.0, b = 0.0;
+            for (int k = 0; k < K; k++) {
                 a += (double)W[(size_t)i * K + k] * x[k];
-            ref[i] = a;
+                b += (double)W[(size_t)i * K + k];
+            }
+            ref[i] = a; ref_add[i] = b;
         }
-        const char *kn[8] = { "p_h2f_fixbreak", "p_h2f_bounded", "p_h2f_noguard", "p_flat", "p_if", "p_outer", "p_if_warp", "p_multi11" };
-        for (int t = 0; t < 8; t++) {
+        const char *kn[13] = { "p_dbl_cst", "p_dbl_rt", "p_dbl_one", "p_dbl_seed", "p_dbl_add", "p_h2f_fixbreak", "p_h2f_bounded", "p_h2f_noguard", "p_flat", "p_if", "p_outer", "p_if_warp", "p_multi11" };
+        for (int t = 0; t < 13; t++) {
             struct ctx c;
             ctx_init(&c);
             c.name = kn[t];
@@ -1606,7 +1608,7 @@ int main(int argc, char **argv)
                     if (((float *)c.hout[t == 7 ? 1 : 2])[i] != snap[i]) nd = 1;
             }
             printf("  %-10s y0=%.6f ref0=%.6f y1=%.6f y2=%.6f y3=%.6f%s\n",
-                   kn[t], g[0], ref[0], g[1], g[2], g[3],
+                   kn[t], g[0], strcmp(kn[t],"p_dbl_add")==0 ? ref_add[0] : strcmp(kn[t],"p_dbl_cst")==0 ? 3.5 : (strcmp(kn[t],"p_dbl_rt")==0||strcmp(kn[t],"p_dbl_one")==0) ? (double)W[0] : strcmp(kn[t],"p_dbl_seed")==0 ? (double)W[0]+1.0 : ref[0], g[1], g[2], g[3],
                    nd ? "  NONDET" : "");
             ctx_free(&c);
         }

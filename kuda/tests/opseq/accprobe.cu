@@ -20,6 +20,72 @@ __global__ void p_flat(const float *W, const float *x, float *y, int N, int K)
     y[i] = acc;
 }
 
+/* fp64 bisect 1: constant -> double -> float.  No load, no add. */
+__global__ void p_dbl_cst(const float *W, const float *x, float *y, int N, int K)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    double a = 3.5;
+    y[i] = (float)a;
+}
+
+/* fp64 bisect 2: float -> double -> float.  Both conversions, no arithmetic. */
+__global__ void p_dbl_rt(const float *W, const float *x, float *y, int N, int K)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    double a = (double)W[(size_t)i * K];
+    y[i] = (float)a;
+}
+
+/* fp64 bisect 4: seeded accumulator -- distinguishes a no-op DADD from a
+ * DADD that returns zero. */
+__global__ void p_dbl_seed(const float *W, const float *x, float *y, int N, int K)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    double a = 1.0;
+    a += (double)W[(size_t)i * K];
+    y[i] = (float)a;
+}
+
+/* fp64 bisect 3: one DADD, no loop, no phi. */
+__global__ void p_dbl_one(const float *W, const float *x, float *y, int N, int K)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    double a = 0.0;
+    a += (double)W[(size_t)i * K];
+    y[i] = (float)a;
+}
+
+/* fp64 isolation A: pure double accumulation of float inputs -- the exact
+ * shape route_topk uses (no multiply, no divide). */
+__global__ void p_dbl_add(const float *W, const float *x, float *y, int N, int K)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N)
+        return;
+    const float *w = W + (size_t)i * K;
+    double acc = 0.0;
+    for (int k = 0; k < K; k++)
+        acc += (double)w[k];
+    y[i] = (float)acc;
+}
+
+/* fp64 isolation B: double sum of products -- matches the harness reference */
+__global__ void p_dbl_fma(const float *W, const float *x, float *y, int N, int K)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N)
+        return;
+    const float *w = W + (size_t)i * K;
+    double acc = 0.0;
+    for (int k = 0; k < K; k++)
+        acc += (double)w[k] * x[k];
+    y[i] = (float)acc;
+}
+
 /* suspect: acc carried through if(j&1) merge inside a loop */
 __global__ void p_if(const float *W, const float *x, float *y, int N, int K)
 {
