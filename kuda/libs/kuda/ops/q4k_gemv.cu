@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#ifdef KUDACC_PORTABLE
+#if defined(KUDACC_PORTABLE) && !defined(KUDACC_RV)
 /* one 16-byte quad = 4 words = 16 low-nibble weights (x0) + 16 high-nibble
  * weights (x1).  The 16-step loop is past the compiler's unroll cap, so it
  * stays rolled with one word live at a time (unrolled word-dot bodies spill
@@ -108,10 +108,12 @@ __device__ static inline float q4k_row_dot(const uint8_t *row, const float *x,
                                            int nb)
 {
 #ifdef KUDACC_PORTABLE
+#ifndef KUDACC_RV
     /* alignment probe: kudacc emits the real low byte-offset bits for &1/&2
      * over SSBO pointers; unaligned rows keep the byte-wise path */
     if ((((uintptr_t)row & 1u) | ((uintptr_t)row & 2u)) == 0u)
         return q4k_row_dot_w(row, x, nb);
+#endif
     float acc = 0.0f;
     for (int b = 0; b < nb; b++) {
         const uint8_t *blk = row + (size_t)b * 144;

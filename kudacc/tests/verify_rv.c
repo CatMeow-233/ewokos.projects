@@ -3431,6 +3431,55 @@ static int check_large_intdot_and_qwen3_attn(rv_mod *m)
             if (rel >= 1e-2f) fails++;
             free(W);
         }
+        /* q5k_gemv (64x1024 + invalid-K early-return guard) */
+        if (find_kernel(m, "q5k_gemv")) {
+            int nb = K / 256; size_t rb = (size_t)nb * 176u;
+            uint8_t *W = (uint8_t *)malloc((size_t)N * rb);
+            for (int r = 0; r < N; r++) {
+                float acc = 0.0f;
+                for (int b = 0; b < nb; b++) {
+                    uint8_t *blk = W + (size_t)r * rb + (size_t)b * 176u;
+                    uint16_t dh = f32_to_f16(0.025f + 0.004f * (float)((r + b) & 3));
+                    uint16_t dmh = f32_to_f16(0.01f + 0.002f * (float)((r + b) & 3));
+                    blk[0] = (uint8_t)(dh & 0xFF); blk[1] = (uint8_t)(dh >> 8);
+                    blk[2] = (uint8_t)(dmh & 0xFF); blk[3] = (uint8_t)(dmh >> 8);
+                    for (int i = 0; i < 12; i++) blk[4 + i] = (uint8_t)((r * 13 + b * 7 + i * 19 + 5) & 0xFF);
+                    for (int i = 0; i < 32; i++) blk[16 + i] = (uint8_t)((r * 17 + b * 23 + i * 31 + 3) & 0xFF);
+                    for (int i = 0; i < 128; i++) blk[48 + i] = (uint8_t)((r * 29 + b * 17 + i * 11) & 0xFF);
+                    float d = f16_to_f32(dh), dmin = f16_to_f32(dmh);
+                    const uint8_t *sc = blk + 4, *qh = blk + 16;
+                    for (int j = 0; j < 8; j++) {
+                        uint32_t su, mu;
+                        if (j < 4) { su = sc[j] & 63u; mu = sc[j + 4] & 63u; }
+                        else { su = (sc[j + 4] & 15u) | ((sc[j - 4] >> 6) << 4); mu = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4); }
+                        float ds = d * (float)su, mm = dmin * (float)mu;
+                        const uint8_t *q = blk + 48 + (j >> 1) * 32;
+                        const float *xj = x + b * 256 + j * 32;
+                        for (int l = 0; l < 32; l++) {
+                            int v = ((j & 1) ? (q[l] >> 4) : (q[l] & 0xF)) | (((qh[l] >> j) & 1) << 4);
+                            acc += (ds * (float)v - mm) * xj[l];
+                        }
+                    }
+                }
+                ref[r] = acc;
+            }
+            const uint8_t *Wp = W; const float *xp = x; float *yp = y;
+            void *args[5] = { &Wp, &xp, &yp, &N, &K };
+            launch_kernel(m, "q5k_gemv", 4, 1, 1, 256, 1, 1, args, 5);
+            float e = max_err(y, ref, N), mref = 1.0f;
+            for (int r = 0; r < N; r++) if (fabsf(ref[r]) > mref) mref = fabsf(ref[r]);
+            float rel = e / mref;
+            /* Also verify invalid K (not multiple of 256) returns early without overwriting y */
+            int badK = 100, guard_ok = 1;
+            y[0] = 777.0f;
+            void *bargs[5] = { &Wp, &xp, &yp, &N, &badK };
+            launch_kernel(m, "q5k_gemv", 1, 1, 1, 32, 1, 1, bargs, 5);
+            if (y[0] != 777.0f) guard_ok = 0;
+            printf("  %s: q5k_gemv(64x1024, RVV i8-dot, guard=%d) max_err=%.3e (rel=%.3e)\n",
+                   (rel < 1e-2f && guard_ok) ? "ok" : "FAIL", guard_ok, e, rel);
+            if (rel >= 1e-2f || !guard_ok) fails++;
+            free(W);
+        }
         /* q6k_gemv (64x1024) */
         {
             int nb = K / 256; size_t rb = (size_t)nb * 210u;
