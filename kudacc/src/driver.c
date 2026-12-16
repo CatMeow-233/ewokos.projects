@@ -429,6 +429,69 @@ static void keep_glsl(const uint8_t *sc, size_t n)
     }
 }
 
+static void run_preprocess(const struct opts *o, const char *incdir,
+                           const char *out_path, int define_rv)
+{
+    const char *av[MAX_EXTRA + 26];
+    static char incflag[PATH_MAX + 4];
+    int n = 0, j, st;
+    struct opts run_o = *o;
+
+    av[n++] = "cc";
+    av[n++] = "-E";
+    /* -C keeps comments: the frontend lexes them away, but scan_pragmas
+     * reads launch-shaping pragmas (q8b_rows_per_group / v3d_grid_stride)
+     * from the preprocessed text, so they must survive preprocessing. */
+    av[n++] = "-C";
+    av[n++] = "-nostdinc";
+    av[n++] = "-x";
+    av[n++] = "c++";
+    av[n++] = "-D__CUDACC__";
+    av[n++] = "-DKUDACC";
+    /* ops sources gate their tensor-core (mma.sync) fast path on this.
+     * KUDACC_TENSOR=1 opts into the IMMA lowering instead. */
+    if (!getenv("KUDACC_TENSOR"))
+        av[n++] = "-DKUDACC_PORTABLE";
+    /* Distinguish the RV64+RVV/IME2 target from V3D-only portable workarounds
+     * (e.g. V3D lacks warp shuffle / __shared__ and uses 212B Q6_K word-loads). */
+    if (define_rv)
+        av[n++] = "-DKUDACC_RV";
+    snprintf(incflag, sizeof incflag, "-I%s", incdir);
+    av[n++] = incflag;
+    for (j = 0; j < o->nextra; j++) av[n++] = o->extra[j];
+    if (o->std) av[n++] = o->std;
+    av[n++] = o->input;
+    if (out_path) {
+        av[n++] = "-o";
+        av[n++] = out_path;
+    }
+    av[n] = NULL;
+    /* --dryrun still preprocesses (read-only analysis) so the frontend
+     * phases can run and the backend commands can be traced */
+    run_o.dryrun = 0;
+    st = run_cmd((char *const *)av, &run_o);
+    if (st != 0) die("preprocessing failed (%s -E)", "cc");
+}
+
+static kfe_program *parse_preprocessed(const struct opts *o, const char *pp_path,
+                                       uint8_t **src_out, size_t *src_n_out)
+{
+    char err[512];
+    kfe_program *prog;
+    *src_out = read_file(pp_path, src_n_out);
+    prog = kfe_parse((const char *)*src_out, err, sizeof err);
+    if (!prog)
+        die("%s: %s", o->input, err);
+    if (prog->warnings) {
+        size_t wl = strlen(prog->warnings);
+        fprintf(stderr, "kudacc: %s: warnings (line numbers in preprocessed TU):\n%s%s",
+                o->input, prog->warnings, (wl > 0 && prog->warnings[wl - 1] == '\n') ? "" : "\n");
+    }
+    if (o->verbose)
+        fprintf(stderr, "# kfe: %d functions parsed\n", prog->nfuncs);
+    return prog;
+}
+
 int main(int argc, char **argv)
 {
     struct opts o;
@@ -437,15 +500,15 @@ int main(int argc, char **argv)
     char nvpath[PATH_MAX], qcpath[PATH_MAX], rvpath[PATH_MAX + 16];
     char v3dpath[PATH_MAX];
     char work[PATH_MAX], base[128];
-    char pp[PATH_MAX], kmeta[PATH_MAX], rvmeta[PATH_MAX + 160];
+    char pp[PATH_MAX], rvpp[PATH_MAX + 160], kmeta[PATH_MAX], rvmeta[PATH_MAX + 160];
     char cubin[PATH_MAX], q8b[PATH_MAX], rvk[PATH_MAX + 160], v3d[PATH_MAX];
     char defout[256];
-    uint8_t *src, *sc = NULL, *rvsc = NULL;
+    uint8_t *src = NULL, *rv_src = NULL, *sc = NULL, *rvsc = NULL;
     uint8_t *nv_img = NULL, *qc_img = NULL, *rv_img = NULL, *v3d_img = NULL;
-    size_t src_n = 0, sc_n = 0, rvsc_n = 0, nv_n = 0, qc_n = 0, rv_n = 0, v3d_n = 0;
-    kfe_program *prog;
+    size_t src_n = 0, rv_src_n = 0, sc_n = 0, rvsc_n = 0, nv_n = 0, qc_n = 0, rv_n = 0, v3d_n = 0;
+    kfe_program *prog = NULL, *rv_prog = NULL;
     char err[512];
-    int st;
+    int st, want_gpu, has_rvpp = 0;
 
     parse_args(argc, argv, &o);
 
@@ -473,6 +536,7 @@ int main(int argc, char **argv)
         if (!mkdtemp(work)) die("mkdtemp: %s", strerror(errno));
     }
     snprintf(pp, sizeof pp, "%s/%s.i", work, base);
+    snprintf(rvpp, sizeof rvpp, "%s/%s.rv.i", work, base);
     snprintf(kmeta, sizeof kmeta, "%s/%s.kmeta", work, base);
     snprintf(rvmeta, sizeof rvmeta, "%s/%s.rvmeta", work, base);
     snprintf(cubin, sizeof cubin, "%s/%s.cubin", work, base);
@@ -480,67 +544,19 @@ int main(int argc, char **argv)
     snprintf(rvk, sizeof rvk, "%s/%s.rvk", work, base);
     snprintf(v3d, sizeof v3d, "%s/%s.v3d", work, base);
 
+    want_gpu = o.want_nv || o.want_qc || o.want_v3d;
+
     /* phase 1: preprocess with the freestanding stub headers.  KUDA_SIM is
-     * deliberately NOT defined: kudacc always compiles the GPU branch. */
-    {
-        const char *av[MAX_EXTRA + 24];
-        int n = 0, j;
-        av[n++] = "cc";
-        av[n++] = "-E";
-        /* -C keeps comments: the frontend lexes them away, but scan_pragmas
-         * reads launch-shaping pragmas (q8b_rows_per_group / v3d_grid_stride)
-         * from the preprocessed text, so they must survive preprocessing. */
-        av[n++] = "-C";
-        av[n++] = "-nostdinc";
-        av[n++] = "-x";
-        av[n++] = "c++";
-        av[n++] = "-D__CUDACC__";
-        av[n++] = "-DKUDACC";
-        /* ops sources gate their tensor-core (mma.sync) fast path on this.
-         * KUDACC_TENSOR=1 opts into the IMMA lowering instead. */
-        if (!getenv("KUDACC_TENSOR"))
-            av[n++] = "-DKUDACC_PORTABLE";
-        {
-            static char incflag[PATH_MAX + 4];
-            snprintf(incflag, sizeof incflag, "-I%s", incdir);
-            av[n++] = incflag;
-        }
-        for (j = 0; j < o.nextra; j++) av[n++] = o.extra[j];
-        if (o.std) av[n++] = o.std;
-        av[n++] = o.input;
-        if (o.mode == MODE_E) {
-            if (o.output) { av[n++] = "-o"; av[n++] = o.output; }
-        } else {
-            av[n++] = "-o";
-            av[n++] = pp;
-        }
-        av[n] = NULL;
-        /* --dryrun still preprocesses (read-only analysis) so the frontend
-         * phases can run and the backend commands can be traced */
-        {
-            struct opts run_o = o;
-            run_o.dryrun = 0;
-            st = run_cmd((char *const *)av, &run_o);
-        }
-        if (st != 0) die("preprocessing failed (%s -E)", "cc");
-        if (o.mode == MODE_E) return 0;
+     * deliberately NOT defined: kudacc always compiles the GPU/device branch. */
+    if (o.mode == MODE_E) {
+        run_preprocess(&o, incdir, o.output, o.want_rv && !want_gpu);
+        return 0;
     }
 
-    /* phase 2: CUDA frontend */
-    src = read_file(pp, &src_n);
-    prog = kfe_parse((const char *)src, err, sizeof err);
-    if (!prog)
-        die("%s: %s", o.input, err);
-    if (prog->warnings) {
-        size_t wl = strlen(prog->warnings);
-        fprintf(stderr, "kudacc: %s: warnings (line numbers in preprocessed TU):\n%s%s",
-                o.input, prog->warnings, (wl > 0 && prog->warnings[wl - 1] == '\n') ? "" : "\n");
-    }
-    if (o.verbose)
-        fprintf(stderr, "# kfe: %d functions parsed\n", prog->nfuncs);
-
-    /* phase 3a: GLSL + metadata sidecar (for GPU targets: nv / qc / v3d) */
-    if (o.want_nv || o.want_qc || o.want_v3d) {
+    /* phase 2 + 3a: GPU targets (nv / qc / v3d) preprocess without KUDACC_RV */
+    if (want_gpu) {
+        run_preprocess(&o, incdir, pp, 0);
+        prog = parse_preprocessed(&o, pp, &src, &src_n);
         sc = kudacc_glsl_sidecar(prog, &sc_n, err, sizeof err);
         if (!sc)
             die("%s: %s", o.input, err);
@@ -556,12 +572,16 @@ int main(int argc, char **argv)
         if (o.keep && !o.dryrun) keep_glsl(sc, sc_n);
     }
 
-    /* phase 3b: RV64 C/RVV + rvmeta sidecar (for RISC-V target) */
+    /* phase 2 + 3b: RV64 C/RVV + rvmeta sidecar (preprocessed with KUDACC_RV) */
     if (o.want_rv) {
+        const char *rv_pp_path = want_gpu ? rvpp : pp;
         char rvwarn[4096];
         rvwarn[0] = 0;
+        run_preprocess(&o, incdir, rv_pp_path, 1);
+        if (want_gpu) has_rvpp = 1;
+        rv_prog = parse_preprocessed(&o, rv_pp_path, &rv_src, &rv_src_n);
         kudacc_rv_set_target(o.rv_target ? o.rv_target : "riscv64");
-        rvsc = kudacc_rv_sidecar(prog, &rvsc_n, err, sizeof err, rvwarn, sizeof rvwarn);
+        rvsc = kudacc_rv_sidecar(rv_prog, &rvsc_n, err, sizeof err, rvwarn, sizeof rvwarn);
         if (!rvsc)
             die("%s: %s", o.input, err);
         if (rvwarn[0])
@@ -697,6 +717,7 @@ int main(int argc, char **argv)
     /* cleanup */
     if (!o.keep) {
         unlink(pp);
+        if (has_rvpp) unlink(rvpp);
         if (sc) unlink(kmeta);
         if (rvsc) unlink(rvmeta);
         if (nv_img) unlink(cubin);
@@ -708,12 +729,14 @@ int main(int argc, char **argv)
         fprintf(stderr, "# intermediates kept in %s\n", work);
     }
     free(src);
+    free(rv_src);
     free(sc);
     free(rvsc);
     free(nv_img);
     free(qc_img);
     free(rv_img);
     free(v3d_img);
-    kfe_program_free(prog);
+    if (prog) kfe_program_free(prog);
+    if (rv_prog) kfe_program_free(rv_prog);
     return 0;
 }
