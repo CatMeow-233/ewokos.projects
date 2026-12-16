@@ -63,7 +63,7 @@ public:
 
 	void importBooks() {
 		fdialog.setInitPath("/");
-		fdialog.popup(this, 0, 0, "导入书籍", XWIN_STYLE_NORMAL);
+		fdialog.popup(this, 0, 0, "Import Books", XWIN_STYLE_NORMAL);
 		/* dialog runs its own WidgetWin theme: give it the CJK face too */
 		fdialog.getTheme()->loadSystem();
 		fdialog.getTheme()->setFont("system-cn", fdialog.getTheme()->basic.fontSize);
