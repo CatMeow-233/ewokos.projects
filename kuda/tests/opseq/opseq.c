@@ -1535,8 +1535,8 @@ int main(int argc, char **argv)
         for (int rep = 0; rep < 3; rep++) {
             if (run(&c, mp) == 0) {
                 unsigned *h = (unsigned *)c.hout[3];
-                printf("  gemv_timed N=%d K=%d grid=%u t0=%u t1=%u delta=%u\n",
-                       N, K, c.grid[0], h[0], h[1], h[2]);
+                printf("  gemv_timed N=%d K=%d grid=%u total=%u prologue=%u mainloop=%u\n",
+                       N, K, c.grid[0], h[2], h[3], h[4]);
             }
         }
         ctx_free(&c);

@@ -160,7 +160,7 @@ __device__ __forceinline__ void q4k_rope_an_body(ROPE_AN_PARAMS)
     if (K > KMAX)
         return;
     an_build<false>(res, add, s, gamma, K, eps, XN, red, NULL, NULL);
-    t4_run<8, 1>(W0, y0, N0, W1, y1, N1, W2, y2, N2, XN, K, 1, cs, hd);
+    t4_run<8, 1>(W0, y0, N0, W1, y1, N1, W2, y2, N2, XN, K, 1, cs, hd, NULL);
 }
 
 template<int KMAX>
@@ -175,7 +175,7 @@ __device__ __forceinline__ void q4q6_rope_an_body(ROPE_AN_PARAMS)
     int g4 = (N0 + 15) / 16 + (N1 + 15) / 16;
     int b4 = (g4 + wpb - 1) / wpb;
     if (blockIdx.x < b4) {
-        t4_run<8, 1>(W0, y0, N0, W1, y1, N1, NULL, NULL, 0, XN, K, 1, cs, hd);
+        t4_run<8, 1>(W0, y0, N0, W1, y1, N1, NULL, NULL, 0, XN, K, 1, cs, hd, NULL);
     } else {
         t6_run_at<8>(W2, y2, N2, NULL, NULL, 0, NULL, NULL, 0,
                      XN, K, 1, b4 * wpb);

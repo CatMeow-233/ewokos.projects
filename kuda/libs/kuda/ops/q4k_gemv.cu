@@ -459,7 +459,7 @@ __device__ __forceinline__ void t4_run(const uint8_t *W0, float *y0, int N0,
                                        const uint8_t *W1, float *y1, int N1,
                                        const uint8_t *W2, float *y2, int N2,
                                        const float *x, int K, int packed,
-                                       const float *cs, int hd)
+                                       const float *cs, int hd, unsigned *tsec)
 {
     __shared__ uint2 BT[SEG * 4 * 32];
     __shared__ float X[SEG * 8];
@@ -558,6 +558,9 @@ __device__ __forceinline__ void t4_run(const uint8_t *W0, float *y0, int N0,
             }
         }
         __syncthreads();
+#ifdef KUDACC_TIMING
+        if (blockIdx.x == 0 && threadIdx.x == 0) tsec[0] = clock();
+#endif
         for (int rg = warp; rg < groups; rg += nw) {
             const uint8_t *W = W0;
             float *y = y0;
@@ -1044,7 +1047,7 @@ __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
 __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
-    t4_run<32, 0>(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 0, NULL, 0);
+    t4_run<32, 0>(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 0, NULL, 0, NULL);
 }
 
 __global__ void q4k_gemv3(const uint8_t *W0, float *y0, int N0,
@@ -1052,7 +1055,7 @@ __global__ void q4k_gemv3(const uint8_t *W0, float *y0, int N0,
                           const uint8_t *W2, float *y2, int N2,
                           const float *x, int K)
 {
-    t4_run<32, 0>(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 0, NULL, 0);
+    t4_run<32, 0>(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 0, NULL, 0, NULL);
 }
 
 /* Upload-time layout: [16-row group][super-block][16 headers][4 pairs of
@@ -1061,7 +1064,7 @@ __global__ void q4k_gemv3(const uint8_t *W0, float *y0, int N0,
 __global__ void q4k_gemvr(const uint8_t *W, const float *x, float *y,
                           int N, int K)
 {
-    t4_run<32, 1>(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 1, NULL, 0);
+    t4_run<32, 1>(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 1, NULL, 0, NULL);
 }
 
 __global__ void q4k_gemv3r(const uint8_t *W0, float *y0, int N0,
@@ -1069,7 +1072,7 @@ __global__ void q4k_gemv3r(const uint8_t *W0, float *y0, int N0,
                            const uint8_t *W2, float *y2, int N2,
                            const float *x, int K)
 {
-    t4_run<32, 1>(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 1, NULL, 0);
+    t4_run<32, 1>(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 1, NULL, 0, NULL);
 }
 
 __global__ void q4k_gemv3r_rope(const uint8_t *W0, float *y0, int N0,
@@ -1078,7 +1081,7 @@ __global__ void q4k_gemv3r_rope(const uint8_t *W0, float *y0, int N0,
                                 const float *x, int K,
                                 const float *cs, int hd)
 {
-    t4_run<16, 1>(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 1, cs, hd);
+    t4_run<16, 1>(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 1, cs, hd, NULL);
 }
 
 /* Batched prefill: x holds T columns of K floats, y receives T columns of N. */
