@@ -1503,6 +1503,49 @@ int main(int argc, char **argv)
     ck(kuCtxCreate(&ctx, 0, 0), "kuCtxCreate");
     ck(kuCtxSetCurrent(ctx), "kuCtxSetCurrent");
 
+    if (argc > 2 && strcmp(argv[2], "gemvtime") == 0) {
+        CUmodule mp;
+        ck(kuModuleLoad(&mp, argv[1]), "kuModuleLoad gemvtime");
+        const int N = 2048, K = 2048, nb = K / 256;
+        size_t wb = (size_t)N * 144 * (size_t)nb;
+        uint8_t *W = (uint8_t *)malloc(wb);
+        for (size_t i = 0; i < wb; i++) W[i] = (uint8_t)(xr() & 0xff);
+        for (int r = 0; r < N; r++)
+            for (int bb = 0; bb < nb; bb++) {
+                uint8_t *b = W + ((size_t)r * nb + bb) * 144;
+                uint16_t one = 0x3c00, zero = 0;
+                memcpy(b, &one, 2); memcpy(b + 2, &zero, 2);
+                for (int j = 0; j < 12; j++) b[4 + j] = (uint8_t)(xr() % 64);
+            }
+        float *x = (float *)malloc((size_t)K * 4);
+        float *y = (float *)malloc((size_t)N * 4);
+        unsigned *o = (unsigned *)malloc(4096);
+        for (int i = 0; i < K; i++) x[i] = 0.001f * (float)(i % 37);
+        memset(y, 0, (size_t)N * 4);
+        memset(o, 0, 4096);
+        struct ctx c;
+        ctx_init(&c);
+        c.name = "gemv_timed";
+        c.block[0] = 256; c.grid[0] = (N / 16 + 7) / 8;
+        buf(&c, W, wb, 0);
+        buf(&c, x, (size_t)K * 4, 0);
+        buf(&c, y, (size_t)N * 4, 1);
+        si(&c, N); si(&c, K);
+        buf(&c, o, 4096, 1);
+        for (int rep = 0; rep < 3; rep++) {
+            if (run(&c, mp) == 0) {
+                unsigned *h = (unsigned *)c.hout[3];
+                printf("  gemv_timed N=%d K=%d grid=%u t0=%u t1=%u delta=%u\n",
+                       N, K, c.grid[0], h[0], h[1], h[2]);
+            }
+        }
+        ctx_free(&c);
+        free(W); free(x); free(y); free(o);
+        kuModuleUnload(mp);
+        kuCtxDestroy(ctx);
+        return 0;
+    }
+
     if (argc > 2 && strcmp(argv[2], "clock") == 0) {
         CUmodule mp;
         ck(kuModuleLoad(&mp, argv[1]), "kuModuleLoad clock");
