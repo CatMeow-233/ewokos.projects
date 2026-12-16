@@ -25,6 +25,7 @@
 #include <stdarg.h>
 
 #include "kmeta.h"
+#include "kmeta_contract.h"
 #include "pglcompiler_frontend.h"
 #include "nv_backend.h"
 #include "nv_cubin.h"
@@ -157,15 +158,18 @@ int main(int argc, char **argv)
 
     size_t sc_n = 0;
     uint8_t *sc = read_file(inpath, &sc_n);
+    /* Fail-closed consumer gate: refuse any sidecar violating the kmeta
+     * semantic contract (kmeta_contract.h C01..C15) before compiling it. */
+    {
+        struct kmeta_contract_report rep;
+        if (kmeta_contract_check(sc, sc_n, &rep) != 0) {
+            char det[256];
+            kmeta_contract_format(&rep, det, sizeof det);
+            die("kmeta contract violation: %s", det);
+        }
+    }
     struct kmeta_header h;
-    if (sc_n < sizeof h) die("truncated sidecar");
     memcpy(&h, sc, sizeof h);
-    if (h.magic != KMETA_MAGIC || h.version != KMETA_VERSION)
-        die("bad sidecar magic/version");
-    if (h.total_bytes != sc_n ||
-        sc_n < sizeof h + (size_t)h.kernel_count * sizeof(struct kmeta_kernel))
-        die("sidecar size mismatch");
-    if (h.kernel_count == 0) die("no kernels in sidecar");
     const uint8_t *payload = sc + sizeof h +
         (size_t)h.kernel_count * sizeof(struct kmeta_kernel);
 

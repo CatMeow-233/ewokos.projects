@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "codegen/rv_c.h"
+#include "rvmeta_contract.h"
 #include "rvk_image.h"
 
 /* Minimal ELF64 definitions (self-contained for Linux & macOS hosts) */
@@ -384,15 +385,18 @@ int main(int argc, char **argv)
     }
 
     sc = read_file(inpath, &sc_n);
-    if (sc_n < sizeof(mh)) die("truncated rvmeta sidecar");
+    /* Fail-closed consumer gate: the same R01..R12 semantic contract the
+     * producer enforced, re-checked on the received bytes before any record
+     * is consumed (mirrors the nv/qc/v3d kmeta gates). */
+    {
+        struct rvmeta_contract_report rep;
+        if (rvmeta_contract_check(sc, sc_n, &rep) != 0) {
+            char det[256];
+            rvmeta_contract_format(&rep, det, sizeof det);
+            die("rvmeta contract violation: %s", det);
+        }
+    }
     memcpy(&mh, sc, sizeof(mh));
-    if (mh.magic != RVMETA_MAGIC || mh.version != RVMETA_VERSION)
-        die("bad rvmeta magic/version");
-    if (mh.total_bytes != sc_n || mh.kernel_count == 0 ||
-        mh.kernel_count > RVK_MAX_KERNELS ||
-        mh.c_offset < sizeof(mh) + (size_t)mh.kernel_count * sizeof(*recs) ||
-        mh.c_offset + mh.c_bytes > sc_n)
-        die("rvmeta geometry mismatch");
     if (mh.flags & RVMETA_FLAG_STRICT_FP32)
         strict_fp32 = 1;
 

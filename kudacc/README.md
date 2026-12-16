@@ -49,20 +49,29 @@ fall back to plain RVV on older BSPs).
 Host clang/gcc only (no OrbStack/VM). Not part of the EwokOS target image.
 
 ```sh
-make            # bin/kudacc + bin/kudacc-nv + bin/kudacc-qc + bin/kudacc-rv
-make test       # host suites: test_kfe / test_scope / test_codegen / test_pack
-make check-ops  # compile scripts/ops_all.cu for the GPU targets + validate artifacts
+make            # bin/kudacc + bin/kudacc-nv + bin/kudacc-qc + bin/kudacc-v3d + bin/kudacc-rv
+make test       # host suites: test_kfe / test_scope / test_codegen / test_pack / test_contract / test_rv_contract
+make check-ops  # compile scripts/ops_all.cu for all four targets + validate artifacts
 make check-passes  # RV optimization pass-hit / soundness CI assertions
 make check-rv   # RV end-to-end: ops + 57 custom CUDA kernels under QEMU (VLEN 1024 & 256)
 ```
 
 `make check-ops` runs the whole device-compilation pipeline on the real ops TU
-(33 kernels) and validates each artifact against its loader contract:
+(58 kernels) and validates each artifact against its loader contract:
 
+- `bin/verify_kmeta` decides the kmeta **semantic contract** (rules C01–C15,
+  `src/kmeta_contract.c`) on the sidecar; the same checker gates the producer
+  (`kudacc_glsl_sidecar`) and all three GPU backends fail-closed. See wiki
+  §31.10 for the rule enumeration and the preservation argument.
+- `bin/verify_rvmeta` decides the RV **semantic contract** (rules R01–R12,
+  `src/rvmeta_contract.c`) on the rvmeta sidecar and its embedded C TU; the
+  same checker gates `kudacc_rv_sidecar` and `kudacc-rv` fail-closed.
 - `bin/verify_multi` parses the cubin with the **real** `projects/kuda`
   `cubin_parse` and checks every kernel's text/reg/exit/param-window fit.
 - `bin/verify_q8b` validates the Adreno image against the exact structural contract
   of the qcom8gen3 module loader (`kuda/src/image.c q8b_module_parse`).
+- `bin/verify_v3d` mirrors the raspi5 loader's structural validation and
+  cross-checks the V3D subset policy against the sidecar.
 
 Numerical on-device parity is hardware-gated (no Adreno model in QEMU; the
 q8b board has no host ssh route, the GA10B path runs via `projects/llm` on
@@ -195,6 +204,8 @@ src/codegen/rv_*.c    RV64/RVV C99 emission + analysis + SPMD/shared-mem/
                       reduction/quant-dot passes (RV path)
 src/codegen/targets/spacemit_ime2.c   SpacemiT IME2 target lowering
 src/kmeta.h           shared kernel-metadata sidecar format
+src/kmeta_contract.c  kmeta semantic contract: rule table C01–C15 + checker
+src/rvmeta_contract.c rvmeta semantic contract: rule table R01–R12 + checker
 src/kfatbin_pack.c    kudacc-side kfatbin packer
 backends/nv/main.c    kmeta → sm_87 multi-kernel cubin
 backends/qc/main.c    kmeta → Adreno 690 image
@@ -202,5 +213,7 @@ backends/rv/main.c    rvmeta → RV64+RVV zero-relocation PIC .rvk image
 include/              freestanding stub headers (stdint/math/float/…)
 include/rv/           RV runtime + SpacemiT IME2 intrinsics headers
 tests/                host suites + artifact verifiers (verify_multi/verify_q8b/
-                      verify_rv) + check_rv_passes.py + test_rv_custom.cu
+                      verify_v3d/verify_kmeta/verify_rvmeta/verify_rv) +
+                      test_contract / test_rv_contract mutation suites +
+                      check_rv_passes.py + test_rv_custom.cu
 ```

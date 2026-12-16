@@ -559,9 +559,20 @@ int main(int argc, char **argv)
     /* phase 3b: RV64 C/RVV + rvmeta sidecar (for RISC-V target) */
     if (o.want_rv) {
         char rvwarn[4096];
+        kfe_program *rvprog = prog;
         rvwarn[0] = 0;
+        /* The GLSL pass lowers device calls by rewriting the shared AST in
+         * place (hoist + call-node -> result-temp).  RV lowering emits helper
+         * functions instead and needs the pristine tree, so when a GPU target
+         * ran first, re-parse the preprocessed TU for the RV pipeline. */
+        if (o.want_nv || o.want_qc || o.want_v3d) {
+            rvprog = kfe_parse((const char *)src, err, sizeof err);
+            if (!rvprog)
+                die("%s: %s", o.input, err);
+        }
         kudacc_rv_set_target(o.rv_target ? o.rv_target : "riscv64");
-        rvsc = kudacc_rv_sidecar(prog, &rvsc_n, err, sizeof err, rvwarn, sizeof rvwarn);
+        rvsc = kudacc_rv_sidecar(rvprog, &rvsc_n, err, sizeof err, rvwarn, sizeof rvwarn);
+        if (rvprog != prog) kfe_program_free(rvprog);
         if (!rvsc)
             die("%s: %s", o.input, err);
         if (rvwarn[0])
