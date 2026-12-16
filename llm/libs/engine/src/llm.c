@@ -2248,11 +2248,13 @@ static void launch1d(CUfunction f, int n, int block, void **p)
 {
     if (block > launch_block_max)
         block = launch_block_max;
-    double t0 = prof_on ? now_ms() : 0;
     llm_launch_n++;
     if (llm_launch_n <= 20)
         printf("llm: launch #%lu cat=%s n=%d block=%d\n", llm_launch_n,
                prof_cat < P_N ? prof_name[prof_cat] : "?", n, block);
+    /* the launch trace goes to a slow serial console; timing it charged ~10 ms
+     * to each of the first 20 launches and made their categories look dominant */
+    double t0 = prof_on ? now_ms() : 0;
     CHECK(kuLaunchKernel(f, (n + block - 1) / block, 1, 1,
                          block, 1, 1, 0, stream, p, NULL));
     if (prof_on) {
