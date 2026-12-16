@@ -103,7 +103,7 @@ HOST_CORE_SRCS = $(filter-out $(UPSTREAM)/Python/dynload_stub.c,$(PYTHON_SRCS)) 
 	$(MODULE_CORE_SRCS) $(HOST_EXT_SRCS) $(UPSTREAM)/Modules/getpath_noop.c \
 	$(UPSTREAM)/Programs/_freeze_module.c
 HOST_OBJS = $(patsubst $(UPSTREAM)/%.c,$(HOST)/obj/%.o,$(HOST_CORE_SRCS)) \
-	$(HOST)/obj/port/config.o
+	$(HOST)/obj/port/config.o $(HOST)/obj/Python/asm_trampoline.o
 
 # --- target flags ----------------------------------------------------------
 # C11 (stdatomic) instead of the platform default C99.
@@ -418,6 +418,15 @@ $(HOST)/obj/%.o: $(UPSTREAM)/%.c $(HOST)/pyconfig.h
 	$(HOSTCC) $(HOST_CFLAGS) -c -o $@ $<
 
 $(HOST)/obj/port/config.o: $(PORT)/config.c $(HOST)/pyconfig.h
+	@mkdir -p $(dir $@)
+	$(HOSTCC) $(HOST_CFLAGS) -c -o $@ $<
+
+# Native configure enables PY_HAVE_PERF_TRAMPOLINE on x86_64/aarch64 hosts, so
+# perf_trampoline.c references the _Py_trampoline_func_start/end bounds that
+# live in this assembly file (the *.c wildcard above cannot pick it up).
+# Mirror Makefile.pre.in's Python/asm_trampoline.o rule; on hosts where
+# configure leaves the feature off the .S still assembles to empty bounds.
+$(HOST)/obj/Python/asm_trampoline.o: $(UPSTREAM)/Python/asm_trampoline.S $(HOST)/pyconfig.h
 	@mkdir -p $(dir $@)
 	$(HOSTCC) $(HOST_CFLAGS) -c -o $@ $<
 

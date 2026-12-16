@@ -4,8 +4,8 @@
 [submodule "lighttpd/upstream"]
 	path = lighttpd/upstream
 	url = https://github.com/lighttpd/lighttpd1.4.git
-[submodule "python/3.12/upstream"]
-	path = python/3.12/upstream
+[submodule "Python/3.12/upstream"]
+	path = Python/3.12/upstream
 	url = https://github.com/python/cpython.git
 [submodule "bash/upstream"]
 	path = bash/upstream
