@@ -91,6 +91,7 @@ def main():
         ("q4_0_gemv", "target=spacemit.k3/IME2"),
         ("q8_0_gemv", "target=spacemit.k3/IME2"),
         ("q4k_gemv",  "target=spacemit.k3/IME2"),
+        ("q5k_gemv",  "target=spacemit.k3/IME2"),
         ("q6k_gemv",  "target=spacemit.k3/IME2"),
         ("gemv",      "matched warp_row_dot"),
         ("argmax_f32","matched block_argmax_red"),
@@ -103,8 +104,8 @@ def main():
     ]:
         run_check(check_expect, ops_k3, k, exp, "ops_all spacemit.k3")
 
-    if len(ops_k3) != 54:
-        errors.append(f"expected 54 traced kernels in ops_all.cu, got {len(ops_k3)}")
+    if len(ops_k3) != 58:
+        errors.append(f"expected 58 traced kernels in ops_all.cu, got {len(ops_k3)}")
     cust_k3, cust_c = run_trace(CUSTOM_CU, "spacemit.k3", keep_c=True)
     must_ime2 = [
         ("custom_strided_qdot",           "qdot=I8, loop=BLOCK, target=spacemit.k3/IME2"),
