@@ -697,6 +697,7 @@ int main(int argc, char **argv)
                     r->name, r->prog->nfuncs);
 
         kudacc_glsl_set_fp64(r->fp64);
+        kudacc_glsl_set_prmt(strcmp(r->name, "orin.nano") == 0);
         r->sc = kudacc_glsl_sidecar_ex(r->prog, &r->sc_n, err, sizeof err,
                                        &r->declines, &r->ndeclines,
                                        notes, sizeof notes, r->profile);

@@ -167,6 +167,11 @@ static int is_float_t(kfe_type t) { return is_float_base(t.base); }
  * narrowing to float. */
 static int s_fp64;        /* effective for the kernel being emitted */
 static int s_fp64_target; /* the target's backend capability */
+/* prmt is a custom intrinsic only the NV backend lowers; ir3 traps on it
+ * ("Unhandled intrinsic type: prmt") rather than declining, so a target
+ * without it must decline the kernel here. */
+static int s_prmt = 1;
+void kudacc_glsl_set_prmt(int on) { s_prmt = on ? 1 : 0; }
 
 /* Map to the GLSL value type name.  64-bit types are narrowed to 32 bits
  * because no int64/fp64 lowering path exists yet (kcaps compiler=0).  The
@@ -1712,6 +1717,8 @@ static int ecall_builtin(gctx *c, kfe_expr *e)
     }
     case BI_BYTE_PERM: {
         int i;
+        if (!s_prmt)
+            DECLINE("__byte_perm needs prmt, not lowerable on this target");
         gf(c, "__intrinsic_prmt(");
         for (i = 0; i < 3; i++) {
             if (i) gf(c, ", ");

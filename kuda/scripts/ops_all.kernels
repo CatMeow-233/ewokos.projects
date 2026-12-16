@@ -20,8 +20,8 @@ q6k_gemv                         emit                       emit
 q8_0_gemv                        emit                       emit
 q8_0_row                         emit                       emit
 q5k_gemv                         emit                       emit
-q4q6k_gemv3r                     decline:warp_shuffle       decline:warp_shuffle
-q4q6k_gemv3r_rope                decline:warp_shuffle       decline:warp_shuffle
+q4q6k_gemv3r                     decline:warp_shuffle       decline:inline_ptx
+q4q6k_gemv3r_rope                decline:warp_shuffle       decline:inline_ptx
 iq2s_gemv                        emit                       emit
 iq2s_gemv_group                  emit                       emit
 iq2xxs_gemv                      emit                       emit

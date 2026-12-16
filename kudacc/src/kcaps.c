@@ -48,6 +48,7 @@ int kcap_feature_from_reason(const char *reason)
     if (strstr(reason, "(atomics)"))             return KCAP_ATOMICS;
     if (strstr(reason, "syncwarp"))             return KCAP_WARP_SYNC;
     if (strstr(reason, "inline asm"))           return KCAP_INLINE_PTX;
+    if (strstr(reason, "needs prmt"))           return KCAP_INLINE_PTX;
     return -1;
 }
 
