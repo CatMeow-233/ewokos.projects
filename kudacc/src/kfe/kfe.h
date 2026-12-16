@@ -148,6 +148,7 @@ struct kfe_stmt {
     kfe_expr   *init;
     int         is_array;
     int         array_len;
+    int         is_extern_shared; /* extern __shared__ T name[];             */
     int         sym;            /* assigned symbol slot                     */
 
     /* S_BLOCK */
@@ -178,6 +179,7 @@ struct kfe_symbol {
     int         is_param;
     int         is_array;   /* aggregate stored in frame; value is pointer  */
     int         array_dim1; /* 2D array inner extent (flattened); 0 = 1D    */
+    int         is_extern_shared; /* dynamic shared memory (extern __shared__) */
     int         param_index;
     int         hidden;     /* name closed by scope_leave; slot stays live  */
 };
@@ -198,6 +200,9 @@ struct kfe_function {
     int         reqd_wg[3];      /* 0 when unspecified; __launch_bounds__    */
     int         has_reqd_wg;
     int         rows_per_group;  /* "// q8b_rows_per_group N" pragma, 0=none */
+    int         grid_stride;     /* "// v3d_grid_stride" pragma: launcher may
+                                  * collapse the dispatch grid (kernel loops
+                                  * over its output with a gridDim stride)   */
     int         start_line;      /* first token line (pragma association)    */
 };
 
@@ -208,6 +213,7 @@ typedef struct kfe_global {
     void       *data;       /* owned storage                                */
     int         size;
     int         is_array;
+    int         is_extern_shared; /* file-scope extern __shared__ T name[]; */
 } kfe_global;
 
 /* ---- program (translation unit) ----------------------------------------- */

@@ -38,6 +38,29 @@ __global__ void rmsnorm(const float *x, const float *gamma, float *y,
         yr[j] = gamma[j] * xr[j] * inv;
 }
 #else
+#ifdef KUDACC_PORTABLE
+/* V3D / portable: no shared memory or warp shuffle on the CSD CL route, so
+ * one thread per row walks the whole row twice (sum-of-squares, then
+ * normalize).  Grid-stride over rows: any 1D launch covers every row, and
+ * the launcher may collapse the dispatch grid. */
+// v3d_grid_stride
+__global__ void rmsnorm(const float *x, const float *gamma, float *y,
+                        int rows, int cols, float eps)
+{
+    int stride = gridDim.x * blockDim.x;
+    for (int row = blockIdx.x * blockDim.x + threadIdx.x; row < rows;
+         row += stride) {
+        const float *xr = x + (size_t)row * cols;
+        float *yr = y + (size_t)row * cols;
+        float ss = 0.0f;
+        for (int j = 0; j < cols; j++)
+            ss += xr[j] * xr[j];
+        float inv = 1.0f / sqrtf(ss / (float)cols + eps);
+        for (int j = 0; j < cols; j++)
+            yr[j] = gamma[j] * xr[j] * inv;
+    }
+}
+#else
 __device__ __forceinline__ float rms_block_sum(float v, float *red)
 {
     __syncthreads();
@@ -111,7 +134,8 @@ __global__ void rmsnorm(const float *x, const float *gamma, float *y,
             yr[j] = gamma[j] * xr[j] * inv;
     }
 }
-#endif
+#endif /* KUDACC_PORTABLE */
+#endif /* KUDA_SIM */
 
 #ifdef __cplusplus
 }

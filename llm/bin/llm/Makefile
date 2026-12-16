@@ -26,6 +26,10 @@ ifeq ($(HW),k3)
 GPU_LIBS = -lkudabsp -lk3ai
 KUDA_BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
 endif
+ifeq ($(HW),raspi5)
+GPU_LIBS = -lkudabsp -lg2dclient
+KUDA_BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
+endif
 
 all: $(TASK)
 
@@ -51,10 +55,15 @@ K3_KUDA_DIR ?= $(EWOKOS_ROOT_DIR)/hardwares/spacemit/k3/system/libs/kuda
 $(KUDA_LIB) $(KUDA_BSP_LIB):
 	$(MAKE) -C $(K3_KUDA_DIR) ewokos=$(EWOKOS_ROOT_DIR) HW=$(HW) ARCH=$(ARCH)
 endif
+ifeq ($(HW),raspi5)
+.PHONY: $(KUDA_LIB) $(KUDA_BSP_LIB)
+$(KUDA_LIB) $(KUDA_BSP_LIB):
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/raspi5/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
+endif
 
 $(TASK): $(TASK_OBJS) $(KUDA_LIB) $(KUDA_BSP_LIB) llm_libs $(SDK_DIR)/lib/libewoksys.a
 	mkdir -p $(TASK_DIR)
-	$(LD) -Ttext=100 $(TASK_OBJS) -u kuda_backend_bsp -u kuda_sim_module_ops --start-group $(GPU_LIBS) $(KUDA_LIB) $(LLM_LIB) $(TOK_LIB) $(GGUF_LIB) --end-group -o $(TASK_DIR)/$(TASK) $(LDFLAGS) -lsocket -ltinyjson -lopenlibm $(EWOK_LIBC)
+	$(LD) -z norelro -Ttext=100 $(TASK_OBJS) -u kuda_backend_bsp -u kuda_sim_module_ops --start-group $(GPU_LIBS) $(KUDA_LIB) $(LLM_LIB) $(TOK_LIB) $(GGUF_LIB) --end-group -o $(TASK_DIR)/$(TASK) $(LDFLAGS) -lsocket -ltinyjson -lopenlibm $(EWOK_LIBC)
 
 $(ARCH)/$(TASK).o: $(TASK).c
 	@mkdir -p $(ARCH)

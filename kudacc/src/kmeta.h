@@ -5,10 +5,10 @@
  * kfe parses a .cu translation unit; codegen emits one GLSL ES 3.10 compute
  * shader per __global__ kernel plus a single binary sidecar describing every
  * kernel's parameter layout, work-group shape, shared-memory size and the
- * q8b/nv launch metadata.  The backends consume the sidecar (which embeds the
+ * Adreno/nv launch metadata.  The backends consume the sidecar (which embeds the
  * GLSL text) so they never re-parse CUDA: they compile the GLSL through
  * pglcompiler, reflect the scalar uniforms ("p<ordinal>") to dword offsets,
- * and pack the per-target artifact (sm_87 cubin / Adreno q8b image).
+ * and pack the per-target artifact (sm_87 cubin / Adreno image).
  *
  * The parameter window mirrors q8b_kuda_record / nv_cubin_param rules:
  * pointer args occupy 8 bytes, scalar args 4 bytes, each aligned to its size,
@@ -86,6 +86,7 @@ struct kmeta_kernel {
     uint16_t pointer_count;
     uint16_t scalar_count;
     uint16_t rows_per_group;         /* "// q8b_rows_per_group N", 0 = none    */
+    uint16_t grid_stride;            /* "// v3d_grid_stride": collapsible grid */
     uint16_t grid_dim_present;       /* kernel reads gridDim -> u_gdim{xyz}    */
     uint16_t null_mask_present;      /* q8b_null_mask uniform emitted          */
     uint16_t uses_shuffle;           /* warp shuffle -> shared emulation       */

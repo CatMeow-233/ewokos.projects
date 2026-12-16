@@ -9,7 +9,8 @@
  *
  * Layout (all little-endian, payloads 8-byte aligned):
  *   header: u32 magic 'KFAT', u16 version, u16 entry_count, u32 total_bytes
- *   entry:  u32 arch (87 = sm_87 cubin, 690 = Adreno q8b image),
+ *   entry:  u32 arch (87 = sm_87 cubin, 690 = Adreno image,
+ *                   71 = V3D 7.1 v3d image, 900 = RV64 rvk image),
  *           u32 kind, u32 offset (from image start), u32 size,
  *           u32 flags (0 in v1), u32 reserved
  *   payloads tile the rest of the container in entry order.
@@ -28,6 +29,10 @@
 
 #define KFATBIN_KIND_CUBIN 1u /* NVIDIA cubin (KUDA ELF), arch = SM */
 #define KFATBIN_KIND_Q8B   2u /* q8b_kuda image, arch = Q8B_KUDA_ARCH */
+#define KFATBIN_KIND_RV64  3u /* RISC-V RV64+RVV PIC image (.rvk), arch = KUDA_ARCH_RV64 */
+#define KFATBIN_KIND_V3D   4u /* v3d_kuda image, arch = V3D_KUDA_ARCH */
+
+#define KUDA_ARCH_RV64     900u
 
 #define KFATBIN_OK            0
 #define KFATBIN_ERR_IMAGE     (-1) /* malformed container / truncated entry */

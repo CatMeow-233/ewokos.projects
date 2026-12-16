@@ -23,7 +23,7 @@ run() {
     el=$1; want=$2; label=$3; needle=${4:-}
     out="$work/out.kfatbin"
     rm -f "$out"
-    if "$kudacc" --target all --expect "$el" -o "$out" "$src" \
+    if "$kudacc" --target gpu --expect "$el" -o "$out" "$src" \
         >"$work/log" 2>&1; then
         got=0
     else
@@ -95,7 +95,7 @@ run "$work/ghost.kernels" 1 "ghost ledger entry fails" "not a __global__"
 
 # no ledger at all: strict default must fail on this TU (13 kernels are lost
 # before the backend and one more in the NV backend)
-if "$kudacc" --target all -o "$work/strict.kfatbin" "$src" \
+if "$kudacc" --target gpu -o "$work/strict.kfatbin" "$src" \
     >"$work/strictlog" 2>&1; then
     bad "strict default without ledger should fail"
 else
@@ -119,7 +119,7 @@ extern "C" __global__ void rows(const float *x, float *y, int cols, int row)
     yr[i] = xr[i] * 2.0f;
 }
 CU
-if "$kudacc" --target all -o "$work/narrow.kfatbin" "$work/narrow.cu" \
+if "$kudacc" --target gpu -o "$work/narrow.kfatbin" "$work/narrow.cu" \
     >"$work/nlog" 2>&1 && grep -q "narrowed int64" "$work/nlog"; then
     ok "size_t kernel compiles and declares the narrowing"
 else
@@ -180,7 +180,7 @@ extern "C" __global__ void plain(const float *x, float *y, int n)
     if (i < n) y[i] = x[i] + 1.0f;
 }
 CU
-if "$kudacc" --target all -o "$work/clean.kfatbin" "$work/clean.cu" \
+if "$kudacc" --target gpu -o "$work/clean.kfatbin" "$work/clean.cu" \
     >"$work/clog" 2>&1 && ! grep -q "narrowed" "$work/clog"; then
     ok "no spurious narrowing declared for 32-bit-only kernel"
 else
@@ -191,7 +191,7 @@ echo "== per-target ownership =="
 # Each requested target must get its own sidecar and report; a single-target
 # build must not produce the other target's files.
 mkdir -p "$work/own"
-(cd "$work/own" && "$kudacc" --target all -keep --expect "$ledger" \
+(cd "$work/own" && "$kudacc" --target gpu -keep --expect "$ledger" \
     -o ops.kfatbin "$src" >log 2>&1)
 if [ -f "$work/own/ops_all.nv.kmeta" ] && [ -f "$work/own/ops_all.qc.kmeta" ] &&
    [ -f "$work/own/ops_all.nvreport" ] && [ -f "$work/own/ops_all.qcreport" ]; then
@@ -319,7 +319,7 @@ extern "C" __global__ void fence_probe(int *p, int *q)
     q[t] = p[t ^ 1];
 }
 CU
-if "$kudacc" --target all -o "$work/tf.kfatbin" "$work/tf.cu" >"$work/tflog" 2>&1; then
+if "$kudacc" --target gpu -o "$work/tf.kfatbin" "$work/tf.cu" >"$work/tflog" 2>&1; then
     ok "__threadfence emits for both targets (MEMBAR scope 2 bit-exact; fence_probe board-verified)"
 else
     bad "__threadfence must emit: MEMBAR encoding is validated"
@@ -334,7 +334,7 @@ extern "C" __global__ void hist(const int *x, int *h, int n)
     if (i < n) atomicAdd(&h[x[i]], 1);
 }
 CU
-if "$kudacc" --target all -o "$work/at.kfatbin" "$work/at.cu" >"$work/atlog" 2>&1; then
+if "$kudacc" --target gpu -o "$work/at.kfatbin" "$work/at.cu" >"$work/atlog" 2>&1; then
     ok "integer atomicAdd emits for both targets (ATOMG encoding validated bit-exact on GA10B)"
 else
     bad "integer atomicAdd must emit now the ATOMG encoding is validated"

@@ -53,6 +53,7 @@ __device__ static inline float iq4xs_row_dot(const uint8_t *row,
     return acc;
 }
 
+// v3d_grid_stride
 __global__ void iq4xs_gemv(const uint8_t *W, const float *x, float *y,
                            int N, int K, const uint8_t *kv)
 {

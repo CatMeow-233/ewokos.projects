@@ -2637,8 +2637,10 @@ static void resolve_cubin(const char *arg, char *path, size_t cap)
 {
     size_t alen = strlen(arg);
     if ((alen > 6 && strcmp(arg + alen - 6, ".cubin") == 0) ||
-        (alen > 8 && strcmp(arg + alen - 8, ".kfatbin") == 0) ||
         (alen > 7 && strcmp(arg + alen - 7, ".fatbin") == 0) ||
+        (alen > 8 && strcmp(arg + alen - 8, ".kfatbin") == 0) ||
+        (alen > 4 && strcmp(arg + alen - 4, ".rvk") == 0) ||
+        (alen > 4 && strcmp(arg + alen - 4, ".v3d") == 0) ||
         (alen > 5 && strcmp(arg + alen - 5, ".a100") == 0) ||
         (alen > 4 && strcmp(arg + alen - 4, ".q8b") == 0))
         snprintf(path, cap, "%s", arg);
@@ -3163,6 +3165,22 @@ int main(int argc, char **argv)
             T_H = 4 * T_KV;
             T_CTX = T_SEQ;
             if ((ev = getenv("SYN_CTX"))) T_CTX = atoi(ev);
+            /* trailing KEY=VALUE overrides (device shells may not pass env):
+               llm --synth out.gguf E=2048 L=16 KV=8 HD=64 FF=8192 V=128256 CTX=512 */
+            for (int a = i + 2; a < argc; a++) {
+                const char *eq = strchr(argv[a], '=');
+                if (!eq) continue;
+                int v = atoi(eq + 1);
+                size_t kl = (size_t)(eq - argv[a]);
+                if (kl == 1 && !strncmp(argv[a], "E", 1)) T_E = v;
+                else if (kl == 1 && !strncmp(argv[a], "L", 1)) T_L = v;
+                else if (kl == 2 && !strncmp(argv[a], "KV", 2)) T_KV = v;
+                else if (kl == 2 && !strncmp(argv[a], "HD", 2)) T_HD = v;
+                else if (kl == 2 && !strncmp(argv[a], "FF", 2)) T_FF = v;
+                else if (kl == 1 && !strncmp(argv[a], "V", 1)) T_V = v;
+                else if (kl == 3 && !strncmp(argv[a], "CTX", 3)) T_CTX = v;
+            }
+            T_H = 4 * T_KV;
             if (T_L > 64 || T_E <= 0 || T_V <= 0) {
                 printf("synth: bad shape\n");
                 return 1;

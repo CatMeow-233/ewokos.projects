@@ -194,6 +194,10 @@ static int g4_ple, g4_producer;
 static CUdeviceptr g4ple, g4u, d_ple_scale, d_ones4;
 static CUdeviceptr d_emb_src, d_ple_src;
 static int q4_packed, q6_packed;
+/* Q6_K 212-byte padded layout (4-byte-aligned blocks for the word-load
+ * gemv); only when the padded kernels are present and the 3360-byte
+ * grouped layout is not in use.  LLM_Q6PAD=0 forces the native layout. */
+static int q6_pad;
 
 /* Qwen3.5: gated delta net layers, with gated full attention on every
  * full_attention_interval-th layer.  A delta layer keeps a recurrent state
@@ -796,7 +800,9 @@ static int q4e_config(void)
     return 1;
 }
 
-static CUfunction f_q8_0_gemv, f_q5k_gemv, f_q8_0_row, f_q5k_row;
+/* forward declarations for quantized GEMV availability checked at upload */
+static CUfunction f_q8_0_gemv, f_q5k_gemv, f_q8_0_row, f_q5k_row,
+                  f_q4_0_gemv, f_q4_1_gemv;
 static int packed_gemv;
 
 /* The GGUF type stays available for host reads. Upload and device consumers
@@ -808,6 +814,11 @@ static uint32_t device_weight_type(const gguf_tensor_info *ti)
         return GGML_TYPE_F32;
     if (is_q4e() && type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q6_K &&
         q4e_expert_type(type))
+        return GGML_TYPE_F32;
+    /* Q4_0/Q4_1 stay packed only when their GEMV kernel is present. */
+    if (type == GGML_TYPE_Q4_0 && !f_q4_0_gemv)
+        return GGML_TYPE_F32;
+    if (type == GGML_TYPE_Q4_1 && !f_q4_1_gemv)
         return GGML_TYPE_F32;
     if (type != GGML_TYPE_Q8_0 && type != GGML_TYPE_Q5_K)
         return type;
@@ -821,8 +832,7 @@ static uint32_t device_weight_type(const gguf_tensor_info *ti)
         return GGML_TYPE_F32;
     CUfunction gemv = type == GGML_TYPE_Q8_0 ? f_q8_0_gemv : f_q5k_gemv;
     CUfunction row = type == GGML_TYPE_Q8_0 ? f_q8_0_row : f_q5k_row;
-    return gemv && (ti != w_emb.ti || row) ? type : GGML_TYPE_F32;
-}
+    return gemv && (ti != w_emb.ti || row) ? type : GGML_TYPE_F32;}
 
 static int g4_config(void)
 {
@@ -902,6 +912,8 @@ static int weight_bind(weight *w, const char *name, int optional)
 static size_t row_bytes(const weight *w, int K)
 {
     uint32_t type = device_weight_type(w->ti);
+    if (q6_pad && type == GGML_TYPE_Q6_K)
+        return (size_t)(K / 256) * 212;
     return (size_t)(K / ggml_block_size(type)) * ggml_type_size(type);
 }
 
@@ -1681,6 +1693,18 @@ static void q6k_repack(uint8_t *dst, const uint8_t *src, int N, int K)
     }
 }
 
+/* 210 -> 212 bytes per Q6_K block: append 2 zero pad bytes so every block
+ * is 4-byte aligned on the (64-byte aligned) device allocation and the
+ * word-load kernel q6k_gemvw can read ql/qh/scales/d as whole words */
+static void q6k_repack_pad(uint8_t *dst, const uint8_t *src, size_t nblk)
+{
+    for (size_t b = 0; b < nblk; b++) {
+        memcpy(dst + b * 212, src + b * 210, 210);
+        dst[b * 212 + 210] = 0;
+        dst[b * 212 + 211] = 0;
+    }
+}
+
 static size_t weight_row_offset(const weight *w, int rows, int K)
 {
     if (q4_packed && w->ti->type == GGML_TYPE_Q4_K)
@@ -1959,6 +1983,20 @@ static int weights_upload(void)
             buf = packed;
             nb = pnb;
         }
+        if (q6_pad && ti->type == GGML_TYPE_Q6_K && ti->n_dims >= 2) {
+            size_t nblk = (size_t)ti->dims[1] * ((size_t)ti->dims[0] / 256);
+            size_t pnb = nblk * 212;
+            uint8_t *pad = malloc(pnb);
+            if (!pad) {
+                printf("llm: oom padding %s\n", ti->name);
+                free(buf);
+                return 0;
+            }
+            q6k_repack_pad(pad, buf, nblk);
+            free(buf);
+            buf = pad;
+            nb = pnb;
+        }
         CUdeviceptr p;
         CUresult alloc_rc = kuMemAlloc(&p, (size_t)nb);
         if (alloc_rc != KUDA_SUCCESS) {
@@ -2056,6 +2094,7 @@ static CUmodule mod_handle;
 static CUfunction f_rms, f_gemv, f_silu, f_add, f_mul, f_rope, f_rope_plain,
                   f_gqa, f_gqa_sc,
                   f_q4k_gemv, f_q6k_gemv, f_q4k_row, f_q6k_row,
+                  f_q6k_gemvw, f_q6k_roww,
                   f_gelu, f_scale;
 /* qwen35 kernels (required for that architecture only) */
 static CUfunction f_ssm_conv, f_gdn, f_rope_part, f_sigmoid_mul;
@@ -2123,6 +2162,9 @@ static int gpu_greedy, greedy_tok;
  * 83 at 512, same-boot A/B) with decode unchanged; N=8192 shapes were
  * previously capped at 128 of 512 row-groups. */
 static int gemv_warp_cap = 256;
+/* device workgroup ceiling: launch1d clamps block to this so the warps==128
+ * -> 512-thread heuristic stays valid on backends capped at 256 (V3D CSD). */
+static int launch_block_max = 1024;
 static CUdeviceptr dK, dV;   /* [L, ctx_max, n_head_kv, hd] each */
 static CUdeviceptr dx, dxn, dq, dqkv, dao, dao2, dx2, dxn2,
                    dgate, d_up, dgu, dhid, dff, dxa, dxb, dlogits, d_greedy,
@@ -2204,6 +2246,8 @@ static void prof_report(void)
 
 static void launch1d(CUfunction f, int n, int block, void **p)
 {
+    if (block > launch_block_max)
+        block = launch_block_max;
     double t0 = prof_on ? now_ms() : 0;
     llm_launch_n++;
     if (llm_launch_n <= 20)
@@ -2647,7 +2691,8 @@ static void w_gemv(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
                      (q4_packed ? f_q4k_gemvr :
                       (K <= 2560 && nr >= 4096 && f_q4k_r8s1 ?
                        f_q4k_r8s1 : f_q4k_gemv)) :
-                     (q6_packed ? f_q6k_gemvr : f_q6k_gemv);
+                     (q6_packed ? f_q6k_gemvr :
+                      q6_pad ? f_q6k_gemvw : f_q6k_gemv);
             /* The portable build compiles one row per warp, the mma build
              * sixteen; q4k_gemv3/q6k_gemv3 exist only in the mma build. */
             int rpw = (!f_q4k_gemv3 && !f_q6k_gemv3 &&
@@ -2655,10 +2700,10 @@ static void w_gemv(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
             int warps = (nr + rpw - 1) / rpw;
             if (warps > gemv_warp_cap)
                 warps = gemv_warp_cap;
-            /* 512 threads maximises resident warps: these kernels are
-             * limited to one block per SM, so a 256-thread block halves
-             * occupancy for no benefit */
-            launch1d(f, warps * 32, 512, p);
+            /* Orin: 512 maximises resident warps (one block per SM).  The
+             * padded q6_K path keeps its own sizing. */
+            launch1d(f, warps * 32,
+                     q6_pad ? (warps == 128 ? 512 : 256) : 512, p);
         }
     }
 }
@@ -2704,7 +2749,8 @@ static int w_gemv_n(const weight *const *w, const CUdeviceptr *y, const int *N,
         CUfunction f3 = t == GGML_TYPE_Q4_K ?
                         (q4_packed ? f_q4k_gemv3r : f_q4k_gemv3) :
                         t == GGML_TYPE_Q6_K ?
-                        (q6_packed ? f_q6k_gemv3r : f_q6k_gemv3) :
+                        (q6_packed ? f_q6k_gemv3r :
+                         q6_pad ? NULL : f_q6k_gemv3) :
                         t == GGML_TYPE_Q4_0 ? f_q4_0_gemv3 : NULL;
         if (!w[i]->ptr)
             f3 = NULL;
@@ -2890,7 +2936,8 @@ static void emb_row(int tok, CUdeviceptr y)
         else
             launch1d(f_q5k_row, K / 256, 64, p);
     } else if (d_emb_src && !q4_packed && !q6_packed) {
-        int rb = (K / 256) * (w_emb.ti->type == GGML_TYPE_Q4_K ? 144 : 210);
+        int rb = (K / 256) * (w_emb.ti->type == GGML_TYPE_Q4_K ? 144 :
+                              q6_pad ? 212 : 210);
         CHECK(kuMemcpyDtoD(d_emb_src, w_emb.ptr + (size_t)tok * rb,
                            (size_t)rb));
         int row = 0;
@@ -2900,13 +2947,13 @@ static void emb_row(int tok, CUdeviceptr y)
         if (w_emb.ti->type == GGML_TYPE_Q4_K)
             launch1d(f_q4k_row, (K / 256) * 64, 64, p);
         else
-            launch1d(f_q6k_row, K / 256, 64, p);
+            launch1d(q6_pad ? f_q6k_roww : f_q6k_row, K / 256, 64, p);
     } else {
         void *p[4] = { &w_emb.ptr, &y, &tok, &K };
         prof_cat = P_EMB;
         launch1d(w_emb.ti->type == GGML_TYPE_Q4_K ?
                  (q4_packed ? f_q4k_rowr : f_q4k_row) :
-                 (q6_packed ? f_q6k_rowr : f_q6k_row),
+                 (q6_packed ? f_q6k_rowr : q6_pad ? f_q6k_roww : f_q6k_row),
                  K / 256, 64, p);
     }
 }
@@ -3215,7 +3262,7 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
         else if (is41) fg = f_q4_1_gemm;
         else if (is4)  fg = f_q4k_gemm;
         else if (is5)  fg = f_q5k_gemm;
-        else if (is6)  fg = f_q6k_gemm;
+        else if (is6)  fg = q6_pad ? NULL : f_q6k_gemm;
         else if (is8)  fg = f_q8_0_gemm;
         if (fg) {
             CUdeviceptr wp = w->ptr;
@@ -3236,7 +3283,8 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
             if (is4)
                 f = q4_packed && f_q4k_gemv2r ? f_q4k_gemv2r : f_q4k_gemv2;
             else if (is6)
-                f = q6_packed && f_q6k_gemv2r ? f_q6k_gemv2r : f_q6k_gemv2;
+                f = q6_pad ? NULL :
+                    q6_packed && f_q6k_gemv2r ? f_q6k_gemv2r : f_q6k_gemv2;
             else if (is40)
                 f = f_q4_0_gemv2;
             else if (is41)
@@ -3247,7 +3295,8 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
                     (N >= 8192 && K <= 2560 && f_q4k_gemvc3s1 ?
                      f_q4k_gemvc3s1 : f_q4k_gemvc3);
             else if (is6)
-                f = q6_packed && f_q6k_gemvc3r ? f_q6k_gemvc3r : f_q6k_gemvc3;
+                f = q6_pad ? NULL :
+                    q6_packed && f_q6k_gemvc3r ? f_q6k_gemvc3r : f_q6k_gemvc3;
             else if (is40)
                 f = f_q4_0_gemvc3;
             else if (is41)
@@ -3268,7 +3317,8 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
                 if (T == 8 && i16 && f_q4k_gemvc8r2)
                     f = f_q4k_gemvc8r2;
             } else if (is6)
-                f = T == 6 ? f_q6k_gemvc6r :
+                f = q6_pad ? NULL :
+                    T == 6 ? f_q6k_gemvc6r :
                     T == 7 ? f_q6k_gemvc7r : f_q6k_gemvc8r;
         }
     }
@@ -3399,7 +3449,8 @@ static void k_add_rms_rows(CUdeviceptr a, CUdeviceptr b, CUdeviceptr s_,
 static void emb_rows4(const int *toks, int T, CUdeviceptr y)
 {
     int K = cfg->n_embd;
-    int rb = (K / 256) * (w_emb.ti->type == GGML_TYPE_Q4_K ? 144 : 210);
+    int rb = (K / 256) * (w_emb.ti->type == GGML_TYPE_Q4_K ? 144 :
+                          q6_pad ? 212 : 210);
     for (int t = 0; t < T; t++)
         CHECK(kuMemcpyDtoD(d_emb_src + (size_t)t * rb,
                            w_emb.ptr + (size_t)toks[t] * rb, (size_t)rb));
@@ -3409,7 +3460,7 @@ static void emb_rows4(const int *toks, int T, CUdeviceptr y)
     if (w_emb.ti->type == GGML_TYPE_Q4_K)
         launch1d(f_q4k_row, (T * K / 256) * 64, 64, p);
     else
-        launch1d(f_q6k_row, T * K / 256, 64, p);
+        launch1d(q6_pad ? f_q6k_roww : f_q6k_row, T * K / 256, 64, p);
     k_mul(y, d_escale, y, T * K);
 }
 
@@ -7649,7 +7700,7 @@ static int kv_alloc(int with_batch, int T)
         if (w_emb.ti->type == GGML_TYPE_Q4_K)
             rb = (size_t)(E_ / 256) * 144;
         else if (w_emb.ti->type == GGML_TYPE_Q6_K)
-            rb = (size_t)(E_ / 256) * 210;
+            rb = (size_t)(E_ / 256) * (q6_pad ? 212 : 210);
         if (rb)
             CHECK(kuMemAlloc(&d_emb_src, (rb * (size_t)(T > 8 ? T : 8) + 15) & ~(size_t)15));
     }
@@ -8089,6 +8140,12 @@ static int kuda_setup(const char *cubin_path)
     char name[128];
     CHECK(kuDeviceGetName(name, sizeof(name), dev));
     printf("llm: device 0: %s\n", name);
+    {
+        int max_block = 0;
+        if (kuDeviceGetAttribute(&max_block, KU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+                                 dev) == KUDA_SUCCESS && max_block > 0)
+            launch_block_max = max_block;
+    }
     if (!cap || !*cap) {
         int warp_size = 0;
         if (kuDeviceGetAttribute(&warp_size, KU_DEVICE_ATTRIBUTE_WARP_SIZE, dev) == KUDA_SUCCESS &&
@@ -8140,6 +8197,7 @@ static int kuda_setup(const char *cubin_path)
         { &f_q4k_gemvr, "q4k_gemvr" }, { &f_q4k_gemv3r, "q4k_gemv3r" },
         { &f_q4k_rowr, "q4k_rowr" }, { &f_q6k_gemvr, "q6k_gemvr" },
         { &f_q6k_gemv3r, "q6k_gemv3r" }, { &f_q6k_rowr, "q6k_rowr" },
+        { &f_q6k_gemvw, "q6k_gemvw" }, { &f_q6k_roww, "q6k_roww" },
         { &f_q4q6k_gemv3r, "q4q6k_gemv3r" },
         { &f_q4q6k_gemv3r_rope, "q4q6k_gemv3r_rope" },
         { &f_q4k_gemv3r_rope, "q4k_gemv3r_rope" },
@@ -8209,6 +8267,11 @@ static int kuda_setup(const char *cubin_path)
     packed_gemv = !pq || strcmp(pq, "0") != 0;
     q4_packed = f_q4k_gemvr && f_q4k_gemv3r && f_q4k_rowr;
     q6_packed = f_q6k_gemvr && f_q6k_gemv3r && f_q6k_rowr;
+    /* padded 212-byte Q6_K layout: word-load gemv, only without the grouped
+     * layout (the two repacks are mutually exclusive); LLM_Q6PAD=0 disables */
+    const char *q6p = getenv("LLM_Q6PAD");
+    q6_pad = f_q6k_gemvw && f_q6k_roww && !q6_packed &&
+             (!q6p || strcmp(q6p, "0") != 0);
     CHECK(kuModuleGetFunction(&f_q4k_gemv, mod, "q4k_gemv"));
     CHECK(kuModuleGetFunction(&f_q6k_gemv, mod, "q6k_gemv"));
     CHECK(kuModuleGetFunction(&f_q4k_row, mod, "q4k_row"));

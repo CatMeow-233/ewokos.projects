@@ -3,7 +3,7 @@
 # aggregation TU with the in-house kudacc compiler (no NVIDIA toolchain).
 #
 # ops.kfatbin holds both the sm_87 (Orin Nano / GA10B) cubin and the Adreno 690
-# q8b image; libkuda selects the entry matching the active backend at load time.
+# image; libkuda selects the entry matching the active backend at load time.
 #
 # Usage: projects/kuda/scripts/build_kfatbin.sh [extra kudacc flags...]
 set -eu
@@ -38,4 +38,4 @@ mkdir -p "$(dirname -- "$out")"
 # --expect: the expected-kernel ledger.  Without it the driver is strict and
 # fails on any kernel this TU cannot compile; the ledger registers the known
 # limitations so no kernel is ever dropped silently.
-exec "$kudacc" --target all --expect "$expect" -o "$out" "$@" "$src"
+exec "$kudacc" --target gpu --expect "$expect" -o "$out" "$@" "$src"

@@ -32,6 +32,41 @@ extern "C" {
 __device__ static inline float q6k_row_dot(const uint8_t *row, const float *x,
                                            int nb)
 {
+#ifdef KUDACC_PORTABLE
+    float acc = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * 210;
+        float d = qk_h2f(qk_rd16(blk + 208));
+        const float *xb = x + (size_t)b * 256;
+        for (int n = 0; n < 256; n += 128) {
+            const uint8_t *ql = blk + n / 2;
+            const uint8_t *qh = blk + 128 + n / 4;
+            const int8_t *sc = (const int8_t *)(blk + 192) + n / 16;
+            for (int is = 0; is < 2; is++) {
+                float s0 = d * (float)sc[is];
+                float s1 = d * (float)sc[is + 2];
+                float s2 = d * (float)sc[is + 4];
+                float s3 = d * (float)sc[is + 6];
+                const uint8_t *ql0 = ql + is * 16;
+                const uint8_t *ql1 = ql0 + 32;
+                const uint8_t *qhp = qh + is * 16;
+                const float *x0 = xb + n + is * 16;
+                for (int l = 0; l < 16; l++) {
+                    uint8_t b0 = ql0[l], b1 = ql1[l], bh = qhp[l];
+                    int q0 = ((int)(b0 & 0xFu) | (((int)(bh)      & 3) << 4)) - 32;
+                    int q1 = ((int)(b1 & 0xFu) | (((int)(bh >> 2) & 3) << 4)) - 32;
+                    int q2 = ((int)(b0 >> 4)   | (((int)(bh >> 4) & 3) << 4)) - 32;
+                    int q3 = ((int)(b1 >> 4)   | (((int)(bh >> 6) & 3) << 4)) - 32;
+                    acc += (s0 * (float)q0) * x0[l]
+                         + (s1 * (float)q1) * x0[l + 32]
+                         + (s2 * (float)q2) * x0[l + 64]
+                         + (s3 * (float)q3) * x0[l + 96];
+                }
+            }
+        }
+    }
+    return acc;
+#else
     float acc = 0.0f;
     for (int b = 0; b < nb; b++) {
         const uint8_t *blk = row + b * 210;
@@ -52,7 +87,82 @@ __device__ static inline float q6k_row_dot(const uint8_t *row, const float *x,
         }
     }
     return acc;
+#endif
 }
+
+#ifdef KUDACC_PORTABLE
+/* Word-load twin over the 212-byte padded layout (q6k_repack_pad appends 2
+ * zero bytes per 210-byte block): 212 = 4*53, so every block stays 4-byte
+ * aligned on a 4-aligned row base and ql/qh/scales/d load as whole uint32
+ * words -- no funnel realignment (the 210-stride word-load attempt regressed
+ * because the runtime shift forced extra w[q+1] loads).  One runtime-bound
+ * loop walks 4-weight quads (one word each of ql0/ql1/qh), so only three
+ * quant words are live at a time (unrolled word-dot bodies spill to TMU
+ * scratch on V3D).  Math matches q6k_row_dot: quad step k is lane l = t*4+k
+ * of the (n, is) 16-lane group. */
+__device__ static inline float q6k_quad_dot(uint32_t a0, uint32_t a1,
+                                            uint32_t h,
+                                            float s0, float s1,
+                                            float s2, float s3,
+                                            const float *x0)
+{
+    float acc = 0.0f;
+    for (int k = 0; k < 4; k++) {
+        uint32_t b0 = (a0 >> (8 * k)) & 0xffu;
+        uint32_t b1 = (a1 >> (8 * k)) & 0xffu;
+        uint32_t bh = (h >> (8 * k)) & 0xffu;
+        int q0 = (int)((b0 & 0xFu) | ((bh       & 3u) << 4)) - 32;
+        int q1 = (int)((b1 & 0xFu) | (((bh >> 2) & 3u) << 4)) - 32;
+        int q2 = (int)((b0 >> 4)   | (((bh >> 4) & 3u) << 4)) - 32;
+        int q3 = (int)((b1 >> 4)   | (((bh >> 6) & 3u) << 4)) - 32;
+        acc += (s0 * (float)q0) * x0[k]
+             + (s1 * (float)q1) * x0[k + 32]
+             + (s2 * (float)q2) * x0[k + 64]
+             + (s3 * (float)q3) * x0[k + 96];
+    }
+    return acc;
+}
+
+/* signed scale byte from a word: the kudacc V3D path drops the (int8_t)
+ * narrowing-cast sign extension (device probe: unsigned-scale fault model
+ * reproduces the wrong dot exactly), so sign-extend arithmetically */
+__device__ static inline float q6k_sc_w(uint32_t w, int idx)
+{
+    int v = (int)((w >> (8 * idx)) & 0xffu);
+    return (float)(v - ((v & 0x80) << 1));
+}
+
+__device__ static inline float q6k_row_dot_w(const uint8_t *row, const float *x,
+                                             int nb)
+{
+    float acc = 0.0f;
+    float d = 0.0f, s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int g = 0; g < nb * 16; g++) {
+        int b = g >> 4, r = g & 15;
+        int n = (r >> 3) * 128, is = (r >> 2) & 1, t = r & 3;
+        const uint8_t *blk = row + (size_t)b * 212;
+        if (t == 0) {
+            if (r == 0)
+                d = qk_h2f((uint16_t)(*(const uint32_t *)(blk + 208) & 0xffffu));
+            /* sc[is], sc[is+2] live in the first scale word, sc[is+4],
+             * sc[is+6] in the second (both 4-aligned: 192 + n/16) */
+            uint32_t sa = *(const uint32_t *)(blk + 192 + n / 16);
+            uint32_t sb = *(const uint32_t *)(blk + 196 + n / 16);
+            s0 = d * q6k_sc_w(sa, is);
+            s1 = d * q6k_sc_w(sa, is + 2);
+            s2 = d * q6k_sc_w(sb, is);
+            s3 = d * q6k_sc_w(sb, is + 2);
+        }
+        const uint8_t *ql0 = blk + n / 2 + is * 16 + t * 4;
+        uint32_t a0 = *(const uint32_t *)ql0;
+        uint32_t a1 = *(const uint32_t *)(ql0 + 32);
+        uint32_t h  = *(const uint32_t *)(blk + 128 + n / 4 + is * 16 + t * 4);
+        const float *x0 = x + (size_t)b * 256 + n + is * 16 + t * 4;
+        acc += q6k_quad_dot(a0, a1, h, s0, s1, s2, s3, x0);
+    }
+    return acc;
+}
+#endif
 
 __device__ static inline float q6kr_row_dot(const uint8_t *W, const float *x,
                                             int row, int nb)
@@ -80,6 +190,33 @@ __device__ static inline float q6kr_row_dot(const uint8_t *W, const float *x,
 }
 
 #ifdef KUDA_SIM
+/* scalar reference over the 212-byte padded layout (same FP order as the
+ * non-portable q6k_row_dot, block stride 212) */
+__device__ static inline float q6k_row_dot_pad(const uint8_t *row,
+                                               const float *x, int nb)
+{
+    float acc = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * 212;
+        float d = qk_h2f(qk_rd16(blk + 208));
+        const float *xb = x + (size_t)b * 256;
+        for (int n = 0; n < 256; n += 128) {
+            const uint8_t *ql = blk + n / 2;
+            const uint8_t *qh = blk + 128 + n / 4;
+            const int8_t *sc = (const int8_t *)(blk + 192) + n / 16;
+            for (int l = 0; l < 32; l++) {
+                int is = l / 16;
+                float dot = (float)sc[is]     * (float)qk_q6q(ql, qh, l, 0) * xb[n + l]
+                          + (float)sc[is + 2] * (float)qk_q6q(ql, qh, l, 1) * xb[n + l + 32]
+                          + (float)sc[is + 4] * (float)qk_q6q(ql, qh, l, 2) * xb[n + l + 64]
+                          + (float)sc[is + 6] * (float)qk_q6q(ql, qh, l, 3) * xb[n + l + 96];
+                acc += d * dot;
+            }
+        }
+    }
+    return acc;
+}
+
 __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
@@ -91,6 +228,19 @@ __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
         return;
     for (int i = warp; i < N; i += nw)
         y[i] = q6k_row_dot(W + (size_t)i * nb * 210, x, nb);
+}
+
+__global__ void q6k_gemvw(const uint8_t *W, const float *x, float *y,
+                          int N, int K)
+{
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int warp = tid >> 5, lane = tid & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int nb = K / 256;
+    if (lane != 0)
+        return;
+    for (int i = warp; i < N; i += nw)
+        y[i] = q6k_row_dot_pad(W + (size_t)i * nb * 212, x, nb);
 }
 
 __global__ void q6k_gemvr(const uint8_t *W, const float *x, float *y,
@@ -709,6 +859,7 @@ extern "C" {
  * element L of each 32-lane group, so ql/qh and the four activation runs are
  * contiguous across the warp; the one-thread-per-row form read a byte at a
  * time with rows nb*210 apart.  blockDim.x must be a multiple of 32. */
+// v3d_grid_stride
 __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
@@ -745,6 +896,17 @@ __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
         if (lane == 0)
             y[row] = acc;
     }
+}
+
+/* 212-byte padded layout (engine q6k_repack_pad): aligned word loads */
+// v3d_grid_stride
+__global__ void q6k_gemvw(const uint8_t *W, const float *x, float *y,
+                          int N, int K)
+{
+    int nb = K / 256;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N;
+         i += gridDim.x * blockDim.x)
+        y[i] = q6k_row_dot_w(W + (size_t)i * nb * 212, x, nb);
 }
 #else
 

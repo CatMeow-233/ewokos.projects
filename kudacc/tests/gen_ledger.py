@@ -17,9 +17,12 @@ import sys
 
 NAME_MAX = 128
 # kmeta_kernel: name[128] + local_size[3] + shared + glsl_offset + glsl_bytes
-# + 8 uint16 + pointer_ordinals[KMETA_MAX_SSBO] + params[32]*10 uint16
+# + 9 uint16 + pointer_ordinals[KMETA_MAX_SSBO] + params[32]*10 uint16.
+# The struct's largest member is uint32, so the compiler pads the tail to a
+# 4-byte boundary; the raw field sum is not the stride.
 def record_size(max_ssbo):
-    return 128 + 12 + 4 + 4 + 4 + 16 + 2 * max_ssbo + 32 * 20
+    raw = 128 + 12 + 4 + 4 + 4 + 18 + 2 * max_ssbo + 32 * 20
+    return (raw + 3) & ~3
 
 
 def scan_kernels(src):
@@ -45,22 +48,29 @@ def main():
     src = open(work + '/ops_all.i').read()
     names = scan_kernels(src)
 
-    # codegen declines are target-independent; backend declines are not
+    # codegen declines are per target too: the prmt gate is target-specific, so
+    # the same kernel can decline for warp_shuffle on nv and inline_ptx on qc.
+    # Keying by name alone let the last target's reason overwrite the first's.
+    tag_name = {'nv': 'orin.nano', 'qc': 'qcom8gen3', 'v3d': 'raspi5'}
     cg = {}
     for line in open(work + '/err.log'):
-        m = re.search(r': decline (\w+): (\S+): ', line)
+        m = re.search(r': (\S+): decline (\w+): (\S+): ', line)
         if m:
-            cg[m.group(2)] = m.group(1)
+            cg[(m.group(1), m.group(3))] = m.group(2)
 
     # kernels the frontend dropped are attributed by review, not guessed
     kfe = {'tiled_gemm': 'aggregate_ptr', 'tf32rate_gemm': 'aggregate_ptr',
            'wmma_gemm': 'dynamic_shared'}
-    # emitted but measured numerically divergent for a declared reason
-    diverge = {'route_topk': 'fp64', 'idx_scores': 'fp64',
-               'q4k_gemv3r_rope_an': 'fp_residual',
-               'q4k_gemv3r_rope_an_2560': 'fp_residual',
-               'q4q6k_gemv3r_rope_an': 'fp_residual',
-               'q4q6k_gemv3r_rope_an_2560': 'fp_residual'}
+    # emitted but measured numerically divergent for a declared reason.
+    # '*' applies to every target; a target key overrides it.  route_topk is
+    # bit-exact on nv, which carries double natively, but still diverges on qc,
+    # where the declared fp64 narrowing applies.
+    diverge = {'route_topk': {'qc': 'fp64'},
+               'idx_scores': {'*': 'fp64'},
+               'q4k_gemv3r_rope_an': {'*': 'fp_residual'},
+               'q4k_gemv3r_rope_an_2560': {'*': 'fp_residual'},
+               'q4q6k_gemv3r_rope_an': {'*': 'fp_residual'},
+               'q4q6k_gemv3r_rope_an_2560': {'*': 'fp_residual'}}
 
     max_ssbo = int(re.search(r'#define\s+KMETA_MAX_SSBO\s+(\d+)',
                    open(__file__.rsplit('/', 2)[0] + '/src/kmeta.h').read()
@@ -78,6 +88,12 @@ def main():
             f = line.split(None, 3)
             rep[f[1]] = (f[0], f[2] if f[0] == 'decline' else None)
         per[t] = (side, rep)
+        # a stale record_size misaligns every name after the first; fail loudly
+        # instead of reporting the kernels as unattributed
+        drift = [n for n in side if not n or n not in rep]
+        if drift:
+            sys.exit('%s: kmeta record layout drift (rs=%d): %s'
+                     % (t, rs, drift[:4]))
 
     lines = ['# ' + h for h in hdr] + ['']
     cnt = {t: [0, 0, 0] for t in targets}
@@ -88,10 +104,13 @@ def main():
             if nm in side:
                 r = rep.get(nm)
                 st = 'emit' if r and r[0] == 'emit' else 'decline:' + r[1]
-                if st == 'emit' and nm in diverge:
-                    st = 'diverge:' + diverge[nm]
-            elif nm in cg:
-                st = 'decline:' + cg[nm]
+                dv = diverge.get(nm)
+                if st == 'emit' and dv:
+                    feat = dv.get(t, dv.get('*'))
+                    if feat:
+                        st = 'diverge:' + feat
+            elif (tag_name.get(t, t), nm) in cg:
+                st = 'decline:' + cg[(tag_name.get(t, t), nm)]
             elif nm in kfe:
                 st = 'decline:' + kfe[nm]
             else:

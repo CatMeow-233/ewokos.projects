@@ -9,6 +9,7 @@
 extern "C" {
 #endif
 
+// v3d_grid_stride
 __global__ void q5k_gemv(const uint8_t *W, const float *x, float *y,
                         int N, int K)
 {

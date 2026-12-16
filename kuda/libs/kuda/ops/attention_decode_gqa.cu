@@ -161,6 +161,17 @@ __device__ static void gqa_body(const float *q, const float *K,
                                 int kv_heads, int hd, int plen,
                                 float scale, float cap)
 {
+#ifdef KUDACC_PORTABLE
+    /* V3D / portable: no shared memory on the CSD CL route, so one thread
+     * per query head runs the three-pass scalar softmax.  Grid-stride over
+     * heads: any 1D launch covers every head and the launcher may collapse
+     * the dispatch grid. */
+    int stride = gridDim.x * blockDim.x;
+    for (int h = blockIdx.x * blockDim.x + threadIdx.x; h < heads;
+         h += stride)
+        gqa_head_scalar(q, K, V, out, h, heads, kv_heads, hd, plen,
+                        scale, cap);
+#else
     if (gqa_block_per_head(heads, hd, plen)) {
         __shared__ float sc[GQA_MAX_PLEN];
         __shared__ __align__(16) float qh[GQA_MAX_HD];
@@ -237,6 +248,10 @@ __device__ static void gqa_body(const float *q, const float *K,
         for (int p = tid; p < plen; p += blockDim.x) {
             const float *kp = K + ((size_t)p * kv_heads + kvh) * hd;
             float s = 0.0f;
+#ifdef KUDACC_PORTABLE
+            for (int d = 0; d < hd; d++)
+                s += kp[d] * qh[d];
+#else
             int d = 0;
             for (; d + 8 <= hd; d += 8)
                 s += (((kp[d] * qh[d] + kp[d + 1] * qh[d + 1]) +
@@ -245,6 +260,7 @@ __device__ static void gqa_body(const float *q, const float *K,
                        (kp[d + 6] * qh[d + 6] + kp[d + 7] * qh[d + 7])));
             for (; d < hd; d++)
                 s += kp[d] * qh[d];
+#endif
             s = gqa_cap(s * scale, cap);
             sc[p] = s;
             lmax = fmaxf(lmax, s);
@@ -259,6 +275,17 @@ __device__ static void gqa_body(const float *q, const float *K,
         float sum = gqa_block_reduce(lsum, red, 0);
         float inv = 1.0f / sum;
         __syncthreads();
+#ifdef KUDACC_PORTABLE
+        float *oh = out + (size_t)h * hd;
+        for (int d = tid; d < hd; d += blockDim.x)
+            oh[d] = 0.0f;
+        for (int p = 0; p < plen; p++) {
+            float w = sc[p] * inv;
+            const float *vp = V + ((size_t)p * kv_heads + kvh) * hd;
+            for (int d = tid; d < hd; d += blockDim.x)
+                oh[d] += w * vp[d];
+        }
+#else
         int vs = kv_heads * hd;
         for (int d = tid; d < hd; d += blockDim.x) {
             float acc = 0.0f;
@@ -275,12 +302,14 @@ __device__ static void gqa_body(const float *q, const float *K,
             }
             out[(size_t)h * hd + d] = acc * inv;
         }
+#endif
         return;
     }
     int h = blockIdx.x * blockDim.x + threadIdx.x;
     if (h >= heads)
         return;
     gqa_head_scalar(q, K, V, out, h, heads, kv_heads, hd, plen, scale, cap);
+#endif /* KUDACC_PORTABLE */
 }
 
 /* T rows in one launch: blockIdx.x is (row * heads + head).  Same shape as the
@@ -305,6 +334,10 @@ __device__ static void gqa_rows_body(const float *q, const float *K,
     for (int p = tid; p < pr; p += blockDim.x) {
         const float *kp = K + ((size_t)p * kv_heads + kvh) * hd;
         float s = 0.0f;
+#ifdef KUDACC_PORTABLE
+        for (int d = 0; d < hd; d++)
+            s += kp[d] * qh[d];
+#else
         int d = 0;
         for (; d + 8 <= hd; d += 8)
             s += (((kp[d] * qh[d] + kp[d + 1] * qh[d + 1]) +
@@ -313,6 +346,7 @@ __device__ static void gqa_rows_body(const float *q, const float *K,
                    (kp[d + 6] * qh[d + 6] + kp[d + 7] * qh[d + 7])));
         for (; d < hd; d++)
             s += kp[d] * qh[d];
+#endif
         s = gqa_cap(s * scale, cap);
         sc[p] = s;
         lmax = fmaxf(lmax, s);
@@ -327,6 +361,16 @@ __device__ static void gqa_rows_body(const float *q, const float *K,
     float sum = gqa_block_reduce(lsum, red, 0);
     float inv = 1.0f / sum;
     __syncthreads();
+#ifdef KUDACC_PORTABLE
+    for (int d = tid; d < hd; d += blockDim.x)
+        op[d] = 0.0f;
+    for (int p = 0; p < pr; p++) {
+        float w = sc[p] * inv;
+        const float *vp = V + ((size_t)p * kv_heads + kvh) * hd;
+        for (int d = tid; d < hd; d += blockDim.x)
+            op[d] += w * vp[d];
+    }
+#else
     int vs = kv_heads * hd;
     for (int d = tid; d < hd; d += blockDim.x) {
         float acc = 0.0f;
@@ -343,9 +387,11 @@ __device__ static void gqa_rows_body(const float *q, const float *K,
         }
         op[d] = acc * inv;
     }
+#endif
 }
 #endif
 
+// v3d_grid_stride
 __global__ void attention_decode_gqa(const float *q, const float *K,
                                      const float *V, float *out, int heads,
                                      int kv_heads, int hd, int plen,

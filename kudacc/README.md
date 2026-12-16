@@ -1,10 +1,12 @@
 # kudacc — in-house nvcc-compatible device compiler for KUDA
 
 `kudacc` compiles the KUDA CUDA subset (the `extern "C"` C-style kernels in
-`projects/kuda/libs/kuda/ops/*.cu`) to per-platform GPU binaries **without any
-NVIDIA toolchain**. One CUDA source produces both an NVIDIA `sm_87` cubin
-(Orin Nano / GA10B) and a Qualcomm Adreno 690 `q8b` image (8gen3), unified by the
-KUDA `kfatbin` container that `libkuda` selects from at load time by backend arch.
+`projects/kuda/libs/kuda/ops/*.cu`) to per-platform device binaries **without
+any NVIDIA toolchain**. One CUDA source produces an NVIDIA `sm_87` cubin
+(Orin Nano / GA10B), a Qualcomm Adreno 690 `ops.q8b` image (8gen3) **and** an
+RV64+RVV `.rvk` PIC image (SpacemiT K3 A100 cores, or generic RVV 1.0),
+unified by the KUDA `kfatbin` container that `libkuda` selects from at load
+time by backend arch.
 
 It replaces the OrbStack `nvcc` flow and the hand-written `kernel_spec[]` tables
 in `hardwares/qcom/8gen3/system/libs/kuda/tools/generate.c` with a real frontend
@@ -15,30 +17,43 @@ in `hardwares/qcom/8gen3/system/libs/kuda/tools/generate.c` with a real frontend
 ```
 .cu ── host cc -E -nostdinc (include/ stub headers)
     ── kfe        CUDA C parser (fork of opencl clc) → AST
-    ── codegen    GLSL ES 3.10 compute per kernel + kmeta sidecar
+    ── codegen    GLSL ES 3.10 compute per kernel + kmeta sidecar   (GPU path)
     ── kudacc-nv  pglcompiler FE + nvcompiler   → sm_87 SASS → cubin
-    ── kudacc-qc  pglcompiler FE + adrenocompiler → ir3/a6xx → q8b image
-    ── kfatbin pack {sm_87 entry, q8b entry}
+    ── kudacc-qc  pglcompiler FE + adrenocompiler → ir3/a6xx → Adreno image
+    ── codegen    freestanding RV64/RVV C99 per kernel + rvmeta sidecar (RV path)
+    ── kudacc-rv  RISC-V cross cc + ld.lld → zero-relocation PIC → .rvk image
+    ── kfatbin pack {sm_87 entry, adreno entry, rvk entry}
 libkuda: kfatbin probe/select by backend arch → existing module_load_image paths
 ```
 
-The two backends are **separate executables** spawned by the driver (mirrors
+The GPU backends are **separate executables** spawned by the driver (mirrors
 nvcc's `cicc`/`ptxas` phase design): `nvcompiler` and `adrenocompiler` both
 implement the `pglc_*` contract symbols and cannot link into one binary.
 
-The intermediate is GLSL ES 3.10 + a binary metadata sidecar (`src/kmeta.h`):
+The GPU intermediate is GLSL ES 3.10 + a binary metadata sidecar (`src/kmeta.h`):
 the backends never re-parse CUDA. They compile the embedded GLSL through the
 shared `pglcompiler` frontend, reflect scalar uniforms (`p<ordinal>`) to dword
 offsets, remap SSBO bindings, and pack the per-target artifact.
+
+The RV path does not go through GLSL: `src/codegen/rv_*.c` lowers the same AST
+straight to freestanding RV64/RVV C99 (SPMD lowering, shared-memory tiling,
+reductions, quantized-dot passes, and a SpacemiT IME2 target hook), and
+`kudacc-rv` compiles that TU with a RISC-V cross-compiler, links it with
+`ld.lld` into a zero-relocation PIC image (`.text` + `.rodata` at VA 0), then
+parses the ELF symbol table in-process to fill each kernel's entry offset
+(`rvk_image` v5 ABI; `hw_caps` lets the image probe IME2 at load time and
+fall back to plain RVV on older BSPs).
 
 ## Build & test
 
 Host clang/gcc only (no OrbStack/VM). Not part of the EwokOS target image.
 
 ```sh
-make            # bin/kudacc + bin/kudacc-nv + bin/kudacc-qc
+make            # bin/kudacc + bin/kudacc-nv + bin/kudacc-qc + bin/kudacc-rv
 make test       # host suites: test_kfe / test_scope / test_codegen / test_pack
-make check-ops  # compile scripts/ops_all.cu for BOTH targets + validate artifacts
+make check-ops  # compile scripts/ops_all.cu for the GPU targets + validate artifacts
+make check-passes  # RV optimization pass-hit / soundness CI assertions
+make check-rv   # RV end-to-end: ops + 57 custom CUDA kernels under QEMU (VLEN 1024 & 256)
 ```
 
 `make check-ops` runs the whole device-compilation pipeline on the real ops TU
@@ -46,12 +61,24 @@ make check-ops  # compile scripts/ops_all.cu for BOTH targets + validate artifac
 
 - `bin/verify_multi` parses the cubin with the **real** `projects/kuda`
   `cubin_parse` and checks every kernel's text/reg/exit/param-window fit.
-- `bin/verify_q8b` validates the q8b image against the exact structural contract
+- `bin/verify_q8b` validates the Adreno image against the exact structural contract
   of the qcom8gen3 module loader (`kuda/src/image.c q8b_module_parse`).
 
 Numerical on-device parity is hardware-gated (no Adreno model in QEMU; the
 q8b board has no host ssh route, the GA10B path runs via `projects/llm` on
 Orin Nano). `check-ops` proves the compilation pipeline + loader contracts.
+
+The RV side is **not** hardware-gated for numerics: `make check-rv` compiles
+the real ops TU plus 57 custom CUDA kernels (`tests/test_rv_custom.cu`) and
+runs `bin/verify_rv` under `qemu-riscv64` at both VLEN=1024 (A100 profile)
+and VLEN=256 (X100 profile), including a `--strict-fp32` build and a generic
+`riscv64` build; `tests/check_rv_passes.py` asserts the optimization passes
+actually fire. On the K3 board, `k3_rvk_check`
+(`hardwares/spacemit/k3/system/libs/kuda/test/k3_rvk_check.c`) re-verifies the
+same images on the 8× A100 cores with per-operator error checks and
+microbenchmarks (`K3_RVK_CHECK_ALL_PASSED`), and `projects/llm` loads
+`.rvk`/`.kfatbin` modules for GGUF inference — see the
+[K3 Quickstart](../../hardwares/spacemit/k3/docs/QUICKSTART.md).
 
 ### Where things land — host tool, not the device rootfs
 
@@ -63,11 +90,11 @@ cross-compiled build-all, or the device rootfs / SDK staging tree
 the rootfs.**
 
 - **The commands build into `projects/kudacc/bin/`**: `kudacc` (driver),
-  `kudacc-nv`, `kudacc-qc`, plus the `test_*` / `verify_*` / `ops_coverage`
-  helpers. That whole `bin/` directory is **gitignored** — local build
-  output, not committed. The driver locates its two backends *next to itself*
-  (`exe_dir(argv[0])`), so `kudacc`, `kudacc-nv`, `kudacc-qc` must stay
-  together in `bin/`.
+  `kudacc-nv`, `kudacc-qc`, `kudacc-rv`, plus the `test_*` / `verify_*` /
+  `ops_coverage` helpers. That whole `bin/` directory is **gitignored** —
+  local build output, not committed. The driver locates its backends *next
+  to itself* (`exe_dir(argv[0])`), so `kudacc`, `kudacc-nv`, `kudacc-qc`,
+  `kudacc-rv` must stay together in `bin/`.
 - **Build and invoke from the host:**
 
   ```sh
@@ -94,7 +121,9 @@ bin/kudacc -o ops.kfatbin projects/kuda/scripts/ops_all.cu
 
 # single target
 bin/kudacc --target orin.nano  -cubin -o ops.cubin ops.cu   # sm_87 cubin
-bin/kudacc --target qcom8gen3        -o ops.q8b   ops.cu   # Adreno q8b image
+bin/kudacc --target qcom8gen3        -o ops.q8b   ops.cu   # Adreno image
+bin/kudacc --target spacemit.k3      -o ops_rv.kfatbin ops.cu  # K3 A100 (VLEN=1024 + IME2)
+bin/kudacc --target riscv64 --rvk    -o ops.rvk   ops.cu   # portable RV64+RVV PIC image
 
 # inspect intermediates (.i/.kmeta/.glsl/.cubin/.q8b kept in CWD)
 bin/kudacc --target all -keep -v -o ops.kfatbin ops.cu
@@ -111,7 +140,8 @@ bin/kudacc --target all -keep -v -o ops.kfatbin ops.cu
 | `-std=c++11/14/17` | supported (preprocessor language mode) |
 | `-arch=sm_87`, `-gencode arch=compute_87,code=sm_87` | supported (sm_87 only) |
 | `-cubin`, `-fatbin`, `--kfatbin` (default) | supported output modes |
-| `--target qcom8gen3\|orin.nano\|all` | kudacc extension (default `all`) |
+| `--target qcom8gen3\|orin.nano\|riscv64\|spacemit.k3\|all` | kudacc extension (default `all`; `all` adds the RV entry when `kudacc-rv` is built) |
+| `--rvk`, `--rv-march=<isa>`, `--strict-fp32`, `--trace-passes` | RV-path extensions (single-arch `.rvk` output, ISA override, strict IEEE-754 FP32 libm, per-kernel pass-hit trace) |
 | `-O0..3` | accepted; M1 optimization pipeline is fixed |
 | `-Xcompiler`, `-Xptxas`, `-Xcicc`, `-ccbin`, `--threads` | forwarded / warn-and-ignore |
 | `-lineinfo`, `-G`, `-w`, `--expt-relaxed-constexpr`, … | warn-and-ignore (benign) |
@@ -136,7 +166,7 @@ launcher already fills:
 
 `blockDim` (`gl_WorkGroupSize`) is constant-folded from the baked `local_size`,
 so it needs no runtime wiring. This uses the *existing* grid fields on both
-targets — no q8b record-format bump or launch-path change is required, and
+targets — no Adreno record-format bump or launch-path change is required, and
 `generate.c` v1 images keep loading unchanged.
 
 ## Milestones
@@ -160,11 +190,17 @@ from day one so coverage can grow without rework.
 ```
 src/driver.c          nvcc-compatible CLI + phase orchestration
 src/kfe/              CUDA frontend (fork of opencl clc): lex/parse/types/builtins
-src/codegen/glsl.c    GLSL ES 3.10 emission + kmeta sidecar
+src/codegen/glsl.c    GLSL ES 3.10 emission + kmeta sidecar (GPU path)
+src/codegen/rv_*.c    RV64/RVV C99 emission + analysis + SPMD/shared-mem/
+                      reduction/quant-dot passes (RV path)
+src/codegen/targets/spacemit_ime2.c   SpacemiT IME2 target lowering
 src/kmeta.h           shared kernel-metadata sidecar format
 src/kfatbin_pack.c    kudacc-side kfatbin packer
 backends/nv/main.c    kmeta → sm_87 multi-kernel cubin
-backends/qc/main.c    kmeta → Adreno 690 q8b image
+backends/qc/main.c    kmeta → Adreno 690 image
+backends/rv/main.c    rvmeta → RV64+RVV zero-relocation PIC .rvk image
 include/              freestanding stub headers (stdint/math/float/…)
-tests/                host suites + artifact verifiers (verify_multi/verify_q8b)
+include/rv/           RV runtime + SpacemiT IME2 intrinsics headers
+tests/                host suites + artifact verifiers (verify_multi/verify_q8b/
+                      verify_rv) + check_rv_passes.py + test_rv_custom.cu
 ```
