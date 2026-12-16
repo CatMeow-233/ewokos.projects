@@ -2220,6 +2220,16 @@ int rv_try_emit_grid_unroll_jam(kfe_program *prog, kfe_function *fn,
             int ok_pre = 1;
             for (i = 0; i < b->nbody - 1; i++) {
                 const kfe_stmt *s = b->body[i];
+                if (s && s->kind == S_IF && s->cond && !s->elseb && s->thenb &&
+                    rv_expr_only_syms(s->cond, k_uniform) && n_k_pre < 16) {
+                    const kfe_stmt *tb_s = s->thenb;
+                    while (tb_s && tb_s->kind == S_BLOCK && tb_s->nbody == 1)
+                        tb_s = tb_s->body[0];
+                    if (tb_s && tb_s->kind == S_RETURN && !tb_s->expr) {
+                        k_pre_stmts[n_k_pre++] = s;
+                        continue;
+                    }
+                }
                 if (!s || s->kind != S_DECL || s->is_array || !s->init ||
                     !rv_expr_only_syms(s->init, k_uniform) || n_k_pre >= 16) {
                     ok_pre = 0; break;
@@ -2782,8 +2792,15 @@ int rv_try_emit_grid_unroll_jam(kfe_program *prog, kfe_function *fn,
     }
     /* P0-6: Emit pre-guard k_pre_stmts BEFORE _lim check; defer post-guard k_pre_stmts
      * until AFTER `_lim <= 0` and `_i0 >= _i1` so N==0 launches never deref or div-by-0! */
-    for (i = 0; i < n_k_pre_before; i++)
-        rv_emit_stmt(&c, k_pre_stmts[i], 1);
+    for (i = 0; i < n_k_pre_before; i++) {
+        if (k_pre_stmts[i]->kind == S_IF) {
+            sb_printf(&kbuf, "    if (");
+            rv_emit_expr(&c, k_pre_stmts[i]->cond);
+            sb_printf(&kbuf, ") return;\n");
+        } else {
+            rv_emit_stmt(&c, k_pre_stmts[i], 1);
+        }
+    }
 
     sb_printf(&kbuf, "    int32_t _lim = (int32_t)("); rv_emit_expr(&c, n_lim); sb_printf(&kbuf, ");\n");
     sb_printf(&kbuf, "    uint32_t _gx = _dim->grid[0];\n");
@@ -2832,6 +2849,7 @@ int rv_try_emit_grid_unroll_jam(kfe_program *prog, kfe_function *fn,
         for (i = 0; i < n_k_pre; i++) {
             const kfe_stmt *ps = k_pre_stmts[i];
             char ty[80];
+            if (ps->kind != S_DECL) continue;
             if (rv_emit_type_c(&c, &ps->type, ty, sizeof(ty)) != 0) { free(kbuf.buf); return 0; }
             sb_printf(&kbuf, "    %s us_s%d = s%d; (void)us_s%d;\n", ty, ps->sym, ps->sym, ps->sym);
         }
@@ -3752,7 +3770,8 @@ void rv_qdot_emit_key_spans(rv_qdot_emit_ctx *e, const rv_qdot_desc *qd, int ind
     memset(avail, 0, sizeof(avail));
     for (int p = 0; p < e->fn->nparams && p < KFE_MAX_SYMS; p++) avail[p] = 1;
     for (int i = 0; i < e->n_k_pre; i++)
-        if (e->k_pre_stmts[i]->sym >= 0 && e->k_pre_stmts[i]->sym < KFE_MAX_SYMS)
+        if (e->k_pre_stmts[i]->kind == S_DECL &&
+            e->k_pre_stmts[i]->sym >= 0 && e->k_pre_stmts[i]->sym < KFE_MAX_SYMS)
             avail[e->k_pre_stmts[i]->sym] = 1;
     if (e->i_sym >= 0 && e->i_sym < KFE_MAX_SYMS) avail[e->i_sym] = 1;
     if (biv >= 0 && biv < KFE_MAX_SYMS) avail[biv] = 1;
@@ -4511,8 +4530,15 @@ int rv_qdot_emit_strip_extractor(rv_qdot_emit_ctx *e, const rv_qdot_desc *qd,
                       ty, p, p, eoff, sz, p);
         eoff = (uint16_t)(eoff + sz);
     }
-    for (i = 0; i < e->n_k_pre; i++)
-        rv_emit_stmt_env(c, &nenv, e->k_pre_stmts[i], 1);
+    for (i = 0; i < e->n_k_pre; i++) {
+        if (e->k_pre_stmts[i]->kind == S_IF) {
+            sb_printf(kbuf, "    if (");
+            rv_emit_expr_env(c, &nenv, e->k_pre_stmts[i]->cond);
+            sb_printf(kbuf, ") return;\n");
+        } else {
+            rv_emit_stmt_env(c, &nenv, e->k_pre_stmts[i], 1);
+        }
+    }
 
     if (!pl->inline_body) {
         for (p = 0; p < callee->nparams; p++) {
@@ -4533,6 +4559,7 @@ int rv_qdot_emit_strip_extractor(rv_qdot_emit_ctx *e, const rv_qdot_desc *qd,
         for (i = 0; i < e->n_k_pre; i++) {
             const kfe_stmt *ps = e->k_pre_stmts[i];
             char ty[80];
+            if (ps->kind != S_DECL) continue;
             if (rv_emit_type_c(c, &ps->type, ty, sizeof(ty)) != 0) return -1;
             sb_printf(kbuf, "    %s us_s%d = s%d; (void)us_s%d;\n", ty, ps->sym, ps->sym, ps->sym);
         }

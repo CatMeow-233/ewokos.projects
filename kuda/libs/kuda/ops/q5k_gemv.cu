@@ -9,6 +9,44 @@
 extern "C" {
 #endif
 
+#ifdef KUDACC_RV
+__device__ static inline float q5k_row_dot(const uint8_t *row, const float *x,
+                                           int nb)
+{
+    float acc = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * 176;
+        float d = qk_h2f(qk_rd16(blk));
+        float dmin = qk_h2f(qk_rd16(blk + 2));
+        const uint8_t *sc = blk + 4;
+        const uint8_t *qh = blk + 16;
+        const uint8_t *qs = blk + 48;
+        const float *xb = x + (size_t)b * 256;
+        for (int p = 0; p < 4; p++) {
+            float s0, m0, s1, m1;
+            qk_scale_min(sc, 2 * p, &s0, &m0);
+            qk_scale_min(sc, 2 * p + 1, &s1, &m1);
+            float ds0 = d * s0, dm0 = dmin * m0;
+            float ds1 = d * s1, dm1 = dmin * m1;
+            const uint8_t *q = qs + p * 32;
+            const float *x0 = xb + p * 64;
+            const float *x1 = x0 + 32;
+            int b0 = 2 * p;
+            int b1 = 2 * p + 1;
+            for (int l = 0; l < 32; l++) {
+                uint8_t ql = q[l];
+                uint8_t hi = qh[l];
+                int q0 = (int)(ql & 0xFu) | (((int)(hi >> b0) & 1) << 4);
+                int q1 = (int)(ql >> 4)   | (((int)(hi >> b1) & 1) << 4);
+                acc += (ds0 * (float)q0 - dm0) * x0[l]
+                     + (ds1 * (float)q1 - dm1) * x1[l];
+            }
+        }
+    }
+    return acc;
+}
+#endif
+
 // v3d_grid_stride
 __global__ void q5k_gemv(const uint8_t *W, const float *x, float *y,
                         int N, int K)
@@ -71,6 +109,10 @@ __global__ void q5k_gemv(const uint8_t *W, const float *x, float *y,
         }
         y[r] = sum;
     }
+#elif defined(KUDACC_RV)
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N;
+         i += gridDim.x * blockDim.x)
+        y[i] = q5k_row_dot(W + (size_t)i * nb * 176, x, nb);
 #else
     /* Grid-stride warp-per-row path for kudacc, matching the N*32 launch
      * geometry in llm.c / packed_ops.c and gemv.cu's shuffle reduction. */
