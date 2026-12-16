@@ -1574,6 +1574,7 @@ static int ecall_builtin(gctx *c, kfe_expr *e)
     case BI_COSH:   return efn(c, e, "cosh", 1);
     case BI_TANH:   return efn(c, e, "tanh", 1);
     case BI_EXP:    return efn(c, e, "__intrinsic_expf", 1);
+    case BI_CLOCK:  return efn(c, e, "__intrinsic_clock", 0);
     case BI_EXP2:   return efn(c, e, "exp2", 1);
     case BI_EXP10:  /* exp10(x) = exp2(x * log2(10)) */
         if (e->nargs < 1) DECLINE("exp10 arity");

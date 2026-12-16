@@ -1503,6 +1503,29 @@ int main(int argc, char **argv)
     ck(kuCtxCreate(&ctx, 0, 0), "kuCtxCreate");
     ck(kuCtxSetCurrent(ctx), "kuCtxSetCurrent");
 
+    if (argc > 2 && strcmp(argv[2], "clock") == 0) {
+        CUmodule mp;
+        ck(kuModuleLoad(&mp, argv[1]), "kuModuleLoad clock");
+        unsigned o[1024];   /* buf() copies n bytes from this array */
+        memset(o, 0, sizeof o);
+        for (int n = 1; n <= 4096; n *= 4) {
+            struct ctx c;
+            ctx_init(&c);
+            c.name = "clock_probe"; c.block[0] = 32; c.grid[0] = 1;
+            buf(&c, o, 4096, 1);
+            si(&c, n);
+            if (run(&c, mp) == 0) {
+                unsigned *h = (unsigned *)c.hout[0];
+                printf("  n=%5d t0=%10u t1=%10u delta=%9u acc=%u\n",
+                       n, h[0], h[1], h[2], h[3]);
+            }
+            ctx_free(&c);
+        }
+        kuModuleUnload(mp);
+        kuCtxDestroy(ctx);
+        return 0;
+    }
+
     if (argc > 2 && strcmp(argv[2], "probe") == 0) {
         CUmodule mp;
         ck(kuModuleLoad(&mp, argv[1]), "kuModuleLoad probe");

@@ -113,6 +113,7 @@ typedef enum {
     BI_HMUL,            /* __hmul(a, b)                                       */
     BI_HFMA,            /* __hfma(a, b, c)                                    */
     BI_DP4A             /* __dp4a(a, b, c): 4-way 8-bit integer dot-add       */,
+    BI_CLOCK            /* clock() / __clock(): SM cycle counter, for timing  */
 } kfe_builtin;
 
 /* Resolve a builtin name to its id, or BI_NONE if the name is not a builtin.

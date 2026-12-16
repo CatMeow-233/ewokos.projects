@@ -1583,6 +1583,7 @@ private:
    ir_function_signature *_prmt_intrinsic();
    ir_function_signature *_expf_intrinsic();
    ir_function_signature *_ffma_intrinsic();
+   ir_function_signature *_clock_intrinsic();
    ir_function_signature *_shuffle(const glsl_type *type);
 
    ir_function_signature *_shuffle_xor_intrinsic(const glsl_type *type);
@@ -2063,6 +2064,7 @@ builtin_builder::create_intrinsics()
    add_function("__intrinsic_prmt", _prmt_intrinsic(), NULL);
    add_function("__intrinsic_expf", _expf_intrinsic(), NULL);
    add_function("__intrinsic_ffma", _ffma_intrinsic(), NULL);
+   add_function("__intrinsic_clock", _clock_intrinsic(), NULL);
 
    add_function("__intrinsic_shuffle_xor", FIUBD(_shuffle_xor_intrinsic), NULL);
 
@@ -9412,6 +9414,16 @@ builtin_builder::_ffma_intrinsic()
    ir_variable *c = in_var(&glsl_type_builtin_float, "c");
    MAKE_INTRINSIC(&glsl_type_builtin_float, ir_intrinsic_ffma,
                   always_available, 3, a, b, c);
+   return sig;
+}
+
+/* SM cycle counter, for on-device timing.  Exposed only as __intrinsic_clock so
+ * kudacc can emit S2R CLOCK_LO; not part of any GLSL profile. */
+ir_function_signature *
+builtin_builder::_clock_intrinsic()
+{
+   MAKE_INTRINSIC(&glsl_type_builtin_uint, ir_intrinsic_clock,
+                  always_available, 0);
    return sig;
 }
 

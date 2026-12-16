@@ -146,6 +146,7 @@ static const bi_entry g_builtins[] = {
     { "__hmul", BI_HMUL },
     { "__hfma", BI_HFMA },
     { "__dp4a", BI_DP4A },
+    { "clock", BI_CLOCK }, { "__clock", BI_CLOCK },
 
     { NULL, BI_NONE }
 };
