@@ -430,7 +430,7 @@ static void keep_glsl(const uint8_t *sc, size_t n)
 }
 
 static void run_preprocess(const struct opts *o, const char *incdir,
-                           const char *out_path, int define_rv)
+                           const char *out_path, int define_rv, int define_qc)
 {
     const char *av[MAX_EXTRA + 26];
     static char incflag[PATH_MAX + 4];
@@ -452,6 +452,11 @@ static void run_preprocess(const struct opts *o, const char *incdir,
      * KUDACC_TENSOR=1 opts into the IMMA lowering instead. */
     if (!getenv("KUDACC_TENSOR"))
         av[n++] = "-DKUDACC_PORTABLE";
+    /* QC (Adreno) target: ops sources gate the workgroup-cooperative GEMV
+     * (shared digit table + barrier reduction, the generate.c .comp form)
+     * on this, instead of the one-thread-per-row scalar portable body. */
+    if (define_qc)
+        av[n++] = "-DKUDACC_QC";
     /* Distinguish the RV64+RVV/IME2 target from V3D-only portable workarounds
      * (e.g. V3D lacks warp shuffle / __shared__ and uses 212B Q6_K word-loads). */
     if (define_rv)
@@ -501,14 +506,17 @@ int main(int argc, char **argv)
     char v3dpath[PATH_MAX];
     char work[PATH_MAX], base[128];
     char pp[PATH_MAX], rvpp[PATH_MAX + 160], kmeta[PATH_MAX], rvmeta[PATH_MAX + 160];
+    char v3dpp[PATH_MAX + 160], v3dkmeta[PATH_MAX + 160];
     char cubin[PATH_MAX], q8b[PATH_MAX], rvk[PATH_MAX + 160], v3d[PATH_MAX];
     char defout[256];
     uint8_t *src = NULL, *rv_src = NULL, *sc = NULL, *rvsc = NULL;
+    uint8_t *v3d_src = NULL, *v3dsc = NULL;
     uint8_t *nv_img = NULL, *qc_img = NULL, *rv_img = NULL, *v3d_img = NULL;
     size_t src_n = 0, rv_src_n = 0, sc_n = 0, rvsc_n = 0, nv_n = 0, qc_n = 0, rv_n = 0, v3d_n = 0;
-    kfe_program *prog = NULL, *rv_prog = NULL;
+    size_t v3d_src_n = 0, v3dsc_n = 0;
+    kfe_program *prog = NULL, *rv_prog = NULL, *v3d_prog = NULL;
     char err[512];
-    int st, want_gpu, has_rvpp = 0;
+    int st, want_gpu, has_rvpp = 0, has_v3dpp = 0;
 
     parse_args(argc, argv, &o);
 
@@ -539,6 +547,8 @@ int main(int argc, char **argv)
     snprintf(rvpp, sizeof rvpp, "%s/%s.rv.i", work, base);
     snprintf(kmeta, sizeof kmeta, "%s/%s.kmeta", work, base);
     snprintf(rvmeta, sizeof rvmeta, "%s/%s.rvmeta", work, base);
+    snprintf(v3dpp, sizeof v3dpp, "%s/%s.v3d.i", work, base);
+    snprintf(v3dkmeta, sizeof v3dkmeta, "%s/%s.v3dmeta", work, base);
     snprintf(cubin, sizeof cubin, "%s/%s.cubin", work, base);
     snprintf(q8b, sizeof q8b, "%s/%s.q8b", work, base);
     snprintf(rvk, sizeof rvk, "%s/%s.rvk", work, base);
@@ -549,13 +559,13 @@ int main(int argc, char **argv)
     /* phase 1: preprocess with the freestanding stub headers.  KUDA_SIM is
      * deliberately NOT defined: kudacc always compiles the GPU/device branch. */
     if (o.mode == MODE_E) {
-        run_preprocess(&o, incdir, o.output, o.want_rv && !want_gpu);
+        run_preprocess(&o, incdir, o.output, o.want_rv && !want_gpu, o.want_qc);
         return 0;
     }
 
     /* phase 2 + 3a: GPU targets (nv / qc / v3d) preprocess without KUDACC_RV */
     if (want_gpu) {
-        run_preprocess(&o, incdir, pp, 0);
+        run_preprocess(&o, incdir, pp, 0, o.want_qc);
         prog = parse_preprocessed(&o, pp, &src, &src_n);
         sc = kudacc_glsl_sidecar(prog, &sc_n, err, sizeof err);
         if (!sc)
@@ -580,7 +590,7 @@ int main(int argc, char **argv)
         /* RV always preprocesses + parses its own TU (with KUDACC_RV): the
          * GLSL pass lowers device calls by rewriting the shared AST in
          * place, so the RV pipeline must never consume the GPU tree. */
-        run_preprocess(&o, incdir, rv_pp_path, 1);
+        run_preprocess(&o, incdir, rv_pp_path, 1, o.want_qc);
         if (want_gpu) has_rvpp = 1;
         rv_prog = parse_preprocessed(&o, rv_pp_path, &rv_src, &rv_src_n);
         kudacc_rv_set_target(o.rv_target ? o.rv_target : "riscv64");
@@ -597,6 +607,25 @@ int main(int argc, char **argv)
                         rh.kernel_count, rh.c_bytes, rvsc_n);
         }
         write_file(rvmeta, rvsc, rvsc_n);
+    }
+
+    /* phase 3c: V3D gets its own TU without KUDACC_QC.  The QC cooperative
+     * bodies use __shared__, which the V3D CSD CL route declines; sharing
+     * the QC sidecar would silently drop kernels (e.g. rmsnorm) that V3D
+     * otherwise compiles from the scalar portable bodies. */
+    if (o.want_v3d && o.want_qc) {
+        run_preprocess(&o, incdir, v3dpp, 0, 0);
+        has_v3dpp = 1;
+        v3d_prog = parse_preprocessed(&o, v3dpp, &v3d_src, &v3d_src_n);
+        v3dsc = kudacc_glsl_sidecar(v3d_prog, &v3dsc_n, err, sizeof err);
+        if (!v3dsc)
+            die("%s: %s", o.input, err);
+        {
+            struct kmeta_header h;
+            memcpy(&h, v3dsc, sizeof h);
+            if (h.kernel_count == 0) die("%s: no compilable kernels (v3d)", o.input);
+        }
+        write_file(v3dkmeta, v3dsc, v3dsc_n);
     }
 
     /* phase 4: per-target backends */
@@ -622,7 +651,7 @@ int main(int argc, char **argv)
         const char *av[5];
         if (!o.dryrun && access(v3dpath, X_OK) != 0)
             die("backend %s not found (build it: make -C projects/kudacc)", v3dpath);
-        av[0] = v3dpath; av[1] = kmeta; av[2] = "-o"; av[3] = v3d; av[4] = NULL;
+        av[0] = v3dpath; av[1] = v3dsc ? v3dkmeta : kmeta; av[2] = "-o"; av[3] = v3d; av[4] = NULL;
         st = run_cmd((char *const *)av, &o);
         if (st != 0) die("kudacc-v3d failed (status %d)", st);
         if (!o.dryrun) v3d_img = read_file(v3d, &v3d_n);
@@ -721,8 +750,10 @@ int main(int argc, char **argv)
     if (!o.keep) {
         unlink(pp);
         if (has_rvpp) unlink(rvpp);
+        if (has_v3dpp) unlink(v3dpp);
         if (sc) unlink(kmeta);
         if (rvsc) unlink(rvmeta);
+        if (v3dsc) unlink(v3dkmeta);
         if (nv_img) unlink(cubin);
         if (qc_img) unlink(q8b);
         if (rv_img) unlink(rvk);
@@ -735,11 +766,14 @@ int main(int argc, char **argv)
     free(rv_src);
     free(sc);
     free(rvsc);
+    free(v3d_src);
+    free(v3dsc);
     free(nv_img);
     free(qc_img);
     free(rv_img);
     free(v3d_img);
     if (prog) kfe_program_free(prog);
     if (rv_prog) kfe_program_free(rv_prog);
+    if (v3d_prog) kfe_program_free(v3d_prog);
     return 0;
 }

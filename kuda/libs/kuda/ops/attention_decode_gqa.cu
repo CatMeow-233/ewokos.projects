@@ -391,6 +391,7 @@ __device__ static void gqa_rows_body(const float *q, const float *K,
 }
 #endif
 
+#ifndef KUDACC_QC
 // v3d_grid_stride
 // q8b_rows_per_group 1 heads
 __global__ void attention_decode_gqa(const float *q, const float *K,
@@ -412,6 +413,210 @@ __global__ void attention_decode_gqa_rows(const float *q, const float *K,
     (void)maxpos;
     gqa_rows_body(q, K, V, out, heads, kv_heads, hd, plen, scale, 0.0f);
 }
+#endif /* !KUDACC_QC */
+
+#ifdef KUDACC_QC
+/* Workgroup-cooperative GQA attention (attention_decode_gqa.comp): one
+ * 64-thread workgroup per head, lanes split positions for the scores and
+ * hd for the output; two-level shared reductions (8 groups of 8) and the
+ * 8-wide unrolled dot / 4-wide V accumulation keep every serial chain
+ * short.  The per-lane FP op order matches the .comp exactly (acc / sum,
+ * not acc * (1/sum)), so greedy ids stay bit-identical. */
+// q8b_rows_per_group 1 heads
+__global__ void __launch_bounds__(64) attention_decode_gqa(const float *q, const float *K,
+                                     const float *V, float *out, int heads,
+                                     int kv_heads, int hd, int plen,
+                                     int maxpos, float scale)
+{
+    __shared__ float scores[2048];
+    __shared__ float red[64];
+    __shared__ float red2[8];
+    __shared__ float qc[64];
+    (void)maxpos;
+    uint32_t h = blockIdx.x;
+    if (h >= (uint32_t)heads)
+        return;
+    uint32_t lane = threadIdx.x;
+    uint32_t n = (uint32_t)heads, kv = (uint32_t)kv_heads, d64 = (uint32_t)hd;
+    uint32_t pr = (uint32_t)plen;
+    uint32_t kvh = h * kv / n;
+    uint32_t qb = h * d64;
+    if (pr > 2048u) {
+        /* scalar fallback: thread 0 recomputes the scores three times */
+        if (lane != 0u)
+            return;
+        float m = -3.402823466e38f;
+        for (uint32_t pos = 0u; pos < pr; pos++) {
+            uint32_t kb = (pos * kv + kvh) * d64;
+            float s = 0.0f;
+            for (uint32_t d = 0u; d < d64; d++)
+                s += K[kb + d] * q[qb + d];
+            s = s * scale;
+            m = fmaxf(m, s);
+        }
+        for (uint32_t d = 0u; d < d64; d++)
+            out[h * d64 + d] = 0.0f;
+        float sum = 0.0f;
+        for (uint32_t pos = 0u; pos < pr; pos++) {
+            uint32_t kb = (pos * kv + kvh) * d64;
+            float s = 0.0f;
+            for (uint32_t d = 0u; d < d64; d++)
+                s += K[kb + d] * q[qb + d];
+            float e = expf(s * scale - m);
+            sum += e;
+            uint32_t vb = (pos * kv + kvh) * d64;
+            for (uint32_t d = 0u; d < d64; d++)
+                out[h * d64 + d] += e * V[vb + d];
+        }
+        for (uint32_t d = 0u; d < d64; d++)
+            out[h * d64 + d] /= sum;
+        return;
+    }
+    if (d64 == 64u) {
+        qc[lane] = q[qb + lane];
+        __syncthreads();
+    }
+    float local_max = -3.402823466e38f;
+    if (d64 == 64u) {
+        for (uint32_t pos = lane; pos < pr; pos += 64u) {
+            uint32_t kb = (pos * kv + kvh) * 64u;
+            float s = 0.0f;
+            uint32_t d = 0u;
+            for (; d + 8u <= 64u; d += 8u)
+                s += (((K[kb + d] * qc[d] + K[kb + d + 1u] * qc[d + 1u]) + (K[kb + d + 2u] * qc[d + 2u] + K[kb + d + 3u] * qc[d + 3u])) + ((K[kb + d + 4u] * qc[d + 4u] + K[kb + d + 5u] * qc[d + 5u]) + (K[kb + d + 6u] * qc[d + 6u] + K[kb + d + 7u] * qc[d + 7u])));
+            for (; d < 64u; d++)
+                s += K[kb + d] * qc[d];
+            s *= scale;
+            scores[pos] = s;
+            local_max = fmaxf(local_max, s);
+        }
+    } else {
+        for (uint32_t pos = lane; pos < pr; pos += 64u) {
+            uint32_t kb = (pos * kv + kvh) * d64;
+            float s = 0.0f;
+            uint32_t d = 0u;
+            for (; d + 8u <= d64; d += 8u)
+                s += (((K[kb + d] * q[qb + d] + K[kb + d + 1u] * q[qb + d + 1u]) + (K[kb + d + 2u] * q[qb + d + 2u] + K[kb + d + 3u] * q[qb + d + 3u])) + ((K[kb + d + 4u] * q[qb + d + 4u] + K[kb + d + 5u] * q[qb + d + 5u]) + (K[kb + d + 6u] * q[qb + d + 6u] + K[kb + d + 7u] * q[qb + d + 7u])));
+            for (; d < d64; d++)
+                s += K[kb + d] * q[qb + d];
+            s *= scale;
+            scores[pos] = s;
+            local_max = fmaxf(local_max, s);
+        }
+    }
+    red[lane] = local_max;
+    __syncthreads();
+    if (lane < 8u) {
+        uint32_t b = lane * 8u;
+        red2[lane] = fmaxf(fmaxf(fmaxf(red[b], red[b + 1u]), fmaxf(red[b + 2u], red[b + 3u])), fmaxf(fmaxf(red[b + 4u], red[b + 5u]), fmaxf(red[b + 6u], red[b + 7u])));
+    }
+    __syncthreads();
+    float m = fmaxf(fmaxf(fmaxf(red2[0], red2[1]), fmaxf(red2[2], red2[3])), fmaxf(fmaxf(red2[4], red2[5]), fmaxf(red2[6], red2[7])));
+    float local_sum = 0.0f;
+    for (uint32_t pos = lane; pos < pr; pos += 64u) {
+        float e = expf(scores[pos] - m);
+        scores[pos] = e;
+        local_sum += e;
+    }
+    red[lane] = local_sum;
+    __syncthreads();
+    if (lane < 8u) {
+        uint32_t b = lane * 8u;
+        red2[lane] = (((red[b] + red[b + 1u]) + (red[b + 2u] + red[b + 3u])) + ((red[b + 4u] + red[b + 5u]) + (red[b + 6u] + red[b + 7u])));
+    }
+    __syncthreads();
+    float sum = (((red2[0] + red2[1]) + (red2[2] + red2[3])) + ((red2[4] + red2[5]) + (red2[6] + red2[7])));
+    uint32_t vs = kv * d64;
+    for (uint32_t d = lane; d < d64; d += 64u) {
+        float acc = 0.0f;
+        uint32_t vb = kvh * d64 + d;
+        uint32_t pos = 0u;
+        for (; pos + 4u <= pr; pos += 4u) {
+            acc += ((scores[pos] * V[vb] + scores[pos + 1u] * V[vb + vs]) + (scores[pos + 2u] * V[vb + 2u * vs] + scores[pos + 3u] * V[vb + 3u * vs]));
+            vb += 4u * vs;
+        }
+        for (; pos < pr; pos++) {
+            acc += scores[pos] * V[vb];
+            vb += vs;
+        }
+        out[h * d64 + d] = acc / sum;
+    }
+}
+
+/* T rows, one launch (attention_decode_gqa_rows.comp): blockIdx.x is
+ * (row * heads + head); row t attends to the first plen + t positions.
+ * Same cooperative shape as attention_decode_gqa minus the hd==64 q cache
+ * and the >2048 scalar fallback (the caller keeps every row in range). */
+// q8b_rows_per_group 1 heads
+__global__ void __launch_bounds__(64) attention_decode_gqa_rows(const float *q, const float *K,
+                                          const float *V, float *out, int heads,
+                                          int kv_heads, int hd, int plen,
+                                          int maxpos, float scale)
+{
+    __shared__ float scores[2048];
+    __shared__ float red[64];
+    __shared__ float red2[8];
+    (void)maxpos;
+    uint32_t g = blockIdx.x;
+    uint32_t n = (uint32_t)heads, kv = (uint32_t)kv_heads, d64 = (uint32_t)hd;
+    uint32_t t = g / n;
+    uint32_t h = g - t * n;
+    uint32_t pr = (uint32_t)plen + t;
+    uint32_t lane = threadIdx.x;
+    uint32_t kvh = h * kv / n;
+    uint32_t qb = g * d64;
+    float local_max = -3.402823466e38f;
+    for (uint32_t pos = lane; pos < pr; pos += 64u) {
+        uint32_t kb = (pos * kv + kvh) * d64;
+        float s = 0.0f;
+        uint32_t d = 0u;
+        for (; d + 8u <= d64; d += 8u)
+            s += (((K[kb + d] * q[qb + d] + K[kb + d + 1u] * q[qb + d + 1u]) + (K[kb + d + 2u] * q[qb + d + 2u] + K[kb + d + 3u] * q[qb + d + 3u])) + ((K[kb + d + 4u] * q[qb + d + 4u] + K[kb + d + 5u] * q[qb + d + 5u]) + (K[kb + d + 6u] * q[qb + d + 6u] + K[kb + d + 7u] * q[qb + d + 7u])));
+        for (; d < d64; d++)
+            s += K[kb + d] * q[qb + d];
+        s *= scale;
+        scores[pos] = s;
+        local_max = fmaxf(local_max, s);
+    }
+    red[lane] = local_max;
+    __syncthreads();
+    if (lane < 8u) {
+        uint32_t b = lane * 8u;
+        red2[lane] = fmaxf(fmaxf(fmaxf(red[b], red[b + 1u]), fmaxf(red[b + 2u], red[b + 3u])), fmaxf(fmaxf(red[b + 4u], red[b + 5u]), fmaxf(red[b + 6u], red[b + 7u])));
+    }
+    __syncthreads();
+    float m = fmaxf(fmaxf(fmaxf(red2[0], red2[1]), fmaxf(red2[2], red2[3])), fmaxf(fmaxf(red2[4], red2[5]), fmaxf(red2[6], red2[7])));
+    float local_sum = 0.0f;
+    for (uint32_t pos = lane; pos < pr; pos += 64u) {
+        float e = expf(scores[pos] - m);
+        scores[pos] = e;
+        local_sum += e;
+    }
+    red[lane] = local_sum;
+    __syncthreads();
+    if (lane < 8u) {
+        uint32_t b = lane * 8u;
+        red2[lane] = (((red[b] + red[b + 1u]) + (red[b + 2u] + red[b + 3u])) + ((red[b + 4u] + red[b + 5u]) + (red[b + 6u] + red[b + 7u])));
+    }
+    __syncthreads();
+    float sum = (((red2[0] + red2[1]) + (red2[2] + red2[3])) + ((red2[4] + red2[5]) + (red2[6] + red2[7])));
+    uint32_t vs = kv * d64;
+    for (uint32_t d = lane; d < d64; d += 64u) {
+        float acc = 0.0f;
+        uint32_t vb = kvh * d64 + d;
+        uint32_t pos = 0u;
+        for (; pos + 4u <= pr; pos += 4u) {
+            acc += ((scores[pos] * V[vb] + scores[pos + 1u] * V[vb + vs]) + (scores[pos + 2u] * V[vb + 2u * vs] + scores[pos + 3u] * V[vb + 3u * vs]));
+            vb += 4u * vs;
+        }
+        for (; pos < pr; pos++) {
+            acc += scores[pos] * V[vb];
+            vb += vs;
+        }
+        out[g * d64 + d] = acc / sum;
+    }
+}
+#endif /* KUDACC_QC */
 
 /* Block-per-head online softmax: warps split the positions, one pass over
  * K/V, partial (m, l, acc) merged through shared memory.  4.6 KB of smem

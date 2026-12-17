@@ -38,7 +38,68 @@ __global__ void rmsnorm(const float *x, const float *gamma, float *y,
         yr[j] = gamma[j] * xr[j] * inv;
 }
 #else
-#if defined(KUDACC_PORTABLE) && !defined(KUDACC_RV)
+#ifdef KUDACC_QC
+/* Workgroup-cooperative rmsnorm (rmsnorm.comp): one 64-thread workgroup per
+ * row, 8-wide strided loads, two-level shared reduction.  The FP op order
+ * (pairwise sum tree, inversesqrt, gamma*v*inv) matches the .comp exactly,
+ * so greedy ids stay bit-identical to the generate.c image. */
+__global__ void __launch_bounds__(64) rmsnorm(const float *x, const float *gamma, float *y,
+                        int rows, int cols, float eps)
+{
+    __shared__ float red[64];
+    __shared__ float red2[8];
+    uint32_t row = blockIdx.x;
+    if (row >= (uint32_t)rows)
+        return;
+    uint32_t lane = threadIdx.x;
+    uint32_t n = (uint32_t)cols;
+    uint32_t rb = row * n;
+    float ss = 0.0f;
+    for (uint32_t j = lane * 8u; j < n; j += 512u) {
+        if (j + 8u <= n) {
+            uint32_t o = rb + j;
+            float v0 = x[o], v1 = x[o + 1u], v2 = x[o + 2u], v3 = x[o + 3u];
+            float v4 = x[o + 4u], v5 = x[o + 5u], v6 = x[o + 6u], v7 = x[o + 7u];
+            ss += ((v0 * v0 + v1 * v1) + (v2 * v2 + v3 * v3)) +
+                  ((v4 * v4 + v5 * v5) + (v6 * v6 + v7 * v7));
+        } else {
+            for (uint32_t i = j; i < n; i++) {
+                float v = x[rb + i];
+                ss += v * v;
+            }
+        }
+    }
+    red[lane] = ss;
+    __syncthreads();
+    if (lane < 8u) {
+        uint32_t b = lane * 8u;
+        red2[lane] = ((red[b] + red[b + 1u]) + (red[b + 2u] + red[b + 3u])) +
+                     ((red[b + 4u] + red[b + 5u]) + (red[b + 6u] + red[b + 7u]));
+    }
+    __syncthreads();
+    float tot = ((red2[0] + red2[1]) + (red2[2] + red2[3])) +
+                ((red2[4] + red2[5]) + (red2[6] + red2[7]));
+    float inv = rsqrtf(tot / (float)cols + eps);
+    for (uint32_t j = lane * 8u; j < n; j += 512u) {
+        if (j + 8u <= n) {
+            uint32_t o = rb + j;
+            float v0 = x[o], v1 = x[o + 1u], v2 = x[o + 2u], v3 = x[o + 3u];
+            float v4 = x[o + 4u], v5 = x[o + 5u], v6 = x[o + 6u], v7 = x[o + 7u];
+            y[o] = gamma[j] * v0 * inv;
+            y[o + 1u] = gamma[j + 1u] * v1 * inv;
+            y[o + 2u] = gamma[j + 2u] * v2 * inv;
+            y[o + 3u] = gamma[j + 3u] * v3 * inv;
+            y[o + 4u] = gamma[j + 4u] * v4 * inv;
+            y[o + 5u] = gamma[j + 5u] * v5 * inv;
+            y[o + 6u] = gamma[j + 6u] * v6 * inv;
+            y[o + 7u] = gamma[j + 7u] * v7 * inv;
+        } else {
+            for (uint32_t i = j; i < n; i++)
+                y[rb + i] = gamma[i] * x[rb + i] * inv;
+        }
+    }
+}
+#elif defined(KUDACC_PORTABLE) && !defined(KUDACC_RV)
 /* V3D / portable: no shared memory or warp shuffle on the CSD CL route, so
  * one thread per row walks the whole row twice (sum-of-squares, then
  * normalize).  Grid-stride over rows: any 1D launch covers every row, and
@@ -134,7 +195,7 @@ __global__ void rmsnorm(const float *x, const float *gamma, float *y,
             yr[j] = gamma[j] * xr[j] * inv;
     }
 }
-#endif /* KUDACC_PORTABLE */
+#endif /* KUDACC_QC / KUDACC_PORTABLE */
 #endif /* KUDA_SIM */
 
 #ifdef __cplusplus

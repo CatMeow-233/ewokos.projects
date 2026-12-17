@@ -22,6 +22,7 @@ apps/macemu/src/uae_cpu/cpustbl_nf.cpp
 apps/macemu/src/uae_cpu/cpustbl.cpp
 apps/macemu/src/uae_cpu/cputbl.h
 
+**/.tmp
 *.log
 *.d
 .build

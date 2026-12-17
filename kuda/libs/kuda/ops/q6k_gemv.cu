@@ -217,6 +217,7 @@ __device__ static inline float q6k_row_dot_pad(const uint8_t *row,
     return acc;
 }
 
+#ifndef KUDACC_QC
 __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
@@ -229,6 +230,8 @@ __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
     for (int i = warp; i < N; i += nw)
         y[i] = q6k_row_dot(W + (size_t)i * nb * 210, x, nb);
 }
+#endif /* !KUDACC_QC */
+
 
 __global__ void q6k_gemvw(const uint8_t *W, const float *x, float *y,
                           int N, int K)
@@ -858,6 +861,7 @@ extern "C" {
 /* Portable scalar path (kudacc): one thread per row, grid-stride, same
  * q6k_row_dot dequant-dot as the mma path's alignment fallback. */
 // v3d_grid_stride
+#ifndef KUDACC_QC
 __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
@@ -866,9 +870,895 @@ __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
          i += gridDim.x * blockDim.x)
         y[i] = q6k_row_dot(W + (size_t)i * nb * 210, x, nb);
 }
+#endif /* !KUDACC_QC */
+
+#ifdef KUDACC_QC
+/* read a 32-bit weight word at a BYTE offset (W is a uint8_t* byte-buffer
+ * SSBO; the .comp's word offsets must be passed as byte offsets, word*4). */
+__device__ static inline uint32_t q6k_w32(const uint8_t *p, uint32_t bo)
+{
+    return *(const uint32_t *)(p + bo);
+}
+/* Workgroup-cooperative Q6_K GEMV: a transcription of the generate.c
+ * q6k_gemv.comp algorithm.  Each 64-thread slice owns 4 rows: 4 groups of
+ * 16 lanes split the super-blocks (seg), each lane dots four 6-bit quant
+ * words (low nibble | high two bits) against x with the inline 8-bit
+ * scales; a shared-memory tree reduces the 16 lane partials per row and
+ * sums the 4 segments.  blockDim may be any multiple of 64 (slices are
+ * independent); the q8b_rows_per_group pragma lets the loader size the
+ * grid to one pass over the rows.  The per-lane FP op order matches the
+ * .comp exactly (no FMA contraction): greedy ids are bit-identical. */
+// q8b_rows_per_group 4 N
+__global__ void __launch_bounds__(64) q6k_gemv(const uint8_t *W, const float *x, float *y,
+                         int N, int K)
+{
+    __shared__ float red[256];    /* 4 floats/thread, one 64-thread slice */
+    uint32_t li = threadIdx.x;
+    uint32_t lane = li & 15u;
+    uint32_t grp = (li >> 4) & 3u;
+    uint32_t seg = grp;
+    uint32_t slice = li >> 6;
+    uint32_t S = blockDim.x >> 6;
+    uint32_t unb = (uint32_t)K / 256u;
+    uint32_t groups = gridDim.x;
+    uint32_t g = lane >> 3;
+    uint32_t l0 = (lane & 7u) * 4u;
+    uint32_t xbase = g * 128u + l0;
+    uint32_t aoff = g * 16u + (lane & 7u);
+    uint32_t hoff = 32u + g * 8u + (lane & 7u);
+    uint32_t soff = 48u + g * 2u;
+    uint32_t ssh = (l0 >> 4) * 8u;
+    uint32_t n = (uint32_t)N;
+    uint32_t last = n - 1u;
+    for (uint32_t base = blockIdx.x * (S * 4u); base < n;
+         base += groups * (S * 4u)) {
+        uint32_t rb = base + slice * 4u + (grp >> 2) * 4u;
+        uint32_t b0 = seg * unb / 4u;
+        uint32_t b1 = (seg + 1u) * unb / 4u;
+        uint32_t U = unb * 210u;
+        uint32_t ob = rb * U;
+        uint32_t oL = last * U;
+        uint32_t o0 = ob + 0u * U < oL ? ob + 0u * U : oL;
+        float a0 = 0.0f;
+        uint32_t o1 = ob + 1u * U < oL ? ob + 1u * U : oL;
+        float a1 = 0.0f;
+        uint32_t o2 = ob + 2u * U < oL ? ob + 2u * U : oL;
+        float a2 = 0.0f;
+        uint32_t o3 = ob + 3u * U < oL ? ob + 3u * U : oL;
+        float a3 = 0.0f;
+        uint32_t xo = xbase + b0 * 256u;
+        uint32_t bo = b0 * 210u;
+        for (uint32_t b = b0; b < b1; b++) {
+            float x0_0 = x[xo + 0u], x0_1 = x[xo + 1u], x0_2 = x[xo + 2u], x0_3 = x[xo + 3u];
+            float sx0 = ((x0_0 + x0_1) + (x0_2 + x0_3));
+            float x1_0 = x[xo + 32u], x1_1 = x[xo + 33u], x1_2 = x[xo + 34u], x1_3 = x[xo + 35u];
+            float sx1 = ((x1_0 + x1_1) + (x1_2 + x1_3));
+            float x2_0 = x[xo + 64u], x2_1 = x[xo + 65u], x2_2 = x[xo + 66u], x2_3 = x[xo + 67u];
+            float sx2 = ((x2_0 + x2_1) + (x2_2 + x2_3));
+            float x3_0 = x[xo + 96u], x3_1 = x[xo + 97u], x3_2 = x[xo + 98u], x3_3 = x[xo + 99u];
+            float sx3 = ((x3_0 + x3_1) + (x3_2 + x3_3));
+            {
+                uint32_t blk = o0 + bo;
+                uint32_t p = blk >> 2;
+                uint32_t odd = (blk & 2u) != 0u;
+                uint32_t qar0 = q6k_w32(W, (p + aoff + 0u) * 4u), qar1 = q6k_w32(W, (p + aoff + 1u) * 4u);
+                uint32_t qa0 = odd ? (qar0 >> 16) | (qar1 << 16) : qar0;
+                uint32_t qbr0 = q6k_w32(W, (p + aoff + 8u + 0u) * 4u), qbr1 = q6k_w32(W, (p + aoff + 8u + 1u) * 4u);
+                uint32_t qb0 = odd ? (qbr0 >> 16) | (qbr1 << 16) : qbr0;
+                uint32_t qhr0 = q6k_w32(W, (p + hoff + 0u) * 4u), qhr1 = q6k_w32(W, (p + hoff + 1u) * 4u);
+                uint32_t qh0 = odd ? (qhr0 >> 16) | (qhr1 << 16) : qhr0;
+                uint32_t sr0 = q6k_w32(W, (p + soff + 0u) * 4u), sr1 = q6k_w32(W, (p + soff + 1u) * 4u), sr2 = q6k_w32(W, (p + soff + 2u) * 4u);
+                uint32_t sc0 = odd ? (sr0 >> 16) | (sr1 << 16) : sr0;
+                uint32_t sc1 = odd ? (sr1 >> 16) | (sr2 << 16) : sr1;
+                uint32_t dw = q6k_w32(W, (p + 52u) * 4u);
+                float d = qk_h2f((uint16_t)(odd ? dw >> 16 : dw & 65535u));
+                sc0 >>= ssh; sc1 >>= ssh;
+                float f0 = d * (float)((int)(sc0 << 24) >> 24);
+                float f1 = d * (float)((int)(sc0 << 8) >> 24);
+                float f2 = d * (float)((int)(sc1 << 24) >> 24);
+                float f3 = d * (float)((int)(sc1 << 8) >> 24);
+                uint32_t v0_0 = ((qa0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 0u) << 4) & 0x30303030u);
+                float t0 = (((float)(int)((v0_0 >> 0u) & 63u) * x0_0 + (float)(int)((v0_0 >> 8u) & 63u) * x0_1) + ((float)(int)((v0_0 >> 16u) & 63u) * x0_2 + (float)(int)((v0_0 >> 24u) & 63u) * x0_3));
+                uint32_t v1_0 = ((qb0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 2u) << 4) & 0x30303030u);
+                float t1 = (((float)(int)((v1_0 >> 0u) & 63u) * x1_0 + (float)(int)((v1_0 >> 8u) & 63u) * x1_1) + ((float)(int)((v1_0 >> 16u) & 63u) * x1_2 + (float)(int)((v1_0 >> 24u) & 63u) * x1_3));
+                uint32_t v2_0 = ((qa0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 4u) << 4) & 0x30303030u);
+                float t2 = (((float)(int)((v2_0 >> 0u) & 63u) * x2_0 + (float)(int)((v2_0 >> 8u) & 63u) * x2_1) + ((float)(int)((v2_0 >> 16u) & 63u) * x2_2 + (float)(int)((v2_0 >> 24u) & 63u) * x2_3));
+                uint32_t v3_0 = ((qb0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 6u) << 4) & 0x30303030u);
+                float t3 = (((float)(int)((v3_0 >> 0u) & 63u) * x3_0 + (float)(int)((v3_0 >> 8u) & 63u) * x3_1) + ((float)(int)((v3_0 >> 16u) & 63u) * x3_2 + (float)(int)((v3_0 >> 24u) & 63u) * x3_3));
+                a0 += (f0 * (t0 - 32.0f * sx0) + f1 * (t1 - 32.0f * sx1)) +
+                      (f2 * (t2 - 32.0f * sx2) + f3 * (t3 - 32.0f * sx3));
+            }
+            {
+                uint32_t blk = o1 + bo;
+                uint32_t p = blk >> 2;
+                uint32_t odd = (blk & 2u) != 0u;
+                uint32_t qar0 = q6k_w32(W, (p + aoff + 0u) * 4u), qar1 = q6k_w32(W, (p + aoff + 1u) * 4u);
+                uint32_t qa0 = odd ? (qar0 >> 16) | (qar1 << 16) : qar0;
+                uint32_t qbr0 = q6k_w32(W, (p + aoff + 8u + 0u) * 4u), qbr1 = q6k_w32(W, (p + aoff + 8u + 1u) * 4u);
+                uint32_t qb0 = odd ? (qbr0 >> 16) | (qbr1 << 16) : qbr0;
+                uint32_t qhr0 = q6k_w32(W, (p + hoff + 0u) * 4u), qhr1 = q6k_w32(W, (p + hoff + 1u) * 4u);
+                uint32_t qh0 = odd ? (qhr0 >> 16) | (qhr1 << 16) : qhr0;
+                uint32_t sr0 = q6k_w32(W, (p + soff + 0u) * 4u), sr1 = q6k_w32(W, (p + soff + 1u) * 4u), sr2 = q6k_w32(W, (p + soff + 2u) * 4u);
+                uint32_t sc0 = odd ? (sr0 >> 16) | (sr1 << 16) : sr0;
+                uint32_t sc1 = odd ? (sr1 >> 16) | (sr2 << 16) : sr1;
+                uint32_t dw = q6k_w32(W, (p + 52u) * 4u);
+                float d = qk_h2f((uint16_t)(odd ? dw >> 16 : dw & 65535u));
+                sc0 >>= ssh; sc1 >>= ssh;
+                float f0 = d * (float)((int)(sc0 << 24) >> 24);
+                float f1 = d * (float)((int)(sc0 << 8) >> 24);
+                float f2 = d * (float)((int)(sc1 << 24) >> 24);
+                float f3 = d * (float)((int)(sc1 << 8) >> 24);
+                uint32_t v0_0 = ((qa0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 0u) << 4) & 0x30303030u);
+                float t0 = (((float)(int)((v0_0 >> 0u) & 63u) * x0_0 + (float)(int)((v0_0 >> 8u) & 63u) * x0_1) + ((float)(int)((v0_0 >> 16u) & 63u) * x0_2 + (float)(int)((v0_0 >> 24u) & 63u) * x0_3));
+                uint32_t v1_0 = ((qb0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 2u) << 4) & 0x30303030u);
+                float t1 = (((float)(int)((v1_0 >> 0u) & 63u) * x1_0 + (float)(int)((v1_0 >> 8u) & 63u) * x1_1) + ((float)(int)((v1_0 >> 16u) & 63u) * x1_2 + (float)(int)((v1_0 >> 24u) & 63u) * x1_3));
+                uint32_t v2_0 = ((qa0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 4u) << 4) & 0x30303030u);
+                float t2 = (((float)(int)((v2_0 >> 0u) & 63u) * x2_0 + (float)(int)((v2_0 >> 8u) & 63u) * x2_1) + ((float)(int)((v2_0 >> 16u) & 63u) * x2_2 + (float)(int)((v2_0 >> 24u) & 63u) * x2_3));
+                uint32_t v3_0 = ((qb0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 6u) << 4) & 0x30303030u);
+                float t3 = (((float)(int)((v3_0 >> 0u) & 63u) * x3_0 + (float)(int)((v3_0 >> 8u) & 63u) * x3_1) + ((float)(int)((v3_0 >> 16u) & 63u) * x3_2 + (float)(int)((v3_0 >> 24u) & 63u) * x3_3));
+                a1 += (f0 * (t0 - 32.0f * sx0) + f1 * (t1 - 32.0f * sx1)) +
+                      (f2 * (t2 - 32.0f * sx2) + f3 * (t3 - 32.0f * sx3));
+            }
+            {
+                uint32_t blk = o2 + bo;
+                uint32_t p = blk >> 2;
+                uint32_t odd = (blk & 2u) != 0u;
+                uint32_t qar0 = q6k_w32(W, (p + aoff + 0u) * 4u), qar1 = q6k_w32(W, (p + aoff + 1u) * 4u);
+                uint32_t qa0 = odd ? (qar0 >> 16) | (qar1 << 16) : qar0;
+                uint32_t qbr0 = q6k_w32(W, (p + aoff + 8u + 0u) * 4u), qbr1 = q6k_w32(W, (p + aoff + 8u + 1u) * 4u);
+                uint32_t qb0 = odd ? (qbr0 >> 16) | (qbr1 << 16) : qbr0;
+                uint32_t qhr0 = q6k_w32(W, (p + hoff + 0u) * 4u), qhr1 = q6k_w32(W, (p + hoff + 1u) * 4u);
+                uint32_t qh0 = odd ? (qhr0 >> 16) | (qhr1 << 16) : qhr0;
+                uint32_t sr0 = q6k_w32(W, (p + soff + 0u) * 4u), sr1 = q6k_w32(W, (p + soff + 1u) * 4u), sr2 = q6k_w32(W, (p + soff + 2u) * 4u);
+                uint32_t sc0 = odd ? (sr0 >> 16) | (sr1 << 16) : sr0;
+                uint32_t sc1 = odd ? (sr1 >> 16) | (sr2 << 16) : sr1;
+                uint32_t dw = q6k_w32(W, (p + 52u) * 4u);
+                float d = qk_h2f((uint16_t)(odd ? dw >> 16 : dw & 65535u));
+                sc0 >>= ssh; sc1 >>= ssh;
+                float f0 = d * (float)((int)(sc0 << 24) >> 24);
+                float f1 = d * (float)((int)(sc0 << 8) >> 24);
+                float f2 = d * (float)((int)(sc1 << 24) >> 24);
+                float f3 = d * (float)((int)(sc1 << 8) >> 24);
+                uint32_t v0_0 = ((qa0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 0u) << 4) & 0x30303030u);
+                float t0 = (((float)(int)((v0_0 >> 0u) & 63u) * x0_0 + (float)(int)((v0_0 >> 8u) & 63u) * x0_1) + ((float)(int)((v0_0 >> 16u) & 63u) * x0_2 + (float)(int)((v0_0 >> 24u) & 63u) * x0_3));
+                uint32_t v1_0 = ((qb0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 2u) << 4) & 0x30303030u);
+                float t1 = (((float)(int)((v1_0 >> 0u) & 63u) * x1_0 + (float)(int)((v1_0 >> 8u) & 63u) * x1_1) + ((float)(int)((v1_0 >> 16u) & 63u) * x1_2 + (float)(int)((v1_0 >> 24u) & 63u) * x1_3));
+                uint32_t v2_0 = ((qa0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 4u) << 4) & 0x30303030u);
+                float t2 = (((float)(int)((v2_0 >> 0u) & 63u) * x2_0 + (float)(int)((v2_0 >> 8u) & 63u) * x2_1) + ((float)(int)((v2_0 >> 16u) & 63u) * x2_2 + (float)(int)((v2_0 >> 24u) & 63u) * x2_3));
+                uint32_t v3_0 = ((qb0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 6u) << 4) & 0x30303030u);
+                float t3 = (((float)(int)((v3_0 >> 0u) & 63u) * x3_0 + (float)(int)((v3_0 >> 8u) & 63u) * x3_1) + ((float)(int)((v3_0 >> 16u) & 63u) * x3_2 + (float)(int)((v3_0 >> 24u) & 63u) * x3_3));
+                a2 += (f0 * (t0 - 32.0f * sx0) + f1 * (t1 - 32.0f * sx1)) +
+                      (f2 * (t2 - 32.0f * sx2) + f3 * (t3 - 32.0f * sx3));
+            }
+            {
+                uint32_t blk = o3 + bo;
+                uint32_t p = blk >> 2;
+                uint32_t odd = (blk & 2u) != 0u;
+                uint32_t qar0 = q6k_w32(W, (p + aoff + 0u) * 4u), qar1 = q6k_w32(W, (p + aoff + 1u) * 4u);
+                uint32_t qa0 = odd ? (qar0 >> 16) | (qar1 << 16) : qar0;
+                uint32_t qbr0 = q6k_w32(W, (p + aoff + 8u + 0u) * 4u), qbr1 = q6k_w32(W, (p + aoff + 8u + 1u) * 4u);
+                uint32_t qb0 = odd ? (qbr0 >> 16) | (qbr1 << 16) : qbr0;
+                uint32_t qhr0 = q6k_w32(W, (p + hoff + 0u) * 4u), qhr1 = q6k_w32(W, (p + hoff + 1u) * 4u);
+                uint32_t qh0 = odd ? (qhr0 >> 16) | (qhr1 << 16) : qhr0;
+                uint32_t sr0 = q6k_w32(W, (p + soff + 0u) * 4u), sr1 = q6k_w32(W, (p + soff + 1u) * 4u), sr2 = q6k_w32(W, (p + soff + 2u) * 4u);
+                uint32_t sc0 = odd ? (sr0 >> 16) | (sr1 << 16) : sr0;
+                uint32_t sc1 = odd ? (sr1 >> 16) | (sr2 << 16) : sr1;
+                uint32_t dw = q6k_w32(W, (p + 52u) * 4u);
+                float d = qk_h2f((uint16_t)(odd ? dw >> 16 : dw & 65535u));
+                sc0 >>= ssh; sc1 >>= ssh;
+                float f0 = d * (float)((int)(sc0 << 24) >> 24);
+                float f1 = d * (float)((int)(sc0 << 8) >> 24);
+                float f2 = d * (float)((int)(sc1 << 24) >> 24);
+                float f3 = d * (float)((int)(sc1 << 8) >> 24);
+                uint32_t v0_0 = ((qa0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 0u) << 4) & 0x30303030u);
+                float t0 = (((float)(int)((v0_0 >> 0u) & 63u) * x0_0 + (float)(int)((v0_0 >> 8u) & 63u) * x0_1) + ((float)(int)((v0_0 >> 16u) & 63u) * x0_2 + (float)(int)((v0_0 >> 24u) & 63u) * x0_3));
+                uint32_t v1_0 = ((qb0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 2u) << 4) & 0x30303030u);
+                float t1 = (((float)(int)((v1_0 >> 0u) & 63u) * x1_0 + (float)(int)((v1_0 >> 8u) & 63u) * x1_1) + ((float)(int)((v1_0 >> 16u) & 63u) * x1_2 + (float)(int)((v1_0 >> 24u) & 63u) * x1_3));
+                uint32_t v2_0 = ((qa0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 4u) << 4) & 0x30303030u);
+                float t2 = (((float)(int)((v2_0 >> 0u) & 63u) * x2_0 + (float)(int)((v2_0 >> 8u) & 63u) * x2_1) + ((float)(int)((v2_0 >> 16u) & 63u) * x2_2 + (float)(int)((v2_0 >> 24u) & 63u) * x2_3));
+                uint32_t v3_0 = ((qb0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 6u) << 4) & 0x30303030u);
+                float t3 = (((float)(int)((v3_0 >> 0u) & 63u) * x3_0 + (float)(int)((v3_0 >> 8u) & 63u) * x3_1) + ((float)(int)((v3_0 >> 16u) & 63u) * x3_2 + (float)(int)((v3_0 >> 24u) & 63u) * x3_3));
+                a3 += (f0 * (t0 - 32.0f * sx0) + f1 * (t1 - 32.0f * sx1)) +
+                      (f2 * (t2 - 32.0f * sx2) + f3 * (t3 - 32.0f * sx3));
+            }
+            xo += 256u;
+            bo += 210u;
+        }
+        red[li * 4u + 0u] = a0;
+        red[li * 4u + 1u] = a1;
+        red[li * 4u + 2u] = a2;
+        red[li * 4u + 3u] = a3;
+        __syncthreads();
+        uint32_t pr = lane & 3u;
+        uint32_t pb = (li - pr) * 4u + pr;
+        float ps = ((red[pb + 0u] + red[pb + 4u]) + (red[pb + 8u] + red[pb + 12u]));
+        red[li * 4u + pr] = ps;
+        __syncthreads();
+        if (lane < 4u) {
+            uint32_t sb = li * 4u + lane;
+            float pg = ((red[sb + 0u] + red[sb + 16u]) + (red[sb + 32u] + red[sb + 48u]));
+            red[sb] = pg;
+        }
+        __syncthreads();
+        if (seg == 0u && lane < 4u) {
+            uint32_t row = rb + lane;
+            if (row < n) {
+                uint32_t sb = li * 4u + lane;
+                y[row] = ((red[sb + 0u] + red[sb + 64u]) + (red[sb + 128u] + red[sb + 192u]));
+            }
+        }
+        __syncthreads();
+    }
+}
+
+/* Two-column Q6_K GEMV (q6k_gemv2.comp): x holds two K-float columns back
+ * to back, y receives y[row] and y[n+row].  Same cooperative form as
+ * q6k_gemv above with a second accumulator bank sharing each quant decode;
+ * the per-lane FP op order matches the .comp exactly (no FMA contraction),
+ * so greedy decode ids stay bit-identical to the generate.c image. */
+// q8b_rows_per_group 4 N
+__global__ void __launch_bounds__(64) q6k_gemv2(const uint8_t *W, const float *x, float *y,
+                         int N, int K)
+{
+    __shared__ float red[512];    /* two 256-float banks, one 64-thread slice */
+    uint32_t li = threadIdx.x;
+    uint32_t lane = li & 15u;
+    uint32_t grp = (li >> 4) & 3u;
+    uint32_t seg = grp;
+    uint32_t slice = li >> 6;
+    uint32_t S = blockDim.x >> 6;
+    uint32_t unb = (uint32_t)K / 256u;
+    uint32_t groups = gridDim.x;
+    uint32_t g = lane >> 3;
+    uint32_t l0 = (lane & 7u) * 4u;
+    uint32_t xbase = g * 128u + l0;
+    uint32_t aoff = g * 16u + (lane & 7u);
+    uint32_t hoff = 32u + g * 8u + (lane & 7u);
+    uint32_t soff = 48u + g * 2u;
+    uint32_t ssh = (l0 >> 4) * 8u;
+    uint32_t n = (uint32_t)N;
+    uint32_t last = n - 1u;
+    for (uint32_t base = blockIdx.x * (S * 4u); base < n;
+         base += groups * (S * 4u)) {
+        uint32_t rb = base + slice * 4u;
+        uint32_t b0 = seg * unb / 4u;
+        uint32_t b1 = (seg + 1u) * unb / 4u;
+        uint32_t U = unb * 210u;
+        uint32_t ob = rb * U;
+        uint32_t oL = last * U;
+        uint32_t o0 = ob + 0u * U < oL ? ob + 0u * U : oL;
+        float a0 = 0.0f;
+        float sa0 = 0.0f;
+        uint32_t o1 = ob + 1u * U < oL ? ob + 1u * U : oL;
+        float a1 = 0.0f;
+        float sa1 = 0.0f;
+        uint32_t o2 = ob + 2u * U < oL ? ob + 2u * U : oL;
+        float a2 = 0.0f;
+        float sa2 = 0.0f;
+        uint32_t o3 = ob + 3u * U < oL ? ob + 3u * U : oL;
+        float a3 = 0.0f;
+        float sa3 = 0.0f;
+        uint32_t xo = xbase + b0 * 256u;
+        uint32_t bo = b0 * 210u;
+        for (uint32_t b = b0; b < b1; b++) {
+            float x0_0 = x[xo + 0u], x0_1 = x[xo + 1u], x0_2 = x[xo + 2u], x0_3 = x[xo + 3u];
+            float sx0 = ((x0_0 + x0_1) + (x0_2 + x0_3));
+            float x1_0 = x[xo + 32u], x1_1 = x[xo + 33u], x1_2 = x[xo + 34u], x1_3 = x[xo + 35u];
+            float sx1 = ((x1_0 + x1_1) + (x1_2 + x1_3));
+            float x2_0 = x[xo + 64u], x2_1 = x[xo + 65u], x2_2 = x[xo + 66u], x2_3 = x[xo + 67u];
+            float sx2 = ((x2_0 + x2_1) + (x2_2 + x2_3));
+            float x3_0 = x[xo + 96u], x3_1 = x[xo + 97u], x3_2 = x[xo + 98u], x3_3 = x[xo + 99u];
+            float sx3 = ((x3_0 + x3_1) + (x3_2 + x3_3));
+            uint32_t xo2 = xo + unb * 256u;
+            float y0_0 = x[xo2 + 0u], y0_1 = x[xo2 + 1u], y0_2 = x[xo2 + 2u], y0_3 = x[xo2 + 3u];
+            float sy0 = ((y0_0 + y0_1) + (y0_2 + y0_3));
+            float y1_0 = x[xo2 + 32u], y1_1 = x[xo2 + 33u], y1_2 = x[xo2 + 34u], y1_3 = x[xo2 + 35u];
+            float sy1 = ((y1_0 + y1_1) + (y1_2 + y1_3));
+            float y2_0 = x[xo2 + 64u], y2_1 = x[xo2 + 65u], y2_2 = x[xo2 + 66u], y2_3 = x[xo2 + 67u];
+            float sy2 = ((y2_0 + y2_1) + (y2_2 + y2_3));
+            float y3_0 = x[xo2 + 96u], y3_1 = x[xo2 + 97u], y3_2 = x[xo2 + 98u], y3_3 = x[xo2 + 99u];
+            float sy3 = ((y3_0 + y3_1) + (y3_2 + y3_3));
+            {
+                uint32_t blk = o0 + bo;
+                uint32_t p = blk >> 2;
+                uint32_t odd = (blk & 2u) != 0u;
+                uint32_t qar0 = q6k_w32(W, (p + aoff + 0u) * 4u), qar1 = q6k_w32(W, (p + aoff + 1u) * 4u);
+                uint32_t qa0 = odd ? (qar0 >> 16) | (qar1 << 16) : qar0;
+                uint32_t qbr0 = q6k_w32(W, (p + aoff + 8u + 0u) * 4u), qbr1 = q6k_w32(W, (p + aoff + 8u + 1u) * 4u);
+                uint32_t qb0 = odd ? (qbr0 >> 16) | (qbr1 << 16) : qbr0;
+                uint32_t qhr0 = q6k_w32(W, (p + hoff + 0u) * 4u), qhr1 = q6k_w32(W, (p + hoff + 1u) * 4u);
+                uint32_t qh0 = odd ? (qhr0 >> 16) | (qhr1 << 16) : qhr0;
+                uint32_t sr0 = q6k_w32(W, (p + soff + 0u) * 4u), sr1 = q6k_w32(W, (p + soff + 1u) * 4u), sr2 = q6k_w32(W, (p + soff + 2u) * 4u);
+                uint32_t sc0 = odd ? (sr0 >> 16) | (sr1 << 16) : sr0;
+                uint32_t sc1 = odd ? (sr1 >> 16) | (sr2 << 16) : sr1;
+                uint32_t dw = q6k_w32(W, (p + 52u) * 4u);
+                float d = qk_h2f((uint16_t)(odd ? dw >> 16 : dw & 65535u));
+                sc0 >>= ssh; sc1 >>= ssh;
+                float f0 = d * (float)((int)(sc0 << 24) >> 24);
+                float f1 = d * (float)((int)(sc0 << 8) >> 24);
+                float f2 = d * (float)((int)(sc1 << 24) >> 24);
+                float f3 = d * (float)((int)(sc1 << 8) >> 24);
+                uint32_t v0_0 = ((qa0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 0u) << 4) & 0x30303030u);
+                float t0 = (((float)(int)((v0_0 >> 0u) & 63u) * x0_0 + (float)(int)((v0_0 >> 8u) & 63u) * x0_1) + ((float)(int)((v0_0 >> 16u) & 63u) * x0_2 + (float)(int)((v0_0 >> 24u) & 63u) * x0_3));
+                uint32_t v1_0 = ((qb0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 2u) << 4) & 0x30303030u);
+                float t1 = (((float)(int)((v1_0 >> 0u) & 63u) * x1_0 + (float)(int)((v1_0 >> 8u) & 63u) * x1_1) + ((float)(int)((v1_0 >> 16u) & 63u) * x1_2 + (float)(int)((v1_0 >> 24u) & 63u) * x1_3));
+                uint32_t v2_0 = ((qa0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 4u) << 4) & 0x30303030u);
+                float t2 = (((float)(int)((v2_0 >> 0u) & 63u) * x2_0 + (float)(int)((v2_0 >> 8u) & 63u) * x2_1) + ((float)(int)((v2_0 >> 16u) & 63u) * x2_2 + (float)(int)((v2_0 >> 24u) & 63u) * x2_3));
+                uint32_t v3_0 = ((qb0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 6u) << 4) & 0x30303030u);
+                float t3 = (((float)(int)((v3_0 >> 0u) & 63u) * x3_0 + (float)(int)((v3_0 >> 8u) & 63u) * x3_1) + ((float)(int)((v3_0 >> 16u) & 63u) * x3_2 + (float)(int)((v3_0 >> 24u) & 63u) * x3_3));
+                a0 += (f0 * (t0 - 32.0f * sx0) + f1 * (t1 - 32.0f * sx1)) +
+                      (f2 * (t2 - 32.0f * sx2) + f3 * (t3 - 32.0f * sx3));
+                float u0 = (((float)(int)((v0_0 >> 0u) & 63u) * y0_0 + (float)(int)((v0_0 >> 8u) & 63u) * y0_1) + ((float)(int)((v0_0 >> 16u) & 63u) * y0_2 + (float)(int)((v0_0 >> 24u) & 63u) * y0_3));
+                float u1 = (((float)(int)((v1_0 >> 0u) & 63u) * y1_0 + (float)(int)((v1_0 >> 8u) & 63u) * y1_1) + ((float)(int)((v1_0 >> 16u) & 63u) * y1_2 + (float)(int)((v1_0 >> 24u) & 63u) * y1_3));
+                float u2 = (((float)(int)((v2_0 >> 0u) & 63u) * y2_0 + (float)(int)((v2_0 >> 8u) & 63u) * y2_1) + ((float)(int)((v2_0 >> 16u) & 63u) * y2_2 + (float)(int)((v2_0 >> 24u) & 63u) * y2_3));
+                float u3 = (((float)(int)((v3_0 >> 0u) & 63u) * y3_0 + (float)(int)((v3_0 >> 8u) & 63u) * y3_1) + ((float)(int)((v3_0 >> 16u) & 63u) * y3_2 + (float)(int)((v3_0 >> 24u) & 63u) * y3_3));
+                sa0 += (f0 * (u0 - 32.0f * sy0) + f1 * (u1 - 32.0f * sy1)) +
+                       (f2 * (u2 - 32.0f * sy2) + f3 * (u3 - 32.0f * sy3));
+            }
+            {
+                uint32_t blk = o1 + bo;
+                uint32_t p = blk >> 2;
+                uint32_t odd = (blk & 2u) != 0u;
+                uint32_t qar0 = q6k_w32(W, (p + aoff + 0u) * 4u), qar1 = q6k_w32(W, (p + aoff + 1u) * 4u);
+                uint32_t qa0 = odd ? (qar0 >> 16) | (qar1 << 16) : qar0;
+                uint32_t qbr0 = q6k_w32(W, (p + aoff + 8u + 0u) * 4u), qbr1 = q6k_w32(W, (p + aoff + 8u + 1u) * 4u);
+                uint32_t qb0 = odd ? (qbr0 >> 16) | (qbr1 << 16) : qbr0;
+                uint32_t qhr0 = q6k_w32(W, (p + hoff + 0u) * 4u), qhr1 = q6k_w32(W, (p + hoff + 1u) * 4u);
+                uint32_t qh0 = odd ? (qhr0 >> 16) | (qhr1 << 16) : qhr0;
+                uint32_t sr0 = q6k_w32(W, (p + soff + 0u) * 4u), sr1 = q6k_w32(W, (p + soff + 1u) * 4u), sr2 = q6k_w32(W, (p + soff + 2u) * 4u);
+                uint32_t sc0 = odd ? (sr0 >> 16) | (sr1 << 16) : sr0;
+                uint32_t sc1 = odd ? (sr1 >> 16) | (sr2 << 16) : sr1;
+                uint32_t dw = q6k_w32(W, (p + 52u) * 4u);
+                float d = qk_h2f((uint16_t)(odd ? dw >> 16 : dw & 65535u));
+                sc0 >>= ssh; sc1 >>= ssh;
+                float f0 = d * (float)((int)(sc0 << 24) >> 24);
+                float f1 = d * (float)((int)(sc0 << 8) >> 24);
+                float f2 = d * (float)((int)(sc1 << 24) >> 24);
+                float f3 = d * (float)((int)(sc1 << 8) >> 24);
+                uint32_t v0_0 = ((qa0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 0u) << 4) & 0x30303030u);
+                float t0 = (((float)(int)((v0_0 >> 0u) & 63u) * x0_0 + (float)(int)((v0_0 >> 8u) & 63u) * x0_1) + ((float)(int)((v0_0 >> 16u) & 63u) * x0_2 + (float)(int)((v0_0 >> 24u) & 63u) * x0_3));
+                uint32_t v1_0 = ((qb0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 2u) << 4) & 0x30303030u);
+                float t1 = (((float)(int)((v1_0 >> 0u) & 63u) * x1_0 + (float)(int)((v1_0 >> 8u) & 63u) * x1_1) + ((float)(int)((v1_0 >> 16u) & 63u) * x1_2 + (float)(int)((v1_0 >> 24u) & 63u) * x1_3));
+                uint32_t v2_0 = ((qa0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 4u) << 4) & 0x30303030u);
+                float t2 = (((float)(int)((v2_0 >> 0u) & 63u) * x2_0 + (float)(int)((v2_0 >> 8u) & 63u) * x2_1) + ((float)(int)((v2_0 >> 16u) & 63u) * x2_2 + (float)(int)((v2_0 >> 24u) & 63u) * x2_3));
+                uint32_t v3_0 = ((qb0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 6u) << 4) & 0x30303030u);
+                float t3 = (((float)(int)((v3_0 >> 0u) & 63u) * x3_0 + (float)(int)((v3_0 >> 8u) & 63u) * x3_1) + ((float)(int)((v3_0 >> 16u) & 63u) * x3_2 + (float)(int)((v3_0 >> 24u) & 63u) * x3_3));
+                a1 += (f0 * (t0 - 32.0f * sx0) + f1 * (t1 - 32.0f * sx1)) +
+                      (f2 * (t2 - 32.0f * sx2) + f3 * (t3 - 32.0f * sx3));
+                float u0 = (((float)(int)((v0_0 >> 0u) & 63u) * y0_0 + (float)(int)((v0_0 >> 8u) & 63u) * y0_1) + ((float)(int)((v0_0 >> 16u) & 63u) * y0_2 + (float)(int)((v0_0 >> 24u) & 63u) * y0_3));
+                float u1 = (((float)(int)((v1_0 >> 0u) & 63u) * y1_0 + (float)(int)((v1_0 >> 8u) & 63u) * y1_1) + ((float)(int)((v1_0 >> 16u) & 63u) * y1_2 + (float)(int)((v1_0 >> 24u) & 63u) * y1_3));
+                float u2 = (((float)(int)((v2_0 >> 0u) & 63u) * y2_0 + (float)(int)((v2_0 >> 8u) & 63u) * y2_1) + ((float)(int)((v2_0 >> 16u) & 63u) * y2_2 + (float)(int)((v2_0 >> 24u) & 63u) * y2_3));
+                float u3 = (((float)(int)((v3_0 >> 0u) & 63u) * y3_0 + (float)(int)((v3_0 >> 8u) & 63u) * y3_1) + ((float)(int)((v3_0 >> 16u) & 63u) * y3_2 + (float)(int)((v3_0 >> 24u) & 63u) * y3_3));
+                sa1 += (f0 * (u0 - 32.0f * sy0) + f1 * (u1 - 32.0f * sy1)) +
+                       (f2 * (u2 - 32.0f * sy2) + f3 * (u3 - 32.0f * sy3));
+            }
+            {
+                uint32_t blk = o2 + bo;
+                uint32_t p = blk >> 2;
+                uint32_t odd = (blk & 2u) != 0u;
+                uint32_t qar0 = q6k_w32(W, (p + aoff + 0u) * 4u), qar1 = q6k_w32(W, (p + aoff + 1u) * 4u);
+                uint32_t qa0 = odd ? (qar0 >> 16) | (qar1 << 16) : qar0;
+                uint32_t qbr0 = q6k_w32(W, (p + aoff + 8u + 0u) * 4u), qbr1 = q6k_w32(W, (p + aoff + 8u + 1u) * 4u);
+                uint32_t qb0 = odd ? (qbr0 >> 16) | (qbr1 << 16) : qbr0;
+                uint32_t qhr0 = q6k_w32(W, (p + hoff + 0u) * 4u), qhr1 = q6k_w32(W, (p + hoff + 1u) * 4u);
+                uint32_t qh0 = odd ? (qhr0 >> 16) | (qhr1 << 16) : qhr0;
+                uint32_t sr0 = q6k_w32(W, (p + soff + 0u) * 4u), sr1 = q6k_w32(W, (p + soff + 1u) * 4u), sr2 = q6k_w32(W, (p + soff + 2u) * 4u);
+                uint32_t sc0 = odd ? (sr0 >> 16) | (sr1 << 16) : sr0;
+                uint32_t sc1 = odd ? (sr1 >> 16) | (sr2 << 16) : sr1;
+                uint32_t dw = q6k_w32(W, (p + 52u) * 4u);
+                float d = qk_h2f((uint16_t)(odd ? dw >> 16 : dw & 65535u));
+                sc0 >>= ssh; sc1 >>= ssh;
+                float f0 = d * (float)((int)(sc0 << 24) >> 24);
+                float f1 = d * (float)((int)(sc0 << 8) >> 24);
+                float f2 = d * (float)((int)(sc1 << 24) >> 24);
+                float f3 = d * (float)((int)(sc1 << 8) >> 24);
+                uint32_t v0_0 = ((qa0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 0u) << 4) & 0x30303030u);
+                float t0 = (((float)(int)((v0_0 >> 0u) & 63u) * x0_0 + (float)(int)((v0_0 >> 8u) & 63u) * x0_1) + ((float)(int)((v0_0 >> 16u) & 63u) * x0_2 + (float)(int)((v0_0 >> 24u) & 63u) * x0_3));
+                uint32_t v1_0 = ((qb0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 2u) << 4) & 0x30303030u);
+                float t1 = (((float)(int)((v1_0 >> 0u) & 63u) * x1_0 + (float)(int)((v1_0 >> 8u) & 63u) * x1_1) + ((float)(int)((v1_0 >> 16u) & 63u) * x1_2 + (float)(int)((v1_0 >> 24u) & 63u) * x1_3));
+                uint32_t v2_0 = ((qa0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 4u) << 4) & 0x30303030u);
+                float t2 = (((float)(int)((v2_0 >> 0u) & 63u) * x2_0 + (float)(int)((v2_0 >> 8u) & 63u) * x2_1) + ((float)(int)((v2_0 >> 16u) & 63u) * x2_2 + (float)(int)((v2_0 >> 24u) & 63u) * x2_3));
+                uint32_t v3_0 = ((qb0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 6u) << 4) & 0x30303030u);
+                float t3 = (((float)(int)((v3_0 >> 0u) & 63u) * x3_0 + (float)(int)((v3_0 >> 8u) & 63u) * x3_1) + ((float)(int)((v3_0 >> 16u) & 63u) * x3_2 + (float)(int)((v3_0 >> 24u) & 63u) * x3_3));
+                a2 += (f0 * (t0 - 32.0f * sx0) + f1 * (t1 - 32.0f * sx1)) +
+                      (f2 * (t2 - 32.0f * sx2) + f3 * (t3 - 32.0f * sx3));
+                float u0 = (((float)(int)((v0_0 >> 0u) & 63u) * y0_0 + (float)(int)((v0_0 >> 8u) & 63u) * y0_1) + ((float)(int)((v0_0 >> 16u) & 63u) * y0_2 + (float)(int)((v0_0 >> 24u) & 63u) * y0_3));
+                float u1 = (((float)(int)((v1_0 >> 0u) & 63u) * y1_0 + (float)(int)((v1_0 >> 8u) & 63u) * y1_1) + ((float)(int)((v1_0 >> 16u) & 63u) * y1_2 + (float)(int)((v1_0 >> 24u) & 63u) * y1_3));
+                float u2 = (((float)(int)((v2_0 >> 0u) & 63u) * y2_0 + (float)(int)((v2_0 >> 8u) & 63u) * y2_1) + ((float)(int)((v2_0 >> 16u) & 63u) * y2_2 + (float)(int)((v2_0 >> 24u) & 63u) * y2_3));
+                float u3 = (((float)(int)((v3_0 >> 0u) & 63u) * y3_0 + (float)(int)((v3_0 >> 8u) & 63u) * y3_1) + ((float)(int)((v3_0 >> 16u) & 63u) * y3_2 + (float)(int)((v3_0 >> 24u) & 63u) * y3_3));
+                sa2 += (f0 * (u0 - 32.0f * sy0) + f1 * (u1 - 32.0f * sy1)) +
+                       (f2 * (u2 - 32.0f * sy2) + f3 * (u3 - 32.0f * sy3));
+            }
+            {
+                uint32_t blk = o3 + bo;
+                uint32_t p = blk >> 2;
+                uint32_t odd = (blk & 2u) != 0u;
+                uint32_t qar0 = q6k_w32(W, (p + aoff + 0u) * 4u), qar1 = q6k_w32(W, (p + aoff + 1u) * 4u);
+                uint32_t qa0 = odd ? (qar0 >> 16) | (qar1 << 16) : qar0;
+                uint32_t qbr0 = q6k_w32(W, (p + aoff + 8u + 0u) * 4u), qbr1 = q6k_w32(W, (p + aoff + 8u + 1u) * 4u);
+                uint32_t qb0 = odd ? (qbr0 >> 16) | (qbr1 << 16) : qbr0;
+                uint32_t qhr0 = q6k_w32(W, (p + hoff + 0u) * 4u), qhr1 = q6k_w32(W, (p + hoff + 1u) * 4u);
+                uint32_t qh0 = odd ? (qhr0 >> 16) | (qhr1 << 16) : qhr0;
+                uint32_t sr0 = q6k_w32(W, (p + soff + 0u) * 4u), sr1 = q6k_w32(W, (p + soff + 1u) * 4u), sr2 = q6k_w32(W, (p + soff + 2u) * 4u);
+                uint32_t sc0 = odd ? (sr0 >> 16) | (sr1 << 16) : sr0;
+                uint32_t sc1 = odd ? (sr1 >> 16) | (sr2 << 16) : sr1;
+                uint32_t dw = q6k_w32(W, (p + 52u) * 4u);
+                float d = qk_h2f((uint16_t)(odd ? dw >> 16 : dw & 65535u));
+                sc0 >>= ssh; sc1 >>= ssh;
+                float f0 = d * (float)((int)(sc0 << 24) >> 24);
+                float f1 = d * (float)((int)(sc0 << 8) >> 24);
+                float f2 = d * (float)((int)(sc1 << 24) >> 24);
+                float f3 = d * (float)((int)(sc1 << 8) >> 24);
+                uint32_t v0_0 = ((qa0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 0u) << 4) & 0x30303030u);
+                float t0 = (((float)(int)((v0_0 >> 0u) & 63u) * x0_0 + (float)(int)((v0_0 >> 8u) & 63u) * x0_1) + ((float)(int)((v0_0 >> 16u) & 63u) * x0_2 + (float)(int)((v0_0 >> 24u) & 63u) * x0_3));
+                uint32_t v1_0 = ((qb0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 2u) << 4) & 0x30303030u);
+                float t1 = (((float)(int)((v1_0 >> 0u) & 63u) * x1_0 + (float)(int)((v1_0 >> 8u) & 63u) * x1_1) + ((float)(int)((v1_0 >> 16u) & 63u) * x1_2 + (float)(int)((v1_0 >> 24u) & 63u) * x1_3));
+                uint32_t v2_0 = ((qa0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 4u) << 4) & 0x30303030u);
+                float t2 = (((float)(int)((v2_0 >> 0u) & 63u) * x2_0 + (float)(int)((v2_0 >> 8u) & 63u) * x2_1) + ((float)(int)((v2_0 >> 16u) & 63u) * x2_2 + (float)(int)((v2_0 >> 24u) & 63u) * x2_3));
+                uint32_t v3_0 = ((qb0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 6u) << 4) & 0x30303030u);
+                float t3 = (((float)(int)((v3_0 >> 0u) & 63u) * x3_0 + (float)(int)((v3_0 >> 8u) & 63u) * x3_1) + ((float)(int)((v3_0 >> 16u) & 63u) * x3_2 + (float)(int)((v3_0 >> 24u) & 63u) * x3_3));
+                a3 += (f0 * (t0 - 32.0f * sx0) + f1 * (t1 - 32.0f * sx1)) +
+                      (f2 * (t2 - 32.0f * sx2) + f3 * (t3 - 32.0f * sx3));
+                float u0 = (((float)(int)((v0_0 >> 0u) & 63u) * y0_0 + (float)(int)((v0_0 >> 8u) & 63u) * y0_1) + ((float)(int)((v0_0 >> 16u) & 63u) * y0_2 + (float)(int)((v0_0 >> 24u) & 63u) * y0_3));
+                float u1 = (((float)(int)((v1_0 >> 0u) & 63u) * y1_0 + (float)(int)((v1_0 >> 8u) & 63u) * y1_1) + ((float)(int)((v1_0 >> 16u) & 63u) * y1_2 + (float)(int)((v1_0 >> 24u) & 63u) * y1_3));
+                float u2 = (((float)(int)((v2_0 >> 0u) & 63u) * y2_0 + (float)(int)((v2_0 >> 8u) & 63u) * y2_1) + ((float)(int)((v2_0 >> 16u) & 63u) * y2_2 + (float)(int)((v2_0 >> 24u) & 63u) * y2_3));
+                float u3 = (((float)(int)((v3_0 >> 0u) & 63u) * y3_0 + (float)(int)((v3_0 >> 8u) & 63u) * y3_1) + ((float)(int)((v3_0 >> 16u) & 63u) * y3_2 + (float)(int)((v3_0 >> 24u) & 63u) * y3_3));
+                sa3 += (f0 * (u0 - 32.0f * sy0) + f1 * (u1 - 32.0f * sy1)) +
+                       (f2 * (u2 - 32.0f * sy2) + f3 * (u3 - 32.0f * sy3));
+            }
+            xo += 256u;
+            bo += 210u;
+        }
+        red[li * 4u + 0u] = a0;
+        red[li * 4u + 1u] = a1;
+        red[li * 4u + 2u] = a2;
+        red[li * 4u + 3u] = a3;
+        red[256u + li * 4u + 0u] = sa0;
+        red[256u + li * 4u + 1u] = sa1;
+        red[256u + li * 4u + 2u] = sa2;
+        red[256u + li * 4u + 3u] = sa3;
+        __syncthreads();
+        uint32_t pr = lane & 3u;
+        uint32_t pb = (li - pr) * 4u + pr;
+        float ps0 = ((red[pb + 0u] + red[pb + 4u]) + (red[pb + 8u] + red[pb + 12u]));
+        red[li * 4u + pr] = ps0;
+        float ps1 = ((red[256u + pb + 0u] + red[256u + pb + 4u]) + (red[256u + pb + 8u] + red[256u + pb + 12u]));
+        red[256u + li * 4u + pr] = ps1;
+        __syncthreads();
+        if (lane < 4u) {
+            uint32_t sb = li * 4u + lane;
+            float pg0 = ((red[sb + 0u] + red[sb + 16u]) + (red[sb + 32u] + red[sb + 48u]));
+            red[sb] = pg0;
+            float pg1 = ((red[256u + sb + 0u] + red[256u + sb + 16u]) + (red[256u + sb + 32u] + red[256u + sb + 48u]));
+            red[256u + sb] = pg1;
+        }
+        __syncthreads();
+        if (seg == 0u && lane < 4u) {
+            uint32_t row = rb + lane;
+            if (row < n) {
+                uint32_t sb = li * 4u + lane;
+                y[row] = ((red[sb + 0u] + red[sb + 64u]) + (red[sb + 128u] + red[sb + 192u]));
+                y[n + row] = ((red[256u + sb + 0u] + red[256u + sb + 64u]) + (red[256u + sb + 128u] + red[256u + sb + 192u]));
+            }
+        }
+        __syncthreads();
+    }
+}
+/* Three-matrix fused Q6_K GEMV (q6k_gemv3.comp): q/k/v (or gate/up/down)
+ * against one x in a single launch.  One 64-thread workgroup owns 4 rows
+ * of ONE matrix (4 groups of 16 lanes split the super-blocks by seg);
+ * the workgroup id picks the matrix, null weights contribute zero groups.
+ * The body is a macro so all three branches keep the kernel-parameter
+ * pointer provenance (the byte-offset SSBO model binds W0/W1/W2 directly).
+ * The per-lane FP op order matches the .comp exactly (no FMA contraction),
+ * so greedy decode ids stay bit-identical to the generate.c image. */
+#define Q6K_GEMV3_BODY(W, Y, N, BASE)                                          \
+    do {                                                                        \
+        uint32_t n = (N);                                                       \
+        uint32_t base = (BASE);                                                 \
+        if (base < n) {                                                         \
+            uint32_t last = n - 1u;                                             \
+            uint32_t rb = base;                                                 \
+            uint32_t b0 = seg * unb / 4u;                                       \
+            uint32_t b1 = (seg + 1u) * unb / 4u;                                \
+            uint32_t U = unb * 210u;                                            \
+            uint32_t ob = rb * U;                                               \
+            uint32_t oL = last * U;                                             \
+            uint32_t o0 = ob + 0u * U < oL ? ob + 0u * U : oL;                  \
+            float a0 = 0.0f;                                                    \
+            uint32_t o1 = ob + 1u * U < oL ? ob + 1u * U : oL;                  \
+            float a1 = 0.0f;                                                    \
+            uint32_t o2 = ob + 2u * U < oL ? ob + 2u * U : oL;                  \
+            float a2 = 0.0f;                                                    \
+            uint32_t o3 = ob + 3u * U < oL ? ob + 3u * U : oL;                  \
+            float a3 = 0.0f;                                                    \
+            uint32_t xo = xbase + b0 * 256u;                                    \
+            uint32_t bo = b0 * 210u;                                            \
+            for (uint32_t b = b0; b < b1; b++) {                                \
+                float x0_0 = x[xo + 0u], x0_1 = x[xo + 1u], x0_2 = x[xo + 2u], x0_3 = x[xo + 3u]; \
+                float sx0 = ((x0_0 + x0_1) + (x0_2 + x0_3));                    \
+                float x1_0 = x[xo + 32u], x1_1 = x[xo + 33u], x1_2 = x[xo + 34u], x1_3 = x[xo + 35u]; \
+                float sx1 = ((x1_0 + x1_1) + (x1_2 + x1_3));                    \
+                float x2_0 = x[xo + 64u], x2_1 = x[xo + 65u], x2_2 = x[xo + 66u], x2_3 = x[xo + 67u]; \
+                float sx2 = ((x2_0 + x2_1) + (x2_2 + x2_3));                    \
+                float x3_0 = x[xo + 96u], x3_1 = x[xo + 97u], x3_2 = x[xo + 98u], x3_3 = x[xo + 99u]; \
+                float sx3 = ((x3_0 + x3_1) + (x3_2 + x3_3));                    \
+                {                                                               \
+                    uint32_t blk = o0 + bo;                                     \
+                    uint32_t p = blk >> 2;                                      \
+                    uint32_t odd = (blk & 2u) != 0u;                            \
+                    uint32_t qar0 = q6k_w32(W, (p + aoff + 0u) * 4u), qar1 = q6k_w32(W, (p + aoff + 1u) * 4u); \
+                    uint32_t qa0 = odd ? (qar0 >> 16) | (qar1 << 16) : qar0;    \
+                    uint32_t qbr0 = q6k_w32(W, (p + aoff + 8u + 0u) * 4u), qbr1 = q6k_w32(W, (p + aoff + 8u + 1u) * 4u); \
+                    uint32_t qb0 = odd ? (qbr0 >> 16) | (qbr1 << 16) : qbr0;    \
+                    uint32_t qhr0 = q6k_w32(W, (p + hoff + 0u) * 4u), qhr1 = q6k_w32(W, (p + hoff + 1u) * 4u); \
+                    uint32_t qh0 = odd ? (qhr0 >> 16) | (qhr1 << 16) : qhr0;    \
+                    uint32_t sr0 = q6k_w32(W, (p + soff + 0u) * 4u), sr1 = q6k_w32(W, (p + soff + 1u) * 4u), sr2 = q6k_w32(W, (p + soff + 2u) * 4u); \
+                    uint32_t sc0 = odd ? (sr0 >> 16) | (sr1 << 16) : sr0;       \
+                    uint32_t sc1 = odd ? (sr1 >> 16) | (sr2 << 16) : sr1;       \
+                    uint32_t dw = q6k_w32(W, (p + 52u) * 4u);                   \
+                    float d = qk_h2f((uint16_t)(odd ? dw >> 16 : dw & 65535u)); \
+                    sc0 >>= ssh; sc1 >>= ssh;                                   \
+                    float f0 = d * (float)((int)(sc0 << 24) >> 24);             \
+                    float f1 = d * (float)((int)(sc0 << 8) >> 24);              \
+                    float f2 = d * (float)((int)(sc1 << 24) >> 24);             \
+                    float f3 = d * (float)((int)(sc1 << 8) >> 24);              \
+                    uint32_t v0_0 = ((qa0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 0u) << 4) & 0x30303030u); \
+                    float t0 = (((float)(int)((v0_0 >> 0u) & 63u) * x0_0 + (float)(int)((v0_0 >> 8u) & 63u) * x0_1) + ((float)(int)((v0_0 >> 16u) & 63u) * x0_2 + (float)(int)((v0_0 >> 24u) & 63u) * x0_3)); \
+                    uint32_t v1_0 = ((qb0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 2u) << 4) & 0x30303030u); \
+                    float t1 = (((float)(int)((v1_0 >> 0u) & 63u) * x1_0 + (float)(int)((v1_0 >> 8u) & 63u) * x1_1) + ((float)(int)((v1_0 >> 16u) & 63u) * x1_2 + (float)(int)((v1_0 >> 24u) & 63u) * x1_3)); \
+                    uint32_t v2_0 = ((qa0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 4u) << 4) & 0x30303030u); \
+                    float t2 = (((float)(int)((v2_0 >> 0u) & 63u) * x2_0 + (float)(int)((v2_0 >> 8u) & 63u) * x2_1) + ((float)(int)((v2_0 >> 16u) & 63u) * x2_2 + (float)(int)((v2_0 >> 24u) & 63u) * x2_3)); \
+                    uint32_t v3_0 = ((qb0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 6u) << 4) & 0x30303030u); \
+                    float t3 = (((float)(int)((v3_0 >> 0u) & 63u) * x3_0 + (float)(int)((v3_0 >> 8u) & 63u) * x3_1) + ((float)(int)((v3_0 >> 16u) & 63u) * x3_2 + (float)(int)((v3_0 >> 24u) & 63u) * x3_3)); \
+                    a0 += (f0 * (t0 - 32.0f * sx0) + f1 * (t1 - 32.0f * sx1)) + \
+                          (f2 * (t2 - 32.0f * sx2) + f3 * (t3 - 32.0f * sx3)); \
+                }                                                               \
+                {                                                               \
+                    uint32_t blk = o1 + bo;                                     \
+                    uint32_t p = blk >> 2;                                      \
+                    uint32_t odd = (blk & 2u) != 0u;                            \
+                    uint32_t qar0 = q6k_w32(W, (p + aoff + 0u) * 4u), qar1 = q6k_w32(W, (p + aoff + 1u) * 4u); \
+                    uint32_t qa0 = odd ? (qar0 >> 16) | (qar1 << 16) : qar0;    \
+                    uint32_t qbr0 = q6k_w32(W, (p + aoff + 8u + 0u) * 4u), qbr1 = q6k_w32(W, (p + aoff + 8u + 1u) * 4u); \
+                    uint32_t qb0 = odd ? (qbr0 >> 16) | (qbr1 << 16) : qbr0;    \
+                    uint32_t qhr0 = q6k_w32(W, (p + hoff + 0u) * 4u), qhr1 = q6k_w32(W, (p + hoff + 1u) * 4u); \
+                    uint32_t qh0 = odd ? (qhr0 >> 16) | (qhr1 << 16) : qhr0;    \
+                    uint32_t sr0 = q6k_w32(W, (p + soff + 0u) * 4u), sr1 = q6k_w32(W, (p + soff + 1u) * 4u), sr2 = q6k_w32(W, (p + soff + 2u) * 4u); \
+                    uint32_t sc0 = odd ? (sr0 >> 16) | (sr1 << 16) : sr0;       \
+                    uint32_t sc1 = odd ? (sr1 >> 16) | (sr2 << 16) : sr1;       \
+                    uint32_t dw = q6k_w32(W, (p + 52u) * 4u);                   \
+                    float d = qk_h2f((uint16_t)(odd ? dw >> 16 : dw & 65535u)); \
+                    sc0 >>= ssh; sc1 >>= ssh;                                   \
+                    float f0 = d * (float)((int)(sc0 << 24) >> 24);             \
+                    float f1 = d * (float)((int)(sc0 << 8) >> 24);              \
+                    float f2 = d * (float)((int)(sc1 << 24) >> 24);             \
+                    float f3 = d * (float)((int)(sc1 << 8) >> 24);              \
+                    uint32_t v0_0 = ((qa0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 0u) << 4) & 0x30303030u); \
+                    float t0 = (((float)(int)((v0_0 >> 0u) & 63u) * x0_0 + (float)(int)((v0_0 >> 8u) & 63u) * x0_1) + ((float)(int)((v0_0 >> 16u) & 63u) * x0_2 + (float)(int)((v0_0 >> 24u) & 63u) * x0_3)); \
+                    uint32_t v1_0 = ((qb0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 2u) << 4) & 0x30303030u); \
+                    float t1 = (((float)(int)((v1_0 >> 0u) & 63u) * x1_0 + (float)(int)((v1_0 >> 8u) & 63u) * x1_1) + ((float)(int)((v1_0 >> 16u) & 63u) * x1_2 + (float)(int)((v1_0 >> 24u) & 63u) * x1_3)); \
+                    uint32_t v2_0 = ((qa0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 4u) << 4) & 0x30303030u); \
+                    float t2 = (((float)(int)((v2_0 >> 0u) & 63u) * x2_0 + (float)(int)((v2_0 >> 8u) & 63u) * x2_1) + ((float)(int)((v2_0 >> 16u) & 63u) * x2_2 + (float)(int)((v2_0 >> 24u) & 63u) * x2_3)); \
+                    uint32_t v3_0 = ((qb0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 6u) << 4) & 0x30303030u); \
+                    float t3 = (((float)(int)((v3_0 >> 0u) & 63u) * x3_0 + (float)(int)((v3_0 >> 8u) & 63u) * x3_1) + ((float)(int)((v3_0 >> 16u) & 63u) * x3_2 + (float)(int)((v3_0 >> 24u) & 63u) * x3_3)); \
+                    a1 += (f0 * (t0 - 32.0f * sx0) + f1 * (t1 - 32.0f * sx1)) + \
+                          (f2 * (t2 - 32.0f * sx2) + f3 * (t3 - 32.0f * sx3)); \
+                }                                                               \
+                {                                                               \
+                    uint32_t blk = o2 + bo;                                     \
+                    uint32_t p = blk >> 2;                                      \
+                    uint32_t odd = (blk & 2u) != 0u;                            \
+                    uint32_t qar0 = q6k_w32(W, (p + aoff + 0u) * 4u), qar1 = q6k_w32(W, (p + aoff + 1u) * 4u); \
+                    uint32_t qa0 = odd ? (qar0 >> 16) | (qar1 << 16) : qar0;    \
+                    uint32_t qbr0 = q6k_w32(W, (p + aoff + 8u + 0u) * 4u), qbr1 = q6k_w32(W, (p + aoff + 8u + 1u) * 4u); \
+                    uint32_t qb0 = odd ? (qbr0 >> 16) | (qbr1 << 16) : qbr0;    \
+                    uint32_t qhr0 = q6k_w32(W, (p + hoff + 0u) * 4u), qhr1 = q6k_w32(W, (p + hoff + 1u) * 4u); \
+                    uint32_t qh0 = odd ? (qhr0 >> 16) | (qhr1 << 16) : qhr0;    \
+                    uint32_t sr0 = q6k_w32(W, (p + soff + 0u) * 4u), sr1 = q6k_w32(W, (p + soff + 1u) * 4u), sr2 = q6k_w32(W, (p + soff + 2u) * 4u); \
+                    uint32_t sc0 = odd ? (sr0 >> 16) | (sr1 << 16) : sr0;       \
+                    uint32_t sc1 = odd ? (sr1 >> 16) | (sr2 << 16) : sr1;       \
+                    uint32_t dw = q6k_w32(W, (p + 52u) * 4u);                   \
+                    float d = qk_h2f((uint16_t)(odd ? dw >> 16 : dw & 65535u)); \
+                    sc0 >>= ssh; sc1 >>= ssh;                                   \
+                    float f0 = d * (float)((int)(sc0 << 24) >> 24);             \
+                    float f1 = d * (float)((int)(sc0 << 8) >> 24);              \
+                    float f2 = d * (float)((int)(sc1 << 24) >> 24);             \
+                    float f3 = d * (float)((int)(sc1 << 8) >> 24);              \
+                    uint32_t v0_0 = ((qa0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 0u) << 4) & 0x30303030u); \
+                    float t0 = (((float)(int)((v0_0 >> 0u) & 63u) * x0_0 + (float)(int)((v0_0 >> 8u) & 63u) * x0_1) + ((float)(int)((v0_0 >> 16u) & 63u) * x0_2 + (float)(int)((v0_0 >> 24u) & 63u) * x0_3)); \
+                    uint32_t v1_0 = ((qb0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 2u) << 4) & 0x30303030u); \
+                    float t1 = (((float)(int)((v1_0 >> 0u) & 63u) * x1_0 + (float)(int)((v1_0 >> 8u) & 63u) * x1_1) + ((float)(int)((v1_0 >> 16u) & 63u) * x1_2 + (float)(int)((v1_0 >> 24u) & 63u) * x1_3)); \
+                    uint32_t v2_0 = ((qa0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 4u) << 4) & 0x30303030u); \
+                    float t2 = (((float)(int)((v2_0 >> 0u) & 63u) * x2_0 + (float)(int)((v2_0 >> 8u) & 63u) * x2_1) + ((float)(int)((v2_0 >> 16u) & 63u) * x2_2 + (float)(int)((v2_0 >> 24u) & 63u) * x2_3)); \
+                    uint32_t v3_0 = ((qb0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 6u) << 4) & 0x30303030u); \
+                    float t3 = (((float)(int)((v3_0 >> 0u) & 63u) * x3_0 + (float)(int)((v3_0 >> 8u) & 63u) * x3_1) + ((float)(int)((v3_0 >> 16u) & 63u) * x3_2 + (float)(int)((v3_0 >> 24u) & 63u) * x3_3)); \
+                    a2 += (f0 * (t0 - 32.0f * sx0) + f1 * (t1 - 32.0f * sx1)) + \
+                          (f2 * (t2 - 32.0f * sx2) + f3 * (t3 - 32.0f * sx3)); \
+                }                                                               \
+                {                                                               \
+                    uint32_t blk = o3 + bo;                                     \
+                    uint32_t p = blk >> 2;                                      \
+                    uint32_t odd = (blk & 2u) != 0u;                            \
+                    uint32_t qar0 = q6k_w32(W, (p + aoff + 0u) * 4u), qar1 = q6k_w32(W, (p + aoff + 1u) * 4u); \
+                    uint32_t qa0 = odd ? (qar0 >> 16) | (qar1 << 16) : qar0;    \
+                    uint32_t qbr0 = q6k_w32(W, (p + aoff + 8u + 0u) * 4u), qbr1 = q6k_w32(W, (p + aoff + 8u + 1u) * 4u); \
+                    uint32_t qb0 = odd ? (qbr0 >> 16) | (qbr1 << 16) : qbr0;    \
+                    uint32_t qhr0 = q6k_w32(W, (p + hoff + 0u) * 4u), qhr1 = q6k_w32(W, (p + hoff + 1u) * 4u); \
+                    uint32_t qh0 = odd ? (qhr0 >> 16) | (qhr1 << 16) : qhr0;    \
+                    uint32_t sr0 = q6k_w32(W, (p + soff + 0u) * 4u), sr1 = q6k_w32(W, (p + soff + 1u) * 4u), sr2 = q6k_w32(W, (p + soff + 2u) * 4u); \
+                    uint32_t sc0 = odd ? (sr0 >> 16) | (sr1 << 16) : sr0;       \
+                    uint32_t sc1 = odd ? (sr1 >> 16) | (sr2 << 16) : sr1;       \
+                    uint32_t dw = q6k_w32(W, (p + 52u) * 4u);                   \
+                    float d = qk_h2f((uint16_t)(odd ? dw >> 16 : dw & 65535u)); \
+                    sc0 >>= ssh; sc1 >>= ssh;                                   \
+                    float f0 = d * (float)((int)(sc0 << 24) >> 24);             \
+                    float f1 = d * (float)((int)(sc0 << 8) >> 24);              \
+                    float f2 = d * (float)((int)(sc1 << 24) >> 24);             \
+                    float f3 = d * (float)((int)(sc1 << 8) >> 24);              \
+                    uint32_t v0_0 = ((qa0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 0u) << 4) & 0x30303030u); \
+                    float t0 = (((float)(int)((v0_0 >> 0u) & 63u) * x0_0 + (float)(int)((v0_0 >> 8u) & 63u) * x0_1) + ((float)(int)((v0_0 >> 16u) & 63u) * x0_2 + (float)(int)((v0_0 >> 24u) & 63u) * x0_3)); \
+                    uint32_t v1_0 = ((qb0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 2u) << 4) & 0x30303030u); \
+                    float t1 = (((float)(int)((v1_0 >> 0u) & 63u) * x1_0 + (float)(int)((v1_0 >> 8u) & 63u) * x1_1) + ((float)(int)((v1_0 >> 16u) & 63u) * x1_2 + (float)(int)((v1_0 >> 24u) & 63u) * x1_3)); \
+                    uint32_t v2_0 = ((qa0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 4u) << 4) & 0x30303030u); \
+                    float t2 = (((float)(int)((v2_0 >> 0u) & 63u) * x2_0 + (float)(int)((v2_0 >> 8u) & 63u) * x2_1) + ((float)(int)((v2_0 >> 16u) & 63u) * x2_2 + (float)(int)((v2_0 >> 24u) & 63u) * x2_3)); \
+                    uint32_t v3_0 = ((qb0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 6u) << 4) & 0x30303030u); \
+                    float t3 = (((float)(int)((v3_0 >> 0u) & 63u) * x3_0 + (float)(int)((v3_0 >> 8u) & 63u) * x3_1) + ((float)(int)((v3_0 >> 16u) & 63u) * x3_2 + (float)(int)((v3_0 >> 24u) & 63u) * x3_3)); \
+                    a3 += (f0 * (t0 - 32.0f * sx0) + f1 * (t1 - 32.0f * sx1)) + \
+                          (f2 * (t2 - 32.0f * sx2) + f3 * (t3 - 32.0f * sx3)); \
+                }                                                               \
+                xo += 256u;                                                     \
+                bo += 210u;                                                     \
+            }                                                                   \
+            red[li * 4u + 0u] = a0;                                             \
+            red[li * 4u + 1u] = a1;                                             \
+            red[li * 4u + 2u] = a2;                                             \
+            red[li * 4u + 3u] = a3;                                             \
+            __syncthreads();                                                    \
+            uint32_t pr = lane & 3u;                                            \
+            uint32_t pb = (li - pr) * 4u + pr;                                  \
+            float ps = ((red[pb + 0u] + red[pb + 4u]) + (red[pb + 8u] + red[pb + 12u])); \
+            red[li * 4u + pr] = ps;                                             \
+            __syncthreads();                                                    \
+            if (lane < 4u) {                                                    \
+                uint32_t sb = li * 4u + lane;                                   \
+                float pg = ((red[sb + 0u] + red[sb + 16u]) + (red[sb + 32u] + red[sb + 48u])); \
+                red[sb] = pg;                                                   \
+            }                                                                   \
+            __syncthreads();                                                    \
+            if (seg == 0u && lane < 4u) {                                       \
+                uint32_t row = rb + lane;                                       \
+                if (row < n) {                                                  \
+                    uint32_t sb = li * 4u + lane;                               \
+                    Y[row] = ((red[sb + 0u] + red[sb + 64u]) + (red[sb + 128u] + red[sb + 192u])); \
+                }                                                               \
+            }                                                                   \
+            __syncthreads();                                                    \
+        }                                                                       \
+    } while (0)
+
+// q8b_rows_per_group 4 N0 N1 N2
+__global__ void __launch_bounds__(64) q6k_gemv3(const uint8_t *W0, float *y0, int N0,
+                          const uint8_t *W1, float *y1, int N1,
+                          const uint8_t *W2, float *y2, int N2,
+                          const float *x, int K)
+{
+    __shared__ float red[256];    /* 4 floats/thread, one 64-thread slice */
+    uint32_t li = threadIdx.x;
+    uint32_t lane = li & 15u;
+    uint32_t grp = li >> 4;
+    uint32_t seg = grp & 3u;
+    uint32_t unb = (uint32_t)K / 256u;
+    uint32_t g = lane >> 3;
+    uint32_t l0 = (lane & 7u) * 4u;
+    uint32_t xbase = g * 128u + l0;
+    uint32_t aoff = g * 16u + (lane & 7u);
+    uint32_t hoff = 32u + g * 8u + (lane & 7u);
+    uint32_t soff = 48u + g * 2u;
+    uint32_t ssh = (l0 >> 4) * 8u;
+    uint32_t rowsA = W0 ? (uint32_t)N0 : 0u;
+    uint32_t rowsB = W1 ? (uint32_t)N1 : 0u;
+    uint32_t rowsC = W2 ? (uint32_t)N2 : 0u;
+    uint32_t grpA = (rowsA + 3u) / 4u;
+    uint32_t grpB = (rowsB + 3u) / 4u;
+    uint32_t gid = blockIdx.x;
+    if (gid < grpA) {
+        Q6K_GEMV3_BODY(W0, y0, rowsA, gid * 4u);
+    } else if (gid < grpA + grpB) {
+        Q6K_GEMV3_BODY(W1, y1, rowsB, (gid - grpA) * 4u);
+    } else {
+        Q6K_GEMV3_BODY(W2, y2, rowsC, (gid - grpA - grpB) * 4u);
+    }
+}
+
+/* Three-column Q6_K GEMV (q6k_gemvc3.comp): x holds three K-float columns
+ * back to back, y receives y[row], y[n+row] and y[2*n+row].  One 64-thread
+ * workgroup owns 32 rows (4 groups of 16 lanes x 8 rows, each group walks
+ * the whole K range, no super-block split); three accumulator banks share
+ * each 6-bit quant decode.  The per-lane FP op order matches the .comp
+ * exactly (no FMA contraction), so greedy ids stay bit-identical. */
+#define Q6K_C3_ROW(O, A, SA, S2A)                                             \
+    {                                                                         \
+        uint32_t blk = O + bo;                                                \
+        uint32_t p = blk >> 2;                                                \
+        uint32_t odd = (blk & 2u) != 0u;                                      \
+        uint32_t qar0 = q6k_w32(W, (p + aoff + 0u) * 4u), qar1 = q6k_w32(W, (p + aoff + 1u) * 4u); \
+        uint32_t qa0 = odd ? (qar0 >> 16) | (qar1 << 16) : qar0;              \
+        uint32_t qbr0 = q6k_w32(W, (p + aoff + 8u + 0u) * 4u), qbr1 = q6k_w32(W, (p + aoff + 8u + 1u) * 4u); \
+        uint32_t qb0 = odd ? (qbr0 >> 16) | (qbr1 << 16) : qbr0;              \
+        uint32_t qhr0 = q6k_w32(W, (p + hoff + 0u) * 4u), qhr1 = q6k_w32(W, (p + hoff + 1u) * 4u); \
+        uint32_t qh0 = odd ? (qhr0 >> 16) | (qhr1 << 16) : qhr0;              \
+        uint32_t sr0 = q6k_w32(W, (p + soff + 0u) * 4u), sr1 = q6k_w32(W, (p + soff + 1u) * 4u), sr2 = q6k_w32(W, (p + soff + 2u) * 4u); \
+        uint32_t sc0 = odd ? (sr0 >> 16) | (sr1 << 16) : sr0;                 \
+        uint32_t sc1 = odd ? (sr1 >> 16) | (sr2 << 16) : sr1;                 \
+        uint32_t dw = q6k_w32(W, (p + 52u) * 4u);                             \
+        float d = qk_h2f((uint16_t)(odd ? dw >> 16 : dw & 65535u));           \
+        sc0 >>= ssh; sc1 >>= ssh;                                             \
+        float f0 = d * (float)((int)(sc0 << 24) >> 24);                       \
+        float f1 = d * (float)((int)(sc0 << 8) >> 24);                        \
+        float f2 = d * (float)((int)(sc1 << 24) >> 24);                       \
+        float f3 = d * (float)((int)(sc1 << 8) >> 24);                        \
+        uint32_t v0_0 = ((qa0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 0u) << 4) & 0x30303030u); \
+        float t0 = (((float)(int)((v0_0 >> 0u) & 63u) * x0_0 + (float)(int)((v0_0 >> 8u) & 63u) * x0_1) + ((float)(int)((v0_0 >> 16u) & 63u) * x0_2 + (float)(int)((v0_0 >> 24u) & 63u) * x0_3)); \
+        uint32_t v1_0 = ((qb0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 2u) << 4) & 0x30303030u); \
+        float t1 = (((float)(int)((v1_0 >> 0u) & 63u) * x1_0 + (float)(int)((v1_0 >> 8u) & 63u) * x1_1) + ((float)(int)((v1_0 >> 16u) & 63u) * x1_2 + (float)(int)((v1_0 >> 24u) & 63u) * x1_3)); \
+        uint32_t v2_0 = ((qa0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 4u) << 4) & 0x30303030u); \
+        float t2 = (((float)(int)((v2_0 >> 0u) & 63u) * x2_0 + (float)(int)((v2_0 >> 8u) & 63u) * x2_1) + ((float)(int)((v2_0 >> 16u) & 63u) * x2_2 + (float)(int)((v2_0 >> 24u) & 63u) * x2_3)); \
+        uint32_t v3_0 = ((qb0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 6u) << 4) & 0x30303030u); \
+        float t3 = (((float)(int)((v3_0 >> 0u) & 63u) * x3_0 + (float)(int)((v3_0 >> 8u) & 63u) * x3_1) + ((float)(int)((v3_0 >> 16u) & 63u) * x3_2 + (float)(int)((v3_0 >> 24u) & 63u) * x3_3)); \
+        A += (f0 * (t0 - 32.0f * sx0) + f1 * (t1 - 32.0f * sx1)) +            \
+             (f2 * (t2 - 32.0f * sx2) + f3 * (t3 - 32.0f * sx3));             \
+        float u0 = (((float)(int)((v0_0 >> 0u) & 63u) * y0_0 + (float)(int)((v0_0 >> 8u) & 63u) * y0_1) + ((float)(int)((v0_0 >> 16u) & 63u) * y0_2 + (float)(int)((v0_0 >> 24u) & 63u) * y0_3)); \
+        float u1 = (((float)(int)((v1_0 >> 0u) & 63u) * y1_0 + (float)(int)((v1_0 >> 8u) & 63u) * y1_1) + ((float)(int)((v1_0 >> 16u) & 63u) * y1_2 + (float)(int)((v1_0 >> 24u) & 63u) * y1_3)); \
+        float u2 = (((float)(int)((v2_0 >> 0u) & 63u) * y2_0 + (float)(int)((v2_0 >> 8u) & 63u) * y2_1) + ((float)(int)((v2_0 >> 16u) & 63u) * y2_2 + (float)(int)((v2_0 >> 24u) & 63u) * y2_3)); \
+        float u3 = (((float)(int)((v3_0 >> 0u) & 63u) * y3_0 + (float)(int)((v3_0 >> 8u) & 63u) * y3_1) + ((float)(int)((v3_0 >> 16u) & 63u) * y3_2 + (float)(int)((v3_0 >> 24u) & 63u) * y3_3)); \
+        SA += (f0 * (u0 - 32.0f * sy0) + f1 * (u1 - 32.0f * sy1)) +           \
+              (f2 * (u2 - 32.0f * sy2) + f3 * (u3 - 32.0f * sy3));            \
+        float w2_0 = (((float)(int)((v0_0 >> 0u) & 63u) * y2_0_0 + (float)(int)((v0_0 >> 8u) & 63u) * y2_0_1) + ((float)(int)((v0_0 >> 16u) & 63u) * y2_0_2 + (float)(int)((v0_0 >> 24u) & 63u) * y2_0_3)); \
+        float w2_1 = (((float)(int)((v1_0 >> 0u) & 63u) * y2_1_0 + (float)(int)((v1_0 >> 8u) & 63u) * y2_1_1) + ((float)(int)((v1_0 >> 16u) & 63u) * y2_1_2 + (float)(int)((v1_0 >> 24u) & 63u) * y2_1_3)); \
+        float w2_2 = (((float)(int)((v2_0 >> 0u) & 63u) * y2_2_0 + (float)(int)((v2_0 >> 8u) & 63u) * y2_2_1) + ((float)(int)((v2_0 >> 16u) & 63u) * y2_2_2 + (float)(int)((v2_0 >> 24u) & 63u) * y2_2_3)); \
+        float w2_3 = (((float)(int)((v3_0 >> 0u) & 63u) * y2_3_0 + (float)(int)((v3_0 >> 8u) & 63u) * y2_3_1) + ((float)(int)((v3_0 >> 16u) & 63u) * y2_3_2 + (float)(int)((v3_0 >> 24u) & 63u) * y2_3_3)); \
+        S2A += (f0 * (w2_0 - 32.0f * s2_0) + f1 * (w2_1 - 32.0f * s2_1)) +    \
+               (f2 * (w2_2 - 32.0f * s2_2) + f3 * (w2_3 - 32.0f * s2_3));     \
+    }
+
+// q8b_rows_per_group 32 N
+__global__ void __launch_bounds__(64) q6k_gemvc3(const uint8_t *W, const float *x, float *y,
+                         int N, int K)
+{
+    __shared__ float red[1536];   /* three 512-float banks, one 64-thread slice */
+    uint32_t li = threadIdx.x;
+    uint32_t lane = li & 15u;
+    uint32_t grp = (li >> 4) & 3u;
+    uint32_t slice = li >> 6;
+    uint32_t S = blockDim.x >> 6;
+    uint32_t unb = (uint32_t)K / 256u;
+    uint32_t groups = gridDim.x;
+    uint32_t g = lane >> 3;
+    uint32_t l0 = (lane & 7u) * 4u;
+    uint32_t xbase = g * 128u + l0;
+    uint32_t aoff = g * 16u + (lane & 7u);
+    uint32_t hoff = 32u + g * 8u + (lane & 7u);
+    uint32_t soff = 48u + g * 2u;
+    uint32_t ssh = (l0 >> 4) * 8u;
+    uint32_t n = (uint32_t)N;
+    uint32_t last = n - 1u;
+    for (uint32_t base = blockIdx.x * (S * 32u); base < n;
+         base += groups * (S * 32u)) {
+        uint32_t rb = base + slice * 32u + grp * 8u;
+        uint32_t U = unb * 210u;
+        uint32_t ob = rb * U;
+        uint32_t oL = last * U;
+        uint32_t o0 = ob + 0u * U < oL ? ob + 0u * U : oL;
+        float a0 = 0.0f, sa0 = 0.0f, s2a0 = 0.0f;
+        uint32_t o1 = ob + 1u * U < oL ? ob + 1u * U : oL;
+        float a1 = 0.0f, sa1 = 0.0f, s2a1 = 0.0f;
+        uint32_t o2 = ob + 2u * U < oL ? ob + 2u * U : oL;
+        float a2 = 0.0f, sa2 = 0.0f, s2a2 = 0.0f;
+        uint32_t o3 = ob + 3u * U < oL ? ob + 3u * U : oL;
+        float a3 = 0.0f, sa3 = 0.0f, s2a3 = 0.0f;
+        uint32_t o4 = ob + 4u * U < oL ? ob + 4u * U : oL;
+        float a4 = 0.0f, sa4 = 0.0f, s2a4 = 0.0f;
+        uint32_t o5 = ob + 5u * U < oL ? ob + 5u * U : oL;
+        float a5 = 0.0f, sa5 = 0.0f, s2a5 = 0.0f;
+        uint32_t o6 = ob + 6u * U < oL ? ob + 6u * U : oL;
+        float a6 = 0.0f, sa6 = 0.0f, s2a6 = 0.0f;
+        uint32_t o7 = ob + 7u * U < oL ? ob + 7u * U : oL;
+        float a7 = 0.0f, sa7 = 0.0f, s2a7 = 0.0f;
+        uint32_t xo = xbase;
+        uint32_t bo = 0u;
+        for (uint32_t b = 0u; b < unb; b++) {
+            float x0_0 = x[xo + 0u], x0_1 = x[xo + 1u], x0_2 = x[xo + 2u], x0_3 = x[xo + 3u];
+            float sx0 = ((x0_0 + x0_1) + (x0_2 + x0_3));
+            float x1_0 = x[xo + 32u], x1_1 = x[xo + 33u], x1_2 = x[xo + 34u], x1_3 = x[xo + 35u];
+            float sx1 = ((x1_0 + x1_1) + (x1_2 + x1_3));
+            float x2_0 = x[xo + 64u], x2_1 = x[xo + 65u], x2_2 = x[xo + 66u], x2_3 = x[xo + 67u];
+            float sx2 = ((x2_0 + x2_1) + (x2_2 + x2_3));
+            float x3_0 = x[xo + 96u], x3_1 = x[xo + 97u], x3_2 = x[xo + 98u], x3_3 = x[xo + 99u];
+            float sx3 = ((x3_0 + x3_1) + (x3_2 + x3_3));
+            uint32_t xo2 = xo + unb * 256u;
+            float y0_0 = x[xo2 + 0u], y0_1 = x[xo2 + 1u], y0_2 = x[xo2 + 2u], y0_3 = x[xo2 + 3u];
+            float sy0 = ((y0_0 + y0_1) + (y0_2 + y0_3));
+            float y1_0 = x[xo2 + 32u], y1_1 = x[xo2 + 33u], y1_2 = x[xo2 + 34u], y1_3 = x[xo2 + 35u];
+            float sy1 = ((y1_0 + y1_1) + (y1_2 + y1_3));
+            float y2_0 = x[xo2 + 64u], y2_1 = x[xo2 + 65u], y2_2 = x[xo2 + 66u], y2_3 = x[xo2 + 67u];
+            float sy2 = ((y2_0 + y2_1) + (y2_2 + y2_3));
+            float y3_0 = x[xo2 + 96u], y3_1 = x[xo2 + 97u], y3_2 = x[xo2 + 98u], y3_3 = x[xo2 + 99u];
+            float sy3 = ((y3_0 + y3_1) + (y3_2 + y3_3));
+            uint32_t xo3 = xo + 2u * unb * 256u;
+            float y2_0_0 = x[xo3 + 0u], y2_0_1 = x[xo3 + 1u], y2_0_2 = x[xo3 + 2u], y2_0_3 = x[xo3 + 3u];
+            float s2_0 = ((y2_0_0 + y2_0_1) + (y2_0_2 + y2_0_3));
+            float y2_1_0 = x[xo3 + 32u], y2_1_1 = x[xo3 + 33u], y2_1_2 = x[xo3 + 34u], y2_1_3 = x[xo3 + 35u];
+            float s2_1 = ((y2_1_0 + y2_1_1) + (y2_1_2 + y2_1_3));
+            float y2_2_0 = x[xo3 + 64u], y2_2_1 = x[xo3 + 65u], y2_2_2 = x[xo3 + 66u], y2_2_3 = x[xo3 + 67u];
+            float s2_2 = ((y2_2_0 + y2_2_1) + (y2_2_2 + y2_2_3));
+            float y2_3_0 = x[xo3 + 96u], y2_3_1 = x[xo3 + 97u], y2_3_2 = x[xo3 + 98u], y2_3_3 = x[xo3 + 99u];
+            float s2_3 = ((y2_3_0 + y2_3_1) + (y2_3_2 + y2_3_3));
+            Q6K_C3_ROW(o0, a0, sa0, s2a0)
+            Q6K_C3_ROW(o1, a1, sa1, s2a1)
+            Q6K_C3_ROW(o2, a2, sa2, s2a2)
+            Q6K_C3_ROW(o3, a3, sa3, s2a3)
+            Q6K_C3_ROW(o4, a4, sa4, s2a4)
+            Q6K_C3_ROW(o5, a5, sa5, s2a5)
+            Q6K_C3_ROW(o6, a6, sa6, s2a6)
+            Q6K_C3_ROW(o7, a7, sa7, s2a7)
+            xo += 256u;
+            bo += 210u;
+        }
+        red[li * 8u + 0u] = a0;
+        red[li * 8u + 1u] = a1;
+        red[li * 8u + 2u] = a2;
+        red[li * 8u + 3u] = a3;
+        red[li * 8u + 4u] = a4;
+        red[li * 8u + 5u] = a5;
+        red[li * 8u + 6u] = a6;
+        red[li * 8u + 7u] = a7;
+        red[512u + li * 8u + 0u] = sa0;
+        red[512u + li * 8u + 1u] = sa1;
+        red[512u + li * 8u + 2u] = sa2;
+        red[512u + li * 8u + 3u] = sa3;
+        red[512u + li * 8u + 4u] = sa4;
+        red[512u + li * 8u + 5u] = sa5;
+        red[512u + li * 8u + 6u] = sa6;
+        red[512u + li * 8u + 7u] = sa7;
+        red[1024u + li * 8u + 0u] = s2a0;
+        red[1024u + li * 8u + 1u] = s2a1;
+        red[1024u + li * 8u + 2u] = s2a2;
+        red[1024u + li * 8u + 3u] = s2a3;
+        red[1024u + li * 8u + 4u] = s2a4;
+        red[1024u + li * 8u + 5u] = s2a5;
+        red[1024u + li * 8u + 6u] = s2a6;
+        red[1024u + li * 8u + 7u] = s2a7;
+        __syncthreads();
+        uint32_t pr = lane & 7u;
+        uint32_t pb = (li - pr) * 8u + pr;
+        float ps0 = (((red[pb + 0u] + red[pb + 8u]) + (red[pb + 16u] + red[pb + 24u])) + ((red[pb + 32u] + red[pb + 40u]) + (red[pb + 48u] + red[pb + 56u])));
+        red[li * 8u + pr] = ps0;
+        float ps1 = (((red[512u + pb + 0u] + red[512u + pb + 8u]) + (red[512u + pb + 16u] + red[512u + pb + 24u])) + ((red[512u + pb + 32u] + red[512u + pb + 40u]) + (red[512u + pb + 48u] + red[512u + pb + 56u])));
+        red[512u + li * 8u + pr] = ps1;
+        float ps2 = (((red[1024u + pb + 0u] + red[1024u + pb + 8u]) + (red[1024u + pb + 16u] + red[1024u + pb + 24u])) + ((red[1024u + pb + 32u] + red[1024u + pb + 40u]) + (red[1024u + pb + 48u] + red[1024u + pb + 56u])));
+        red[1024u + li * 8u + pr] = ps2;
+        __syncthreads();
+        if (lane < 8u) {
+            uint32_t row = rb + lane;
+            if (row < n) {
+                uint32_t sb = li * 8u + lane;
+                y[row] = (red[sb + 0u] + red[sb + 64u]);
+                y[n + row] = (red[512u + sb + 0u] + red[512u + sb + 64u]);
+                y[2u * n + row] = (red[1024u + sb + 0u] + red[1024u + sb + 64u]);
+            }
+        }
+        __syncthreads();
+    }
+}
+#undef Q6K_C3_ROW
+#endif /* KUDACC_QC */
 
 #ifndef KUDACC_RV
-/* 212-byte padded layout (engine q6k_repack_pad): aligned word loads */
+#ifndef KUDACC_QC
+/* 212-byte padded layout (engine q6k_repack_pad): aligned word loads.
+ * Omitted on QC: its presence makes the engine repack Q6_K to the padded
+ * layout and bypass the cooperative q6k_gemv (the generate.c form). */
 // v3d_grid_stride
 __global__ void q6k_gemvw(const uint8_t *W, const float *x, float *y,
                           int N, int K)
@@ -878,6 +1768,7 @@ __global__ void q6k_gemvw(const uint8_t *W, const float *x, float *y,
          i += gridDim.x * blockDim.x)
         y[i] = q6k_row_dot_w(W + (size_t)i * nb * 212, x, nb);
 }
+#endif /* !KUDACC_QC */
 #endif
 #else
 

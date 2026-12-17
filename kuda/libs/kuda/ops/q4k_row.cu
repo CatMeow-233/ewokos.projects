@@ -12,6 +12,7 @@
 extern "C" {
 #endif
 
+#ifndef KUDACC_QC
 __global__ void q4k_row(const uint8_t *W, float *y, int row, int K)
 {
     int b = blockIdx.x * blockDim.x + threadIdx.x;
@@ -38,6 +39,43 @@ __global__ void q4k_row(const uint8_t *W, float *y, int row, int K)
         }
     }
 }
+#else
+/* Workgroup-cooperative Q4_K row dequant (q4k_row.comp): 64 lanes per
+ * super-block, lane li owns weights [li*4, li*4+4); grid-stride over the
+ * blocks.  Byte extracts and the d*s*v - dmin*m FP order match the .comp
+ * exactly, so the embedding row is bit-identical to generate.c. */
+__device__ static inline uint32_t q4r_byte(const uint8_t *W, uint32_t off)
+{
+    return (*(const uint32_t *)(W + (off & ~3u)) >> ((off & 3u) * 8u)) & 255u;
+}
+__global__ void __launch_bounds__(64) q4k_row(const uint8_t *W, float *y, int row, int K)
+{
+    uint32_t li = threadIdx.x;
+    uint32_t nb = (uint32_t)K / 256u;
+    uint32_t j = li >> 3;
+    uint32_t sel = (j & 1u) != 0u ? 4u : 0u;
+    for (uint32_t b = blockIdx.x; b < nb; b += gridDim.x) {
+        uint32_t blk = ((uint32_t)row * nb + b) * 144u;
+        uint32_t h0 = *(const uint32_t *)(W + blk);
+        float d = qk_h2f((uint16_t)(h0 & 65535u));
+        float dmin = qk_h2f((uint16_t)(h0 >> 16));
+        float s, m;
+        if (j < 4u) {
+            s = (float)(q4r_byte(W, blk + 4u + j) & 63u);
+            m = (float)(q4r_byte(W, blk + 8u + j) & 63u);
+        } else {
+            uint32_t sj4 = q4r_byte(W, blk + 8u + j);
+            s = (float)((sj4 & 15u) | ((q4r_byte(W, blk + j) >> 6) << 4));
+            m = (float)((sj4 >> 4) | ((q4r_byte(W, blk + 4u + j) >> 6) << 4));
+        }
+        uint32_t qw = *(const uint32_t *)(W + (blk + 16u + (j >> 1) * 32u + (li & 7u) * 4u));
+        for (uint32_t i = 0u; i < 4u; i++) {
+            uint32_t v = (qw >> (i * 8u + sel)) & 15u;
+            y[b * 256u + li * 4u + i] = d * s * (float)v - dmin * m;
+        }
+    }
+}
+#endif /* KUDACC_QC */
 
 __global__ void q4k_rowr(const uint8_t *W, float *y, int row, int K)
 {

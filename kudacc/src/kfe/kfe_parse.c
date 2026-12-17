@@ -2342,15 +2342,28 @@ static void scan_pragmas(Parser *P, const char *source)
                 P->pragmas[P->npragmas].rows = atoi(p);
                 P->pragmas[P->npragmas].grid_stride = 0;
                 P->pragmas[P->npragmas].param[0] = '\0';
-                /* optional row-count parameter name: the launcher sizes the
-                 * grid from that argument (one workgroup per N rows) */
+                /* optional row-count parameter name(s): the launcher sizes
+                 * the grid from those arguments (one workgroup per N rows);
+                 * several space-separated names flag every row count of a
+                 * fused multi-weight kernel (the launch sums them) */
                 while (isdigit((unsigned char)*p)) p++;
                 while (*p==' '||*p=='\t') p++;
                 if (isalpha((unsigned char)*p) || *p=='_') {
                     int n = 0;
-                    while ((isalnum((unsigned char)*p) || *p=='_') &&
-                           n < 31)
-                        P->pragmas[P->npragmas].param[n++] = *p++;
+                    for (;;) {
+                        while ((isalnum((unsigned char)*p) || *p=='_') &&
+                               n < 30)
+                            P->pragmas[P->npragmas].param[n++] = *p++;
+                        /* names stay on the pragma line: a newline ends the
+                         * list (the next line is the kernel declaration) */
+                        const char *q = p;
+                        while (*q==' '||*q=='\t') q++;
+                        if (*q=='\n' || *q=='\0' ||
+                            !(isalpha((unsigned char)*q) || *q=='_') || n >= 30)
+                            break;
+                        p = q;
+                        P->pragmas[P->npragmas].param[n++] = ' ';
+                    }
                     P->pragmas[P->npragmas].param[n] = '\0';
                 }
                 P->npragmas++;

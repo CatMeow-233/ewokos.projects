@@ -264,7 +264,7 @@ check-ops: all bin/verify_multi bin/verify_q8b bin/verify_v3d bin/verify_kmeta b
 	./bin/verify_rvmeta bin/ops-check/ops_all.rvmeta
 	./bin/verify_multi bin/ops-check/ops_all.cubin bin/ops-check/ops_all.kmeta
 	./bin/verify_q8b bin/ops-check/ops_all.q8b bin/ops-check/ops_all.kmeta
-	./bin/verify_v3d bin/ops-check/ops_all.v3d bin/ops-check/ops_all.kmeta
+	./bin/verify_v3d bin/ops-check/ops_all.v3d bin/ops-check/ops_all.v3dmeta
 
 test: bin/test_kfe bin/test_scope bin/test_codegen bin/test_pack bin/test_contract bin/test_rv_contract
 	./bin/test_kfe
