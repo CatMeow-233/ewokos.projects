@@ -3463,6 +3463,12 @@ static int classify_params(gctx *c)
             a->binding = 0xffff;
             a->elem_base = (uint16_t)elem_kind(t.base, 1);
             m->scalar_count++;
+            /* "// q8b_rows_per_group N <param>": this argument is the row
+             * count the launcher sizes the dispatch grid from */
+            if (fn->rows_per_group && fn->rows_param[0] &&
+                fn->syms[i].name &&
+                strcmp(fn->syms[i].name, fn->rows_param) == 0)
+                a->flags |= KMETA_PARAM_ROWS;
         } else {
             DECLINE("vector/struct by-value kernel argument");
         }

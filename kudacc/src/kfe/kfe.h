@@ -200,6 +200,8 @@ struct kfe_function {
     int         reqd_wg[3];      /* 0 when unspecified; __launch_bounds__    */
     int         has_reqd_wg;
     int         rows_per_group;  /* "// q8b_rows_per_group N" pragma, 0=none */
+    char        rows_param[32];  /* optional row-count param name in the
+                                  * pragma; codegen flags it KMETA_PARAM_ROWS */
     int         grid_stride;     /* "// v3d_grid_stride" pragma: launcher may
                                   * collapse the dispatch grid (kernel loops
                                   * over its output with a gridDim stride)   */

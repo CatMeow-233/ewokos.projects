@@ -41,8 +41,9 @@ llm_libs:
 	$(MAKE) -C $(PROJS_ROOT_DIR)/llm/libs HW=$(HW) ARCH=$(ARCH)
 
 ifeq ($(HW),8gen3)
+.PHONY: $(KUDA_LIB)
 $(KUDA_LIB):
-	$(MAKE) -C $(EWOKOS_ROOT_DIR)/machines/qcom/8gen3/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/qcom/8gen3/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
 endif
 ifeq ($(HW),orin.nano)
 .PHONY: $(KUDA_LIB) $(KUDA_BSP_LIB)
