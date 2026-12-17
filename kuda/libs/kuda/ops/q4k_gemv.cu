@@ -716,112 +716,124 @@ __device__ __forceinline__ void t4_runT(const uint8_t *W, float *y, int N,
         }
         __syncthreads();
     }
+    /* ns is SEG on every tile but the last.  Handing the body the literal
+     * SEG lets its index divisions fold instead of running the magic-
+     * division sequence; the shared arrays stay in scope, which a helper
+     * taking them as pointers would not preserve. */
+#define T4_TILE(NS) do { \
+        for (int j = threadIdx.x; j < T * NS * 8; j += blockDim.x) { \
+            int c = j / (NS * 8), jj = j - c * NS * 8; \
+            const float4 *p = (const float4 *)(x + (size_t)c * K + \
+                                               sb0 * 256 + jj * 32); \
+            float s = 0.0f, m = 0.0f; \
+            for (int i = 0; i < 8; i++) { \
+                float4 v = p[i]; \
+                s += (v.x + v.y) + (v.z + v.w); \
+                m = fmaxf(fmaxf(m, fmaxf(fabsf(v.x), fabsf(v.y))), \
+                          fmaxf(fabsf(v.z), fabsf(v.w))); \
+            } \
+            X[c * SEG * 8 + jj] = s; \
+            M[c * SEG * 8 + jj] = m; \
+        } \
+        __syncthreads(); \
+        for (int e = threadIdx.x; e < T * NS; e += blockDim.x) { \
+            int c = e / NS, b = e - c * NS; \
+            float m = 0.0f; \
+            for (int i = 0; i < 8; i++) \
+                m = fmaxf(m, M[c * SEG * 8 + b * 8 + i]); \
+            QS[c * SEG + b] = m > 0.0f ? T4_LIM / m : 0.0f; \
+            XS[c * SEG + b] = m / T4_LIM; \
+        } \
+        __syncthreads(); \
+        for (int e = threadIdx.x; e < T * NS * 16; e += blockDim.x) { \
+            int c = e / (NS * 16), ee = e - c * NS * 16; \
+            int b = ee >> 4, p = (ee >> 2) & 3, tt = ee & 3; \
+            float qs = QS[c * SEG + b]; \
+            const float *xl = x + (size_t)c * K + sb0 * 256 + b * 256 + \
+                              (2 * p) * 32 + 8 * tt; \
+            const float *xh = xl + 32; \
+            uint32_t ev[8], od[8]; \
+            for (int i = 0; i < 8; i++) { \
+                uint32_t l = ((uint32_t)__float2int_rn(xl[i] * qs) + 0x88888888u) ^ 0x88888888u; \
+                uint32_t h = ((uint32_t)__float2int_rn(xh[i] * qs) + 0x88888888u) ^ 0x88888888u; \
+                ev[i] = (l & 0x0f0f0f0fu) | ((h << 4) & 0xf0f0f0f0u); \
+                od[i] = ((l >> 4) & 0x0f0f0f0fu) | (h & 0xf0f0f0f0u); \
+            } \
+            for (int n = 0; n < 8; n++) { \
+                const uint32_t *v = (n & 1) ? od : ev; \
+                uint32_t sel = (uint32_t)(n >> 1) | ((uint32_t)(4 + (n >> 1)) << 4); \
+                uint32_t b0 = __byte_perm(__byte_perm(v[0], v[1], sel), \
+                                          __byte_perm(v[2], v[3], sel), 0x5410u); \
+                uint32_t b1 = __byte_perm(__byte_perm(v[4], v[5], sel), \
+                                          __byte_perm(v[6], v[7], sel), 0x5410u); \
+                BT[((c * SEG + b) * 4 + p) * 32 + n * 4 + tt] = make_uint2(b0, b1); \
+            } \
+        } \
+        __syncthreads(); \
+        for (int lg = warp; lg < groups; lg += nw) { \
+            int i0 = lg * 16 + g, i1 = i0 + 8; \
+            float ra[T][2]; \
+            for (int c = 0; c < T; c++) \
+                ra[c][0] = ra[c][1] = 0.0f; \
+            for (int b = 0; b < NS; b++) { \
+                const uint8_t *G = W + ((size_t)lg * nb + sb0 + b) * 2304; \
+                uint4 h0 = *((const uint4 *)G + g); \
+                uint4 h1 = *((const uint4 *)G + g + 8); \
+                const uint8_t *B0 = G + 256 + lane * 8; \
+                const uint8_t *B1 = B0 + 256; \
+                int acc[T][2]; \
+                            for (int c = 0; c < T; c++) \
+                    acc[c][0] = acc[c][1] = 0; \
+                T4_PAIR_T(0); \
+                T4_PAIR_T(1); \
+                T4_PAIR_T(2); \
+                T4_PAIR_T(3); \
+                float d0 = qk_h2f_hw(h0.x & 0xffffu); \
+                float dm0 = qk_h2f_hw(h0.x >> 16); \
+                float d1 = qk_h2f_hw(h1.x & 0xffffu); \
+                float dm1 = qk_h2f_hw(h1.x >> 16); \
+                uint32_t ms0 = t4_msrc(h0, t), ms1 = t4_msrc(h1, t); \
+                float n00 = t4_minf(ms0, t, 0), n01 = t4_minf(ms0, t, 1); \
+                float n10 = t4_minf(ms1, t, 0), n11 = t4_minf(ms1, t, 1); \
+                            for (int c = 0; c < T; c++) { \
+                    float xa = X[c * SEG * 8 + b * 8 + 2 * t]; \
+                    float xb = X[c * SEG * 8 + b * 8 + 2 * t + 1]; \
+                    float sc = XS[c * SEG + b] * pw; \
+                    ra[c][0] += d0 * (sc * (float)acc[c][0]) - \
+                                dm0 * (n00 * xa + n01 * xb); \
+                    ra[c][1] += d1 * (sc * (float)acc[c][1]) - \
+                                dm1 * (n10 * xa + n11 * xb); \
+                } \
+            } \
+                    for (int c = 0; c < T; c++) { \
+                float a0 = ra[c][0], a1 = ra[c][1]; \
+                a0 += __shfl_xor_sync(0xffffffffu, a0, 1); \
+                a0 += __shfl_xor_sync(0xffffffffu, a0, 2); \
+                a1 += __shfl_xor_sync(0xffffffffu, a1, 1); \
+                a1 += __shfl_xor_sync(0xffffffffu, a1, 2); \
+                if (t == 0) { \
+                    float *yc = y + (size_t)c * N; \
+                    if (NS == nb) { \
+                        if (i0 < N) yc[i0] = a0; \
+                        if (i1 < N) yc[i1] = a1; \
+                    } else { \
+                        if (i0 < N) yc[i0] += a0; \
+                        if (i1 < N) yc[i1] += a1; \
+                    } \
+                } \
+            } \
+        } \
+        __syncthreads(); \
+    } while (0)
+
     for (int sb0 = 0; sb0 < nb; sb0 += SEG) {
         int ns = nb - sb0 < SEG ? nb - sb0 : SEG;
-        for (int j = threadIdx.x; j < T * ns * 8; j += blockDim.x) {
-            int c = j / (ns * 8), jj = j - c * ns * 8;
-            const float4 *p = (const float4 *)(x + (size_t)c * K +
-                                               sb0 * 256 + jj * 32);
-            float s = 0.0f, m = 0.0f;
-            for (int i = 0; i < 8; i++) {
-                float4 v = p[i];
-                s += (v.x + v.y) + (v.z + v.w);
-                m = fmaxf(fmaxf(m, fmaxf(fabsf(v.x), fabsf(v.y))),
-                          fmaxf(fabsf(v.z), fabsf(v.w)));
-            }
-            X[c * SEG * 8 + jj] = s;
-            M[c * SEG * 8 + jj] = m;
-        }
-        __syncthreads();
-        for (int e = threadIdx.x; e < T * ns; e += blockDim.x) {
-            int c = e / ns, b = e - c * ns;
-            float m = 0.0f;
-            for (int i = 0; i < 8; i++)
-                m = fmaxf(m, M[c * SEG * 8 + b * 8 + i]);
-            QS[c * SEG + b] = m > 0.0f ? T4_LIM / m : 0.0f;
-            XS[c * SEG + b] = m / T4_LIM;
-        }
-        __syncthreads();
-        for (int e = threadIdx.x; e < T * ns * 16; e += blockDim.x) {
-            int c = e / (ns * 16), ee = e - c * ns * 16;
-            int b = ee >> 4, p = (ee >> 2) & 3, tt = ee & 3;
-            float qs = QS[c * SEG + b];
-            const float *xl = x + (size_t)c * K + sb0 * 256 + b * 256 +
-                              (2 * p) * 32 + 8 * tt;
-            const float *xh = xl + 32;
-            uint32_t ev[8], od[8];
-            for (int i = 0; i < 8; i++) {
-                uint32_t l = ((uint32_t)__float2int_rn(xl[i] * qs) + 0x88888888u) ^ 0x88888888u;
-                uint32_t h = ((uint32_t)__float2int_rn(xh[i] * qs) + 0x88888888u) ^ 0x88888888u;
-                ev[i] = (l & 0x0f0f0f0fu) | ((h << 4) & 0xf0f0f0f0u);
-                od[i] = ((l >> 4) & 0x0f0f0f0fu) | (h & 0xf0f0f0f0u);
-            }
-            for (int n = 0; n < 8; n++) {
-                const uint32_t *v = (n & 1) ? od : ev;
-                uint32_t sel = (uint32_t)(n >> 1) | ((uint32_t)(4 + (n >> 1)) << 4);
-                uint32_t b0 = __byte_perm(__byte_perm(v[0], v[1], sel),
-                                          __byte_perm(v[2], v[3], sel), 0x5410u);
-                uint32_t b1 = __byte_perm(__byte_perm(v[4], v[5], sel),
-                                          __byte_perm(v[6], v[7], sel), 0x5410u);
-                BT[((c * SEG + b) * 4 + p) * 32 + n * 4 + tt] = make_uint2(b0, b1);
-            }
-        }
-        __syncthreads();
-        for (int lg = warp; lg < groups; lg += nw) {
-            int i0 = lg * 16 + g, i1 = i0 + 8;
-            float ra[T][2];
-            for (int c = 0; c < T; c++)
-                ra[c][0] = ra[c][1] = 0.0f;
-            for (int b = 0; b < ns; b++) {
-                const uint8_t *G = W + ((size_t)lg * nb + sb0 + b) * 2304;
-                uint4 h0 = *((const uint4 *)G + g);
-                uint4 h1 = *((const uint4 *)G + g + 8);
-                const uint8_t *B0 = G + 256 + lane * 8;
-                const uint8_t *B1 = B0 + 256;
-                int acc[T][2];
-                            for (int c = 0; c < T; c++)
-                    acc[c][0] = acc[c][1] = 0;
-                T4_PAIR_T(0);
-                T4_PAIR_T(1);
-                T4_PAIR_T(2);
-                T4_PAIR_T(3);
-                float d0 = qk_h2f_hw(h0.x & 0xffffu);
-                float dm0 = qk_h2f_hw(h0.x >> 16);
-                float d1 = qk_h2f_hw(h1.x & 0xffffu);
-                float dm1 = qk_h2f_hw(h1.x >> 16);
-                uint32_t ms0 = t4_msrc(h0, t), ms1 = t4_msrc(h1, t);
-                float n00 = t4_minf(ms0, t, 0), n01 = t4_minf(ms0, t, 1);
-                float n10 = t4_minf(ms1, t, 0), n11 = t4_minf(ms1, t, 1);
-                            for (int c = 0; c < T; c++) {
-                    float xa = X[c * SEG * 8 + b * 8 + 2 * t];
-                    float xb = X[c * SEG * 8 + b * 8 + 2 * t + 1];
-                    float sc = XS[c * SEG + b] * pw;
-                    ra[c][0] += d0 * (sc * (float)acc[c][0]) -
-                                dm0 * (n00 * xa + n01 * xb);
-                    ra[c][1] += d1 * (sc * (float)acc[c][1]) -
-                                dm1 * (n10 * xa + n11 * xb);
-                }
-            }
-                    for (int c = 0; c < T; c++) {
-                float a0 = ra[c][0], a1 = ra[c][1];
-                a0 += __shfl_xor_sync(0xffffffffu, a0, 1);
-                a0 += __shfl_xor_sync(0xffffffffu, a0, 2);
-                a1 += __shfl_xor_sync(0xffffffffu, a1, 1);
-                a1 += __shfl_xor_sync(0xffffffffu, a1, 2);
-                if (t == 0) {
-                    float *yc = y + (size_t)c * N;
-                    if (ns == nb) {
-                        if (i0 < N) yc[i0] = a0;
-                        if (i1 < N) yc[i1] = a1;
-                    } else {
-                        if (i0 < N) yc[i0] += a0;
-                        if (i1 < N) yc[i1] += a1;
-                    }
-                }
-            }
-        }
-        __syncthreads();
+        if (ns == SEG)
+            T4_TILE(SEG);
+        else
+            T4_TILE(ns);
     }
+#undef T4_TILE
 }
 
 /* 2 tokens per IMMA (opt-in int16 activations, LLM_Q4K_I16): the 8 B

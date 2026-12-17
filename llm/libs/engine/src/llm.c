@@ -2113,6 +2113,7 @@ static CUfunction f_q4k_gemv2, f_q6k_gemv2, f_q4k_gemv3x2, f_add_rms_rows,
                   f_q6k_gemvc7r, f_q6k_gemvc8r, f_q4k_gemvc8r2;
 
 /* fused decode-step kernels; NULL with an older cubin (plain ops are used) */
+static int gqa3_warp_cap = 16;
 static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
                   f_gqa2, f_q4k_gemvr, f_q4k_gemv3r, f_q4k_rowr,
                   f_q6k_gemvr, f_q6k_gemv3r, f_q6k_rowr, f_q4q6k_gemv3r,
@@ -2530,8 +2531,8 @@ static void k_gqa(CUdeviceptr q, CUdeviceptr Kc, CUdeviceptr Vc,
              * query group.  Warps are bounded by the kernel's merge scratch
              * (GQA3_SMEM floats in attention_decode_gqa.cu). */
             int w = (8192 - 3) / (G * (hd + 3));
-            if (w > 16)
-                w = 16;
+            if (w > gqa3_warp_cap)
+                w = gqa3_warp_cap;
             launch1d(f_gqa3, kv * w * 32, w * 32, p);
         } else if (f_gqa2 && hd <= 128 && (hd & 3) == 0) {
             /* block-per-head online softmax: one pass, 4.6 KB smem */
@@ -3111,7 +3112,7 @@ static void step(int tok, int pos, float *logits)
             /* add + norm, gate/up and silu*mul in one launch */
             CUdeviceptr wg = w_gate[l].ptr, wu = w_up[l].ptr;
             CUdeviceptr gn = w_ffn_norm[l].ptr;
-            int warps = ffg > 128 ? 128 : ffg;
+            int warps = ffg > 192 ? 192 : ffg;
             void *p[10] = { &wg, &wu, &dhid, &FF, &xs, &dao2, &dx2, &gn,
                             &E_, &eps };
             prof_cat = P_Q4K;
@@ -8252,6 +8253,20 @@ static int kuda_setup(const char *cubin_path)
     for (unsigned i = 0; i < sizeof(opt) / sizeof(opt[0]); i++)
         if (kuModuleGetFunction(opt[i].f, mod, opt[i].name) != KUDA_SUCCESS)
             *opt[i].f = NULL;
+    gqa3_warp_cap = 16;
+    if (f_gqa3) {
+        int blocks = 0;
+        for (; gqa3_warp_cap > 0; gqa3_warp_cap--) {
+            CHECK(kuOccupancyMaxActiveBlocksPerMultiprocessor(
+                &blocks, f_gqa3, gqa3_warp_cap * 32, 0));
+            if (blocks > 0)
+                break;
+        }
+        if (gqa3_warp_cap == 0) {
+            printf("llm: GQA has no legal block size\n");
+            return 0;
+        }
+    }
     /* i-quant expert GEMV family: each absent kernel stays NULL and its
      * type falls back to the host-dequant -> F32 GEMV path; the group
      * entry (gname) likewise falls back to per-expert launches */

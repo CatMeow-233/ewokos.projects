@@ -1886,9 +1886,10 @@ static int ebinop(gctx *c, kfe_expr *e)
             gf(c, ")");
         } else {
             int kind = base_vkind(e->type.base);
-            gf(c, "(");
+            int signed_scalar = kind == VK_INT && e->type.vec == 1;
+            gf(c, signed_scalar ? "kfe_srem(" : "(");
             if (eexpr_kind(c, e->a, kind) != 0) return -1;
-            gf(c, " %% ");
+            gf(c, signed_scalar ? ", " : " %% ");
             if (eexpr_kind(c, e->b, kind) != 0) return -1;
             gf(c, ")");
         }
@@ -3743,6 +3744,8 @@ char *kudacc_glsl_kernel(kfe_program *prog, kfe_function *kernel,
     gf(&c, "#extension GL_KHR_shader_subgroup_basic : require\n");
     gf(&c, "precision highp float;\n");
     gf(&c, "precision highp int;\n\n");
+    /* GLSL signed % can lower to umod; keep C remainder and evaluate operands once. */
+    gf(&c, "int kfe_srem(int x, int y) { return x - (x / y) * y; }\n\n");
     gf(&c, "layout(local_size_x = %d, local_size_y = %d, local_size_z = %d) in;\n\n",
        c.local_size[0], c.local_size[1], c.local_size[2]);
 
