@@ -103,7 +103,7 @@ HOST_CORE_SRCS = $(filter-out $(UPSTREAM)/Python/dynload_stub.c,$(PYTHON_SRCS)) 
 	$(MODULE_CORE_SRCS) $(HOST_EXT_SRCS) $(UPSTREAM)/Modules/getpath_noop.c \
 	$(UPSTREAM)/Programs/_freeze_module.c
 HOST_OBJS = $(patsubst $(UPSTREAM)/%.c,$(HOST)/obj/%.o,$(HOST_CORE_SRCS)) \
-	$(HOST)/obj/port/config.o $(HOST)/obj/Python/asm_trampoline.o
+	$(HOST)/obj/port/config.o
 
 # --- target flags ----------------------------------------------------------
 # C11 (stdatomic) instead of the platform default C99.
@@ -421,14 +421,13 @@ $(HOST)/obj/port/config.o: $(PORT)/config.c $(HOST)/pyconfig.h
 	@mkdir -p $(dir $@)
 	$(HOSTCC) $(HOST_CFLAGS) -c -o $@ $<
 
-# Native configure enables PY_HAVE_PERF_TRAMPOLINE on x86_64/aarch64 hosts, so
-# perf_trampoline.c references the _Py_trampoline_func_start/end bounds that
-# live in this assembly file (the *.c wildcard above cannot pick it up).
-# Mirror Makefile.pre.in's Python/asm_trampoline.o rule; on hosts where
-# configure leaves the feature off the .S still assembles to empty bounds.
-$(HOST)/obj/Python/asm_trampoline.o: $(UPSTREAM)/Python/asm_trampoline.S $(HOST)/pyconfig.h
-	@mkdir -p $(dir $@)
-	$(HOSTCC) $(HOST_CFLAGS) -c -o $@ $<
+# Python/asm_trampoline.S is deliberately not built. Upstream configure gates
+# the perf trampoline to the x86_64-linux-gnu / aarch64-linux-gnu triplets, so
+# PY_HAVE_PERF_TRAMPOLINE is undef in both host and target pyconfig.h and
+# perf_trampoline.c never references the _Py_trampoline_func_start/end bounds.
+# Assembling it on a Mach-O host would also fail outright: .note.GNU-stack is
+# an ELF-only marker and the macOS assembler rejects its @progbits flags.
+# Keeping upstream pristine means the fix belongs here, not in the .S file.
 
 $(HOST)/_freeze_module: $(HOST_OBJS)
 	$(HOSTCC) $(HOST_OBJS) -o $@ -lm
