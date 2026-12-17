@@ -886,6 +886,30 @@ static int word_form(gctx *c, kfe_expr *e, int depth)
     return 0;
 }
 
+/* pointee byte size of the root pointer behind arithmetic/casts: the unit of
+ * the pointer's offset arithmetic.  A byte pointer (uint8_t*) has esz 1, so
+ * its offsets are bytes and word_form's /4 byte model applies.  A float/uint
+ * pointer has esz 4: its offsets are already in word units, so dividing them
+ * by 4 misindexes the access (e.g. the Q4_K word-dot x window read through an
+ * inlined const float* parameter).  word_form is only valid for a byte root. */
+static int root_ptr_esz(gctx *c, kfe_expr *e, int depth)
+{
+    if (!e || depth > 12) return 1;
+    if (e->kind == E_CAST) return root_ptr_esz(c, e->a, depth + 1);
+    if (e->kind == E_COMPOUND && e->ninit == 1 && e->init[0])
+        return root_ptr_esz(c, e->init[0], depth + 1);
+    if (e->kind == E_BINOP && (e->op == OP_ADD || e->op == OP_SUB))
+        return root_ptr_esz(c, e->a, depth + 1);
+    if (e->kind == E_VAR && e->sym >= 0 && e->sym < c->fn->nsyms) {
+        kfe_type t = c->fn->syms[e->sym].type;
+        int esz;
+        t.pointer = 0;
+        esz = type_bytes(&t);
+        return esz > 0 ? esz : 1;
+    }
+    return 1;
+}
+
 /* whole-word index of a 4-byte pointee: `ptr/4 + index` when the pointer is
  * provably 4-aligned, else the byte address divided by 4.  Only used in pure
  * expression context (ba_tmp NULL): a hoisted address may carry side-effecting
@@ -895,9 +919,12 @@ static int emit_wi(gctx *c, kfe_expr *base, kfe_expr *index)
     if (ptr_align4(c, base, 0)) {
         size_t mark = c->len;
         /* the expanded word form may mix int uniforms with uint literals;
-         * GLSL ES needs the explicit conversion the byte model had */
+         * GLSL ES needs the explicit conversion the byte model had.  The
+         * word_form /4 rewrite is only correct for a byte-rooted pointer;
+         * non-byte roots (float/uint) use the exact emit_ptr byte address /4. */
+        int byte_root = (root_ptr_esz(c, base, 0) == 1);
         gf(c, "(uint(");
-        if (word_form(c, base, 0) != 0) {
+        if (!byte_root || word_form(c, base, 0) != 0) {
             c->len = mark;
             c->buf[mark] = '\0';
             gf(c, "(");
