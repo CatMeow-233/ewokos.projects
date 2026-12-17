@@ -53,7 +53,7 @@ int main(int argc, char **argv)
             char *glsl;
             if (!fn->is_kernel || !fn->body) continue;
             err[0] = 0;
-            glsl = kudacc_glsl_kernel(prog, fn, &meta, err, sizeof err);
+            glsl = kudacc_glsl_kernel(prog, fn, &meta, err, sizeof err, KMETA_GLSL_ES310);
             if (glsl) {
                 printf("%s: OK %-24s %5zu bytes  params=%d ls=%u\n",
                        argv[i], fn->name, strlen(glsl),

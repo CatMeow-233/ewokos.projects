@@ -4,6 +4,7 @@
  * same single-source kernel the CPU sim compiles as a C twin.
  */
 #include "../libs/kuda/ops/vec_add.cu"
+#include "../libs/kuda/ops/fence.cu"
 #include "../libs/kuda/ops/gemm.cu"
 #include "../libs/kuda/ops/layernorm.cu"
 #include "../libs/kuda/ops/softmax.cu"
@@ -60,3 +61,4 @@
 #include "../libs/kuda/ops/gpu/tiled_gemm.cu"
 #include "../libs/kuda/ops/gpu/wmma_gemm.cu"
 #include "../libs/kuda/ops/gpu/tf32rate_gemm.cu"  /* research rate probe (lossy) */
+#include "../libs/kuda/ops/atomic_hist.cu"      /* integer SSBO atomic probe */

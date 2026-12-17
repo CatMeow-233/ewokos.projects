@@ -123,6 +123,45 @@ static void case_argmax(struct ctx *c)
     free(x);
 }
 
+static void case_route_topk(struct ctx *c)
+{
+    enum { NE = 128, K = 8 };
+    float *lg = falloc(NE);
+    int ids[K]; float w[K];
+    for (int i = 0; i < NE; i++)
+        lg[i] = (float)(xr() % 10000) * 1e-3f - 5.0f;
+    memset(ids, 0, sizeof ids); memset(w, 0, sizeof w);
+    c->name = "route_topk";
+    c->grid[0] = 1; c->block[0] = 32; c->shared = 1408;
+    buf(c, lg, NE * 4, 0);
+    si(c, NE);
+    si(c, K);
+    buf(c, ids, K * 4, 1);
+    buf(c, w, K * 4, 1);
+    free(lg);
+}
+
+static void case_idx_scores(struct ctx *c)
+{
+    enum { D = 64, IH = 8, NP = 16 };
+    float *q = falloc(IH * D), *qn = falloc(D), *qo = falloc(IH * D);
+    float *pl = falloc(NP * D), *sc = falloc(NP);
+    for (int i = 0; i < IH * D; i++) q[i] = (float)(xr() % 2000) * 1e-3f - 1.0f;
+    for (int i = 0; i < D; i++) qn[i] = 0.5f + (float)(xr() % 1000) * 1e-3f;
+    for (int i = 0; i < NP * D; i++) pl[i] = (float)(xr() % 2000) * 1e-3f - 1.0f;
+    memset(qo, 0, (size_t)IH * D * 4); memset(sc, 0, (size_t)NP * 4);
+    c->name = "idx_scores";
+    c->grid[0] = 1; c->block[0] = 32; c->shared = 8192;
+    buf(c, q, (size_t)IH * D * 4, 0);
+    buf(c, qn, (size_t)D * 4, 0);
+    buf(c, qo, (size_t)IH * D * 4, 1);
+    buf(c, pl, (size_t)NP * D * 4, 0);
+    buf(c, sc, (size_t)NP * 4, 1);
+    si(c, D); si(c, IH); si(c, D); si(c, 3); si(c, NP);
+    sf(c, 10000.0f); sf(c, 1e-6f); sf(c, 0.5f);
+    free(q); free(qn); free(qo); free(pl); free(sc);
+}
+
 #define ELEM_CASE(NAME, FN)                                        \
 static void case_##FN(struct ctx *c)                               \
 {                                                                  \
@@ -287,6 +326,69 @@ static void case_gqa2_hd64(struct ctx *c)
 { gqa_case(c, "attention_decode_gqa2", 32, 256, 64); }
 static void case_gqa2_llama(struct ctx *c)
 { gqa_case_shape(c, "attention_decode_gqa2", 32, 256, 64, 11, 2048); }
+static void case_gqa3_p1(struct ctx *c)
+{ gqa_case_shape(c, "attention_decode_gqa3", 8, 384, 64, 1, 2048); }
+static void case_gqa3_llama(struct ctx *c)
+{ gqa_case_shape(c, "attention_decode_gqa3", 8, 384, 64, 11, 2048); }
+static void case_gqa3_llama_w8(struct ctx *c)
+{ gqa_case_shape(c, "attention_decode_gqa3", 8, 256, 64, 11, 2048); }
+static void case_gqa3_debug(struct ctx *c)
+{
+    gqa_case_shape(c, "attention_decode_gqa3_probe", 8, 256, 64, 11, 2048);
+    ck(kuMemFree(c->d[3]), "GQA3 resize free");
+    free(c->h[3]); free(c->hout[3]);
+    c->bytes[3] = (2048 + 8 * 4 * 16 * 4 + 8 + 512) * 4;
+    c->h[3] = calloc(1, c->bytes[3]);
+    c->hout[3] = malloc(c->bytes[3]);
+    ck(kuMemAlloc(&c->d[3], c->bytes[3]), "GQA3 resize alloc");
+}
+static int ref_gqa3_llama(struct ctx *c)
+{
+    const float *q = (float *)c->h[0], *k = (float *)c->h[1];
+    const float *v = (float *)c->h[2], *o = (float *)c->hout[3];
+    int plen = (int)c->scal[3];
+    for (int h = 0; h < 32; h++) {
+        double scores[2048], max = -INFINITY, sum = 0;
+        int kvh = h / 4;
+        for (int p = 0; p < plen; p++) {
+            double s = 0;
+            for (int d = 0; d < 64; d++)
+                s += (double)q[h * 64 + d] * k[(p * 8 + kvh) * 64 + d];
+            scores[p] = s * 0.125;
+            if (scores[p] > max) max = scores[p];
+        }
+        for (int p = 0; p < plen; p++) {
+            scores[p] = exp(scores[p] - max);
+            sum += scores[p];
+        }
+        for (int d = 0; d < 64; d++) {
+            double a = 0;
+            for (int p = 0; p < plen; p++)
+                a += scores[p] * v[(p * 8 + kvh) * 64 + d];
+            double want = a / sum;
+            if (!isfinite(o[h * 64 + d]) ||
+                fabs((double)o[h * 64 + d] - want) > 1e-6 + 1e-5 * fabs(want)) {
+                printf("GQA3 LLAMA REF FAIL [%d,%d]: %.9g want %.9g V0=%.9g\n",
+                       h, d, o[h * 64 + d], want, v[kvh * 64 + d]);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int ref_gqa3_p1(struct ctx *c)
+{
+    float *v = (float *)c->h[2], *o = (float *)c->hout[3];
+    for (int h = 0; h < 32; h++)
+        for (int d = 0; d < 64; d++)
+            if (o[h * 64 + d] != v[(h / 4) * 64 + d]) {
+                printf("GQA3 REF FAIL [%d,%d]: %.9g want %.9g\n", h, d,
+                       o[h * 64 + d], v[(h / 4) * 64 + d]);
+                return 1;
+            }
+    return 0;
+}
 static void case_gqa_rows(struct ctx *c) { gqa_case(c, "attention_decode_gqa_rows", 32, 64, 128); }
 static void case_gqa_sc(struct ctx *c) { gqa_case(c, "attention_decode_gqa_sc", 32, 256, 128); }
 
@@ -324,28 +426,454 @@ static void head_case(struct ctx *c, const char *name, int blkbytes, int doff)
 }
 static void case_q6k_head(struct ctx *c) { head_case(c, "q6k_gemv", 210, 208); }
 static void case_q4k_head(struct ctx *c) { head_case(c, "q4k_gemv", 144, 0); }
-static void case_q4k_ffn_an(struct ctx *c)
+static void ffn_an_case(struct ctx *c, int N, int K, int finite)
 {
-    enum { N = 64, K = 256, GROUPS = 4 };
-    size_t wb = (size_t)GROUPS * 2304;
+    size_t wb = (size_t)((N + 15) / 16) * (K / 256) * 2304;
     uint8_t *wg = malloc(wb), *wu = malloc(wb);
     for (size_t i = 0; i < wb; i++) {
         wg[i] = (uint8_t)(xr() & 0xff);
         wu[i] = (uint8_t)(xr() & 0xff);
     }
+    if (finite)
+        for (size_t b = 0; b < wb; b += 2304)
+            for (int r = 0; r < 16; r++) {
+                uint16_t d = 0x2000, m = 0x1800;
+                memcpy(wg + b + r * 16, &d, 2);
+                memcpy(wg + b + r * 16 + 2, &m, 2);
+                memcpy(wu + b + r * 16, &d, 2);
+                memcpy(wu + b + r * 16 + 2, &m, 2);
+                for (int j = 4; j < 16; j++) {
+                    wg[b + r * 16 + j] &= 63;
+                    wu[b + r * 16 + j] &= 63;
+                }
+            }
     float *res = falloc(K), *add = falloc(K), *s = falloc(K);
     float *gamma = falloc(K), *h = falloc(N);
     elem1(c, res, K); elem1(c, add, K); elem1(c, gamma, K);
     memset(s, 0, (size_t)K * 4);
     memset(h, 0, (size_t)N * 4);
     c->name = "q4k_ffn_an";
-    c->block[0] = 256; c->grid[0] = 16;
+    c->block[0] = finite ? 512 : 256; c->grid[0] = finite ? 8 : 16;
     buf(c, wg, wb, 0); buf(c, wu, wb, 0);
     buf(c, h, (size_t)N * 4, 1); si(c, N);
     buf(c, res, (size_t)K * 4, 0); buf(c, add, (size_t)K * 4, 0);
     buf(c, s, (size_t)K * 4, 1); buf(c, gamma, (size_t)K * 4, 0);
     si(c, K); sf(c, 1e-5f);
     free(wg); free(wu); free(res); free(add); free(s); free(gamma); free(h);
+}
+static void case_q4k_ffn_an(struct ctx *c) { ffn_an_case(c, 64, 256, 0); }
+static void case_q4k_ffn_an_real(struct ctx *c) { ffn_an_case(c, 8192, 2048, 1); }
+static void case_q4k_ffn_stages(struct ctx *c)
+{
+    ffn_an_case(c, 8192, 2048, 1);
+    uint32_t times[32] = {0};
+    c->name = "q4k_ffn_stages";
+    buf(c, times, sizeof(times), 0);
+}
+static void case_q4k_ffn_an_b256(struct ctx *c)
+{ ffn_an_case(c, 8192, 2048, 1); c->block[0] = 256; c->grid[0] = 16; }
+static void case_q4k_ffn_an_g32(struct ctx *c)
+{ ffn_an_case(c, 8192, 2048, 1); c->block[0] = 256; c->grid[0] = 32; }
+static void case_q4k_ffn_an_b384(struct ctx *c)
+{ ffn_an_case(c, 8192, 2048, 1); c->block[0] = 384; c->grid[0] = 16; }
+static void case_q4k_ffn_an_g24(struct ctx *c)
+{ ffn_an_case(c, 8192, 2048, 1); c->block[0] = 256; c->grid[0] = 24; }
+
+static void coord_case(struct ctx *c, const char *name, int dim)
+{
+    uint32_t y[64] = {0};
+    c->name = name;
+    c->block[0] = c->block[1] = c->block[2] = 1;
+    c->grid[0] = c->grid[1] = c->grid[2] = 1;
+    c->block[dim] = 32; c->grid[dim] = 2;
+    buf(c, y, sizeof(y), 1);
+}
+static void case_coord_y(struct ctx *c) { coord_case(c, "coord_y", 1); }
+static void case_coord_z(struct ctx *c) { coord_case(c, "coord_z", 2); }
+static int ref_coord(struct ctx *c)
+{
+    const uint32_t *y = (const uint32_t *)c->hout[0];
+    for (uint32_t i = 0; i < 64; i++) {
+        if (y[i] != i + 17u) {
+            printf("COORD REF FAIL [%u]: got %u want %u\n", i, y[i], i + 17u);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void case_imma_read_hold(struct ctx *c)
+{
+    uint32_t y[128] = {0}, a[128], b[64];
+    for (int i = 0; i < 128; i++) a[i] = 0x11111111u;
+    for (int i = 0; i < 64; i++) b[i] = 0x22222222u;
+    c->name = "imma_read_hold"; c->block[0] = 32;
+    buf(c, y, sizeof(y), 1); buf(c, a, sizeof(a), 0); buf(c, b, sizeof(b), 0);
+}
+
+static void case_imma_accum(struct ctx *c)
+{
+    case_imma_read_hold(c); c->name = "imma_accum"; si(c, 5);
+}
+static void case_imma8_read_hold(struct ctx *c)
+{
+    case_imma_read_hold(c); c->name = "imma8_read_hold";
+}
+static int ref_imma_read_hold(struct ctx *c)
+{
+    const uint32_t *y = (const uint32_t *)c->hout[0];
+    uint32_t want = strcmp(c->name, "imma8_read_hold") == 0 ? 18496u :
+                    c->ns ? 128u + c->scal[0] : 128u;
+    for (int i = 0; i < 128; i++) {
+        if (y[i] != want) {
+            printf("IMMA HOLD REF FAIL [%d]: got %u want %u\n", i, y[i], want);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void case_i2fp_latency(struct ctx *c)
+{
+    int32_t x[32]; float b[32], y[256] = {0};
+    for (int i = 0; i < 32; i++) {
+        int32_t v = 2147483647 - i * 65537;
+        x[i] = (i & 1) ? -v : v;
+        b[i] = (i % 7 - 3) * 0.125f + 0.03125f;
+    }
+    x[0] = (int32_t)0x80000000u; x[1] = 2147483647;
+    x[2] = 16777217; x[3] = -16777217;
+    x[4] = 0; x[5] = 1; x[6] = -1;
+    c->name = "i2fp_latency"; c->block[0] = 32;
+    buf(c, x, sizeof(x), 0); buf(c, b, sizeof(b), 0);
+    buf(c, y, sizeof(y), 1); si(c, 32);
+}
+
+static int ref_i2fp_latency(struct ctx *c)
+{
+    const int32_t *x = (const int32_t *)c->h[0];
+    const float *b = (const float *)c->h[1], *y = (const float *)c->hout[2];
+    for (int i = 0; i < 32; i++) {
+        for (int r = 0; r < 4; r++) {
+            int32_t value = x[i] ^ (r * 0x13579bdf);
+            float want[2] = {(float)value + b[i], (float)(uint32_t)value + b[i]};
+            for (int u = 0; u < 2; u++) {
+                if (fbits(y[i * 8 + r * 2 + u]) != fbits(want[u])) {
+                    printf("I2FP REF FAIL [%d,%d,%d]: got %08x want %08x\n",
+                           i, r, u, fbits(y[i * 8 + r * 2 + u]), fbits(want[u]));
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static void case_half_words(struct ctx *c)
+{
+    enum { N = 65536 };
+    uint32_t *x = malloc(N * 4);
+    float *y = calloc(N * 2, 4);
+    for (unsigned i = 0; i < N; i++) x[i] = (i << 16) | (0xffffu - i);
+    c->name = "half_words"; c->grid[0] = N / 256; c->block[0] = 256;
+    buf(c, x, N * 4, 0); buf(c, y, N * 8, 1); si(c, N);
+    free(x); free(y);
+}
+
+static int ref_half_words(struct ctx *c)
+{
+    const uint32_t *x = (const uint32_t *)c->h[0];
+    const float *y = (const float *)c->hout[1];
+    for (unsigned i = 0; i < 65536; i++) {
+        for (unsigned half = 0; half < 2; half++) {
+            uint32_t h = (x[i] >> (half * 16)) & 0xffffu;
+            uint32_t sign = (h & 0x8000u) << 16, exp = (h >> 10) & 31;
+            uint32_t mant = h & 0x3ffu, want;
+            if (exp == 31 && mant) {
+                if (isnan(y[i * 2 + half])) continue;
+                printf("HALF REF FAIL [%u,%u]: expected NaN\n", i, half);
+                return 1;
+            }
+            if (!exp) {
+                exp = 113;
+                while (mant && !(mant & 0x400u)) { mant <<= 1; exp--; }
+                want = mant ? sign | (exp << 23) | ((mant & 0x3ffu) << 13) : sign;
+            } else {
+                want = sign | (exp == 31 ? 0x7f800000u : ((exp + 112) << 23)) |
+                       (mant << 13);
+            }
+            uint32_t got = fbits(y[i * 2 + half]);
+            if (got != want) {
+                printf("HALF REF FAIL [%u,%u]: got %08x want %08x\n", i, half, got, want);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void case_div_range(struct ctx *c)
+{
+    static const uint32_t abits[] = {
+        0x40800000, 0xc0800000, 0x40800000, 0x40800000,
+        0x3f800000, 0xbf800000, 0x40000000, 0x40800000,
+        0x00000002, 0x80000002, 0x00800000, 0x7f000000
+    };
+    static const uint32_t bbits[] = {
+        0x7f000000, 0x7f000000, 0xff000000, 0x7e800000,
+        0x7e000000, 0x3f800000, 0x3f800000, 0xc0000000,
+        0x00000001, 0x00000001, 0x00000001, 0x40800000
+    };
+    float a[12], b[12], y[12] = {0};
+    memcpy(a, abits, sizeof(a)); memcpy(b, bbits, sizeof(b));
+    c->name = "div_range"; c->block[0] = 32;
+    buf(c, a, sizeof(a), 0); buf(c, b, sizeof(b), 0);
+    buf(c, y, sizeof(y), 1); si(c, 12);
+}
+
+static int ref_div_range(struct ctx *c)
+{
+    const float *a = (const float *)c->h[0], *b = (const float *)c->h[1];
+    const float *y = (const float *)c->hout[2];
+    int fail = 0;
+    for (int i = 0; i < 12; i++) {
+        float want = (float)((double)a[i] / (double)b[i]);
+        if (memcmp(&y[i], &want, 4) != 0) {
+            printf("  DIV REF FAIL [%d]: got %08x want %08x\n", i,
+                   fbits(y[i]), fbits(want));
+            fail = 1;
+        }
+    }
+    return fail;
+}
+
+static void div_branch_case(struct ctx *c, int selector)
+{
+    enum { N = 512 };
+    int32_t *a = malloc(N * 4), *y = calloc(N, 4);
+    for (int i = 0; i < N; i++) a[i] = i & 1 ? -i : i;
+    a[0] = (int32_t)0x80000000u;
+    c->name = "div_branch"; c->block[0] = 256; c->grid[0] = 2;
+    buf(c, a, N * 4, 0); buf(c, y, N * 4, 1);
+    si(c, 64); si(c, selector ? 65 : 0); si(c, N);
+    free(a); free(y);
+}
+static void case_div_branch0(struct ctx *c) { div_branch_case(c, 0); }
+static void case_div_branch1(struct ctx *c) { div_branch_case(c, 1); }
+static void case_div_by2(struct ctx *c) { div_branch_case(c, 0); c->scal[0] = 2; }
+static int ref_div_branch(struct ctx *c)
+{
+    int32_t *a = (int32_t *)c->h[0], *y = (int32_t *)c->hout[1];
+    int divisor = (int)c->scal[0], selector = (int)c->scal[1];
+    for (int i = 0; i < 512; i++) {
+        int32_t want = (a[i] + (selector >= divisor)) / divisor;
+        if (y[i] != want) {
+            printf("DIV BRANCH REF FAIL [%d]: %d want %d\n", i, y[i], want);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void case_div_vectors(struct ctx *c)
+{
+    enum { N = 65536 };
+    static const uint32_t edges[] = {
+        0, 1, 2, 3, 7, 31, 63, 64, 65, 127, 255, 256, 257,
+        0xffff, 0x10000, 0x10001, 0x7ffffffe, 0x7fffffff,
+        0x80000000, 0x80000001, 0xfffffffe, 0xffffffff
+    };
+    int32_t *a = malloc(N * 4), *d = malloc(N * 4);
+    uint32_t *y = calloc(N * 4, 4);
+    unsigned ne = sizeof(edges) / sizeof(edges[0]);
+    for (int i = 0; i < N; i++) {
+        uint32_t x = xr(), divisor = xr();
+        if ((unsigned)i < ne * ne) {
+            x = edges[(unsigned)i / ne];
+            divisor = edges[(unsigned)i % ne];
+        } else if (i < 4096) {
+            divisor = (1u << ((unsigned)i % 32)) + (unsigned)(i % 3) - 1u;
+            x = i & 1 ? 0xffffffffu : divisor - (unsigned)(i % 5);
+        } else if (i < 8192) {
+            divisor = (unsigned)i - 4096u;
+        }
+        if (divisor == 0) divisor = 1;
+        if (x == 0x80000000u && divisor == 0xffffffffu) divisor = 3;
+        a[i] = (int32_t)x;
+        d[i] = (int32_t)divisor;
+    }
+    c->name = "div_vectors"; c->block[0] = 256; c->grid[0] = N / 256;
+    buf(c, a, N * 4, 0); buf(c, d, N * 4, 0);
+    buf(c, y, N * 16, 1); si(c, N);
+    free(a); free(d); free(y);
+}
+
+static int ref_div_vectors(struct ctx *c)
+{
+    const int32_t *a = (const int32_t *)c->h[0];
+    const int32_t *d = (const int32_t *)c->h[1];
+    const uint32_t *y = (const uint32_t *)c->hout[2];
+    for (unsigned i = 0; i < c->bytes[0] / 4; i++) {
+        int64_t x = a[i], divisor = d[i];
+        uint64_t ux = (uint32_t)a[i], ud = (uint32_t)d[i];
+        uint32_t want[4] = { (uint32_t)(x / divisor), (uint32_t)(x % divisor),
+                            (uint32_t)(ux / ud), (uint32_t)(ux % ud) };
+        for (unsigned j = 0; j < 4; j++)
+            if (y[i * 4 + j] != want[j]) {
+                printf("  division[%u,%u] x=%08x d=%08x got=%08x want=%08x\n",
+                       i, j, (uint32_t)a[i], (uint32_t)d[i], y[i * 4 + j], want[j]);
+                return 1;
+            }
+    }
+    return 0;
+}
+
+static void case_div_signs(struct ctx *c)
+{
+    int32_t *a = malloc(512 * 4);
+    uint32_t *y = calloc(1024, 4);
+    for (int i = 0; i < 512; i++) a[i] = i & 1 ? -i : i;
+    a[0] = (int32_t)0x80000000u;
+    c->name = "div_signs"; c->block[0] = 256; c->grid[0] = 2;
+    buf(c, a, 512 * 4, 0); buf(c, y, 1024 * 4, 1);
+    si(c, -64); si(c, 512);
+    free(a); free(y);
+}
+static int ref_div_signs(struct ctx *c)
+{
+    int32_t *a = (int32_t *)c->h[0];
+    uint32_t *y = (uint32_t *)c->hout[1];
+    int d = (int)c->scal[0];
+    for (int i = 0; i < 512; i++) {
+        uint32_t q0 = (uint32_t)(a[i] / d), q1 = (uint32_t)a[i] / (uint32_t)d;
+        if (y[i * 2] != q0 || y[i * 2 + 1] != q1) {
+            printf("DIV SIGNS REF FAIL [%d]: %08x/%08x want %08x/%08x\n", i,
+                   y[i * 2], y[i * 2 + 1], q0, q1);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void shuffle_case(struct ctx *c, const char *name, int delta)
+{
+    uint32_t x[32], y[32] = {0};
+    for (int i = 0; i < 32; i++) x[i] = 0x12000000u + (uint32_t)i * 11;
+    c->name = name; c->block[0] = 32;
+    buf(c, x, sizeof(x), 0); buf(c, y, sizeof(y), 1);
+    if (strcmp(name, "shuffle_dynamic") == 0) si(c, delta);
+}
+static void case_shuffle_dyn4(struct ctx *c) { shuffle_case(c, "shuffle_dynamic", 4); }
+static void case_shuffle_dyn8(struct ctx *c) { shuffle_case(c, "shuffle_dynamic", 8); }
+static void case_shuffle_dyn16(struct ctx *c) { shuffle_case(c, "shuffle_dynamic", 16); }
+static void case_shuffle_fixed(struct ctx *c) { shuffle_case(c, "shuffle_fixed", 4); }
+static int ref_shuffle(struct ctx *c)
+{
+    uint32_t *x = (uint32_t *)c->h[0], *y = (uint32_t *)c->hout[1];
+    unsigned delta = c->ns ? c->scal[0] : 4;
+    for (unsigned i = 0; i < 32; i++)
+        if (y[i] != x[i ^ delta]) {
+            printf("SHUFFLE REF FAIL [%u]: %08x want %08x\n", i, y[i], x[i ^ delta]);
+            return 1;
+        }
+    return 0;
+}
+
+static void case_exp_range(struct ctx *c)
+{
+    float x[16] = {-3e38f, -1e30f, -128.0f, -104.0f, -100.0f, -90.0f,
+                   -88.0f, -1.0f, 0.0f, 1.0f, 80.0f, 88.0f, 89.0f,
+                   100.0f, 1e30f, 3e38f};
+    float y[16] = {0};
+    c->name = "exp_range"; c->block[0] = 32;
+    buf(c, x, sizeof(x), 0); buf(c, y, sizeof(y), 1); si(c, 16);
+}
+
+static void case_imad_forms(struct ctx *c)
+{
+    enum { N = 512 };
+    uint32_t *a = malloc(N * 4), *b = malloc(N * 4);
+    uint32_t *d = malloc(N * 4), *y = calloc(N * 3, 4);
+    for (int i = 0; i < N; i++) {
+        a[i] = xr(); b[i] = xr(); d[i] = xr();
+    }
+    a[0] = 0xffffffffu; b[0] = 0xffffffffu; d[0] = 0xffffffffu;
+    a[1] = 0x80000000u; b[1] = 3; d[1] = 7;
+    c->name = "imad_forms"; c->block[0] = 256; c->grid[0] = 2;
+    buf(c, a, N * 4, 0); buf(c, b, N * 4, 0);
+    buf(c, d, N * 4, 0); buf(c, y, N * 3 * 4, 1); si(c, N);
+    free(a); free(b); free(d); free(y);
+}
+
+static int ref_imad_forms(struct ctx *c)
+{
+    uint32_t *a = (uint32_t *)c->h[0], *b = (uint32_t *)c->h[1];
+    uint32_t *d = (uint32_t *)c->h[2], *y = (uint32_t *)c->hout[3];
+    for (int i = 0; i < 512; i++) {
+        uint32_t want[3] = {a[i] * b[i] + d[i], a[i] * 16u + d[i],
+                            a[i] * b[i] + 17u};
+        for (int j = 0; j < 3; j++)
+            if (y[i * 3 + j] != want[j]) {
+                printf("IMAD REF FAIL [%d,%d]: %08x want %08x\n", i, j,
+                       y[i * 3 + j], want[j]);
+                return 1;
+            }
+    }
+    return 0;
+}
+
+/* Fused GEMV+RMSNorm+RoPE entries (ROPE_AN_PARAMS, 17 args).  W0/W1 are q4k
+ * (2304 B per 16-row x 256-K block); W2 is q4k for the q4k entries and q6k
+ * (3360 B per block) for the q4q6k entries.  res/add/s/gamma are K-length. */
+static void rope_an_case(struct ctx *c, const char *name, int w2_q6k)
+{
+    enum { N0 = 2048, N1 = 512, N2 = 512, K = 2048, HD = 64 };
+    enum { G0 = N0 / 16, G1 = N1 / 16, G2 = N2 / 16, NB = K / 256 };
+    size_t wb0 = (size_t)G0 * NB * 2304, wb1 = (size_t)G1 * NB * 2304;
+    size_t wb2 = (size_t)G2 * NB * (w2_q6k ? 3360 : 2304);
+    uint8_t *w0 = malloc(wb0), *w1 = malloc(wb1), *w2 = malloc(wb2);
+    float *y0 = falloc(N0), *y1 = falloc(N1), *y2 = falloc(N2);
+    float *res = falloc(K), *add = falloc(K), *s = falloc(K);
+    float *gamma = falloc(K), *cs = falloc(HD);
+    for (size_t i = 0; i < wb0; i++) w0[i] = (uint8_t)(xr() & 0xff);
+    for (size_t i = 0; i < wb1; i++) w1[i] = (uint8_t)(xr() & 0xff);
+    for (size_t i = 0; i < wb2; i++) w2[i] = (uint8_t)(xr() & 0xff);
+    elem1(c, res, K); elem1(c, add, K); elem1(c, gamma, K);
+    for (int i = 0; i < HD; i++) cs[i] = 0.5f + (i & 1) * 0.25f;
+    memset(y0, 0, (size_t)N0 * 4); memset(y1, 0, (size_t)N1 * 4);
+    memset(y2, 0, (size_t)N2 * 4); memset(s, 0, (size_t)K * 4);
+    c->name = name; c->block[0] = 256; c->grid[0] = 24;
+    buf(c, w0, wb0, 0); buf(c, y0, (size_t)N0 * 4, 1); si(c, N0);
+    buf(c, w1, wb1, 0); buf(c, y1, (size_t)N1 * 4, 1); si(c, N1);
+    buf(c, w2, wb2, 0); buf(c, y2, (size_t)N2 * 4, 1); si(c, N2);
+    buf(c, res, (size_t)K * 4, 0); buf(c, add, (size_t)K * 4, 0);
+    buf(c, s, (size_t)K * 4, 1); buf(c, gamma, (size_t)K * 4, 0);
+    si(c, K); sf(c, 1e-5f);
+    buf(c, cs, (size_t)HD * 4, 0); si(c, HD);
+    free(w0); free(w1); free(w2); free(y0); free(y1); free(y2);
+    free(res); free(add); free(s); free(gamma); free(cs);
+}
+static void case_q4k_rope_an(struct ctx *c)
+{ rope_an_case(c, "q4k_gemv3r_rope_an", 0); }
+static void case_q4k_rope_an_2560(struct ctx *c)
+{ rope_an_case(c, "q4k_gemv3r_rope_an_2560", 0); }
+static void case_q4q6k_rope_an(struct ctx *c)
+{ rope_an_case(c, "q4q6k_gemv3r_rope_an", 1); }
+static void case_q4q6k_rope_an_2560(struct ctx *c)
+{ rope_an_case(c, "q4q6k_gemv3r_rope_an_2560", 1); }
+
+static void case_atomic_hist(struct ctx *c)
+{
+    enum { N = 4096, B = 64 };
+    int *x = (int *)malloc((size_t)N * 4), *h = (int *)malloc((size_t)B * 4);
+    for (int i = 0; i < N; i++) x[i] = xr() % B;
+    memset(h, 0, (size_t)B * 4);
+    c->name = "atomic_hist";
+    c->grid[0] = N / 128; c->block[0] = 128;
+    buf(c, x, (size_t)N * 4, 0);
+    buf(c, h, (size_t)B * 4, 1);
+    si(c, N);
+    free(x); free(h);
 }
 
 static void case_q4v3_actual(struct ctx *c)
@@ -570,6 +1098,12 @@ static void case_q6k_gemvr_real(struct ctx *c)
 { qgemv_realb(c, "q6k_gemvr", 3360, 1, 2048, 2048, 8, 512); }
 static void case_q6k_down(struct ctx *c)
 { qgemv_realb(c, "q6k_gemvr", 3360, 1, 2048, 8192, 8, 512); }
+static void case_q6k_vocab(struct ctx *c)
+{ qgemv_realb(c, "q6k_gemvr", 3360, 1, 128256, 2048, 16, 512); }
+static void case_q6k_vocab_b256(struct ctx *c)
+{ qgemv_realb(c, "q6k_gemvr", 3360, 1, 128256, 2048, 32, 256); }
+static void case_q6k_vocab_g64(struct ctx *c)
+{ qgemv_realb(c, "q6k_gemvr", 3360, 1, 128256, 2048, 64, 256); }
 static void case_q6k_v(struct ctx *c)
 { qgemv_realb(c, "q6k_gemvr", 3360, 1, 512, 2048, 4, 256); }
 static void case_q4k_v(struct ctx *c)
@@ -797,6 +1331,41 @@ static void case_q6k_row(struct ctx *c)
     buf(c, y, (size_t)K * 4, 1);
     si(c, ROW); si(c, K);
     free(W); free(y);
+}
+
+/* Device-scope fence: every thread stores p[t], fences, then reads a peer's
+ * slot.  Without the fence the peer read can observe the pre-store value. */
+static void case_fence_probe(struct ctx *c)
+{
+    enum { N = 64 };
+    int *un = (int *)malloc(4);
+    int *p = (int *)malloc((size_t)N * 4);
+    int *q = (int *)malloc((size_t)N * 4);
+    un[0] = 0;
+    memset(p, 0, (size_t)N * 4);
+    memset(q, 0, (size_t)N * 4);
+    c->name = "fence_probe";
+    c->block[0] = 64; c->grid[0] = 1;
+    buf(c, un, 4, 0);
+    buf(c, p, (size_t)N * 4, 1);
+    buf(c, q, (size_t)N * 4, 1);
+    si(c, N);
+    free(un); free(p); free(q);
+}
+
+static int ref_fence_probe(struct ctx *c)
+{
+    int n = (int)c->scal[0];
+    const int *q = (const int *)c->hout[2];
+    for (int i = 0; i < n; i++) {
+        int s = i ^ 1;
+        int want = (s < n ? s : i) * 3 + 1;
+        if (q[i] != want) {
+            printf("  fence q[%d]=%d want %d\n", i, q[i], want);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static int q6q(const uint8_t *ql, const uint8_t *qh, int l, int slot)
@@ -1142,6 +1711,13 @@ static const struct case_def cases[] = {
     { "red_test",     case_red_test,    NULL },
     { "mma_test",     case_mma_test,    NULL },
     { "argmax_f32",   case_argmax,      NULL },
+    { "route_topk",   case_route_topk,  NULL },
+    { "idx_scores",   case_idx_scores,  NULL },
+    { "atomic_hist",  case_atomic_hist, NULL },
+    { "q4k_gemv3r_rope_an",       case_q4k_rope_an,       NULL },
+    { "q4k_gemv3r_rope_an_2560",  case_q4k_rope_an_2560,  NULL },
+    { "q4q6k_gemv3r_rope_an",     case_q4q6k_rope_an,     NULL },
+    { "q4q6k_gemv3r_rope_an_2560",case_q4q6k_rope_an_2560,NULL },
     { "vec_add",      case_vec_add,     ref_elem_add },
     { "vec_mul",      case_vec_mul,     ref_elem_mul },
     { "silu_mul",     case_silu_mul,    NULL },
@@ -1159,6 +1735,10 @@ static const struct case_def cases[] = {
     { "gqa2",         case_gqa2,        NULL },
     { "gqa2_hd64",    case_gqa2_hd64,   NULL },
     { "gqa2_llama",   case_gqa2_llama,  NULL },
+    { "gqa3_p1",      case_gqa3_p1,     ref_gqa3_p1 },
+    { "gqa3_llama",   case_gqa3_llama,  ref_gqa3_llama },
+    { "gqa3_llama_w8",case_gqa3_llama_w8,ref_gqa3_llama },
+    { "gqa3_debug",   case_gqa3_debug,  ref_gqa3_llama },
     { "gqa2_p1",      case_gqa2_p1,     NULL },
     { "gqa2_p1_w1",   case_gqa2_p1_w1,  NULL },
     { "gqa2_p1_w2",   case_gqa2_p1_w2,  NULL },
@@ -1166,12 +1746,40 @@ static const struct case_def cases[] = {
     { "gqa_sc",       case_gqa_sc,      NULL },
     { "q6k_head",     case_q6k_head,    NULL },
     { "q6k_down",     case_q6k_down,    NULL },
+    { "q6k_vocab",    case_q6k_vocab,   NULL },
+    { "q6k_vocab_b256",case_q6k_vocab_b256,NULL },
+    { "q6k_vocab_g64",case_q6k_vocab_g64,NULL },
     { "q6k_v",        case_q6k_v,       NULL },
     { "q4k_v",        case_q4k_v,       NULL },
     { "q4v_actual",   case_q4v_actual,  NULL },
     { "q4v3_actual",  case_q4v3_actual, NULL },
     { "q4k_head",     case_q4k_head,    NULL },
     { "q4k_ffn_an",   case_q4k_ffn_an,  NULL },
+    { "q4k_ffn_an_real", case_q4k_ffn_an_real, NULL },
+    { "q4k_ffn_stages", case_q4k_ffn_stages, NULL },
+    { "q4k_ffn_an_b256", case_q4k_ffn_an_b256, NULL },
+    { "q4k_ffn_an_g32", case_q4k_ffn_an_g32, NULL },
+    { "q4k_ffn_an_b384",case_q4k_ffn_an_b384,NULL },
+    { "q4k_ffn_an_g24", case_q4k_ffn_an_g24, NULL },
+    { "coord_y",      case_coord_y,    ref_coord },
+    { "coord_z",      case_coord_z,    ref_coord },
+    { "imma8_read_hold",case_imma8_read_hold,ref_imma_read_hold },
+    { "imma_accum",   case_imma_accum,ref_imma_read_hold },
+    { "imma_read_hold",case_imma_read_hold,ref_imma_read_hold },
+    { "i2fp_latency", case_i2fp_latency,ref_i2fp_latency },
+    { "half_words",   case_half_words,ref_half_words },
+    { "div_range",    case_div_range, ref_div_range },
+    { "imad_forms",   case_imad_forms, ref_imad_forms },
+    { "exp_range",    case_exp_range, NULL },
+    { "div_branch0",  case_div_branch0, ref_div_branch },
+    { "div_branch1",  case_div_branch1, ref_div_branch },
+    { "div_signs",    case_div_signs,   ref_div_signs },
+    { "div_by2",      case_div_by2,     ref_div_branch },
+    { "div_vectors",  case_div_vectors, ref_div_vectors },
+    { "shuffle_dyn4", case_shuffle_dyn4,ref_shuffle },
+    { "shuffle_dyn8", case_shuffle_dyn8,ref_shuffle },
+    { "shuffle_dyn16",case_shuffle_dyn16,ref_shuffle },
+    { "shuffle_fixed",case_shuffle_fixed,ref_shuffle },
     { "rmsnorm",      case_rmsnorm,     NULL },
     { "layernorm",    case_layernorm,   NULL },
     { "softmax",      case_softmax,     NULL },
@@ -1223,6 +1831,7 @@ static const struct case_def cases[] = {
     { "q4k_row_s32",  case_q4k_row_s32,  ref_q4k_row },
     { "q4k_row_s63",  case_q4k_row_s63,  ref_q4k_row },
     { "q4k_row_s10",  case_q4k_row_s10,  ref_q4k_row },
+    { "fence_probe",   case_fence_probe,   ref_fence_probe },
     { "q6k_row",      case_q6k_row,      ref_q6k_row },
     { "rope_neox",    case_rope_neox,   NULL },
     { "rope_qk_gqa",  case_rope_qk_gqa, NULL },
@@ -1358,7 +1967,8 @@ static void diff_stats(const uint8_t *a, const uint8_t *b, size_t n)
 int main(int argc, char **argv)
 {
     if (argc < 3) {
-        printf("usage: %s <cubinA> <cubinB> [name-substring]\n", argv[0]);
+        printf("usage: %s <cubinA> <cubinB> [name-substring]\n"
+               "       %s <cubin> bench <case-name> [repeat]\n", argv[0], argv[0]);
         return 1;
     }
     const char *filter = argc > 3 ? argv[3] : NULL;
@@ -1366,6 +1976,149 @@ int main(int argc, char **argv)
     CUcontext ctx;
     ck(kuCtxCreate(&ctx, 0, 0), "kuCtxCreate");
     ck(kuCtxSetCurrent(ctx), "kuCtxSetCurrent");
+
+    if (strcmp(argv[2], "bench") == 0) {
+        int k, rep = 256;
+        char *end;
+        if (argc < 4 || argc > 5) {
+            printf("bench requires an exact case name and optional repeat\n");
+            return 1;
+        }
+        if (argc == 5) {
+            long v = strtol(argv[4], &end, 10);
+            if (end == argv[4] || *end || v < 1 || v > 4096) {
+                printf("bench repeat must be 1..4096\n");
+                return 1;
+            }
+            rep = (int)v;
+        }
+        for (k = 0; k < NCASES; k++)
+            if (strcmp(cases[k].name, argv[3]) == 0)
+                break;
+        if (k == NCASES) {
+            printf("bench case not found: %s\n", argv[3]);
+            return 1;
+        }
+        CUmodule mp;
+        ck(kuModuleLoad(&mp, argv[1]), "kuModuleLoad bench");
+        struct ctx c;
+        ctx_init(&c);
+        cases[k].setup(&c);
+        c.repeat = rep;
+        printf("BENCH %s kernel=%s grid=%u,%u,%u block=%u,%u,%u repeat=%d\n",
+               cases[k].name, c.name, c.grid[0], c.grid[1], c.grid[2],
+               c.block[0], c.block[1], c.block[2], rep);
+        CUfunction bf;
+        ck(kuModuleGetFunction(&bf, mp, c.name), "bench function");
+        int active = 0;
+        ck(kuOccupancyMaxActiveBlocksPerMultiprocessor(&active, bf,
+           (int)(c.block[0] * c.block[1] * c.block[2]), c.shared), "bench occupancy");
+        printf("BENCH occupancy active_blocks_sm=%d\n", active);
+        int failed = 0;
+        uint32_t first = 0;
+        for (int r = 0; r < 4; r++) {
+            if (run(&c, mp) != 0) {
+                printf("BENCH LAUNCH FAIL round=%d\n", r);
+                failed = 1;
+                break;
+            }
+            uint32_t hash = 2166136261u;
+            int nonfinite = 0;
+            for (int i = 0; i < c.nb; i++)
+                if (c.isout[i]) {
+                    for (size_t j = 0; j < c.bytes[i]; j++)
+                        hash = (hash ^ c.hout[i][j]) * 16777619u;
+                    if (strcmp(c.name, "q4k_ffn_an") == 0)
+                        for (size_t j = 0; j < c.bytes[i] / 4; j++)
+                            nonfinite += !isfinite(((float *)c.hout[i])[j]);
+                }
+            if (r == 0)
+                first = hash;
+            if (hash != first || nonfinite)
+                failed = 1;
+            printf("BENCH round=%d checksum=%08x nonfinite=%d%s\n", r,
+                   hash, nonfinite, hash != first ? " NONDETERMINISTIC" : "");
+            if (strcmp(c.name, "q4k_ffn_stages") == 0) {
+                uint32_t times[32];
+                ck(kuMemcpyDtoH(times, c.d[7], sizeof(times)), "stage DtoH");
+                for (int b = 0; b < 8; b++)
+                    printf("STAGE round=%d block=%d norm=%u pack=%u gemv=%u total=%u cycles\n",
+                           r, b, times[b * 4], times[b * 4 + 1],
+                           times[b * 4 + 2], times[b * 4 + 3]);
+            }
+        }
+        ctx_free(&c);
+        kuModuleUnload(mp);
+        kuCtxDestroy(ctx);
+        printf("==== bench: %s ====\n", failed ? "FAIL" : "OK");
+        return failed;
+    }
+
+    if (argc > 2 && strcmp(argv[2], "gemvtime") == 0) {
+        CUmodule mp;
+        ck(kuModuleLoad(&mp, argv[1]), "kuModuleLoad gemvtime");
+        const int N = 2048, K = 2048, nb = K / 256;
+        size_t wb = (size_t)N * 144 * (size_t)nb;
+        uint8_t *W = (uint8_t *)malloc(wb);
+        for (size_t i = 0; i < wb; i++) W[i] = (uint8_t)(xr() & 0xff);
+        for (int r = 0; r < N; r++)
+            for (int bb = 0; bb < nb; bb++) {
+                uint8_t *b = W + ((size_t)r * nb + bb) * 144;
+                uint16_t one = 0x3c00, zero = 0;
+                memcpy(b, &one, 2); memcpy(b + 2, &zero, 2);
+                for (int j = 0; j < 12; j++) b[4 + j] = (uint8_t)(xr() % 64);
+            }
+        float *x = (float *)malloc((size_t)K * 4);
+        float *y = (float *)malloc((size_t)N * 4);
+        unsigned *o = (unsigned *)malloc(4096);
+        for (int i = 0; i < K; i++) x[i] = 0.001f * (float)(i % 37);
+        memset(y, 0, (size_t)N * 4);
+        memset(o, 0, 4096);
+        struct ctx c;
+        ctx_init(&c);
+        c.name = "gemv_timed";
+        c.block[0] = 256; c.grid[0] = (N / 16 + 7) / 8;
+        buf(&c, W, wb, 0);
+        buf(&c, x, (size_t)K * 4, 0);
+        buf(&c, y, (size_t)N * 4, 1);
+        si(&c, N); si(&c, K);
+        buf(&c, o, 4096, 1);
+        for (int rep = 0; rep < 3; rep++) {
+            if (run(&c, mp) == 0) {
+                unsigned *h = (unsigned *)c.hout[3];
+                printf("  gemv_timed N=%d K=%d grid=%u total=%u prologue=%u mainloop=%u\n",
+                       N, K, c.grid[0], h[2], h[3], h[4]);
+            }
+        }
+        ctx_free(&c);
+        free(W); free(x); free(y); free(o);
+        kuModuleUnload(mp);
+        kuCtxDestroy(ctx);
+        return 0;
+    }
+
+    if (argc > 2 && strcmp(argv[2], "clock") == 0) {
+        CUmodule mp;
+        ck(kuModuleLoad(&mp, argv[1]), "kuModuleLoad clock");
+        unsigned o[1024];   /* buf() copies n bytes from this array */
+        memset(o, 0, sizeof o);
+        for (int n = 1; n <= 4096; n *= 4) {
+            struct ctx c;
+            ctx_init(&c);
+            c.name = "clock_probe"; c.block[0] = 32; c.grid[0] = 1;
+            buf(&c, o, 4096, 1);
+            si(&c, n);
+            if (run(&c, mp) == 0) {
+                unsigned *h = (unsigned *)c.hout[0];
+                printf("  n=%5d t0=%10u t1=%10u delta=%9u acc=%u\n",
+                       n, h[0], h[1], h[2], h[3]);
+            }
+            ctx_free(&c);
+        }
+        kuModuleUnload(mp);
+        kuCtxDestroy(ctx);
+        return 0;
+    }
 
     if (argc > 2 && strcmp(argv[2], "probe") == 0) {
         CUmodule mp;
@@ -1423,21 +2176,23 @@ int main(int argc, char **argv)
             W[i] = (float)((xr() % 2000) - 1000) * 0.001f;
         for (int i = 0; i < K; i++)
             x[i] = (float)((xr() % 2000) - 1000) * 0.001f;
-        double ref[4];
+        double ref[4], ref_add[4];
         for (int i = 0; i < 4; i++) {
-            double a = 0.0;
-            for (int k = 0; k < K; k++)
+            double a = 0.0, b = 0.0;
+            for (int k = 0; k < K; k++) {
                 a += (double)W[(size_t)i * K + k] * x[k];
-            ref[i] = a;
+                b += (double)W[(size_t)i * K + k];
+            }
+            ref[i] = a; ref_add[i] = b;
         }
-        const char *kn[8] = { "p_h2f_fixbreak", "p_h2f_bounded", "p_h2f_noguard", "p_flat", "p_if", "p_outer", "p_if_warp", "p_multi11" };
-        for (int t = 0; t < 8; t++) {
+        const char *kn[17] = { "p_dbl_cst", "p_dbl_rt", "p_dbl_one", "p_dbl_seed", "p_dbl_obs", "p_dbl_two", "p_dbl_div", "p_dbl_add", "p_h2f_fixbreak", "p_h2f_bounded", "p_h2f_noguard", "p_flat", "p_if", "p_outer", "p_if_warp", "p_multi11", "p_dbl_fma" };
+        for (int t = 0; t < 17; t++) {
             struct ctx c;
             ctx_init(&c);
             c.name = kn[t];
             c.block[0] = 256; c.grid[0] = 16;
             memset(y, 0, (size_t)N * 4);
-            if (t == 7) {
+            if (strcmp(kn[t], "p_multi11") == 0) {
                 buf(&c, W, (size_t)N * K * 4, 0);
                 buf(&c, y, (size_t)N * 4, 1);
                 si(&c, N);
@@ -1460,17 +2215,17 @@ int main(int argc, char **argv)
                 ctx_free(&c);
                 continue;
             }
-            float *g = (float *)c.hout[t == 7 ? 1 : 2];
+            float *g = (float *)c.hout[strcmp(kn[t], "p_multi11") == 0 ? 1 : 2];
             float snap[4];
             for (int i = 0; i < 4; i++) snap[i] = g[i];
             int nd = 0;
             for (int r = 0; r < 3; r++) {
                 if (run(&c, mp) != 0) break;
                 for (int i = 0; i < 4; i++)
-                    if (((float *)c.hout[t == 7 ? 1 : 2])[i] != snap[i]) nd = 1;
+                    if (((float *)c.hout[strcmp(kn[t], "p_multi11") == 0 ? 1 : 2])[i] != snap[i]) nd = 1;
             }
             printf("  %-10s y0=%.6f ref0=%.6f y1=%.6f y2=%.6f y3=%.6f%s\n",
-                   kn[t], g[0], ref[0], g[1], g[2], g[3],
+                   kn[t], g[0], strcmp(kn[t],"p_dbl_add")==0 ? ref_add[0] : strcmp(kn[t],"p_dbl_cst")==0 ? 3.5 : (strcmp(kn[t],"p_dbl_rt")==0||strcmp(kn[t],"p_dbl_one")==0) ? (double)W[0] : strcmp(kn[t],"p_dbl_seed")==0 ? (double)W[0]+1.0 : strcmp(kn[t],"p_dbl_div")==0 ? (double)W[0]/(double)K : ref[0], g[1], g[2], g[3],
                    nd ? "  NONDET" : "");
             ctx_free(&c);
         }
@@ -1589,6 +2344,36 @@ int main(int argc, char **argv)
             continue;
         }
         int bad = 0;
+        if (strcmp(cases[k].name, "gqa3_debug") == 0) {
+            float *a = (float *)ca.hout[3] + 2048;
+            float *b = (float *)cb.hout[3] + 2048;
+            uint32_t ac[8], bc[8];
+            memcpy(ac, a + 2048, sizeof(ac)); memcpy(bc, b + 2048, sizeof(bc));
+            printf("GQA3 CFG A W=%u G=%u hd=%u WG=%u nd=%u hs=%u lw=%u S=%u "
+                   "B W=%u G=%u hd=%u WG=%u nd=%u hs=%u lw=%u S=%u\n",
+                   ac[0], ac[1], ac[2], ac[3], ac[4], ac[5], ac[6], ac[7],
+                   bc[0], bc[1], bc[2], bc[3], bc[4], bc[5], bc[6], bc[7]);
+            int ta = 0, tb = 0;
+            for (int i = 0; i < 512; i++) {
+                uint32_t va, vb;
+                memcpy(&va, a + 2056 + i, 4); memcpy(&vb, b + 2056 + i, 4);
+                ta += va == (uint32_t)i + 1; tb += vb == (uint32_t)i + 1;
+            }
+            printf("GQA3 THREADS A=%d B=%d\n", ta, tb);
+            if (ac[0] > 0 && ac[0] <= 16 && bc[0] > 0 && bc[0] <= 16 &&
+                ac[3] == ac[0] * 4 && bc[3] == bc[0] * 4) {
+                int wa = (int)ac[0], wb = (int)bc[0];
+                int wga = (int)ac[3], wgb = (int)bc[3];
+                for (int w = 0; w < wa && w < wb; w++)
+                    for (int g = 0; g < 4; g++) {
+                        int j = w * 4 + g;
+                        printf("GQA3 PART w=%d g=%d A m=%g l=%g r=%g a=%g "
+                               "B m=%g l=%g r=%g a=%g\n", w, g,
+                               a[j], a[wga + j], a[2 * wga + j], a[3 * wga + j],
+                               b[j], b[wgb + j], b[2 * wgb + j], b[3 * wgb + j]);
+                    }
+            }
+        }
         if (cases[k].ref) {
             if (cases[k].ref(&ca)) {
                 printf("%-24s A(nvcc) FAILS host reference\n", cases[k].name);

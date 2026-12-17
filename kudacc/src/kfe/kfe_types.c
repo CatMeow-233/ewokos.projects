@@ -6,6 +6,7 @@
  * size capped at 16 bytes).
  */
 #include "kfe.h"
+#include "../kmeta.h"
 #include <stdio.h>
 
 static int base_size(kfe_base b)
@@ -22,13 +23,13 @@ static int base_size(kfe_base b)
     case KFE_UINT:
     case KFE_FLOAT:     return 4;
     case KFE_LONG:
-    case KFE_ULONG:
-    case KFE_DOUBLE:    return 8;
+    case KFE_ULONG:     return (int)KMETA_INT64_BYTES;
+    case KFE_DOUBLE:    return (int)KMETA_FP64_BYTES;
     case KFE_SIZE_T:
-    case KFE_PTRDIFF_T: return (int)sizeof(size_t);
+    case KFE_PTRDIFF_T: return (int)KMETA_SIZE_T_BYTES;
     case KFE_SAMPLER_T:
     case KFE_IMAGE2D_T:
-    case KFE_IMAGE3D_T: return (int)sizeof(void *);
+    case KFE_IMAGE3D_T: return (int)KMETA_PTR_BYTES;
     default:            return 0;
     }
 }
@@ -37,7 +38,7 @@ int kfe_type_size(const kfe_type *t)
 {
     int bs, lanes;
     if (t->pointer)
-        return (int)sizeof(void *);
+        return (int)KMETA_PTR_BYTES;
     if (t->base == KFE_STRUCT)
         return t->str ? t->str->size : 0;
     bs = base_size(t->base);
@@ -51,7 +52,7 @@ int kfe_type_align(const kfe_type *t)
 {
     int sz = kfe_type_size(t);
     if (t->pointer)
-        return (int)sizeof(void *);
+        return (int)KMETA_PTR_BYTES;
     if (t->vec > 1) {
         int a = sz;
         if (a > 16) a = 16;

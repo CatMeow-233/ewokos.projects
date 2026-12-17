@@ -278,7 +278,7 @@ static void run(const char *name, const char *body, int dump)
     if (!p) { printf("  FAIL: %s parse: %s\n", name, err); g_fail++; return; }
     k = kfe_program_find_kernel(p, name);
     if (!k) { printf("  FAIL: %s kernel not found\n", name); g_fail++; kfe_program_free(p); return; }
-    glsl = kudacc_glsl_kernel(p, k, &meta, err, sizeof err);
+    glsl = kudacc_glsl_kernel(p, k, &meta, err, sizeof err, KMETA_GLSL_ES310);
     if (!glsl) { printf("  FAIL: %s codegen: %s\n", name, err); g_fail++; kfe_program_free(p); return; }
     printf("  ok:   %s emitted %zu bytes GLSL\n", name, strlen(glsl));
     check(meta.pointer_count > 0, "  pointer params classified");

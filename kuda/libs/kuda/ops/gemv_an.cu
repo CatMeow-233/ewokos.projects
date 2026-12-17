@@ -160,7 +160,7 @@ __device__ __forceinline__ void q4k_rope_an_body(ROPE_AN_PARAMS)
     if (K > KMAX)
         return;
     an_build<false>(res, add, s, gamma, K, eps, XN, red, NULL, NULL);
-    t4_run<8, 1>(W0, y0, N0, W1, y1, N1, W2, y2, N2, XN, K, 1, cs, hd);
+    t4_run<8, 1>(W0, y0, N0, W1, y1, N1, W2, y2, N2, XN, K, 1, cs, hd, NULL);
 }
 
 template<int KMAX>
@@ -175,7 +175,7 @@ __device__ __forceinline__ void q4q6_rope_an_body(ROPE_AN_PARAMS)
     int g4 = (N0 + 15) / 16 + (N1 + 15) / 16;
     int b4 = (g4 + wpb - 1) / wpb;
     if (blockIdx.x < b4) {
-        t4_run<8, 1>(W0, y0, N0, W1, y1, N1, NULL, NULL, 0, XN, K, 1, cs, hd);
+        t4_run<8, 1>(W0, y0, N0, W1, y1, N1, NULL, NULL, 0, XN, K, 1, cs, hd, NULL);
     } else {
         t6_run_at<8>(W2, y2, N2, NULL, NULL, 0, NULL, NULL, 0,
                      XN, K, 1, b4 * wpb);
@@ -260,8 +260,9 @@ __device__ __forceinline__ void q4k_ffn_an_body(const uint8_t *Wg,
                 T4_PAIR(2);
                 T4_PAIR(3);
                 float xa = X[b * 8 + 2 * t], xb = X[b * 8 + 2 * t + 1];
-                float mt0 = t4_min(h0, t, 0) * xa + t4_min(h0, t, 1) * xb;
-                float mt1 = t4_min(h1, t, 0) * xa + t4_min(h1, t, 1) * xb;
+                uint32_t ms0 = t4_msrc(h0, t), ms1 = t4_msrc(h1, t);
+                float mt0 = t4_minf(ms0, t, 0) * xa + t4_minf(ms0, t, 1) * xb;
+                float mt1 = t4_minf(ms1, t, 0) * xa + t4_minf(ms1, t, 1) * xb;
                 float sc = XS[b] * pw;
                 ra0 += qk_h2f_hw(h0.x & 0xffffu) * (sc * (float)acc0) -
                        qk_h2f_hw(h0.x >> 16) * mt0;

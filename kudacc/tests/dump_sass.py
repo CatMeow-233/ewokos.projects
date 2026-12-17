@@ -19,6 +19,7 @@ OPS = {
     0x005: "CS2R", 0x0b9: "ULDC", 0x082: "UMOV", 0x1c2: "R2UR",
     0x181: "LDG", 0x186: "STG", 0x184: "LDS", 0x188: "STS", 0x182: "LDC",
     0x1a8: "ATOMG", 0x189: "SHFL", 0x11d: "BAR", 0x192: "MEMBAR",
+    0x037: "IMMA", 0x038: "IMMA.8",
     0x148: "WARPSYNC", 0x147: "BRA", 0x14d: "EXIT", 0x155: "BCLEAR",
     0x156: "BMOV", 0x141: "BSYNC", 0x142: "BREAK", 0x145: "BSSY", 0x118: "NOP",
 }
@@ -69,6 +70,11 @@ def disasm(w, idx):
     g, ginv = fld(w, 12, 15), fld(w, 15, 16)
     guard = "" if g == 7 else ("@%sP%d " % ("!" if ginv else "", g))
     name = OPS.get(op9, "OP%03x" % op9)
+    # memory access width lives in bits 73..76 (set_mem_access)
+    if op9 in (0x181, 0x186, 0x184, 0x188):
+        name += {0: ".U8", 1: ".I8", 2: ".U16", 3: ".I16",
+                 4: "", 5: ".64", 6: ".128"}.get(fld(w, 73, 76),
+                                                ".?%d" % fld(w, 73, 76))
     dst = fld(w, 16, 24)
     s0 = regstr(w, 24, 72, 73)
     if form == 1:

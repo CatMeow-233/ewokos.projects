@@ -87,37 +87,39 @@ V3DINC  = -I$(V3DCOMP)/port -I$(V3DCOMP) \
 V3DFLAGS = $(V3DINC) -include $(V3DKUDA)/tools/host_config.h \
  -O2 -DNDEBUG -D_GNU_SOURCE -w -MMD -MP
 
-.PHONY: all rv test check-ops check-rv check-passes clean
+.PHONY: all rv test test-coverage test-kcaps check-ops check-rv check-passes clean
 
 all: bin/kudacc bin/kudacc-nv bin/kudacc-qc bin/kudacc-rv bin/kudacc-v3d
 
 rv: bin/kudacc bin/kudacc-rv
 
-bin/kudacc: src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC) $(CONTRACT_SRC) $(RVCONTRACT_SRC) \
+bin/kudacc: src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC) src/kcaps.c $(CONTRACT_SRC) $(RVCONTRACT_SRC) \
             src/kfe/kfe.h src/codegen/glsl.h src/codegen/rv_c.h \
             src/codegen/rv_target.h src/codegen/rv_analysis.h src/codegen/rv_c_internal.h \
-            src/kmeta.h src/kmeta_contract.h src/rvmeta_contract.h src/kfatbin_pack.h $(KUDA_SRC)/rvk_image.h
+            src/kmeta.h src/kmeta_contract.h src/rvmeta_contract.h src/kfatbin_pack.h src/kcaps.h $(KUDA_SRC)/rvk_image.h
 	mkdir -p bin
-	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC) $(CONTRACT_SRC) $(RVCONTRACT_SRC)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC) src/kcaps.c $(CONTRACT_SRC) $(RVCONTRACT_SRC)
 
 bin/kudacc-rv: backends/rv/main.c src/codegen/rv_c.h src/rvmeta_contract.h \
                $(RVCONTRACT_SRC) $(KUDA_SRC)/rvk_image.h
 	mkdir -p bin
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ backends/rv/main.c $(RVCONTRACT_SRC)
 
-bin/kudacc-nv: backends/nv/main.c src/kmeta.h src/kmeta_contract.h $(CONTRACT_SRC) \
+bin/kudacc-nv: backends/nv/main.c src/kmeta.h src/kcaps.h src/kcaps.c \
+               src/kmeta_contract.h $(CONTRACT_SRC) $(NVCOMP)/nv_meta.h \
                $(NVCOMP)/nv_backend.c $(NVCOMP)/nv_sass.c \
                $(NVCOMP)/nv_cubin.c $(NVCOMP)/nv_tex.c
 	mkdir -p bin
 	$(MAKE) -C $(NVCOMP) -f tests/host/Makefile.host compiler OUT=$(NVOUT)
 	$(HOST_CC) $(NVFLAGS) -std=gnu11 -c $(NVCOMP)/tests/host/host_support.c \
 	    -o $(NVOUT)/host_support.o
-	$(HOST_CXX) $(NVFLAGS) -std=gnu++17 -Isrc backends/nv/main.c $(CONTRACT_SRC) \
+	$(HOST_CXX) $(NVFLAGS) -std=gnu++17 -Isrc backends/nv/main.c src/kcaps.c $(CONTRACT_SRC) \
 	    $(NVOUT)/host_support.o \
 	    $(NVOUT)/libbackend.a $(NVOUT)/libfrontend.a $(NVOUT)/libbackend.a \
 	    -pthread -lm -o $@
 
-bin/kudacc-qc: backends/qc/main.c src/kmeta.h src/kmeta_contract.h $(CONTRACT_SRC)
+bin/kudacc-qc: backends/qc/main.c src/kmeta.h src/kcaps.h src/kcaps.c \
+               src/kmeta_contract.h $(CONTRACT_SRC) $(QKUDA)/include/q8b_kuda_image.h
 	mkdir -p bin
 	$(MAKE) -C $(FE) -f Makefile -f $(QADRENO)/shaders/host_deps.mk \
 	 HOST_SHADER_DIR=$(QADRENO)/shaders ARCH=aarch64 HW=qcom8gen3 PGL_G3D=yes \
@@ -132,7 +134,7 @@ bin/kudacc-qc: backends/qc/main.c src/kmeta.h src/kmeta_contract.h $(CONTRACT_SR
 	 CFLAGS='$(QCFLAGS) -std=gnu11' CXXFLAGS='$(QCFLAGS) -std=gnu++17'
 	$(HOST_CC) $(QCFLAGS) -std=gnu11 -c $(QADRENO)/shaders/host_support.c \
 	 -o $(QCOUT)/host_support.o
-	$(HOST_CXX) $(QCFLAGS) -std=gnu++17 -Isrc backends/qc/main.c $(CONTRACT_SRC) \
+	$(HOST_CXX) $(QCFLAGS) -std=gnu++17 -Isrc backends/qc/main.c src/kcaps.c $(CONTRACT_SRC) \
 	 $(QCOUT)/host_support.o \
 	 $(QCOUT)/libbackend.a $(QCOUT)/libfrontend.a $(QCOUT)/libbackend.a \
 	 -pthread -lm -o $@
@@ -207,11 +209,12 @@ bin/ops_coverage: tests/ops_coverage.c $(KFE_SRC) $(GEN_SRC) $(CONTRACT_SRC) $(R
 # Host artifact verifiers: parse a kudacc cubin with the real kuda cubin_parse
 # (verify_multi) / validate an Adreno image against the qcom8gen3 loader contract
 # (verify_q8b).  Both cross-check kernel names against the kmeta sidecar.
-bin/verify_multi: tests/verify_multi.c $(KUDA_SRC)/cubin.c src/kmeta.h
+bin/verify_multi: tests/verify_multi.c $(KUDA_SRC)/cubin.c src/kmeta.h src/kcaps.c
 	mkdir -p bin
-	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/verify_multi.c $(KUDA_SRC)/cubin.c
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/verify_multi.c $(KUDA_SRC)/cubin.c src/kcaps.c
 
-bin/verify_q8b: tests/verify_q8b.c src/kmeta.h
+bin/verify_q8b: tests/verify_q8b.c src/kmeta.h \
+		$(QKUDA)/include/q8b_kuda_image.h $(QADRENO)/include/adreno/adreno_prog.h
 	mkdir -p bin
 	$(CC) $(CFLAGS) -Isrc -I$(QKUDA)/include -I$(QADRENO)/include \
 	 -o $@ tests/verify_q8b.c
@@ -256,15 +259,30 @@ check-rv: rv bin/verify_rv check-passes
 # artifact (numerical on-device parity is hardware-gated; this proves the
 # device-compilation pipeline + loader contracts for all in-subset kernels).
 OPS_ALL = $(ROOT)/projects/kuda/scripts/ops_all.cu
-check-ops: all bin/verify_multi bin/verify_q8b bin/verify_v3d bin/verify_kmeta bin/verify_rvmeta
+OPS_EXPECT = $(ROOT)/projects/kuda/scripts/ops_all.kernels
+# Positive and negative cases for the fail-closed coverage gate: a gate that
+# only ever passes proves nothing, so the negative cases tamper with the
+# ledger and require a non-zero exit with no container published.
+test-coverage: all
+	./tests/test_coverage.sh
+
+# The capability declaration is the single source the frontend, codegen and
+# the consistency tests consume: its ABI fields must agree with kmeta.
+test-kcaps: all
+	./tests/test_kcaps.sh
+
+check-ops: all bin/verify_multi bin/verify_q8b bin/verify_v3d bin/verify_kmeta bin/verify_rvmeta test-coverage test-kcaps
 	mkdir -p bin/ops-check
 	cd bin/ops-check && $(CURDIR)/bin/kudacc --target all -keep \
-	 -o ops.kfatbin $(OPS_ALL)
-	./bin/verify_kmeta bin/ops-check/ops_all.kmeta
+	 --expect $(OPS_EXPECT) -o ops.kfatbin $(OPS_ALL)
+	./bin/verify_kmeta bin/ops-check/ops_all.nv.kmeta
+	./bin/verify_kmeta bin/ops-check/ops_all.qc.kmeta
+	./bin/verify_kmeta bin/ops-check/ops_all.v3d.kmeta
 	./bin/verify_rvmeta bin/ops-check/ops_all.rvmeta
-	./bin/verify_multi bin/ops-check/ops_all.cubin bin/ops-check/ops_all.kmeta
-	./bin/verify_q8b bin/ops-check/ops_all.q8b bin/ops-check/ops_all.kmeta
-	./bin/verify_v3d bin/ops-check/ops_all.v3d bin/ops-check/ops_all.v3dmeta
+	./bin/verify_multi bin/ops-check/ops_all.cubin bin/ops-check/ops_all.nv.kmeta \
+	 bin/ops-check/ops_all.nvreport
+	./bin/verify_q8b bin/ops-check/ops_all.q8b bin/ops-check/ops_all.qc.kmeta
+	./bin/verify_v3d bin/ops-check/ops_all.v3d bin/ops-check/ops_all.v3d.kmeta
 
 test: bin/test_kfe bin/test_scope bin/test_codegen bin/test_pack bin/test_contract bin/test_rv_contract
 	./bin/test_kfe
