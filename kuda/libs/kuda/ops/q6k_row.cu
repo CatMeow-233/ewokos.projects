@@ -35,7 +35,7 @@ __global__ void q6k_row(const uint8_t *W, float *y, int row, int K)
     }
 }
 
-#if defined(KUDACC_PORTABLE) || defined(KUDA_SIM)
+#if (defined(KUDACC_PORTABLE) && !defined(KUDACC_RV)) || defined(KUDA_SIM)
 /* 212-byte padded layout (engine q6k_repack_pad): same byte-wise dequant,
  * block stride 212 keeps every block 4-byte aligned for the gemv twin */
 __global__ void q6k_roww(const uint8_t *W, float *y, int row, int K)

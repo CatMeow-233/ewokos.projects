@@ -161,7 +161,7 @@ __device__ static void gqa_body(const float *q, const float *K,
                                 int kv_heads, int hd, int plen,
                                 float scale, float cap)
 {
-#ifdef KUDACC_PORTABLE
+#if defined(KUDACC_PORTABLE) && !defined(KUDACC_RV)
     /* V3D / portable: no shared memory on the CSD CL route, so one thread
      * per query head runs the three-pass scalar softmax.  Grid-stride over
      * heads: any 1D launch covers every head and the launcher may collapse
@@ -392,6 +392,7 @@ __device__ static void gqa_rows_body(const float *q, const float *K,
 #endif
 
 // v3d_grid_stride
+// q8b_rows_per_group 1 heads
 __global__ void attention_decode_gqa(const float *q, const float *K,
                                      const float *V, float *out, int heads,
                                      int kv_heads, int hd, int plen,
@@ -492,6 +493,7 @@ __device__ static void gqa2_body(const float *q, const float *K,
 }
 #endif
 
+// q8b_rows_per_group 1 heads
 __global__ void attention_decode_gqa2(const float *q, const float *K,
                                       const float *V, float *out, int heads,
                                       int kv_heads, int hd, int plen,
@@ -577,6 +579,7 @@ __global__ void attention_decode_gqa2(const float *q, const float *K,
 #endif
 }
 
+// q8b_rows_per_group 1 heads
 __global__ void attention_decode_gqa_sc(const float *q, const float *K,
                                         const float *V, float *out, int heads,
                                         int kv_heads, int hd, int plen,
@@ -729,6 +732,7 @@ __device__ __forceinline__ void gqa3_run(const float *q, const float *K,
 extern "C" {
 #endif
 
+// q8b_rows_per_group 1 kv_heads
 __global__ void attention_decode_gqa3(const float *q, const float *K,
                                       const float *V, float *out, int heads,
                                       int kv_heads, int hd, int plen,

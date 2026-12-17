@@ -20,7 +20,12 @@ if [ ! -f "$bsp/src/image.c" ] || [ ! -f "$sys/libs/tinyjson/src/tinyjson.c" ]; 
     echo "Set EWOKOS_ROOT to the EwokOS checkout with the hardwares submodule initialized." >&2
     exit 2
 fi
-"${CC:-cc}" -x c -std=c99 -Wall -Wextra -O2 -DKUDA_SIM -DLLM_HOST \
+# -ffp-contract=off: the bit-exact twin checks (iq*_row_dot_sim vs host
+# dequant + sequential F32 dot) require every multiply and add to round
+# separately; arm64 -O2 defaults to fast contraction and fuses the dot
+# into FMAs, which rounds differently and fails the twins (verified:
+# IQ2_XXS 1592/2000 mismatches with contraction, 0 with it off).
+"${CC:-cc}" -x c -std=c99 -Wall -Wextra -O2 -ffp-contract=off -DKUDA_SIM -DLLM_HOST \
    -D_GNU_SOURCE -D_DARWIN_C_SOURCE \
    -I"$llm/tests/host/shim" -I"$llm/include" -I"$kuda/include" \
    -I"$kuda/src" -I"$kuda/ops" -I"$bsp/include" \

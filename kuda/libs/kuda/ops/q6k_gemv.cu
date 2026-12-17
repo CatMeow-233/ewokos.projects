@@ -90,7 +90,7 @@ __device__ static inline float q6k_row_dot(const uint8_t *row, const float *x,
 #endif
 }
 
-#ifdef KUDACC_PORTABLE
+#if defined(KUDACC_PORTABLE) && !defined(KUDACC_RV)
 /* Word-load twin over the 212-byte padded layout (q6k_repack_pad appends 2
  * zero bytes per 210-byte block): 212 = 4*53, so every block stays 4-byte
  * aligned on a 4-aligned row base and ql/qh/scales/d load as whole uint32
@@ -898,6 +898,7 @@ __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
     }
 }
 
+#ifndef KUDACC_RV
 /* 212-byte padded layout (engine q6k_repack_pad): aligned word loads */
 // v3d_grid_stride
 __global__ void q6k_gemvw(const uint8_t *W, const float *x, float *y,
@@ -908,6 +909,7 @@ __global__ void q6k_gemvw(const uint8_t *W, const float *x, float *y,
          i += gridDim.x * blockDim.x)
         y[i] = q6k_row_dot_w(W + (size_t)i * nb * 212, x, nb);
 }
+#endif
 #else
 
 __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,

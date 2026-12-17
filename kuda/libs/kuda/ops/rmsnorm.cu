@@ -38,7 +38,7 @@ __global__ void rmsnorm(const float *x, const float *gamma, float *y,
         yr[j] = gamma[j] * xr[j] * inv;
 }
 #else
-#ifdef KUDACC_PORTABLE
+#if defined(KUDACC_PORTABLE) && !defined(KUDACC_RV)
 /* V3D / portable: no shared memory or warp shuffle on the CSD CL route, so
  * one thread per row walks the whole row twice (sum-of-squares, then
  * normalize).  Grid-stride over rows: any 1D launch covers every row, and

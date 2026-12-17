@@ -421,6 +421,14 @@ $(HOST)/obj/port/config.o: $(PORT)/config.c $(HOST)/pyconfig.h
 	@mkdir -p $(dir $@)
 	$(HOSTCC) $(HOST_CFLAGS) -c -o $@ $<
 
+# Python/asm_trampoline.S is deliberately not built. Upstream configure gates
+# the perf trampoline to the x86_64-linux-gnu / aarch64-linux-gnu triplets, so
+# PY_HAVE_PERF_TRAMPOLINE is undef in both host and target pyconfig.h and
+# perf_trampoline.c never references the _Py_trampoline_func_start/end bounds.
+# Assembling it on a Mach-O host would also fail outright: .note.GNU-stack is
+# an ELF-only marker and the macOS assembler rejects its @progbits flags.
+# Keeping upstream pristine means the fix belongs here, not in the .S file.
+
 $(HOST)/_freeze_module: $(HOST_OBJS)
 	$(HOSTCC) $(HOST_OBJS) -o $@ -lm
 

@@ -28,6 +28,7 @@
 #include <stdint.h>
 #include <inttypes.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <sys/time.h>
 #include <ewoksys/vfs.h>
@@ -105,13 +106,59 @@ static float frand(void)
     return (float)(lcg >> 8) / 16777216.0f - 0.5f;
 }
 
-static void wr_u32(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
-static void wr_u64(FILE *f, uint64_t v) { fwrite(&v, 8, 1, f); }
+/* EwokOS stdio is unbuffered: fwrite() is one write() whose short count is
+ * dropped and ferror() is always 0, so a VFS-level write fault leaves a file
+ * with the right size and silently missing content (seen on the 8gen3 board:
+ * a q4e i-quant fixture kept its exact length while its header was replaced
+ * by the external shard's bytes).  Every byte written here goes through
+ * wr_all(), which loops until the block is out and latches a failure in
+ * wr_err; writers that must not hand back a broken model (syn4e_write) check
+ * it and read the file back before reporting success. */
+static int wr_err;
+static uint8_t *wr_cap;          /* optional image of the bytes being written */
+static size_t wr_cap_cap, wr_cap_len;
+
+static void wr_all(FILE *f, const void *p, size_t n)
+{
+    const uint8_t *q = (const uint8_t *)p;
+    size_t left = n;
+
+    if (wr_cap) {
+        if (wr_cap_len + n > wr_cap_cap)
+            wr_err = 1;          /* header larger than the capture bound */
+        else
+            memcpy(wr_cap + wr_cap_len, p, n);
+        wr_cap_len += n;
+    }
+    while (left) {
+        size_t got = fwrite(q, 1, left, f);
+        if (got == 0) {
+            wr_err = 1;
+            return;
+        }
+        q += got;
+        left -= got;
+    }
+}
+
+static void wr_u32(FILE *f, uint32_t v) { wr_all(f, &v, 4); }
+static void wr_u64(FILE *f, uint64_t v) { wr_all(f, &v, 8); }
 static void wr_str(FILE *f, const char *s)
 {
     uint64_t len = strlen(s);
     wr_u64(f, len);
-    fwrite(s, 1, (size_t)len, f);
+    wr_all(f, s, (size_t)len);
+}
+
+/* n zero bytes in one write instead of n fputc() calls */
+static void wr_pad0(FILE *f, size_t n)
+{
+    static const uint8_t z[64] = { 0 };
+    while (n) {
+        size_t k = n > sizeof z ? sizeof z : n;
+        wr_all(f, z, k);
+        n -= k;
+    }
 }
 
 enum { T_SEQ = 8, T_PROMPT = 3, T_LONG = 100 };
@@ -268,7 +315,7 @@ static int syn_write(const fam_def *fd, const char *path, int quantized)
         else if (kvs[i].type == GGUF_TYPE_UINT32)
             wr_u32(f, kvs[i].u);
         else
-            fwrite(&kvs[i].f, 4, 1, f);
+            wr_all(f, &kvs[i].f, 4);
     }
     uint64_t off = 0;
     uint64_t offs[T_MAXNT];
@@ -289,7 +336,7 @@ static int syn_write(const fam_def *fd, const char *path, int quantized)
         wr_u64(f, offs[i]);
     }
     long pos = ftell(f);
-    while (pos % 32) { fputc(0, f); pos++; }
+    wr_pad0(f, (size_t)((32 - (pos % 32)) % 32));
     for (int i = 0; i < nt; i++) {
         uint64_t ne = ts[i].d0 * (ts[i].nd > 1 ? ts[i].d1 : 1);
         uint32_t bs = ggml_block_size(ts[i].type);
@@ -332,14 +379,13 @@ static int syn_write(const fam_def *fd, const char *path, int quantized)
                 }
             }
         }
-        fwrite(buf, 1, (size_t)nb, f);
+        wr_all(f, buf, (size_t)nb);
         free(buf);
         uint64_t pad = ((nb + 31) & ~(uint64_t)31) - nb;
-        for (uint64_t k = 0; k < pad; k++)
-            fputc(0, f);
+        wr_pad0(f, (size_t)pad);
     }
     fclose(f);
-    return 1;
+    return wr_err ? 0 : 1;
 }
 
 static void k4_u(FILE *f, const char *key, uint32_t v)
@@ -348,7 +394,7 @@ static void k4_u(FILE *f, const char *key, uint32_t v)
 }
 static void k4_f(FILE *f, const char *key, float v)
 {
-    wr_str(f, key); wr_u32(f, GGUF_TYPE_FLOAT32); fwrite(&v, 4, 1, f);
+    wr_str(f, key); wr_u32(f, GGUF_TYPE_FLOAT32); wr_all(f, &v, 4);
 }
 static void k4_s(FILE *f, const char *key, const char *v)
 {
@@ -430,20 +476,23 @@ static int syn4_write(const char *path, int quantized)
     wr_u32(f, GGUF_TYPE_FLOAT32); wr_u64(f, V);
     float *scores = calloc((size_t)V, sizeof(*scores));
     if (!scores) { fclose(f); return 0; }
-    fwrite(scores, 4, V, f);
+    wr_all(f, scores, 4 * (size_t)V);
     free(scores);
     wr_str(f, "tokenizer.ggml.token_type"); wr_u32(f, GGUF_TYPE_ARRAY);
     wr_u32(f, GGUF_TYPE_INT32); wr_u64(f, V);
     for (int i = 0; i < V; i++) {
         int32_t t = i == 1 || i == 2 || i == 50 || i == 105 || i == 106 ? 3 : 1;
-        fwrite(&t, 4, 1, f);
+        wr_all(f, &t, 4);
     }
     wr_str(f, "tokenizer.ggml.merges"); wr_u32(f, GGUF_TYPE_ARRAY);
     wr_u32(f, GGUF_TYPE_STRING); wr_u64(f, 0);
     k4_u(f, "tokenizer.ggml.bos_token_id", 2);
     k4_u(f, "tokenizer.ggml.eos_token_id", 106);
     wr_str(f, "tokenizer.ggml.add_bos_token"); wr_u32(f, GGUF_TYPE_BOOL);
-    fputc(1, f);
+    {
+        uint8_t one = 1;
+        wr_all(f, &one, 1);
+    }
     k4_u(f, "gemma4.block_count", L);
     k4_u(f, "gemma4.context_length", 8);
     k4_u(f, "gemma4.embedding_length", E);
@@ -460,7 +509,7 @@ static int syn4_write(const char *path, int quantized)
     wr_str(f, "gemma4.attention.sliding_window_pattern");
     wr_u32(f, GGUF_TYPE_ARRAY); wr_u32(f, GGUF_TYPE_BOOL); wr_u64(f, L);
     const uint8_t pattern[L] = { 1, 1, 1, 0, 1, 1, 1, 0 };
-    fwrite(pattern, 1, L, f);
+    wr_all(f, pattern, L);
     k4_f(f, "gemma4.attention.layer_norm_rms_epsilon", 1e-5f);
     k4_f(f, "gemma4.final_logit_softcapping", 30.0f);
     k4_f(f, "gemma4.rope.freq_base", 1000000.0f);
@@ -481,7 +530,7 @@ static int syn4_write(const char *path, int quantized)
         wr_u32(f, ts[i].type); wr_u64(f, offs[i]);
     }
     long pos = ftell(f);
-    while (pos % 32) { fputc(0, f); pos++; }
+    wr_pad0(f, (size_t)((32 - (pos % 32)) % 32));
     for (int i = 0; i < nt; i++) {
         uint64_t ne = ts[i].d0 * (ts[i].nd > 1 ? ts[i].d1 : 1);
         uint32_t bs = ggml_block_size(ts[i].type), tsz = ggml_type_size(ts[i].type);
@@ -528,13 +577,13 @@ static int syn4_write(const char *path, int quantized)
                 }
             }
         }
-        fwrite(buf, 1, (size_t)nb, f);
+        wr_all(f, buf, (size_t)nb);
         free(buf);
         uint64_t pad = ((nb + 31) & ~(uint64_t)31) - nb;
-        for (uint64_t j = 0; j < pad; j++) fputc(0, f);
+        wr_pad0(f, (size_t)pad);
     }
     fclose(f);
-    return 1;
+    return wr_err ? 0 : 1;
 }
 
 /* Synthetic Qwen3.5: 8 layers, gated delta net except the full attention
@@ -631,7 +680,7 @@ static int syn35_write_with_embedding(const char *path, int quantized, int ctx,
     wr_str(f, "qwen35.rope.dimension_sections"); wr_u32(f, GGUF_TYPE_ARRAY);
     wr_u32(f, GGUF_TYPE_INT32); wr_u64(f, 4);
     const int32_t sections[4] = { 11, 11, 10, 0 };
-    fwrite(sections, 4, 4, f);
+    wr_all(f, sections, 16);
     k4_u(f, "qwen35.ssm.conv_kernel", CK);
     k4_u(f, "qwen35.ssm.state_size", S);
     k4_u(f, "qwen35.ssm.group_count", HK);
@@ -652,7 +701,7 @@ static int syn35_write_with_embedding(const char *path, int quantized, int ctx,
         wr_u32(f, ts[i].type); wr_u64(f, offs[i]);
     }
     long pos = ftell(f);
-    while (pos % 32) { fputc(0, f); pos++; }
+    wr_pad0(f, (size_t)((32 - (pos % 32)) % 32));
     uint8_t *emb = NULL;   /* token_embd bytes, for the draft head rows */
     size_t emb_row = (size_t)E / ggml_block_size(embedding) * ggml_type_size(embedding);
     for (int i = 0; i < nt; i++) {
@@ -711,20 +760,212 @@ static int syn35_write_with_embedding(const char *path, int quantized, int ctx,
             if (!emb) { fclose(f); free(buf); return 0; }
             memcpy(emb, buf, (size_t)nb);
         }
-        fwrite(buf, 1, (size_t)nb, f);
+        wr_all(f, buf, (size_t)nb);
         free(buf);
         uint64_t pad = ((nb + 31) & ~(uint64_t)31) - nb;
-        for (uint64_t j = 0; j < pad; j++) fputc(0, f);
+        wr_pad0(f, (size_t)pad);
     }
     free(emb);
     fclose(f);
-    return 1;
+    return wr_err ? 0 : 1;
 }
 
 static int syn35_write(const char *path, int quantized, int ctx, int mtp)
 {
     return syn35_write_with_embedding(path, quantized, ctx, mtp, 0);
 }
+
+/* ---------------- fixture completeness check ---------------- */
+
+/* The 8gen3 board drops whole writes under block-cache pressure: phase R
+ * caught a 786,432-byte tensor write returning 0 with errno 0, and a selftest
+ * run left a gemma4 fixture 524,288 bytes short.  EwokOS stdio neither reports
+ * the short count nor sets ferror(), so a writer cannot see it - but a dropped
+ * payload write leaves the header parsing perfectly while the file is short.
+ * Recompute the size the tensor table implies and compare it with what is
+ * actually on disk. */
+#define SYN_HDR_MAX (512 * 1024)
+
+static const uint8_t *sv_p;
+static size_t sv_left;
+
+static int sv_need(size_t n) { return sv_left >= n; }
+
+static uint32_t sv_u32(void)
+{
+    uint32_t v;
+    memcpy(&v, sv_p, 4);
+    sv_p += 4;
+    sv_left -= 4;
+    return v;
+}
+
+static uint64_t sv_u64(void)
+{
+    uint64_t v;
+    memcpy(&v, sv_p, 8);
+    sv_p += 8;
+    sv_left -= 8;
+    return v;
+}
+
+/* step over one KV value; 0 if it runs off the buffer */
+static int sv_skip(uint32_t t)
+{
+    size_t w;
+    switch (t) {
+    case GGUF_TYPE_UINT8:
+    case GGUF_TYPE_INT8:
+    case GGUF_TYPE_BOOL:
+        w = 1;
+        break;
+    case GGUF_TYPE_UINT16:
+    case GGUF_TYPE_INT16:
+        w = 2;
+        break;
+    case GGUF_TYPE_UINT32:
+    case GGUF_TYPE_INT32:
+    case GGUF_TYPE_FLOAT32:
+        w = 4;
+        break;
+    case GGUF_TYPE_UINT64:
+    case GGUF_TYPE_INT64:
+    case GGUF_TYPE_FLOAT64:
+        w = 8;
+        break;
+    case GGUF_TYPE_STRING:
+        if (!sv_need(8))
+            return 0;
+        w = (size_t)sv_u64();
+        break;
+    case GGUF_TYPE_ARRAY: {
+        if (!sv_need(12))
+            return 0;
+        uint32_t et = sv_u32();
+        uint64_t cnt = sv_u64();
+        for (uint64_t i = 0; i < cnt; i++)
+            if (!sv_skip(et))
+                return 0;
+        return 1;
+    }
+    default:
+        return 0;
+    }
+    if (!sv_need(w))
+        return 0;
+    sv_p += w;
+    sv_left -= w;
+    return 1;
+}
+
+static int syn_verify(const char *path)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    int ok = 0;
+    uint8_t *hb = (uint8_t *)malloc(SYN_HDR_MAX);
+    if (!hb) {
+        close(fd);
+        return 0;
+    }
+
+    off_t size = lseek(fd, 0, SEEK_END);
+    if (size < 24 || lseek(fd, 0, SEEK_SET) != 0)
+        goto out;
+
+    size_t hlen = 0;
+    while (hlen < SYN_HDR_MAX) {
+        ssize_t r = read(fd, hb + hlen, SYN_HDR_MAX - hlen);
+        if (r <= 0)
+            break;
+        hlen += (size_t)r;
+    }
+
+    sv_p = hb;
+    sv_left = hlen;
+    if (!sv_need(24))
+        goto out;
+    if (sv_u32() != GGUF_MAGIC || sv_u32() != 3)
+        goto out;
+    uint64_t nt = sv_u64();
+    uint64_t nkv = sv_u64();
+
+    for (uint64_t i = 0; i < nkv; i++) {
+        if (!sv_need(8))
+            goto out;
+        size_t kl = (size_t)sv_u64();
+        if (!sv_need(kl + 4))
+            goto out;
+        sv_p += kl;
+        sv_left -= kl;
+        if (!sv_skip(sv_u32()))
+            goto out;
+    }
+
+    uint64_t off = 0;
+    for (uint64_t i = 0; i < nt; i++) {
+        if (!sv_need(8))
+            goto out;
+        size_t nl = (size_t)sv_u64();
+        if (!sv_need(nl + 4))
+            goto out;
+        sv_p += nl;
+        sv_left -= nl;
+        uint32_t nd = sv_u32();
+        if (nd > 4 || !sv_need((size_t)nd * 8 + 12))
+            goto out;
+        uint64_t ne = 1;
+        for (uint32_t d = 0; d < nd; d++)
+            ne *= sv_u64();
+        uint32_t type = sv_u32();
+        uint64_t toff = sv_u64();
+        uint32_t bs = ggml_block_size(type), tsz = ggml_type_size(type);
+        if (!bs || !tsz || toff != off)
+            goto out;      /* the tensor table disagrees with itself */
+        off += (ne / bs * tsz + 31) & ~(uint64_t)31;
+    }
+
+    {
+        size_t hdr_end = hlen - sv_left;
+        uint64_t expect = (uint64_t)((hdr_end + 31) & ~(size_t)31) + off;
+        if (expect != (uint64_t)size) {
+            printf("  %s: table implies %llu bytes, %lld on disk\n", path,
+                   (unsigned long long)expect, (long long)size);
+            goto out;
+        }
+    }
+    ok = 1;
+out:
+    free(hb);
+    close(fd);
+    return ok;
+}
+
+/* Run a fixture writer and prove the file it left behind is complete; retry
+ * from a clean slate when it is not.  Every writer draws its weights from
+ * lcg, so each attempt restores it to hand back the fixture the reference
+ * path expects. */
+#define SYN_WRITE(path, call)                                            \
+    do {                                                                 \
+        const uint32_t lcg0_ = lcg;                                      \
+        int ok_ = 0;                                                     \
+        for (int at_ = 0; at_ < 3 && !ok_; at_++) {                      \
+            if (at_)                                                     \
+                remove(path);                                            \
+            lcg = lcg0_;                                                 \
+            wr_err = 0;                                                  \
+            wr_cap = NULL;                                               \
+            ok_ = (call) && syn_verify(path);                            \
+            if (!ok_)                                                    \
+                printf("syn write: %s incomplete (attempt %d)\n",        \
+                       path, at_ + 1);                                   \
+        }                                                                \
+        if (!ok_) {                                                      \
+            printf("cannot write %s\n", path);                           \
+            return 1;                                                    \
+        }                                                                \
+    } while (0)
 
 /* Synthetic qwen4exp (q4o Qwen4 MoE): 4 layers, layer 3 QSA full attention
  * and layers 0..2 gated delta net; hc=2 wide residual streams, low rank 64;
@@ -744,7 +985,7 @@ static void k4_au(FILE *f, const char *key, const uint32_t *v, int n)
 {
     wr_str(f, key); wr_u32(f, GGUF_TYPE_ARRAY);
     wr_u32(f, GGUF_TYPE_UINT32); wr_u64(f, (uint64_t)n);
-    fwrite(v, 4, (size_t)n, f);
+    wr_all(f, v, 4 * (size_t)n);
 }
 
 /* the external PLE table shard path: "ngram-" + the main GGUF's basename,
@@ -767,7 +1008,13 @@ static void syn_remove(const char *path)
         remove(path);
 }
 
-static int syn4e_write(const char *path, uint32_t et, int ctx, int topk)
+/* the header image is captured while it is written and compared against the
+ * file read back afterwards; 8 KiB is the real size, the bound is generous */
+#define SYN4E_HDR_MAX (64 * 1024)
+
+static int syn4e_write_once(const char *path, uint32_t et, int ctx, int topk,
+                            uint8_t *hdr, size_t *hdrlen, uint64_t *dstart,
+                            uint64_t *total, uint64_t *stotal)
 {
     enum { L = 4, E = 256, HC = 2, LO = 64, HCD = HC * E,
            NH = 2, NKV = 1, HD = 128, ROT = 32,
@@ -851,6 +1098,7 @@ static int syn4e_write(const char *path, uint32_t et, int ctx, int topk)
     FILE *f = fopen(path, "wb");
     if (!f)
         return 0;
+    wr_cap = hdr; wr_cap_cap = SYN4E_HDR_MAX; wr_cap_len = 0;
     wr_u32(f, GGUF_MAGIC); wr_u32(f, 3);
     wr_u64(f, (uint64_t)nt); wr_u64(f, 33);
     k4_s(f, "general.architecture", "qwen4exp");
@@ -906,8 +1154,22 @@ static int syn4e_write(const char *path, uint32_t et, int ctx, int topk)
         if (ts[i].nd > 2) wr_u64(f, ts[i].d2);
         wr_u32(f, ts[i].type); wr_u64(f, offs[i]);
     }
+    /* the header image ends with the tensor-info table */
+    *hdrlen = wr_cap_len;
+    wr_cap = NULL;
     long pos = ftell(f);
-    while (pos % 32) { fputc(0, f); pos++; }
+    /* every header byte went through wr_all(), so the file position and the
+     * captured length must agree; if they do not something bypassed it */
+    if (pos < 0 || (uint64_t)pos != (uint64_t)wr_cap_len)
+        wr_err = 1;
+    size_t hpad = (size_t)((32 - (pos % 32)) % 32);
+    wr_pad0(f, hpad);
+    *dstart = (uint64_t)pos + hpad;
+    *total = *dstart + off;
+    if (wr_err) {
+        fclose(f);
+        return 0;
+    }
     for (int i = 0; i < nt; i++) {
         uint64_t ne = ts[i].d0 * (ts[i].nd > 1 ? ts[i].d1 : 1) *
                       (ts[i].nd > 2 ? ts[i].d2 : 1);
@@ -960,10 +1222,14 @@ static int syn4e_write(const char *path, uint32_t et, int ctx, int topk)
                     fp[j] = frand() * 0.1f;
             }
         }
-        fwrite(buf, 1, (size_t)nb, f);
+        wr_all(f, buf, (size_t)nb);
         free(buf);
         uint64_t pad = ((nb + 31) & ~(uint64_t)31) - nb;
-        for (uint64_t j = 0; j < pad; j++) fputc(0, f);
+        wr_pad0(f, (size_t)pad);
+    }
+    if (wr_err) {
+        fclose(f);
+        return 0;
     }
     fclose(f);
     /* the external PLE table shard: one tensor, F32 rows (iq 0) or Q8_0
@@ -986,7 +1252,9 @@ static int syn4e_write(const char *path, uint32_t et, int ctx, int topk)
     wr_u64(sf, PD); wr_u64(sf, PTROWS);
     wr_u32(sf, pt); wr_u64(sf, 0);
     long spos = ftell(sf);
-    while (spos % 32) { fputc(0, sf); spos++; }
+    size_t spad = (size_t)((32 - (spos % 32)) % 32);
+    wr_pad0(sf, spad);
+    *stotal = (uint64_t)spos + spad + pnb;
     uint8_t *pbuf = calloc(1, (size_t)pnb);
     if (!pbuf) { fclose(sf); return 0; }
     if (pt == GGML_TYPE_F32) {
@@ -1002,10 +1270,140 @@ static int syn4e_write(const char *path, uint32_t et, int ctx, int topk)
             memcpy(blk, &d, 2);
         }
     }
-    fwrite(pbuf, 1, (size_t)pnb, sf);
+    wr_all(sf, pbuf, (size_t)pnb);
     free(pbuf);
     fclose(sf);
+    return wr_err ? 0 : 1;
+}
+
+/* Read the file back and prove the header is the one that was written.  The
+ * 8gen3 board produced a q4e i-quant fixture whose length was exactly right
+ * while its first 17,632 bytes were the external shard's image followed by
+ * zeros: EwokOS drops short writes and ferror() is always 0, so the writer
+ * could not see it.  Reading back through the VFS does see it. */
+static int syn4e_read_at(int fd, uint64_t at, uint8_t *buf, size_t n)
+{
+    if (lseek(fd, (off_t)at, SEEK_SET) != (off_t)at)
+        return 0;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, buf + got, n - got);
+        if (r <= 0)
+            return 0;
+        got += (size_t)r;
+    }
     return 1;
+}
+
+static int syn4e_check(const char *path, const uint8_t *hdr, size_t hdrlen,
+                       uint64_t dstart, uint64_t total)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    int ok = 0;
+    size_t cap = hdrlen > 4096 ? hdrlen : 4096;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) {
+        close(fd);
+        return 0;
+    }
+
+    if (lseek(fd, 0, SEEK_END) != (off_t)total)
+        goto out;
+    if (!syn4e_read_at(fd, 0, buf, hdrlen) || memcmp(buf, hdr, hdrlen) != 0)
+        goto out;
+
+    /* three payload windows: the first bytes, the middle and the tail.  The
+     * weights are pseudo-random, so an all-zero window is a hole, not data. */
+    {
+        uint64_t win[3];
+        win[0] = dstart;
+        win[1] = dstart + (total - dstart) / 2;
+        win[2] = total - 4096;
+        for (int i = 0; i < 3; i++) {
+            uint8_t acc = 0;
+            if (!syn4e_read_at(fd, win[i], buf, 4096))
+                goto out;
+            for (size_t j = 0; j < 4096; j++)
+                acc |= buf[j];
+            if (!acc)
+                goto out;
+        }
+    }
+    ok = 1;
+out:
+    free(buf);
+    close(fd);
+    return ok;
+}
+
+/* the shard must still be its own one-tensor GGUF */
+static int syn4e_check_shard(const char *spath, uint64_t stotal)
+{
+    int fd = open(spath, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    int ok = 0;
+    uint8_t b[24];
+    if (lseek(fd, 0, SEEK_END) != (off_t)stotal)
+        goto out;
+    if (!syn4e_read_at(fd, 0, b, sizeof b))
+        goto out;
+    {
+        uint32_t magic, ver;
+        uint64_t nt, nkv;
+        memcpy(&magic, b, 4);
+        memcpy(&ver, b + 4, 4);
+        memcpy(&nt, b + 8, 8);
+        memcpy(&nkv, b + 16, 8);
+        ok = magic == GGUF_MAGIC && ver == 3 && nt == 1 && nkv == 2;
+    }
+out:
+    close(fd);
+    return ok;
+}
+
+/* write the fixture, prove it reads back, and retry.  Phase R on the 8gen3
+ * board caught the fault this guards against: after a 110 MB fixture had been
+ * written, read back and unlinked, the next fixture's first 786,432-byte
+ * tensor write returned 0 bytes with errno 0, and the old writer - which
+ * never looked at fwrite()'s return - carried on and produced a fixture
+ * 786,432 bytes short that still claimed a valid GGUF header.  Both the
+ * header and the weights come out of lcg, so every attempt has to restore it
+ * to hand back the same fixture the reference path expects.  A retry drops
+ * the partial file first so it re-creates from a clean inode and gives the
+ * blocks the failed attempt was holding back to the allocator. */
+static int syn4e_write(const char *path, uint32_t et, int ctx, int topk)
+{
+    uint8_t *hdr = (uint8_t *)malloc(SYN4E_HDR_MAX);
+    if (!hdr)
+        return 0;
+    char spath[256];
+    syn4e_shard_path(path, spath, sizeof(spath));
+
+    const uint32_t lcg0 = lcg;
+    int ok = 0;
+    for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+        size_t hdrlen = 0;
+        uint64_t dstart = 0, total = 0, stotal = 0;
+        if (attempt) {
+            remove(path);
+            remove(spath);
+        }
+        lcg = lcg0;
+        wr_err = 0;
+        wr_cap = NULL;
+        ok = syn4e_write_once(path, et, ctx, topk, hdr, &hdrlen, &dstart,
+                              &total, &stotal) &&
+             syn4e_check(path, hdr, hdrlen, dstart, total) &&
+             syn4e_check_shard(spath, stotal);
+        if (!ok)
+            printf("syn4e_write: %s did not read back (attempt %d)\n",
+                   path, attempt + 1);
+    }
+    free(hdr);
+    return ok;
 }
 
 /* ---------------- check driver ---------------- */
@@ -2658,10 +3056,7 @@ static int selftest(const char *cubin_arg)
             snprintf(path, sizeof(path), "llm_selftest_%s_%s.gguf",
                      fams[fi].arch, q ? "quant" : "f32");
             lcg = 777;
-            if (!syn_write(&fams[fi], path, q)) {
-                printf("cannot write %s\n", path);
-                return 1;
-            }
+            SYN_WRITE(path, syn_write(&fams[fi], path, q));
             llm_engine *e = llm_load(path, cubin, T_SEQ);
             if (!e) {
                 printf("load failed: %s\n", path);
@@ -2678,10 +3073,7 @@ static int selftest(const char *cubin_arg)
     for (int q = 0; q < 2; q++) {
         const char *path = "llm_selftest_gemma4.gguf";
         lcg = 777;
-        if (!syn4_write(path, q)) {
-            printf("cannot write %s\n", path);
-            return 1;
-        }
+        SYN_WRITE(path, syn4_write(path, q));
         llm_engine *e = llm_load(path, cubin, T_SEQ);
         if (!e) {
             printf("load failed: %s\n", path);
@@ -2694,10 +3086,7 @@ static int selftest(const char *cubin_arg)
     for (int q = 0; q < 2; q++) {
         const char *path = "llm_selftest_qwen35.gguf";
         lcg = 777;
-        if (!syn35_write(path, q, T_SEQ, 1)) {
-            printf("cannot write %s\n", path);
-            return 1;
-        }
+        SYN_WRITE(path, syn35_write(path, q, T_SEQ, 1));
         llm_engine *e = llm_load(path, cubin, T_SEQ);
         if (!e) {
             printf("load failed: %s\n", path);
@@ -2715,8 +3104,7 @@ static int selftest(const char *cubin_arg)
         const char *path = "llm_selftest_qwen35_packed_embedding.gguf";
         uint32_t type = packed_types[i];
         lcg = 777;
-        if (!syn35_write_with_embedding(path, 1, T_SEQ, 0, type))
-            return 1;
+        SYN_WRITE(path, syn35_write_with_embedding(path, 1, T_SEQ, 0, type));
         llm_engine *e = llm_load(path, cubin, T_SEQ);
         if (!e) {
             remove(path);
@@ -2798,10 +3186,7 @@ static int selftest(const char *cubin_arg)
     for (int q = 0; q < 2; q++) {
         const char *path = "llm_selftest_long.gguf";
         lcg = 777;
-        if (!syn_write(&fams[0], path, q)) {
-            printf("cannot write %s\n", path);
-            return 1;
-        }
+        SYN_WRITE(path, syn_write(&fams[0], path, q));
         llm_engine *e = llm_load(path, cubin, T_LONG);
         if (!e) {
             printf("load failed: %s\n", path);
@@ -2817,10 +3202,7 @@ static int selftest(const char *cubin_arg)
         const char *path = "llm_selftest_qwen35_long.gguf";
         lcg = 777;
         /* the quantized model also carries a trimmed draft head */
-        if (!syn35_write(path, q, T_LONG, q ? 2 : 1)) {
-            printf("cannot write %s\n", path);
-            return 1;
-        }
+        SYN_WRITE(path, syn35_write(path, q, T_LONG, q ? 2 : 1));
         llm_engine *e = llm_load(path, cubin, T_LONG);
         if (!e) {
             printf("load failed: %s\n", path);
@@ -3185,16 +3567,16 @@ int main(int argc, char **argv)
                 printf("synth: bad shape\n");
                 return 1;
             }
-            int ok = syn_write(&fams[0], argv[i + 1], 1);
-            printf("synth: %s E=%d L=%d FF=%d V=%d ctx=%d ok=%d\n",
-                   argv[i + 1], T_E, T_L, T_FF, T_V, T_CTX, ok);
-            return ok ? 0 : 1;
+            SYN_WRITE(argv[i + 1], syn_write(&fams[0], argv[i + 1], 1));
+            printf("synth: %s E=%d L=%d FF=%d V=%d ctx=%d ok=1\n",
+                   argv[i + 1], T_E, T_L, T_FF, T_V, T_CTX);
+            return 0;
         }
         if (!strcmp(argv[i], "--synth4") && i + 1 < argc) {
             lcg = 777;
-            int ok = syn4_write(argv[i + 1], 1);
-            printf("synth4: %s ok=%d\n", argv[i + 1], ok);
-            return ok ? 0 : 1;
+            SYN_WRITE(argv[i + 1], syn4_write(argv[i + 1], 1));
+            printf("synth4: %s ok=1\n", argv[i + 1]);
+            return 0;
         }
         if (!strcmp(argv[i], "--selftest") && i + 1 < argc) {
             mode = "selftest"; cubin = argv[++i];

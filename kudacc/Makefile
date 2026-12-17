@@ -37,6 +37,12 @@ GEN_SRC  = src/codegen/glsl.c \
            src/codegen/rv_pass_red.c src/codegen/rv_pass_qdot.c \
            src/codegen/rv_driver.c src/codegen/targets/spacemit_ime2.c
 PACK_SRC = src/kfatbin_pack.c
+# semantic-contract checker: linked into the producer (kudacc), every GPU
+# backend consumer, and the contract test/verify tools (C99 + C++17 clean).
+CONTRACT_SRC = src/kmeta_contract.c
+# RV counterpart (R01..R12): linked into the producer (rv_driver.c is part of
+# GEN_SRC), the kudacc-rv consumer, and the RV contract test/verify tools.
+RVCONTRACT_SRC = src/rvmeta_contract.c
 
 # qc backend: shared pglcompiler frontend + Adreno A690 adrenocompiler, built
 # with the Adreno kuda host-oracle recipe (hardwares/qcom/8gen3/system/libs/kuda/
@@ -87,32 +93,33 @@ all: bin/kudacc bin/kudacc-nv bin/kudacc-qc bin/kudacc-rv bin/kudacc-v3d
 
 rv: bin/kudacc bin/kudacc-rv
 
-bin/kudacc: src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC) src/kcaps.c \
+bin/kudacc: src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC) src/kcaps.c $(CONTRACT_SRC) $(RVCONTRACT_SRC) \
             src/kfe/kfe.h src/codegen/glsl.h src/codegen/rv_c.h \
             src/codegen/rv_target.h src/codegen/rv_analysis.h src/codegen/rv_c_internal.h \
-            src/kmeta.h src/kfatbin_pack.h src/kcaps.h $(KUDA_SRC)/rvk_image.h
+            src/kmeta.h src/kmeta_contract.h src/rvmeta_contract.h src/kfatbin_pack.h src/kcaps.h $(KUDA_SRC)/rvk_image.h
 	mkdir -p bin
-	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC) src/kcaps.c
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC) src/kcaps.c $(CONTRACT_SRC) $(RVCONTRACT_SRC)
 
-bin/kudacc-rv: backends/rv/main.c src/codegen/rv_c.h $(KUDA_SRC)/rvk_image.h
+bin/kudacc-rv: backends/rv/main.c src/codegen/rv_c.h src/rvmeta_contract.h \
+               $(RVCONTRACT_SRC) $(KUDA_SRC)/rvk_image.h
 	mkdir -p bin
-	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ backends/rv/main.c
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ backends/rv/main.c $(RVCONTRACT_SRC)
 
 bin/kudacc-nv: backends/nv/main.c src/kmeta.h src/kcaps.h src/kcaps.c \
-               $(NVCOMP)/nv_meta.h \
+               src/kmeta_contract.h $(CONTRACT_SRC) $(NVCOMP)/nv_meta.h \
                $(NVCOMP)/nv_backend.c $(NVCOMP)/nv_sass.c \
                $(NVCOMP)/nv_cubin.c $(NVCOMP)/nv_tex.c
 	mkdir -p bin
 	$(MAKE) -C $(NVCOMP) -f tests/host/Makefile.host compiler OUT=$(NVOUT)
 	$(HOST_CC) $(NVFLAGS) -std=gnu11 -c $(NVCOMP)/tests/host/host_support.c \
 	    -o $(NVOUT)/host_support.o
-	$(HOST_CXX) $(NVFLAGS) -std=gnu++17 -Isrc backends/nv/main.c src/kcaps.c \
+	$(HOST_CXX) $(NVFLAGS) -std=gnu++17 -Isrc backends/nv/main.c src/kcaps.c $(CONTRACT_SRC) \
 	    $(NVOUT)/host_support.o \
 	    $(NVOUT)/libbackend.a $(NVOUT)/libfrontend.a $(NVOUT)/libbackend.a \
 	    -pthread -lm -o $@
 
 bin/kudacc-qc: backends/qc/main.c src/kmeta.h src/kcaps.h src/kcaps.c \
-               $(QKUDA)/include/q8b_kuda_image.h
+               src/kmeta_contract.h $(CONTRACT_SRC) $(QKUDA)/include/q8b_kuda_image.h
 	mkdir -p bin
 	$(MAKE) -C $(FE) -f Makefile -f $(QADRENO)/shaders/host_deps.mk \
 	 HOST_SHADER_DIR=$(QADRENO)/shaders ARCH=aarch64 HW=qcom8gen3 PGL_G3D=yes \
@@ -127,12 +134,13 @@ bin/kudacc-qc: backends/qc/main.c src/kmeta.h src/kcaps.h src/kcaps.c \
 	 CFLAGS='$(QCFLAGS) -std=gnu11' CXXFLAGS='$(QCFLAGS) -std=gnu++17'
 	$(HOST_CC) $(QCFLAGS) -std=gnu11 -c $(QADRENO)/shaders/host_support.c \
 	 -o $(QCOUT)/host_support.o
-	$(HOST_CXX) $(QCFLAGS) -std=gnu++17 -Isrc backends/qc/main.c src/kcaps.c \
+	$(HOST_CXX) $(QCFLAGS) -std=gnu++17 -Isrc backends/qc/main.c src/kcaps.c $(CONTRACT_SRC) \
 	 $(QCOUT)/host_support.o \
 	 $(QCOUT)/libbackend.a $(QCOUT)/libfrontend.a $(QCOUT)/libbackend.a \
 	 -pthread -lm -o $@
 
-bin/kudacc-v3d: backends/v3d/main.c src/kmeta.h $(V3DKUDA)/include/v3d_kuda_image.h \
+bin/kudacc-v3d: backends/v3d/main.c src/kmeta.h src/kmeta_contract.h $(CONTRACT_SRC) \
+                $(V3DKUDA)/include/v3d_kuda_image.h \
                $(V3DCOMP)/v3d_backend.c $(V3DCOMP)/v3d_pglc.cpp $(V3DCOMP)/v3d_blob.c
 	mkdir -p bin
 	$(MAKE) -C $(FE) -f Makefile -f $(V3DKUDA)/tools/host_deps.mk \
@@ -148,7 +156,7 @@ bin/kudacc-v3d: backends/v3d/main.c src/kmeta.h $(V3DKUDA)/include/v3d_kuda_imag
 	 CFLAGS='$(V3DFLAGS) -std=gnu11' CXXFLAGS='$(V3DFLAGS) -std=gnu++17'
 	$(HOST_CC) $(V3DFLAGS) -std=gnu11 -c $(V3DKUDA)/tools/host_support.c \
 	 -o $(V3DOUT)/host_support.o
-	$(HOST_CXX) $(V3DFLAGS) -std=gnu++17 -Isrc backends/v3d/main.c \
+	$(HOST_CXX) $(V3DFLAGS) -std=gnu++17 -Isrc backends/v3d/main.c $(CONTRACT_SRC) \
 	 $(V3DOUT)/host_support.o \
 	 $(V3DOUT)/libbackend.a $(V3DOUT)/libfrontend.a $(V3DOUT)/libbackend.a \
 	 -pthread -lm -o $@
@@ -161,18 +169,42 @@ bin/test_scope: tests/test_scope.c $(KFE_SRC)
 	mkdir -p bin
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/test_scope.c $(KFE_SRC)
 
-bin/test_codegen: tests/test_codegen.c $(KFE_SRC) $(GEN_SRC)
+bin/test_codegen: tests/test_codegen.c $(KFE_SRC) $(GEN_SRC) $(CONTRACT_SRC) $(RVCONTRACT_SRC)
 	mkdir -p bin
-	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/test_codegen.c $(KFE_SRC) $(GEN_SRC)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/test_codegen.c $(KFE_SRC) $(GEN_SRC) $(CONTRACT_SRC) $(RVCONTRACT_SRC)
 
 bin/test_pack: tests/test_pack.c $(PACK_SRC) $(KUDA_SRC)/kfatbin.c $(KUDA_SRC)/fatbin.c
 	mkdir -p bin
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/test_pack.c $(PACK_SRC) \
 	    $(KUDA_SRC)/kfatbin.c $(KUDA_SRC)/fatbin.c
 
-bin/ops_coverage: tests/ops_coverage.c $(KFE_SRC) $(GEN_SRC)
+# semantic-contract suite: every rule C01..C15 passes on real codegen output
+# and is proven live by a targeted counterexample (mutation testing).
+bin/test_contract: tests/test_contract.c $(KFE_SRC) $(GEN_SRC) $(CONTRACT_SRC) $(RVCONTRACT_SRC) \
+                   src/kmeta_contract.h
 	mkdir -p bin
-	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/ops_coverage.c $(KFE_SRC) $(GEN_SRC)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/test_contract.c $(KFE_SRC) $(GEN_SRC) $(CONTRACT_SRC) $(RVCONTRACT_SRC)
+
+# RV semantic-contract suite: every rule R01..R12 passes on real rv_c output
+# and is proven live by a targeted counterexample (mutation testing).
+bin/test_rv_contract: tests/test_rv_contract.c $(KFE_SRC) $(GEN_SRC) $(CONTRACT_SRC) \
+                      $(RVCONTRACT_SRC) src/rvmeta_contract.h
+	mkdir -p bin
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/test_rv_contract.c $(KFE_SRC) $(GEN_SRC) $(CONTRACT_SRC) $(RVCONTRACT_SRC)
+
+# standalone contract checker for a .kmeta artifact (used by check-ops)
+bin/verify_kmeta: tests/verify_kmeta.c $(CONTRACT_SRC) src/kmeta_contract.h
+	mkdir -p bin
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/verify_kmeta.c $(CONTRACT_SRC)
+
+# standalone contract checker for an .rvmeta artifact (used by check-ops)
+bin/verify_rvmeta: tests/verify_rvmeta.c $(RVCONTRACT_SRC) src/rvmeta_contract.h
+	mkdir -p bin
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/verify_rvmeta.c $(RVCONTRACT_SRC)
+
+bin/ops_coverage: tests/ops_coverage.c $(KFE_SRC) $(GEN_SRC) $(CONTRACT_SRC) $(RVCONTRACT_SRC)
+	mkdir -p bin
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/ops_coverage.c $(KFE_SRC) $(GEN_SRC) $(CONTRACT_SRC) $(RVCONTRACT_SRC)
 
 # Host artifact verifiers: parse a kudacc cubin with the real kuda cubin_parse
 # (verify_multi) / validate an Adreno image against the qcom8gen3 loader contract
@@ -238,22 +270,26 @@ test-coverage: all
 test-kcaps: all
 	./tests/test_kcaps.sh
 
-check-ops: all bin/verify_multi bin/verify_q8b bin/verify_v3d test-coverage test-kcaps
+check-ops: all bin/verify_multi bin/verify_q8b bin/verify_v3d bin/verify_kmeta bin/verify_rvmeta test-coverage test-kcaps
 	mkdir -p bin/ops-check
-	cd bin/ops-check && $(CURDIR)/bin/kudacc --target gpu -keep \
+	cd bin/ops-check && $(CURDIR)/bin/kudacc --target all -keep \
 	 --expect $(OPS_EXPECT) -o ops.kfatbin $(OPS_ALL)
+	./bin/verify_kmeta bin/ops-check/ops_all.nv.kmeta
+	./bin/verify_kmeta bin/ops-check/ops_all.qc.kmeta
+	./bin/verify_kmeta bin/ops-check/ops_all.v3d.kmeta
+	./bin/verify_rvmeta bin/ops-check/ops_all.rvmeta
 	./bin/verify_multi bin/ops-check/ops_all.cubin bin/ops-check/ops_all.nv.kmeta \
 	 bin/ops-check/ops_all.nvreport
 	./bin/verify_q8b bin/ops-check/ops_all.q8b bin/ops-check/ops_all.qc.kmeta
-	cd bin/ops-check && $(CURDIR)/bin/kudacc --target raspi5 -keep \
-	 -o ops_v3d.kfatbin $(OPS_ALL)
 	./bin/verify_v3d bin/ops-check/ops_all.v3d bin/ops-check/ops_all.v3d.kmeta
 
-test: bin/test_kfe bin/test_scope bin/test_codegen bin/test_pack
+test: bin/test_kfe bin/test_scope bin/test_codegen bin/test_pack bin/test_contract bin/test_rv_contract
 	./bin/test_kfe
 	./bin/test_scope
 	./bin/test_codegen
 	./bin/test_pack
+	./bin/test_contract
+	./bin/test_rv_contract
 
 clean:
 	rm -rf bin

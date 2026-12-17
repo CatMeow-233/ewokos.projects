@@ -43,7 +43,7 @@ typedef struct {
     int          extern_c_depth;   /* open extern "C" { } blocks            */
     int          pending_reqd_wg[3];/* __launch_bounds__ awaiting its kernel */
     int          has_pending_wg;
-    struct { int line; int rows; int grid_stride; } pragmas[64]; /* pragma scan */
+    struct { int line; int rows; int grid_stride; char param[32]; } pragmas[64]; /* pragma scan */
     int          npragmas;
     /* ---- function templates (constant integer parameters only) ---------- */
     struct {
@@ -2400,6 +2400,18 @@ static void scan_pragmas(Parser *P, const char *source)
                 P->pragmas[P->npragmas].line = line;
                 P->pragmas[P->npragmas].rows = atoi(p);
                 P->pragmas[P->npragmas].grid_stride = 0;
+                P->pragmas[P->npragmas].param[0] = '\0';
+                /* optional row-count parameter name: the launcher sizes the
+                 * grid from that argument (one workgroup per N rows) */
+                while (isdigit((unsigned char)*p)) p++;
+                while (*p==' '||*p=='\t') p++;
+                if (isalpha((unsigned char)*p) || *p=='_') {
+                    int n = 0;
+                    while ((isalnum((unsigned char)*p) || *p=='_') &&
+                           n < 31)
+                        P->pragmas[P->npragmas].param[n++] = *p++;
+                    P->pragmas[P->npragmas].param[n] = '\0';
+                }
                 P->npragmas++;
             }
             s = p;
@@ -2434,6 +2446,9 @@ static void assign_pragmas(Parser *P)
         }
         if (best) {
             if (P->pragmas[i].rows) best->rows_per_group = P->pragmas[i].rows;
+            if (P->pragmas[i].rows && P->pragmas[i].param[0])
+                snprintf(best->rows_param, sizeof best->rows_param, "%s",
+                         P->pragmas[i].param);
             if (P->pragmas[i].grid_stride) best->grid_stride = 1;
         }
     }

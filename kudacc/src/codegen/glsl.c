@@ -36,6 +36,7 @@
  */
 #include "glsl.h"
 #include "../kfe/kfe_builtins.h"
+#include "../kmeta_contract.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -3668,6 +3669,12 @@ static int classify_params(gctx *c)
             a->binding = 0xffff;
             a->elem_base = (uint16_t)elem_kind(t.base, 1);
             m->scalar_count++;
+            /* "// q8b_rows_per_group N <param>": this argument is the row
+             * count the launcher sizes the dispatch grid from */
+            if (fn->rows_per_group && fn->rows_param[0] &&
+                fn->syms[i].name &&
+                strcmp(fn->syms[i].name, fn->rows_param) == 0)
+                a->flags |= KMETA_PARAM_ROWS;
         } else {
             DECLINE("vector/struct by-value kernel argument");
         }
@@ -3959,6 +3966,20 @@ uint8_t *kudacc_glsl_sidecar_ex(kfe_program *prog, size_t *out_bytes,
     }
     for (i = 0; i < nk; i++) free(texts[i]);
     free(recs); free(texts); free(lens);
+    recs = NULL; texts = NULL; lens = NULL; nk = 0;
+
+    /* Fail-closed producer gate: the sidecar must satisfy the semantic
+     * contract (kmeta_contract.h C01..C15) before any backend sees it. */
+    {
+        struct kmeta_contract_report rep;
+        if (kmeta_contract_check(out, total, &rep) != 0) {
+            char det[256];
+            kmeta_contract_format(&rep, det, sizeof det);
+            if (err && errsz)
+                snprintf(err, errsz, "kmeta contract violation: %s", det);
+            goto fail;
+        }
+    }
     if (out_bytes) *out_bytes = total;
     if (declines) *declines = dl; else free(dl);
     if (ndeclines) *ndeclines = nd;

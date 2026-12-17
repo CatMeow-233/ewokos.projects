@@ -221,9 +221,9 @@ void ShelfWidget::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 
 	/* header */
 	int ts = X::hidpiSize(26);
-	graph_draw_text_font(g, r.x + margin, r.y + X::hidpiSize(18), "书架",
+	graph_draw_text_font(g, r.x + margin, r.y + X::hidpiSize(18), "Library",
 			font, ts, p.ink);
-	string sub = fmt("%s  ·  %d 本  ·  点击封面开始阅读",
+	string sub = fmt("%s  ·  %d books  ·  Tap a cover to start reading",
 			_store->settings.shelfDir.c_str(), (int)_items.size());
 	graph_draw_text_font(g, r.x + margin, r.y + X::hidpiSize(54), sub.c_str(),
 			font, X::hidpiSize(12), p.faint);
@@ -233,22 +233,22 @@ void ShelfWidget::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 	int bs = X::hidpiSize(12);
 	int bx = r.x + r.w - margin;
 	int pad = X::hidpiSize(11), gap = X::hidpiSize(10);
-	_exitBtn = drawPill(g, font, "退出", bs,
-			bx - pillWidth(font, "退出", bs, pad), by, bh, pad, p.bar, p.barInk, p.line);
+	_exitBtn = drawPill(g, font, "Exit", bs,
+			bx - pillWidth(font, "Exit", bs, pad), by, bh, pad, p.bar, p.barInk, p.line);
 	bx = _exitBtn.x - gap;
 
 	const char* tname = themeName(_store->settings.theme);
-	string tl = fmt("主题·%s", tname);
+	string tl = fmt("Theme · %s", tname);
 	_themeBtn = drawPill(g, font, tl.c_str(), bs,
 			bx - pillWidth(font, tl.c_str(), bs, pad), by, bh, pad, p.bar, p.barInk, p.line);
 	bx = _themeBtn.x - gap;
 
-	_refreshBtn = drawPill(g, font, "刷新", bs,
-			bx - pillWidth(font, "刷新", bs, pad), by, bh, pad, p.bar, p.barInk, p.line);
+	_refreshBtn = drawPill(g, font, "Refresh", bs,
+			bx - pillWidth(font, "Refresh", bs, pad), by, bh, pad, p.bar, p.barInk, p.line);
 	bx = _refreshBtn.x - gap;
 
-	_importBtn = drawPill(g, font, "导入书籍", bs,
-			bx - pillWidth(font, "导入书籍", bs, pad), by, bh, pad, p.accent, 0xff2a2118, 0);
+	_importBtn = drawPill(g, font, "Import Books", bs,
+			bx - pillWidth(font, "Import Books", bs, pad), by, bh, pad, p.accent, 0xff2a2118, 0);
 
 	graph_fill_rect(g, r.x, r.y + headerH - 1, r.w, 1, p.line);
 
@@ -271,17 +271,17 @@ void ShelfWidget::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 			graph_fill_rect(g, cx + X::hidpiSize(14), cy - bh2/2 + i*X::hidpiSize(14),
 					bw - X::hidpiSize(28), 1, p.line);
 		}
-		const char* t1 = "书架还是空的";
+		const char* t1 = "Your shelf is empty";
 		uint32_t w1 = 0, h1 = 0;
 		font_text_size(t1, font, X::hidpiSize(18), &w1, &h1);
 		graph_draw_text_font(g, cx - (int)w1/2, cy + bh2/2 + X::hidpiSize(22), t1,
 				font, X::hidpiSize(18), p.ink);
-		const char* t2 = "把 txt / pdf 文件放进 /data/books，或点击下方按钮导入";
+		const char* t2 = "Put txt / pdf files into /data/books, or tap below to import";
 		uint32_t w2 = 0, h2 = 0;
 		font_text_size(t2, font, X::hidpiSize(12), &w2, &h2);
 		graph_draw_text_font(g, cx - (int)w2/2, cy + bh2/2 + X::hidpiSize(52), t2,
 				font, X::hidpiSize(12), p.faint);
-		const char* t3 = "导入书籍";
+		const char* t3 = "Import Books";
 		int epad = X::hidpiSize(18);
 		_emptyBtn = drawPill(g, font, t3, bs,
 				cx - pillWidth(font, t3, bs, epad)/2, cy + bh2/2 + X::hidpiSize(80),
@@ -322,12 +322,12 @@ void ShelfWidget::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 					font, X::hidpiSize(10), p.faint);
 		}
 		else if(_items[i].page > 0) {
-			string ps = fmt("读到第 %d 页", _items[i].page + 1);
+			string ps = fmt("Up to page %d", _items[i].page + 1);
 			graph_draw_text_font(g, c.x, py, ps.c_str(),
 					font, X::hidpiSize(10), p.faint);
 		}
 		else {
-			graph_draw_text_font(g, c.x, py, "未开始",
+			graph_draw_text_font(g, c.x, py, "Not started",
 					font, X::hidpiSize(10), p.faint);
 		}
 	}

@@ -609,6 +609,51 @@ static void enforce_coverage(const struct opts *o, const char *src,
     kcap_manifest_free(&man);
 }
 
+
+static void run_preprocess(const struct opts *o, const char *incdir,
+                           const char *out_path, int define_rv)
+{
+    const char *av[MAX_EXTRA + 26];
+    static char incflag[PATH_MAX + 4];
+    int n = 0, j, st;
+    struct opts run_o = *o;
+
+    av[n++] = "cc";
+    av[n++] = "-E";
+    /* -C keeps comments: the frontend lexes them away, but scan_pragmas
+     * reads launch-shaping pragmas (q8b_rows_per_group / v3d_grid_stride)
+     * from the preprocessed text, so they must survive preprocessing. */
+    av[n++] = "-C";
+    av[n++] = "-nostdinc";
+    av[n++] = "-x";
+    av[n++] = "c++";
+    av[n++] = "-D__CUDACC__";
+    av[n++] = "-DKUDACC";
+    /* ops sources gate their tensor-core (mma.sync) fast path on this.
+     * KUDACC_TENSOR=1 opts into the IMMA lowering instead. */
+    if (!getenv("KUDACC_TENSOR"))
+        av[n++] = "-DKUDACC_PORTABLE";
+    /* Distinguish the RV64+RVV/IME2 target from V3D-only portable workarounds
+     * (e.g. V3D lacks warp shuffle / __shared__ and uses 212B Q6_K word-loads). */
+    if (define_rv)
+        av[n++] = "-DKUDACC_RV";
+    snprintf(incflag, sizeof incflag, "-I%s", incdir);
+    av[n++] = incflag;
+    for (j = 0; j < o->nextra; j++) av[n++] = o->extra[j];
+    if (o->std) av[n++] = o->std;
+    av[n++] = o->input;
+    if (out_path) {
+        av[n++] = "-o";
+        av[n++] = out_path;
+    }
+    av[n] = NULL;
+    /* --dryrun still preprocesses (read-only analysis) so the frontend
+     * phases can run and the backend commands can be traced */
+    run_o.dryrun = 0;
+    st = run_cmd((char *const *)av, &run_o);
+    if (st != 0) die("preprocessing failed (%s -E)", "cc");
+}
+
 int main(int argc, char **argv)
 {
     struct opts o;
@@ -617,12 +662,12 @@ int main(int argc, char **argv)
     char nvpath[PATH_MAX], qcpath[PATH_MAX], rvpath[PATH_MAX + 16];
     char v3dpath[PATH_MAX];
     char work[PATH_MAX], base[128];
-    char pp[PATH_MAX];
+    char pp[PATH_MAX], rvpp[PATH_MAX];
     char defout[256];
-    uint8_t *src;
-    size_t src_n = 0;
+    uint8_t *src = NULL, *rv_src = NULL;
+    size_t src_n = 0, rv_src_n = 0;
     char err[512];
-    int st, t;
+    int st, t, want_gpu = 0, has_rvpp = 0;
     struct target_run tr[4];
 
     parse_args(argc, argv, &o);
@@ -669,6 +714,7 @@ int main(int argc, char **argv)
         if (!mkdtemp(work)) die("mkdtemp: %s", strerror(errno));
     }
     snprintf(pp, sizeof pp, "%s/%s.i", work, base);
+    snprintf(rvpp, sizeof rvpp, "%s/%s.rv.i", work, base);
     memset(tr, 0, sizeof tr);
     tr[0].want = o.want_nv; tr[0].name = "orin.nano";  tr[0].exe = nvpath;
     /* Desktop 450 is the design target but unreachable here: the vendored
@@ -695,61 +741,42 @@ int main(int argc, char **argv)
     for (t = 0; t < 4; t++) {
         const char *tag = t == 0 ? "nv" : t == 1 ? "qc" : t == 2 ? "v3d" : "rv";
         const char *ext = t == 0 ? "cubin" : t == 1 ? "q8b" : t == 2 ? "v3d" : "rvk";
-        snprintf(tr[t].sc_path, sizeof tr[t].sc_path, "%s/%s.%s.kmeta",
-                 work, base, tag);
+        if (t == 3)
+            snprintf(tr[t].sc_path, sizeof tr[t].sc_path, "%s/%s.rvmeta",
+                     work, base);
+        else
+            snprintf(tr[t].sc_path, sizeof tr[t].sc_path, "%s/%s.%s.kmeta",
+                     work, base, tag);
         snprintf(tr[t].rep_path, sizeof tr[t].rep_path, "%s/%s.%sreport",
                  work, base, tag);
         snprintf(tr[t].img_path, sizeof tr[t].img_path, "%s/%s.%s",
                  work, base, ext);
     }
 
+    want_gpu = o.want_nv || o.want_qc || o.want_v3d;
+
     /* phase 1: preprocess with the freestanding stub headers.  KUDA_SIM is
-     * deliberately NOT defined: kudacc always compiles the GPU branch. */
-    {
-        const char *av[MAX_EXTRA + 24];
-        int n = 0, j;
-        av[n++] = "cc";
-        av[n++] = "-E";
-        /* -C keeps comments: the frontend lexes them away, but scan_pragmas
-         * reads launch-shaping pragmas (q8b_rows_per_group / v3d_grid_stride)
-         * from the preprocessed text, so they must survive preprocessing. */
-        av[n++] = "-C";
-        av[n++] = "-nostdinc";
-        av[n++] = "-x";
-        av[n++] = "c++";
-        av[n++] = "-D__CUDACC__";
-        av[n++] = "-DKUDACC";
-        /* ops sources gate their tensor-core (mma.sync) fast path on this.
-         * KUDACC_TENSOR=1 opts into the IMMA lowering instead. */
-        if (!getenv("KUDACC_TENSOR"))
-            av[n++] = "-DKUDACC_PORTABLE";
-        {
-            static char incflag[PATH_MAX + 4];
-            snprintf(incflag, sizeof incflag, "-I%s", incdir);
-            av[n++] = incflag;
-        }
-        for (j = 0; j < o.nextra; j++) av[n++] = o.extra[j];
-        if (o.std) av[n++] = o.std;
-        av[n++] = o.input;
-        if (o.mode == MODE_E) {
-            if (o.output) { av[n++] = "-o"; av[n++] = o.output; }
-        } else {
-            av[n++] = "-o";
-            av[n++] = pp;
-        }
-        av[n] = NULL;
-        /* --dryrun still preprocesses (read-only analysis) so the frontend
-         * phases can run and the backend commands can be traced */
-        {
-            struct opts run_o = o;
-            run_o.dryrun = 0;
-            st = run_cmd((char *const *)av, &run_o);
-        }
-        if (st != 0) die("preprocessing failed (%s -E)", "cc");
-        if (o.mode == MODE_E) return 0;
+     * deliberately NOT defined: kudacc always compiles the GPU/device branch. */
+    if (o.mode == MODE_E) {
+        run_preprocess(&o, incdir, o.output, o.want_rv && !want_gpu);
+        return 0;
     }
 
-    src = read_file(pp, &src_n);
+    /* phase 2 + 3a: GPU targets (nv / qc / v3d) preprocess without KUDACC_RV */
+    if (want_gpu) {
+        run_preprocess(&o, incdir, pp, 0);
+        src = read_file(pp, &src_n);
+    }
+
+    /* phase 2 + 3b: RV always preprocesses + parses its own TU (with
+     * KUDACC_RV): the GLSL pass lowers device calls by rewriting the shared
+     * AST in place, so the RV pipeline must never consume the GPU tree. */
+    if (o.want_rv) {
+        const char *rv_pp_path = want_gpu ? rvpp : pp;
+        run_preprocess(&o, incdir, rv_pp_path, 1);
+        if (want_gpu) has_rvpp = 1;
+        rv_src = read_file(rv_pp_path, &rv_src_n);
+    }
 
     /* phases 2-4, per target: each requested target gets its own parse,
      * semantic AST, sidecar and lowering, then its own backend run.  Nothing
@@ -759,9 +786,11 @@ int main(int argc, char **argv)
         struct target_run *r = &tr[t];
         char notes[4096];
         const char *av[24];
+        const uint8_t *tsrc;
         if (!r->want) continue;
 
-        r->prog = kfe_parse((const char *)src, err, sizeof err);
+        tsrc = r->is_rv ? rv_src : src;
+        r->prog = kfe_parse((const char *)tsrc, err, sizeof err);
         if (!r->prog) die("%s: %s", o.input, err);
         if (r->prog->warnings)
             fprintf(stderr, "kudacc: %s: %s warnings (line numbers in "
@@ -848,7 +877,7 @@ backend:
                 die("%s", err);
         }
     }
-    if (!o.dryrun) enforce_coverage(&o, (const char *)src, tr);
+    if (!o.dryrun) enforce_coverage(&o, (const char *)(src ? src : rv_src), tr);
 
     /* phase 5: container + output */
     if (!o.output) {
@@ -914,6 +943,7 @@ backend:
     /* cleanup */
     if (!o.keep) {
         unlink(pp);
+        if (has_rvpp) unlink(rvpp);
         for (t = 0; t < 4; t++) {
             if (!tr[t].want) continue;
             unlink(tr[t].sc_path);
@@ -925,6 +955,7 @@ backend:
         fprintf(stderr, "# intermediates kept in %s\n", work);
     }
     free(src);
+    free(rv_src);
     for (t = 0; t < 4; t++) {
         free(tr[t].sc);
         free(tr[t].img);

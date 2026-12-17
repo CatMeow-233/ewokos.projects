@@ -14,6 +14,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "rv_c_internal.h"
+#include "../rvmeta_contract.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -294,6 +295,19 @@ uint8_t *kudacc_rv_sidecar(kfe_program *prog, size_t *out_size,
         memcpy(buf, &hdr, sizeof(hdr));
         memcpy(buf + sizeof(hdr), recs, rec_bytes);
         memcpy(buf + c_off, src.buf, src.len);
+        /* Fail-closed producer gate: the RV sidecar must satisfy the same
+         * contract discipline as the GPU kmeta waist (R01..R12) before the
+         * driver writes it; kudacc-rv re-checks the received bytes. */
+        {
+            struct rvmeta_contract_report rep;
+            if (rvmeta_contract_check(buf, total, &rep) != 0) {
+                char det[256];
+                rvmeta_contract_format(&rep, det, sizeof det);
+                snprintf(errbuf, errsz, "rvmeta contract violation: %s", det);
+                free(buf); free(src.buf); free(recs);
+                return NULL;
+            }
+        }
         *out_size = total;
         free(src.buf);
         free(recs);

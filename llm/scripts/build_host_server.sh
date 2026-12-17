@@ -12,7 +12,9 @@ if [ ! -f "$KUDA/cubin/ops.cubin" ]; then
     echo "llm host server: $KUDA/cubin/ops.cubin absent" >&2
     exit 1
 fi
-cc -x c -std=c99 -Wall -Wextra -O2 -DKUDA_SIM -DLLM_HOST -DLLM_SERVER_STANDALONE \
+# -ffp-contract=off: keep host FP rounding identical to the scalar kernel
+# reference (see build_host_llm.sh; arm64 -O2 otherwise fuses dots into FMAs).
+cc -x c -std=c99 -Wall -Wextra -O2 -ffp-contract=off -DKUDA_SIM -DLLM_HOST -DLLM_SERVER_STANDALONE \
    -Itests/host/shim \
    -Iinclude -I"$KUDA/include" -I"$KUDA/libs/kuda/src" -I"$KUDA/libs/kuda/ops" \
    -I"$SYS/basic/libs/tinyjson/include" \
