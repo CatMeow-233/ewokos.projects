@@ -1018,6 +1018,7 @@ extern "C" {
  * of 32. */
 // v3d_grid_stride
 #ifndef KUDACC_QC
+#ifdef KUDACC_RV
 __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
@@ -1057,6 +1058,20 @@ __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
             y[row] = acc;
     }
 }
+#else
+/* V3D CSD CL route: no warp shuffle, so the engine-contract q4k_gemv name
+ * carries the scalar one-thread-per-row word-dot body (the q4k_gemvr8s1
+ * form); the warp body above stays the RV path. */
+// v3d_grid_stride
+__global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
+                         int N, int K)
+{
+    int nb = K / 256;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N;
+         i += gridDim.x * blockDim.x)
+        y[i] = q4k_row_dot(W + (size_t)i * nb * 144, x, nb);
+}
+#endif /* KUDACC_RV */
 // v3d_grid_stride
 __global__ void q4k_gemvr8s1(const uint8_t *W, const float *x, float *y,
                              int N, int K)
