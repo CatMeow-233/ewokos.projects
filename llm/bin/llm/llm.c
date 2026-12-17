@@ -3681,6 +3681,15 @@ int main(int argc, char **argv)
         p.out_ids = out;
         p.n_out_ids = &nout;
         p.out_ids_cap = bench_tg;
+        /* LLM_SPEC=1: same opt-in lookup drafting as the generate path, so
+         * the bench can measure verified speculative decode throughput */
+        llm_lookup look;
+        memset(&look, 0, sizeof(look));
+        const char *bspec = getenv("LLM_SPEC");
+        if (bspec && bspec[0] == '1') {
+            p.draft = llm_draft_lookup;
+            p.draft_user = &look;
+        }
         llm_stats st;
         int rc = llm_generate_ids(e, ids, bench_pp, &p, &st);
         double pp_tps = st.prefill_ms > 0 ? st.prompt_tokens * 1000.0 / st.prefill_ms : 0.0;
@@ -3690,6 +3699,9 @@ int main(int argc, char **argv)
         printf("  load : %8.1f ms\n", load_ms);
         printf("  pp%-3d: %8.1f ms (%7.2f tok/s)\n", st.prompt_tokens, st.prefill_ms, pp_tps);
         printf("  tg%-3d: %8.1f ms (%7.2f tok/s)\n", st.decode_steps, st.decode_ms, tg_tps);
+        if (st.spec_drafts > 0)
+            printf("  spec : %d drafted %d accepted\n",
+                   st.spec_drafts, st.spec_accepted);
         fflush(stdout);
         free(ids);
         free(out);
@@ -3719,6 +3731,15 @@ int main(int argc, char **argv)
         p.out_ids = out;
         p.n_out_ids = &nout;
         p.out_ids_cap = gid_max;
+        /* LLM_SPEC=1: verified lookup drafting; the ids must stay bit-exact
+         * with the plain run (the verify path rejects every wrong draft) */
+        llm_lookup glook;
+        memset(&glook, 0, sizeof(glook));
+        const char *gspec = getenv("LLM_SPEC");
+        if (gspec && gspec[0] == '1') {
+            p.draft = llm_draft_lookup;
+            p.draft_user = &glook;
+        }
         llm_stats st;
         int rc = llm_generate_ids(e, ids, nid, &p, &st);
         printf("genids: rc=%d prompt=%d out=%d decode %.1f ms (%.2f tok/s)\n",
@@ -3728,6 +3749,9 @@ int main(int argc, char **argv)
                st.prefill_ms,
                st.prefill_ms > 0 ? nid * 1000.0 / st.prefill_ms : 0.0,
                st.decode_steps);
+        if (st.spec_drafts > 0)
+            printf("genids: spec %d drafted %d accepted\n",
+                   st.spec_drafts, st.spec_accepted);
         printf("genids: launch advisories=%lu\n", llm_launch_advisories());
         {
             unsigned long long db = gguf_read_bytes(), dn = gguf_read_ns();

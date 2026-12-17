@@ -1569,9 +1569,9 @@ __global__ void __launch_bounds__(64) q4k_gemv2(const uint8_t *W, const float *x
         __syncthreads();
         if (lane < 4u) {
             uint32_t sb = li * 4u + lane;
-            float pg0 = ((red[sb + 0u] + red[sb + 16u]) + (red[sb + 32u] + red[sb + 48u]));
+            float pg0 = (((red[sb + 0u] + red[sb + 16u]) + (red[sb + 32u] + red[sb + 48u])) + ((red[sb + 64u] + red[sb + 80u]) + (red[sb + 96u] + red[sb + 112u])));
             red[sb] = pg0;
-            float pg1 = ((red[512u + sb + 0u] + red[512u + sb + 16u]) + (red[512u + sb + 32u] + red[512u + sb + 48u]));
+            float pg1 = (((red[512u + sb + 0u] + red[512u + sb + 16u]) + (red[512u + sb + 32u] + red[512u + sb + 48u])) + ((red[512u + sb + 64u] + red[512u + sb + 80u]) + (red[512u + sb + 96u] + red[512u + sb + 112u])));
             red[512u + sb] = pg1;
         }
         __syncthreads();
