@@ -29,7 +29,8 @@ const struct kmeta_contract_rule kmeta_contract_rules[] = {
   "per record: glsl_bytes > 0, glsl_offset is the running 4-byte-aligned "
   "stride of (previous glsl_bytes + NUL), offset+bytes+NUL inside the "
   "payload, payload ends exactly at the last stride, and the text starts "
-  "with '#version 310 es'.",
+  "with a supported GLSL ES version header ('#version 310 es' or "
+  "'#version 320 es').",
   "the backend compiles exactly the shader the frontend emitted" },
 { "C03", "kernel identity",
   "name is NUL-terminated within KMETA_NAME_MAX, non-empty, and unique "
@@ -545,8 +546,10 @@ unsigned kmeta_contract_check(const uint8_t *sc, size_t n,
             if (text[r.glsl_bytes] != 0) {
                 viol(rep, "C02", name, "GLSL text not NUL-terminated");
                 framed = 0;
-            } else if (strncmp((const char *)text, "#version 310 es", 15)) {
-                viol(rep, "C02", name, "GLSL does not start with '#version 310 es'");
+            } else if (strncmp((const char *)text, "#version 310 es", 15) &&
+                       strncmp((const char *)text, "#version 320 es", 15)) {
+                viol(rep, "C02", name,
+                     "GLSL does not start with '#version 310 es' or '#version 320 es'");
                 framed = 0;
             }
         }

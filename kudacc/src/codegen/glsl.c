@@ -265,6 +265,17 @@ static int elem_kind(kfe_base b, int vec)
     }
 }
 
+/* storage bytes of the GLSL type tname emits: sub-32-bit CUDA types widen to
+ * 32-bit int/uint/float scalars, so a shared array of unsigned char occupies
+ * 4 bytes per element in the backend, not 1 */
+static uint32_t glsl_shared_bytes(const kfe_type *t)
+{
+    int v = t->vec > 0 ? t->vec : 1;
+    if (t->base == KFE_BOOL && v == 1) return 1u;
+    if (t->base == KFE_DOUBLE && s_fp64) return 8u * (uint32_t)v;
+    return 4u * (uint32_t)v;
+}
+
 /* GLSL SSBO element declaration name for a binding's element kind */
 static const char *ssbo_elem_name(int kind)
 {
@@ -3736,7 +3747,7 @@ char *kudacc_glsl_kernel(kfe_program *prog, kfe_function *kernel,
         uint32_t sh = 0;
         for (i = 0; i < c.nshared; i++) {
             kfe_type et = c.shared_type[i]; et.pointer = 0;
-            sh += (uint32_t)(type_bytes(&et) * c.shared_len[i]);
+            sh += glsl_shared_bytes(&et) * c.shared_len[i];
         }
         if (c.shfl_scratch) sh += (uint32_t)(4 * SHFL_SCRATCH_MAX);
         meta->shared_size = sh;
