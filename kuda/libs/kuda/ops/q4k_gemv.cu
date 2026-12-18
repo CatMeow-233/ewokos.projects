@@ -654,6 +654,164 @@ __device__ __forceinline__ void t4_run(const uint8_t *W0, float *y0, int N0,
     }
 }
 
+template<int SEG, int SINGLE>
+__device__ __forceinline__ void t4_packed(const uint8_t *W0, float *y0, int N0,
+                                          const uint8_t *W1, float *y1, int N1,
+                                          const uint8_t *W2, float *y2, int N2,
+                                          const float *x, int K)
+{
+    const int packed = 1;
+    __shared__ uint2 BT[SEG * 4 * 32];
+    __shared__ float X[SEG * 8];
+    __shared__ float XS[SEG];
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int nb = K / 256;
+    if ((((uintptr_t)W0 | (uintptr_t)W1 | (uintptr_t)W2 | (uintptr_t)x) & 15) != 0 ||
+        (blockDim.x & 31) != 0) {
+        int stride = gridDim.x * blockDim.x;
+        for (int i = tid; i < N0; i += stride)
+            y0[i] = q4kr_row_dot(W0, x, i, nb);
+        for (int i = tid; i < N1; i += stride)
+            y1[i] = q4kr_row_dot(W1, x, i, nb);
+        for (int i = tid; i < N2; i += stride)
+            y2[i] = q4kr_row_dot(W2, x, i, nb);
+        return;
+    }
+    int G0 = (N0 + 15) / 16, G1 = (N1 + 15) / 16, G2 = (N2 + 15) / 16;
+    int groups = G0 + G1 + G2;
+    if ((int)(blockIdx.x * (blockDim.x >> 5)) >= groups)
+        return;
+    float pw = t == 0 ? 1.0f : t == 1 ? 256.0f : t == 2 ? 65536.0f : 16777216.0f;
+    int zero = 0;
+    if (nb == 0) {
+        for (int i = tid; i < N0; i += nw * 32) y0[i] = 0.0f;
+        for (int i = tid; i < N1; i += nw * 32) y1[i] = 0.0f;
+        for (int i = tid; i < N2; i += nw * 32) y2[i] = 0.0f;
+        return;
+    }
+    for (int sb0 = 0; sb0 < nb; sb0 += SEG) {
+        int ns = nb - sb0 < SEG ? nb - sb0 : SEG;
+        const float *xs0 = x + sb0 * 256;
+        for (int b = threadIdx.x >> 5; b < ns; b += blockDim.x >> 5) {
+            const float4 *ptr = (const float4 *)(xs0 + b * 256 + lane * 8);
+            float4 lo = ptr[0], hi = ptr[1];
+            float v[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+            float m = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; i++) m = fmaxf(m, fabsf(v[i]));
+            #pragma unroll
+            for (int h = 16; h; h >>= 1)
+                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, h));
+            float qs = m > 0.0f ? T4_LIM / m : 0.0f;
+            float u0 = (lo.x + lo.y) + (lo.z + lo.w);
+            float u1 = (hi.x + hi.y) + (hi.z + hi.w);
+            /* Only lane 0 of each quartet writes the ordered float4 sum. */
+            float sum = u0 + u1;
+            #pragma unroll
+            for (int i = 1; i < 4; i++) {
+                sum += __shfl_xor_sync(0xffffffffu, u0, i);
+                sum += __shfl_xor_sync(0xffffffffu, u1, i);
+            }
+            if (t == 0) X[b * 8 + g] = sum;
+            if (lane == 0) XS[b] = m / T4_LIM;
+            /* Adjacent 32-value groups carry opposite nibbles of each digit. */
+            int odd = g & 1;
+            uint32_t digits[8];
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                uint32_t a = ((uint32_t)__float2int_rn(v[i] * qs) + 0x88888888u) ^ 0x88888888u;
+                uint32_t d = __shfl_xor_sync(0xffffffffu, a, 4);
+                digits[i] = odd ? ((d >> 4) & 0x0f0f0f0fu) | (a & 0xf0f0f0f0u) :
+                                  (a & 0x0f0f0f0fu) | ((d << 4) & 0xf0f0f0f0u);
+            }
+            #pragma unroll
+            for (int n = 0; n < 4; n++) {
+                uint32_t sel = (uint32_t)n | ((uint32_t)(4 + n) << 4);
+                uint32_t b0 = __byte_perm(__byte_perm(digits[0], digits[1], sel),
+                                          __byte_perm(digits[2], digits[3], sel), 0x5410u);
+                uint32_t b1 = __byte_perm(__byte_perm(digits[4], digits[5], sel),
+                                          __byte_perm(digits[6], digits[7], sel), 0x5410u);
+                BT[(b * 4 + (lane >> 3)) * 32 + n * 8 + (lane & 7)] = make_uint2(b0, b1);
+            }
+        }
+        __syncthreads();
+        for (int rg = warp; rg < groups; rg += nw) {
+            const uint8_t *W = W0;
+            int lg = rg;
+            if (!SINGLE) {
+                if (lg >= G0) {
+                    lg -= G0; W = W1;
+                    if (lg >= G1) {
+                        lg -= G1; W = W2;
+                    }
+                }
+            }
+            float ra0 = 0.0f, ra1 = 0.0f;
+            for (int b = 0; b < ns; b++) {
+                const uint8_t *B0, *B1;
+                uint4 h0, h1;
+                const uint8_t *G = W + ((size_t)lg * nb + sb0 + b) * 2304;
+                h0 = *((const uint4 *)G + g);
+                h1 = *((const uint4 *)G + g + 8);
+                B0 = G + 256 + lane * 8;
+                B1 = B0 + 256;
+                int acc0 = 0, acc1 = 0;
+                T4_PAIR(0);
+                T4_PAIR(1);
+                T4_PAIR(2);
+                T4_PAIR(3);
+                float xa = X[b * 8 + 2 * t], xb = X[b * 8 + 2 * t + 1];
+                uint32_t ms0 = t4_msrc(h0, t), ms1 = t4_msrc(h1, t);
+                float mt0 = t4_minf(ms0, t, 0) * xa + t4_minf(ms0, t, 1) * xb;
+                float mt1 = t4_minf(ms1, t, 0) * xa + t4_minf(ms1, t, 1) * xb;
+                float sc = XS[b] * pw;
+                ra0 += qk_h2f_hw(h0.x & 0xffffu) * (sc * (float)acc0) -
+                       qk_h2f_hw(h0.x >> 16) * mt0;
+                ra1 += qk_h2f_hw(h1.x & 0xffffu) * (sc * (float)acc1) -
+                       qk_h2f_hw(h1.x >> 16) * mt1;
+            }
+            ra0 += __shfl_xor_sync(0xffffffffu, ra0, 1);
+            ra0 += __shfl_xor_sync(0xffffffffu, ra0, 2);
+            ra1 += __shfl_xor_sync(0xffffffffu, ra1, 1);
+            ra1 += __shfl_xor_sync(0xffffffffu, ra1, 2);
+            if (t == 0) {
+                int i0 = lg * 16 + g, i1 = i0 + 8;
+                if (SINGLE || rg < G0) {
+                    if (i0 < N0) {
+                        if (sb0 == 0) y0[i0] = 0.0f + ra0;
+                        else y0[i0] += ra0;
+                    }
+                    if (i1 < N0) {
+                        if (sb0 == 0) y0[i1] = 0.0f + ra1;
+                        else y0[i1] += ra1;
+                    }
+                } else if (rg < G0 + G1) {
+                    if (i0 < N1) {
+                        if (sb0 == 0) y1[i0] = 0.0f + ra0;
+                        else y1[i0] += ra0;
+                    }
+                    if (i1 < N1) {
+                        if (sb0 == 0) y1[i1] = 0.0f + ra1;
+                        else y1[i1] += ra1;
+                    }
+                } else {
+                    if (i0 < N2) {
+                        if (sb0 == 0) y2[i0] = ns == nb ? ra0 : 0.0f + ra0;
+                        else y2[i0] += ra0;
+                    }
+                    if (i1 < N2) {
+                        if (sb0 == 0) y2[i1] = ns == nb ? ra1 : 0.0f + ra1;
+                        else y2[i1] += ra1;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 /* T x-columns against one weight read (packed layout).  The A operands (raw
  * quant words) and the per-sub-block scales of a 16-row group are fetched once
  * and reused for every column; only the B operand (that column's radix-16
@@ -2214,7 +2372,7 @@ __global__ void q4k_gemv3(const uint8_t *W0, float *y0, int N0,
 __global__ void q4k_gemvr(const uint8_t *W, const float *x, float *y,
                           int N, int K)
 {
-    t4_run<32, 1>(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K, 1, NULL, 0, NULL);
+    t4_packed<32, 1>(W, y, N, NULL, NULL, 0, NULL, NULL, 0, x, K);
 }
 
 __global__ void q4k_gemv3r(const uint8_t *W0, float *y0, int N0,
@@ -2222,7 +2380,7 @@ __global__ void q4k_gemv3r(const uint8_t *W0, float *y0, int N0,
                            const uint8_t *W2, float *y2, int N2,
                            const float *x, int K)
 {
-    t4_run<32, 1>(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K, 1, NULL, 0, NULL);
+    t4_packed<32, 0>(W0, y0, N0, W1, y1, N1, W2, y2, N2, x, K);
 }
 
 __global__ void q4k_gemv3r_rope(const uint8_t *W0, float *y0, int N0,

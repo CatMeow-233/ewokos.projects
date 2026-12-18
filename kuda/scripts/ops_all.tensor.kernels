@@ -51,12 +51,12 @@ iq1s_gemv                        emit                       emit
 iq1m_gemv                        emit                       emit
 iq4xs_gemv                       emit                       emit
 iq4nl_gemv                       emit                       emit
-q4k_gemv3r_rope_an               diverge:fp_residual        decline:inline_ptx
-q4k_gemv3r_rope_an_2560          diverge:fp_residual        decline:inline_ptx
-q4q6k_gemv3r_rope_an             diverge:fp_residual        decline:inline_ptx
-q4q6k_gemv3r_rope_an_2560        diverge:fp_residual        decline:inline_ptx
-q4k_ffn_an                       emit                       decline:inline_ptx
-q4k_ffn_an_2560                  emit                       decline:inline_ptx
+q4k_gemv3r_rope_an               diverge:fp_residual        decline:preprocess
+q4k_gemv3r_rope_an_2560          diverge:fp_residual        decline:preprocess
+q4q6k_gemv3r_rope_an             diverge:fp_residual        decline:preprocess
+q4q6k_gemv3r_rope_an_2560        diverge:fp_residual        decline:preprocess
+q4k_ffn_an                       emit                       decline:preprocess
+q4k_ffn_an_2560                  emit                       decline:preprocess
 q4k_row                          emit                       emit
 q4k_rowr                         emit                       emit
 q6k_row                          emit                       emit
@@ -91,3 +91,7 @@ tiled_gemm                       decline:aggregate_ptr      decline:aggregate_pt
 wmma_gemm                        decline:dynamic_shared     decline:dynamic_shared
 tf32rate_gemm                    decline:aggregate_ptr      decline:aggregate_ptr
 atomic_hist                      emit                       emit
+q4k_qk_rope_an                   decline:preprocess         emit
+q4k_qk_an                        decline:preprocess         emit
+q6k_gemv_an                      decline:preprocess         emit
+q4q6k_ffn_an                     decline:preprocess         emit

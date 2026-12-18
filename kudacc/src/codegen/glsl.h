@@ -21,6 +21,7 @@ void kudacc_glsl_set_fp64(int on);
 
 /* Select __byte_perm support: only the NV backend lowers the prmt intrinsic. */
 void kudacc_glsl_set_prmt(int on);
+void kudacc_glsl_set_word_index(int on);
 
 /* Emit GLSL for one kernel.  Returns malloc'd shader text (caller frees) or
  * NULL with a diagnostic in err.  Fills *meta (name, params, local_size,

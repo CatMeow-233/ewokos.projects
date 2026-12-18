@@ -156,6 +156,18 @@ __device__ __forceinline__ float gqa_block_reduce(float v, float *red, int is_ma
     return red[0];
 }
 
+#ifndef KUDACC_PORTABLE
+__device__ static inline float gqa_v8(const float *sc, const float *V, int p,
+                                       int vb, int vs, float acc)
+{
+    acc += ((sc[p] * V[vb] + sc[p + 1] * V[vb + vs]) +
+            (sc[p + 2] * V[vb + 2 * vs] + sc[p + 3] * V[vb + 3 * vs]));
+    acc += ((sc[p + 4] * V[vb + 4 * vs] + sc[p + 5] * V[vb + 5 * vs]) +
+            (sc[p + 6] * V[vb + 6 * vs] + sc[p + 7] * V[vb + 7 * vs]));
+    return acc;
+}
+#endif
+
 __device__ static void gqa_body(const float *q, const float *K,
                                 const float *V, float *out, int heads,
                                 int kv_heads, int hd, int plen,
@@ -253,11 +265,40 @@ __device__ static void gqa_body(const float *q, const float *K,
                 s += kp[d] * qh[d];
 #else
             int d = 0;
-            for (; d + 8 <= hd; d += 8)
-                s += (((kp[d] * qh[d] + kp[d + 1] * qh[d + 1]) +
-                       (kp[d + 2] * qh[d + 2] + kp[d + 3] * qh[d + 3])) +
-                      ((kp[d + 4] * qh[d + 4] + kp[d + 5] * qh[d + 5]) +
-                       (kp[d + 6] * qh[d + 6] + kp[d + 7] * qh[d + 7])));
+            if ((hd & 3) == 0 && (((uintptr_t)q | (uintptr_t)K) & 15) == 0) {
+                size_t k4 = ((size_t)p * kv_heads + kvh) * (hd >> 2);
+                size_t q4 = (size_t)h * (hd >> 2);
+                int u = 0;
+                for (; u + 4 <= (hd >> 2); u += 4) {
+                    float4 a = ((const float4 *)K)[k4 + u];
+                    float4 b = ((const float4 *)q)[q4 + u];
+                    float4 c = ((const float4 *)K)[k4 + u + 1];
+                    float4 e = ((const float4 *)q)[q4 + u + 1];
+                    s += (((a.x * b.x + a.y * b.y) + (a.z * b.z + a.w * b.w)) +
+                          ((c.x * e.x + c.y * e.y) + (c.z * e.z + c.w * e.w)));
+                    a = ((const float4 *)K)[k4 + u + 2];
+                    b = ((const float4 *)q)[q4 + u + 2];
+                    c = ((const float4 *)K)[k4 + u + 3];
+                    e = ((const float4 *)q)[q4 + u + 3];
+                    s += (((a.x * b.x + a.y * b.y) + (a.z * b.z + a.w * b.w)) +
+                          ((c.x * e.x + c.y * e.y) + (c.z * e.z + c.w * e.w)));
+                }
+                if (u + 2 <= (hd >> 2)) {
+                    float4 a = ((const float4 *)K)[k4 + u];
+                    float4 b = ((const float4 *)q)[q4 + u];
+                    float4 c = ((const float4 *)K)[k4 + u + 1];
+                    float4 e = ((const float4 *)q)[q4 + u + 1];
+                    s += (((a.x * b.x + a.y * b.y) + (a.z * b.z + a.w * b.w)) +
+                          ((c.x * e.x + c.y * e.y) + (c.z * e.z + c.w * e.w)));
+                }
+                d = hd & ~7;
+            } else {
+                for (; d + 8 <= hd; d += 8)
+                    s += (((kp[d] * qh[d] + kp[d + 1] * qh[d + 1]) +
+                           (kp[d + 2] * qh[d + 2] + kp[d + 3] * qh[d + 3])) +
+                          ((kp[d + 4] * qh[d + 4] + kp[d + 5] * qh[d + 5]) +
+                           (kp[d + 6] * qh[d + 6] + kp[d + 7] * qh[d + 7])));
+            }
             for (; d < hd; d++)
                 s += kp[d] * qh[d];
 #endif
@@ -291,6 +332,18 @@ __device__ static void gqa_body(const float *q, const float *K,
             float acc = 0.0f;
             int vb = kvh * hd + d;
             int p = 0;
+            if (vs == 512) {
+                for (; p + 8 <= plen; p += 8) {
+                    acc = gqa_v8(sc, V, p, vb, 512, acc);
+                    vb += 8 * 512;
+                }
+            }
+            if (vs == 1024) {
+                for (; p + 8 <= plen; p += 8) {
+                    acc = gqa_v8(sc, V, p, vb, 1024, acc);
+                    vb += 8 * 1024;
+                }
+            }
             for (; p + 4 <= plen; p += 4) {
                 acc += ((sc[p] * V[vb] + sc[p + 1] * V[vb + vs]) +
                         (sc[p + 2] * V[vb + 2 * vs] + sc[p + 3] * V[vb + 3 * vs]));
@@ -822,7 +875,7 @@ __device__ static inline int gqa3_fast(const float *q, const float *K,
 #ifndef KUDA_SIM
 }   /* templates need C++ linkage */
 
-template<int G>
+template<int G, int full>
 __device__ __forceinline__ void gqa3_run(const float *q, const float *K,
                                          const float *V, float *out,
                                          int kv_heads, int hd, int plen,
@@ -832,16 +885,23 @@ __device__ __forceinline__ void gqa3_run(const float *q, const float *K,
     int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     int W = blockDim.x >> 5;
     int nd = hd >> 2;
-    int hs = nd <= 16 ? 2 : 1;          /* position streams per warp */
+    int hs = full ? 1 : (nd <= 16 ? 2 : 1);  /* position streams per warp */
     int lw = 32 / hs;
     int li = lane & (lw - 1), half = hs == 2 ? lane >> 4 : 0;
-    int act = li < nd;
+    int act = full ? 1 : li < nd;
+    /* A predicated expression may issue the load before selecting its result. */
+    int col = li & -act;
     int S = W * hs;
     float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 qv[G], a[G];
     float m[G], l[G];
     for (int g = 0; g < G; g++) {
-        qv[g] = act ? ((const float4 *)(q + (size_t)(kvh * G + g) * hd))[li] : z4;
+        if (full)
+            qv[g] = ((const float4 *)q)[(size_t)kvh * G * 32 + lane + g * 32];
+        else
+            qv[g] = act ? ((const float4 *)(q + (size_t)(kvh * G + g) * hd))[col] : z4;
+    }
+    for (int g = 0; g < G; g++) {
         a[g] = z4;
         m[g] = GQA3_NEG;
         l[g] = 0.0f;
@@ -851,12 +911,19 @@ __device__ __forceinline__ void gqa3_run(const float *q, const float *K,
     /* the trip count depends on the warp only: both halves stay converged
      * for the shuffles, a half past the end idles on a neutral update */
     for (int p0 = wid * hs; p0 < plen; p0 += S) {
-        int p = p0 + half;
+        int p = full ? p0 : p0 + half;
         int ok = p < plen;
         float4 k0 = z4, v0 = z4;
-        if (act && ok) {
-            k0 = ((const float4 *)(Kh + (size_t)p * row))[li];
-            v0 = ((const float4 *)(Vh + (size_t)p * row))[li];
+        if (full) {
+            size_t at = ((size_t)p0 * kv_heads + kvh) * 32 + lane;
+            k0 = ((const float4 *)K)[at];
+            v0 = ((const float4 *)V)[at];
+        } else {
+            int pos = ok ? p : p0;
+            if (act && ok) {
+                k0 = ((const float4 *)(Kh + (size_t)pos * row))[col];
+                v0 = ((const float4 *)(Vh + (size_t)pos * row))[col];
+            }
         }
         float s[G];
         for (int g = 0; g < G; g++)
@@ -865,13 +932,19 @@ __device__ __forceinline__ void gqa3_run(const float *q, const float *K,
         for (int o = lw >> 1; o; o >>= 1)
             for (int g = 0; g < G; g++)
                 s[g] += __shfl_xor_sync(0xffffffffu, s[g], o);
+        float score[G], delta[G], arg[G], prob[G];
+        for (int g = 0; g < G; g++)
+            score[g] = s[g] * scale;
+        for (int g = 0; g < G; g++)
+            delta[g] = score[g] - m[g];
+        for (int g = 0; g < G; g++)
+            arg[g] = -fabsf(delta[g]);
+        for (int g = 0; g < G; g++)
+            prob[g] = expf(arg[g]);
         for (int g = 0; g < G; g++) {
-            /* one of exp(m - max), exp(s - max) is exp(0) */
-            float sg = s[g] * scale;
-            float d = sg - m[g];
-            float t = expf(-fabsf(d));
+            float sg = score[g], d = delta[g], t = prob[g];
             float r = d > 0.0f ? t : 1.0f, e = d > 0.0f ? 1.0f : t;
-            if (!ok) {
+            if (!full && !ok) {
                 r = 1.0f;
                 e = 0.0f;
                 sg = m[g];
@@ -884,8 +957,8 @@ __device__ __forceinline__ void gqa3_run(const float *q, const float *K,
             m[g] = fmaxf(m[g], sg);
         }
     }
-    if (hs == 2) {
-        for (int g = 0; g < G; g++) {
+    for (int g = 0; g < G; g++) {
+        if (!full && hs == 2) {
             float mo = __shfl_xor_sync(0xffffffffu, m[g], 16);
             float lo = __shfl_xor_sync(0xffffffffu, l[g], 16);
             float ox = __shfl_xor_sync(0xffffffffu, a[g].x, 16);
@@ -925,7 +998,21 @@ __device__ __forceinline__ void gqa3_run(const float *q, const float *K,
     for (int i = tid; i < G * hd; i += blockDim.x) {
         int g = i / hd, d = i - g * hd;
         float acc = 0.0f, L = 0.0f;
-        for (int w = 0; w < W; w++) {
+        int w = 0;
+        if (full) {
+            int rb = 2 * WG + g, lb = WG + g, ab = ((3 * WG + 3) & ~3) + i;
+            for (; w + 5 <= W; w += 5) {
+                for (int j = 0; j < 5; j++) {
+                    float r = sm[rb + j * G];
+                    acc += r * sm[ab + j * G * hd];
+                    L += r * sm[lb + j * G];
+                }
+                rb += 5 * G;
+                lb += 5 * G;
+                ab += 5 * G * hd;
+            }
+        }
+        for (; w < W; w++) {
             float r = rr[w * G + g];
             acc += r * pa[(size_t)(w * G + g) * hd + d];
             L += r * pl[w * G + g];
@@ -1035,13 +1122,17 @@ __global__ void attention_decode_gqa3(const float *q, const float *K,
 #else
     switch (heads / kv_heads) {
     case 1:
-        gqa3_run<1>(q, K, V, out, kv_heads, hd, plen, scale, sm);
+        gqa3_run<1, 0>(q, K, V, out, kv_heads, hd, plen, scale, sm);
         break;
     case 2:
-        gqa3_run<2>(q, K, V, out, kv_heads, hd, plen, scale, sm);
+        gqa3_run<2, 0>(q, K, V, out, kv_heads, hd, plen, scale, sm);
         break;
     default:
-        gqa3_run<4>(q, K, V, out, kv_heads, hd, plen, scale, sm);
+        if (hd == 128) {
+            gqa3_run<4, 1>(q, K, V, out, kv_heads, hd, plen, scale, sm);
+        } else {
+            gqa3_run<4, 0>(q, K, V, out, kv_heads, hd, plen, scale, sm);
+        }
         break;
     }
 #endif

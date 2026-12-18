@@ -878,6 +878,7 @@ int main(int argc, char **argv)
         }
         kudacc_glsl_set_fp64(r->fp64);
         kudacc_glsl_set_prmt(r->has_prmt);
+        kudacc_glsl_set_word_index(t != 0);
         r->sc = kudacc_glsl_sidecar_ex(r->prog, &r->sc_n, err, sizeof err,
                                        &r->declines, &r->ndeclines,
                                        notes, sizeof notes, r->profile);

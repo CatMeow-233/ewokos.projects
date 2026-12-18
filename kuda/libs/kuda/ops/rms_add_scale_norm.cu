@@ -102,6 +102,53 @@ __global__ void rms_add_scale_norm(const float *x, const float *gamma,
     float *y2r = y2 + (size_t)row * cols;
     int tid = threadIdx.x;
     __shared__ float red[32];
+#if !defined(KUDACC_PORTABLE) && !defined(KUDACC_QC) && !defined(KUDACC_RV)
+    if (blockDim.x == 64 && cols == 2560) {
+        float v[40];
+        float ss = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 40; i++)
+            v[i] = xr[tid + i * 64];
+        #pragma unroll
+        for (int i = 0; i < 40; i++)
+            ss += v[i] * v[i];
+        float inv = rsqrtf(rasn_block_sum(ss, red) / (float)cols + eps);
+        float sc = s[0], ss2 = 0.0f;
+        #pragma unroll
+        for (int p = 0; p < 40; p += 10) {
+            float g[10], a[10];
+            #pragma unroll
+            for (int u = 0; u < 10; u++) {
+                int j = tid + (p + u) * 64;
+                g[u] = gamma[j];
+                a[u] = rr[j];
+            }
+            #pragma unroll
+            for (int u = 0; u < 10; u++) {
+                int i = p + u;
+                float w = a[u] + g[u] * v[i] * inv;
+                w *= sc;
+                v[i] = w;
+                ss2 += w * w;
+                yr[tid + i * 64] = w;
+            }
+        }
+        float inv2 = rsqrtf(rasn_block_sum(ss2, red) / (float)cols + eps);
+        #pragma unroll
+        for (int p = 0; p < 40; p += 10) {
+            float g[10];
+            #pragma unroll
+            for (int u = 0; u < 10; u++)
+                g[u] = g2[tid + (p + u) * 64];
+            #pragma unroll
+            for (int u = 0; u < 10; u++) {
+                int i = p + u;
+                y2r[tid + i * 64] = g[u] * v[i] * inv2;
+            }
+        }
+        return;
+    }
+#endif
     float ss = 0.0f;
     for (int j = tid; j < cols; j += blockDim.x) {
         float v = xr[j];

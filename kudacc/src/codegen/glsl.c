@@ -178,6 +178,10 @@ static int s_fp64_target; /* the target's backend capability */
 static int s_prmt = 1;
 void kudacc_glsl_set_prmt(int on) { s_prmt = on ? 1 : 0; }
 
+/* IR3 vectorizes word indices; NV combines byte offsets into wide loads. */
+static int s_word_index = 1;
+void kudacc_glsl_set_word_index(int on) { s_word_index = on; }
+
 /* Map to the GLSL value type name.  64-bit types are narrowed to 32 bits
  * because no int64/fp64 lowering path exists yet (kcaps compiler=0).  The
  * narrowing is recorded in c->narrow and reported per kernel, so it is an
@@ -753,7 +757,7 @@ static int emit_ba(gctx *c, kfe_expr *base, kfe_expr *index, int esz)
  * redundant shift pair. */
 static int ptr_align4(gctx *c, kfe_expr *e, int depth)
 {
-    if (!e || depth > 12) return 0;
+    if (!s_word_index || !e || depth > 12) return 0;
     if (e->kind == E_CONST_INT) return (e->li & 3) == 0;
     if (e->kind == E_CAST || (e->kind == E_COMPOUND && e->ninit == 1 && e->init[0]))
         return ptr_align4(c, e->kind == E_CAST ? e->a : e->init[0], depth + 1);
@@ -863,7 +867,7 @@ static int word_form_emit(gctx *c, kfe_expr *e, int depth)
     if (e->kind == E_TERNARY) {
         if (!ptr_align4(c, e->b, 0) || !ptr_align4(c, e->c, 0)) return -1;
         gf(c, "(");
-        if (eexpr(c, e->a) != 0) return -1;
+        if (econd(c, e->a) != 0) return -1;
         gf(c, " ? ");
         if (word_form_emit(c, e->b, depth + 1) != 0) return -1;
         gf(c, " : ");
@@ -944,24 +948,6 @@ static int emit_wi(gctx *c, kfe_expr *base, kfe_expr *index)
     return emit_ba(c, base, index, 4);
 }
 
-static int emit_wi_rd(gctx *c, kfe_expr *base, kfe_expr *index,
-                      const char *ba_tmp)
-{
-    if (c->rd_guard) gf(c, "((%s) ? (", c->rd_guard);
-    if (ba_tmp && c->wi_override) {
-        gf(c, "%s", ba_tmp);
-    } else if (!ba_tmp && ptr_align4(c, base, 0)) {
-        if (emit_wi(c, base, index) != 0) return -1;
-    } else if (ba_tmp) {
-        gf(c, "%s / 4u", ba_tmp);
-    } else {
-        if (emit_ba(c, base, index, 4) != 0) return -1;
-        gf(c, " / 4u");
-    }
-    if (c->rd_guard) gf(c, ") : 0u)");
-    return 0;
-}
-
 /* read a pointee of type `pt` (pointer stripped) at byte address of `base`
  * plus `index` elements.  shref >= 0: the pointer targets __shared__ array
  * `shref` (direct element index); otherwise SSBO `binding`.  When ba_tmp is
@@ -1026,6 +1012,26 @@ static int emit_ba_rd(gctx *c, kfe_expr *base, kfe_expr *index, int esz,
     if (c->rd_guard) gf(c, "((%s) ? (", c->rd_guard);
     if (ba_tmp) gf(c, "%s", ba_tmp);
     else if (emit_ba(c, base, index, esz) != 0) return -1;
+    if (c->rd_guard) gf(c, ") : 0u)");
+    return 0;
+}
+
+static int emit_wi_rd(gctx *c, kfe_expr *base, kfe_expr *index,
+                      const char *ba_tmp)
+{
+    if (!s_word_index) {
+        if (emit_ba_rd(c, base, index, 4, ba_tmp) != 0) return -1;
+        gf(c, " / 4u");
+        return 0;
+    }
+    if (c->rd_guard) gf(c, "((%s) ? (", c->rd_guard);
+    if (ba_tmp) gf(c, "%s%s", ba_tmp, c->wi_override ? "" : " / 4u");
+    else if (ptr_align4(c, base, 0)) {
+        if (emit_wi(c, base, index) != 0) return -1;
+    } else {
+        if (emit_ba(c, base, index, 4) != 0) return -1;
+        gf(c, " / 4u");
+    }
     if (c->rd_guard) gf(c, ") : 0u)");
     return 0;
 }
@@ -1120,27 +1126,22 @@ static int emit_ptr_read(gctx *c, int binding, kfe_expr *base, kfe_expr *index,
     }
     if (pt.base == KFE_FLOAT && pt.vec == 4) {
         int k;
-        kfe_expr i4, *c4 = NULL, *ip = index;
-        if (index) {
-            /* a float4 element spans 16 bytes = 4 words: scale the element
-             * index before the whole-word lowering (esz 4) below */
-            c4 = (kfe_expr *)calloc(1, sizeof(*c4));
-            if (!c4) DECLINE("out of memory (float4 index)");
-            c4->kind = E_CONST_INT; c4->li = 4; c4->type = index->type;
-            c4->sym = -1;
-            i4.kind = E_BINOP; i4.op = OP_MUL; i4.a = index; i4.b = c4;
-            i4.c = NULL; i4.type = index->type; i4.sym = -1;
-            ip = &i4;
-        }
+        kfe_expr four = { .kind = E_CONST_INT, .li = 4, .sym = -1 };
+        kfe_expr scaled = { .kind = E_BINOP, .op = OP_MUL, .a = index, .b = &four, .sym = -1 };
+        if (index) four.type = scaled.type = index->type;
         gf(c, "vec4(");
         for (k = 0; k < 4; k++) {
             if (k) gf(c, ", ");
             gf(c, "b%d[", binding);
-            if (emit_wi_rd(c, base, ip, ba_tmp) != 0) { free(c4); return -1; }
+            if (s_word_index && !ba_tmp) {
+                if (emit_wi_rd(c, base, index ? &scaled : NULL, NULL) != 0) return -1;
+            } else {
+                if (emit_ba_rd(c, base, index, esz, ba_tmp) != 0) return -1;
+                gf(c, " / 4u");
+            }
             gf(c, " + %du]", k);
         }
         gf(c, ")");
-        free(c4);
         return 0;
     }
     /* vector pointee viewed over a byte/halfword buffer: N consecutive
@@ -1707,7 +1708,6 @@ static int eindex(gctx *c, kfe_expr *e)
         kfe_type pt;
         const char *ba = c->ba_override;
         c->ba_override = NULL;   /* consumed by this read only */
-        c->wi_override = 0;
         if (b < 0 && sh < 0) {
             kfe_expr *sub = base;
             if (base->kind == E_VAR && base->sym >= 0 &&
