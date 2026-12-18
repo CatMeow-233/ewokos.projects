@@ -387,8 +387,14 @@ static void put_uv(int i, const float* uv)
 static g2d_canvas_t fb_canvas(void)
 {
 	/* shm-backed so the daemon addresses the target by physical base; phy is
-	   pre-filled from the allocation so g2dd skips its resolve syscall */
-	g2d_canvas_t cv = g2d_canvas(_fb_shm, (uint32_t)_w * (uint32_t)_h * 4u,
+	   pre-filled from the allocation. Advertise the SEGMENT CAPACITY, not the
+	   per-frame logical span: the daemon attach cache freezes its pinned byte
+	   count at the first fill of this shm id (the init/probe clear at the
+	   pre-resize size), and an in-capacity resize grows the logical span. A
+	   later draw claiming the larger logical span would be rejected against
+	   the stale frozen value (-1) and latch the GPU off. The capacity is
+	   constant for the segment's life and still >= _w*_h*4. */
+	g2d_canvas_t cv = g2d_canvas(_fb_shm, _fb_cap * 4u,
 	                             (uint32_t)_w, (uint32_t)_h);
 	cv.phy = _fb_phy;
 	return cv;
@@ -401,7 +407,9 @@ static g2d_canvas_t z_canvas(void)
 	   the Z attach and the back end falls back to tile-local Z */
 	if (!_z)
 		return g2d_canvas(0, 0, 0, 0);
-	cv = g2d_canvas(_z_shm, (uint32_t)_w * (uint32_t)_h * 4u,
+	/* capacity, not logical span: same attach-cache frozen-bytes invariant as
+	   fb_canvas (the Z surface shares the fb's allocated footprint) */
+	cv = g2d_canvas(_z_shm, _fb_cap * 4u,
 	                (uint32_t)_w, (uint32_t)_h);
 	cv.phy = _z_phy;
 	return cv;
