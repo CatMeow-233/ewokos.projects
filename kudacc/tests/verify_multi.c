@@ -47,7 +47,21 @@ int main(int argc, char** argv) {
             for (j = 0; j < h.kernel_count; j++) {
                 const struct kmeta_kernel* k = (const struct kmeta_kernel*)
                     (sc + sizeof h + (size_t)j * sizeof(struct kmeta_kernel));
-                if (!strcmp(img.kernels[i].name, k->name)) break;
+                const struct cubin_kernel* kernel = &img.kernels[i];
+                if (strcmp(kernel->name, k->name)) continue;
+                CK(kernel->nparams == k->nparams);
+                if (k->null_mask_present) CK(kernel->param_base == 0);
+                for (uint32_t p = 0; p < k->nparams; p++) {
+                    const struct kmeta_param* src = &k->params[p];
+                    CK(src->ordinal < kernel->nparams);
+                    const struct cubin_param* dst = &kernel->params[src->ordinal];
+                    CK(src->size == dst->size);
+                    if (src->kind == KMETA_ARG_POINTER) {
+                        uint32_t off = kernel->param_base + dst->offset;
+                        CK(!(off & 7) && off >= (kernel->param_base ? 0x40 : 0x200));
+                    }
+                }
+                break;
             }
             CK(j < h.kernel_count);
         }
@@ -100,15 +114,28 @@ int main(int argc, char** argv) {
         CK(k->nexit >= 1);
         CK(k->reg_count >= 2 && k->reg_count <= 255);
         CK(k->param_base + k->param_total <= k->cbank[0].size);
+        if (k->param_base) {
+            CK(k->param_base == 0x40 && k->param_base + k->param_total <= 0x118);
+            CK(k->cbank[0].size == 0x120);
+        } else {
+            CK(k->cbank[0].size >= 0x280);
+        }
+        uint8_t cb0[0x400] = {0}, dummy[KUBIN_MAX_PARAMS][8];
+        void* args[KUBIN_MAX_PARAMS];
+        CK(k->cbank[0].size <= sizeof cb0);
         for (int p = 0; p < k->nparams; p++) {
             const struct cubin_param* pp = &k->params[p];
-            CK(pp->size > 0);
-            CK((uint32_t)pp->offset + pp->size <= k->cbank[0].size);
+            CK(pp->size > 0 && pp->size <= sizeof dummy[p]);
+            CK((uint32_t)pp->offset + pp->size <= k->param_total);
+            args[p] = memset(dummy[p], p + 1, sizeof dummy[p]);
         }
-        void* args[KUBIN_MAX_PARAMS]; uint8_t dummy[8] = {0};
-        for (int p = 0; p < k->nparams; p++) args[p] = dummy;
-        uint8_t window[0x400]; memset(window, 0, sizeof window);
-        CK(cubin_pack_params(k, args, window, sizeof window) == KUBIN_OK);
+        uint8_t* window = cb0 + k->param_base;
+        CK(cubin_pack_params(k, args, window, k->param_total) == KUBIN_OK);
+        for (int p = 0; p < k->nparams; p++)
+            CK(!memcmp(window + k->params[p].offset, args[p], k->params[p].size));
+        CK(!memcmp(cb0 + 0x118, (uint8_t[8]){0}, 8));
+        if (k->nparams)
+            CK(cubin_pack_params(k, args, window, k->param_total - 1) == KUBIN_ERR_IMAGE);
         printf("  %-22s gprs=%3u text=%6uB shared=%6uB params=%u "
                "pbase=0x%x ptotal=%u exits=%u\n",
                k->name, k->reg_count, k->text_size, k->shared_size,

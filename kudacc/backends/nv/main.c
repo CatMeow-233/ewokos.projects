@@ -1,19 +1,16 @@
 /*
  * kudacc-nv - kudacc backend executable: kmeta sidecar -> sm_87 cubin.
  *
- * Compiles each kernel's embedded GLSL ES 3.10 compute shader through the
+ * Compiles each kernel's embedded GLSL ES 3.20 compute shader through the
  * shared pglcompiler frontend + the GA10B nvcompiler backend, then packs all
  * kernels into one multi-kernel cubin (nv_cubin_build_multi) that the ga10b
  * module loader + libkuda consume unchanged.
  *
  * Parameter placement mirrors what the SASS reads (nv_meta.h cb0 layout):
  *   scalar arg  -> cb0[NV_UNIFORM_BASE_OFF + dword*4]  (uniform reflection)
- *   pointer arg -> cb0[NV_SSBO_BASE_OFF + linked*8]    (SSBO base VA)
- * The linked SSBO index differs from the declared binding: the frontend
- * renumbers blocks, so every binding is remapped through pglc_fe_ssbo_binding.
- * KPARAM_INFO offsets are absolute cb0 offsets with param_base 0, so the
- * existing cuLaunchKernel pack path (launch.c -> cubin_pack_params -> cb0)
- * writes each argument exactly where the kernel reads it.
+ *   pointer arg -> cb0[pointer_base + linked*8]        (SSBO base VA)
+ * The frontend renumbers blocks. Keep linked indices even when moving the
+ * pointer table next to the scalars. KPARAM_INFO is relative to param_base.
  *
  * gridDim: codegen emits u_gdimx/y/z uniforms (the Adreno backend needs them);
  * here they are rewritten to load_num_workgroups, which the backend reads
@@ -31,9 +28,13 @@
 #include "nv_backend.h"
 #include "nv_cubin.h"
 #include "nv_meta.h"
+#include "nv_sass.h"
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_range_analysis.h"
+
+#define GLOBAL_BASE_OFF 0x118u
 
 static void die(const char *fmt, ...)
 {
@@ -44,6 +45,22 @@ static void die(const char *fmt, ...)
     fprintf(stderr, "\n");
     va_end(ap);
     exit(1);
+}
+
+static void relocate_ssbos(struct nv_be_result *be, uint32_t base, uint32_t count,
+                           const char *name)
+{
+    for (uint32_t i = 0; i < be->bin_words; i += 4) {
+        uint32_t *w = be->bin + i;
+        unsigned op = nv_get_field(w, 0, 12);
+        if ((op != 0x625 && op != 0xa02) || nv_get_field(w, 54, 59)) continue;
+        unsigned off = nv_get_field(w, 38, 54);
+        if (off < NV_SSBO_BASE_OFF) continue;
+        unsigned slot = off - NV_SSBO_BASE_OFF;
+        if (slot >= count * 8u || slot % (op == 0x625 ? 8u : 4u))
+            die("%s: invalid SSBO reference at cb0[%#x]", name, off);
+        nv_set_field(w, 38, 54, base + slot);
+    }
 }
 
 static uint8_t *read_file(const char *path, size_t *n)
@@ -81,6 +98,46 @@ static int linked_index(const struct pglc_fe_shaders *sh, uint32_t binding)
         if (pglc_fe_ssbo_binding(sh, i) == binding)
             return (int)i;
     return -1;
+}
+
+static void lower_null_mask(nir_shader *nir, uint32_t byte, const uint32_t *slots,
+                            uint32_t count, const char *name)
+{
+    if (byte == UINT32_MAX) return;
+    /* The daemon binds every unused slot and every NULL argument to the same private scratch VA. */
+    for (uint32_t i = 0; i < count; i++)
+        if (slots[i] == NV_MAX_SSBO - 1)
+            die("%s: pointer tests need one free SSBO slot for the null binding", name);
+    nir_foreach_function_impl(impl, nir) {
+        nir_builder b = nir_builder_create(impl);
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic != nir_intrinsic_load_uniform ||
+                    nir_intrinsic_base(intr) != byte) continue;
+                if (intr->def.num_components != 1 || !nir_src_is_const(intr->src[0]) ||
+                    nir_src_as_uint(intr->src[0]) != 0)
+                    die("%s: unexpected null mask load", name);
+                b.cursor = nir_before_instr(instr);
+                uint32_t used = nir_def_bits_used(nir_get_scalar(&intr->def, 0));
+                nir_def *zero = nir_imm_int(&b, 0);
+                nir_def *scratch = nir_load_ssbo_address(&b, 2, 32,
+                    nir_imm_int(&b, NV_MAX_SSBO - 1), zero);
+                nir_def *mask = zero;
+                for (uint32_t i = 0; i < count; i++) {
+                    if (!(used & (1u << i))) continue;
+                    nir_def *addr = nir_load_ssbo_address(&b, 2, 32,
+                        nir_imm_int(&b, slots[i]), zero);
+                    nir_def *diff = nir_ixor(&b, addr, scratch);
+                    nir_def *bits = nir_ior(&b, nir_channel(&b, diff, 0), nir_channel(&b, diff, 1));
+                    nir_def *bit = nir_bcsel(&b, nir_ieq_imm(&b, bits, 0), nir_imm_int(&b, 1u << i), zero);
+                    mask = nir_ior(&b, mask, bit);
+                }
+                nir_def_replace(&intr->def, mask);
+            }
+        }
+    }
 }
 
 /* Rewrite u_gdim{xyz} uniform loads to load_num_workgroups components (the
@@ -309,6 +366,20 @@ int main(int argc, char **argv)
             lower_block_dim(cs, bdim);
         }
 
+        uint32_t slots[NV_MAX_SSBO];
+        uint32_t spare_ssbo = pglc_fe_num_ssbos(sh);
+        for (uint32_t i = 0; i < r.pointer_count; i++) {
+            int li = linked_index(sh, i);
+            if (li < 0) {
+                if (spare_ssbo >= NV_MAX_SSBO)
+                    die("%s: no spare SSBO slot for unused arg %u", r.name, r.pointer_ordinals[i]);
+                li = (int)spare_ssbo++;
+            }
+            slots[i] = (uint32_t)li;
+        }
+        if (r.null_mask_present)
+            lower_null_mask(cs, unif_byte(&st, "u_null_mask"), slots, r.pointer_count, r.name);
+
         struct nv_be_result be;
         memset(&be, 0, sizeof(be));
         if (!nv_be_compile_compute(cs, &be, NV_MAX_SSBO, log, sizeof(log)))
@@ -324,10 +395,7 @@ int main(int argc, char **argv)
             continue;
         }
 
-        /* KPARAM_INFO: absolute cb0 offsets (param_base 0).  Args the
-         * kernel never reads (e.g. `(void)param;`) are dead-stripped by
-         * the linker; they still get a spare cb0 slot so the launcher
-         * can pack every argument at its recorded offset. */
+        /* Reserve slots for stripped arguments before choosing the pointer base. */
         struct nv_cubin_param *kp = params + (size_t)ki * KMETA_MAX_PARAMS;
         uint32_t end = 0, spare = 0;
         for (uint32_t i = 0; i < st.num_uniform_bindings; i++) {
@@ -335,19 +403,11 @@ int main(int argc, char **argv)
                           st.uniform_bindings[i].num_components) * 4u;
             if (e > spare) spare = e;
         }
-        uint32_t spare_ssbo = pglc_fe_num_ssbos(sh);
         for (uint32_t pi = 0; pi < r.nparams; pi++) {
             const struct kmeta_param *p = &r.params[pi];
             uint32_t off;
             if (p->kind == KMETA_ARG_POINTER) {
-                int li = linked_index(sh, p->binding);
-                if (li < 0) {
-                    if (spare_ssbo >= NV_MAX_SSBO)
-                        die("%s: no spare SSBO slot for unused arg %u",
-                            r.name, p->ordinal);
-                    li = (int)spare_ssbo++;
-                }
-                off = NV_SSBO_BASE_OFF + (uint32_t)li * 8u;
+                off = NV_SSBO_BASE_OFF + slots[p->binding] * 8u;
             } else {
                 char nm[24];
                 snprintf(nm, sizeof nm, "p%u", p->ordinal);
@@ -367,16 +427,34 @@ int main(int argc, char **argv)
             if (off + p->size > end) end = off + p->size;
         }
 
+        uint32_t origin = 0, bank_size = be.tex_mask ? NV_CB0_SIZE : NV_TEXDESC_OFF;
+        uint32_t pointers = (NV_UNIFORM_BASE_OFF + spare + 7u) & ~7u;
+        uint32_t limit = pointers + 8u * spare_ssbo;
+        /* A zero base makes the daemon scan all fixed SSBO slots for null bindings. */
+        if (!r.null_mask_present && !be.tex_mask && r.pointer_count &&
+            spare_ssbo == r.pointer_count && limit <= GLOBAL_BASE_OFF) {
+            origin = NV_UNIFORM_BASE_OFF;
+            end = limit;
+            bank_size = GLOBAL_BASE_OFF + 8u;
+            for (uint32_t pi = 0; pi < r.nparams; pi++) {
+                uint32_t off = kp[pi].offset;
+                if (r.params[pi].kind == KMETA_ARG_POINTER)
+                    off = pointers + (off - NV_SSBO_BASE_OFF);
+                kp[pi].offset = (uint16_t)(off - origin);
+            }
+            relocate_ssbos(&be, pointers, spare_ssbo, r.name);
+        }
+
         ks[ki].name = rp->name;   /* sidecar buffer lives until exit */
         ks[ki].sass = be.bin;
         ks[ki].sass_words = be.bin_words;
         ks[ki].meta = be.meta;
-        ks[ki].meta.param_base = 0;
-        ks[ki].meta.param_bytes = (end + 3u) & ~3u;
+        ks[ki].meta.param_base = origin;
+        ks[ki].meta.param_bytes = (end - origin + 3u) & ~3u;
         ks[ki].params = kp;
         ks[ki].nparams = r.nparams;
         ks[ki].cbank0 = cb0;
-        ks[ki].cbank0_size = NV_CB0_SIZE;
+        ks[ki].cbank0_size = bank_size;
 
         free(st.uniform_bindings);
         pglc_fe_shaders_free(sh);

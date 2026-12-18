@@ -271,7 +271,19 @@ test-coverage: all
 test-kcaps: all
 	./tests/test_kcaps.sh
 
-check-ops: all bin/verify_multi bin/verify_q8b bin/verify_v3d bin/verify_kmeta bin/verify_rvmeta test-coverage test-kcaps
+NVHOST = $(NVCOMP)/tests/host
+bin/test_nv_null: tests/test_nv_null.c $(KUDA_SRC)/cubin.c $(KUDA_SRC)/cubin.h \
+                  $(NVCOMP)/nv_meta.h $(NVHOST)/nv_emu.c $(NVHOST)/nv_emu.h $(NVHOST)/nv_ref_math.h
+	mkdir -p bin
+	$(CC) $(CFLAGS) $(CPPFLAGS) -I$(NVCOMP) -I$(NVHOST) -ffp-contract=off \
+	 -o $@ tests/test_nv_null.c $(KUDA_SRC)/cubin.c $(NVHOST)/nv_emu.c -lm
+
+.PHONY: test-nv-null
+test-nv-null: bin/kudacc bin/kudacc-nv bin/test_nv_null
+	./bin/kudacc -cubin -o bin/test_nv_null.cubin tests/test_nv_null.cu
+	./bin/test_nv_null bin/test_nv_null.cubin
+
+check-ops: all bin/verify_multi bin/verify_q8b bin/verify_v3d bin/verify_kmeta bin/verify_rvmeta test-coverage test-kcaps test-nv-null
 	mkdir -p bin/ops-check
 	cd bin/ops-check && $(CURDIR)/bin/kudacc --target all -keep \
 	 --expect $(OPS_EXPECT) -o ops.kfatbin $(OPS_ALL)

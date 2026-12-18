@@ -193,6 +193,7 @@ static g4_layer g4_layers[64];
 static int g4_ple, g4_producer;
 static CUdeviceptr g4ple, g4u, d_ple_scale, d_ones4;
 static CUdeviceptr d_emb_src, d_ple_src;
+static uint8_t *g4_ple_raw;
 static int q4_packed, q6_packed;
 /* Q6_K 212-byte padded layout (4-byte-aligned blocks for the word-load
  * gemv); only when the padded kernels are present and the 3360-byte
@@ -1064,6 +1065,14 @@ static int weights_bind4(void)
     if (!weight_bind(&w_rope_freqs, "rope_freqs.weight", 0))
         return 0;
     int L = cfg->n_layers;
+    const gguf_tensor_info *ple = w_ple_emb.ti;
+    if (ple->type != GGML_TYPE_Q5_K || ple->n_dims != 2 ||
+        ple->dims[0] != (uint64_t)L * g4_ple || ple->dims[0] % 256 ||
+        ple->dims[1] != (uint64_t)cfg->n_vocab) {
+        printf("llm: invalid PLE tensor %s, expected Q5_K [%d, %d]\n",
+               ple->name, L * g4_ple, cfg->n_vocab);
+        return 0;
+    }
 #define ALLOC(arr) arr = calloc((size_t)L, sizeof(weight))
     ALLOC(w_attn_norm); ALLOC(w_q); ALLOC(w_k); ALLOC(w_v); ALLOC(w_o);
     ALLOC(w_qkv); ALLOC(w_qb); ALLOC(w_kb); ALLOC(w_vb);
@@ -1790,10 +1799,64 @@ static void k3_prepack_all(void)
     k3_prepack_ti(head);
 }
 
+static size_t g4_upload_q4_emb(void)
+{
+    const gguf_tensor_info *ti = w_emb.ti;
+    int K = cfg->n_embd, N = cfg->n_vocab;
+    if (ti->n_dims != 2 || ti->dims[0] != (uint64_t)K || K % 256 ||
+        ti->dims[1] != (uint64_t)N) {
+        printf("llm: invalid embedding tensor %s\n", ti->name);
+        return 0;
+    }
+    /* Claim the contiguous device run before host staging fragments it. */
+    size_t rb = row_bytes(&w_emb, K);
+    size_t bytes = ((size_t)N + 15) / 16 * 16 * rb;
+    printf("llm: load %s %.1f MiB\n", ti->name, (double)bytes / 1048576.0);
+    CUdeviceptr p;
+    CUresult rc = kuMemAlloc(&p, bytes);
+    if (rc != KUDA_SUCCESS) {
+        printf("llm: device alloc failed %s, rc=%d\n", ti->name, rc);
+        return 0;
+    }
+    enum { TILE = 4096 };  /* Complete 16-row groups except at the very end. */
+    uint8_t *buf = malloc(2 * TILE * rb);
+    if (!buf) {
+        printf("llm: oom repacking %s\n", ti->name);
+        CHECK(kuMemFree(p));
+        return 0;
+    }
+    uint8_t *packed = buf + TILE * rb;
+    for (int row = 0; row < N; ) {
+        int nr = N - row < TILE ? N - row : TILE;
+        size_t off = (size_t)row * rb;
+        if (gguf_tensor_read(gguf, ti, off, buf, nr * rb)) {
+            printf("llm: read failed %s row %d\n", ti->name, row);
+            free(buf);
+            CHECK(kuMemFree(p));
+            return 0;
+        }
+        q4k_repack(packed, buf, nr, K);
+        CHECK(kuMemcpyHtoD(p + off, packed, (nr + 15) / 16 * 16 * rb));
+        row += nr;
+    }
+    free(buf);
+    w_emb.ptr = p;
+    printf("llm: dev ok %s\n", ti->name);
+    return bytes;
+}
+
 static int weights_upload(void)
 {
     uint64_t total = 0, q8_bytes = 0, q5_bytes = 0;
     int n_up = 0;
+    int tiled_emb = is_g4() && q4_packed && w_emb.ti->type == GGML_TYPE_Q4_K &&
+                    !w_host_kind(w_emb.ti);
+    if (tiled_emb) {
+        total = g4_upload_q4_emb();
+        if (!total)
+            return 0;
+        n_up++;
+    }
     /* Every device buffer is a separate physically-contiguous run.  Once the
      * host cache has grown to several GiB it fragments the GPU-physical
      * region, and the next small run falls into the kernel's page-move
@@ -1802,11 +1865,12 @@ static int weights_upload(void)
     for (int pass = 0; pass < 2; pass++) {
     for (uint64_t i = 0; i < gguf->n_tensors; i++) {
         const gguf_tensor_info *ti = &gguf->tensors[i];
+        if (tiled_emb && ti == w_emb.ti)
+            continue;
         if ((w_host_kind(ti) != 0) != (pass != 0))
             continue;
-        /* the qwen4exp PLE table is read per token through gguf_tensor_read
-         * (the n-gram gather), never resident: skip the upload */
-        if (is_q4e() && q4e_ple_ngram && ti == w_ple_emb.ti)
+        /* Only the selected PLE rows are needed, not the full vocabulary. */
+        if (ti == w_ple_emb.ti && (is_g4() || (is_q4e() && q4e_ple_ngram)))
             continue;
         /* upload only bound primary tensors */
         weight *primaries[] = { &w_emb, &w_out_norm, &w_output, &w_rope_freqs,
@@ -3470,20 +3534,22 @@ static void emb_rows4(const int *toks, int T, CUdeviceptr y)
 static void g4_ple_prepare(const int *toks, CUdeviceptr x, int T)
 {
     int L = cfg->n_layers, P = g4_ple, LP = L * P, E_ = cfg->n_embd;
-#ifdef LLM_HOST
+    size_t rb = row_bytes(&w_ple_emb, LP);
     for (int t = 0; t < T; t++) {
+        uint8_t *src = g4_ple_raw + (size_t)t * rb;
+        if (gguf_tensor_read(gguf, w_ple_emb.ti, (uint64_t)toks[t] * rb, src, rb)) {
+            printf("llm: gemma4 PLE row %d read failed\n", toks[t]);
+            exit(1);
+        }
+#ifdef LLM_HOST
         CUdeviceptr dst = g4ple + (size_t)t * LP * 4;
-        const uint8_t *src = (const uint8_t *)(uintptr_t)w_ple_emb.ptr +
-                             (size_t)toks[t] * (LP / 256) * 176;
         if (ggml_dequantize(GGML_TYPE_Q5_K, src, (float *)(uintptr_t)dst, LP) != 0)
             exit(1);
         k_mul(dst, d_ple_scale, dst, LP);
+#endif
     }
-#else
-    size_t rb = (size_t)(LP / 256) * 176;
-    for (int t = 0; t < T; t++)
-        CHECK(kuMemcpyDtoD(d_ple_src + (size_t)t * rb,
-                           w_ple_emb.ptr + (size_t)toks[t] * rb, rb));
+#ifndef LLM_HOST
+    CHECK(kuMemcpyHtoD(d_ple_src, g4_ple_raw, (size_t)T * rb));
     int row = 0, nk = T * LP;
     void *p[4] = { &d_ple_src, &g4ple, &row, &nk };
     prof_cat = P_EMB;
@@ -7708,8 +7774,15 @@ static int kv_alloc(int with_batch, int T)
             CHECK(kuMemAlloc(&d_emb_src, (rb * (size_t)(T > 8 ? T : 8) + 15) & ~(size_t)15));
     }
     if (is_g4()) {
-        size_t pleb = (size_t)(cfg->n_layers * g4_ple / 256) * 176;
-        CHECK(kuMemAlloc(&d_ple_src, (pleb * (size_t)(T > 8 ? T : 8) + 15) & ~(size_t)15));
+        size_t bytes = row_bytes(&w_ple_emb, cfg->n_layers * g4_ple) * (T > 8 ? T : 8);
+        g4_ple_raw = malloc(bytes);
+        if (!g4_ple_raw) {
+            printf("llm: oom gemma4 PLE scratch\n");
+            return 0;
+        }
+#ifndef LLM_HOST
+        CHECK(kuMemAlloc(&d_ple_src, bytes));
+#endif
     }
     if (ad->rope == ROPE_PAIR && f_q4q6k_gemv3r_rope && q4_packed && q6_packed &&
         !ad->fused_qkv && !ad->qkv_bias && !ad->qk_norm) {
@@ -8020,6 +8093,8 @@ static void dev_free(int with_batch)
         CHECK(kuMemFree(d_emb_src));
         d_emb_src = 0;
     }
+    free(g4_ple_raw);
+    g4_ple_raw = NULL;
     if (d_ple_src) {
         CHECK(kuMemFree(d_ple_src));
         d_ple_src = 0;
