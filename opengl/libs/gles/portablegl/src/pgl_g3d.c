@@ -51,7 +51,7 @@ static int pgl_shm_alloc_cached(uint32_t size, int* shm_id, uint32_t** pixels,
     for(int32_t i = 0; i < 16; i++) {
         key = (key_t)(0x47324530u + (((uint32_t)getpid() & 0xffffu) << 16) +
                 (_pgl_cached_shm_seq++ & 0xffffu));
-        id = shmget(key, (int)alloc64, 0666 | IPC_CREAT | IPC_EXCL);
+        id = shmget(key, (int)alloc64, 0666 | IPC_CREAT | IPC_EXCL | SHM_NOCACHE);
         if(id > 0) break;
     }
     if(id <= 0) return -1;
@@ -1404,6 +1404,25 @@ unsigned long long pgl_g3d_profile_total(int which)
 	return (which >= 0 && which < 3) ? _prof_total[which] : 0;
 }
 
+/* Per-dispatch vertex ceiling of the LIVE back end (its vout capacity).  The
+   shared staging cap PGL_G3D_MAX_VERTS is sized for the largest back end
+   (gfx1151), but a single dispatch larger than the live back end's vout is
+   declined downstream (V3D 20480, Adreno/GA10B 32768).  A compiled draw bigger
+   than this is split into contiguous sub-ranges by draw_mesh_compiled_slot,
+   each re-based to vertex 0 by the staging, so the whole mesh still rides the
+   GPU on every chip instead of latching the CPU fallback. */
+static uint32_t pgl_g3d_dispatch_max_verts(void)
+{
+	switch (pgl_g3d_ensure_version()) {
+	case 1151u: return 131072u;   /* gfx1151 (Strix Halo) */
+	case 690u:                    /* Adreno (8gen3) */
+	case 1088u: return 32768u;    /* GA10B (Orin) */
+	case 42u:                     /* V3D 4.2 (Pi4) */
+	case 71u:                     /* V3D 7.1 (Pi5) */
+	default:    return 20480u;    /* V3D vout / conservative unknown */
+	}
+}
+
 static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
                                    uint32_t first, uint32_t count,
                                    uint32_t depth_func, uint32_t depth_mask,
@@ -1437,6 +1456,33 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 		count = m->nverts - first;   /* clamp a trailing partial sub-range */
 	if (count > PGL_G3D_MAX_VERTS)
 		return 0;   /* a sub-range larger than the staging: caller must split */
+	/* Split a draw larger than the live back end's per-dispatch vout cap into
+	   contiguous sub-ranges (each re-staged to vertex 0).  Keeps triangle
+	   pairing exact (a multiple of 3) and consumes the frame clear on the first
+	   sub-range; later sub-ranges LOAD the persisted fb+depth, so painter's
+	   order and the multi-draw accumulation contract both hold. */
+	{
+		uint32_t cap = pgl_g3d_dispatch_max_verts();
+		if (cap > PGL_G3D_MAX_VERTS)
+			cap = PGL_G3D_MAX_VERTS;
+		cap -= cap % 3u;
+		if (count > cap) {
+			uint32_t done = 0;
+			while (done < count) {
+				uint32_t n = count - done;
+				if (n > cap)
+					n = cap;
+				n -= n % 3u;
+				if (n == 0)
+					break;
+				if (!draw_mesh_compiled_slot(prog, m, first + done, n,
+				                             depth_func, depth_mask, cull))
+					return 0;
+				done += n;
+			}
+			return 1;
+		}
+	}
 	if (!_pos || !_nrm)
 		return 0;
 
