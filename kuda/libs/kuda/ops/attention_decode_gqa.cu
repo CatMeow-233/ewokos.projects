@@ -56,24 +56,24 @@ __device__ static void gqa_head_scalar(const float *q, const float *K,
     int kvh = h * kv_heads / heads;
     const float *qh = q + h * hd;
 
+    /* Online softmax: the max and exp-sum passes fuse into one running
+     * (m, sum) update, so K is dotted twice instead of three times.  The
+     * rescale is scalar-only (no hd-wide accumulator to keep live), which
+     * matters on the CSD CL route where local arrays spill to TMU
+     * scratch.  exp args stay <= 0, so the running form cannot overflow. */
     float m = -3.402823466e38f;
-    for (int p = 0; p < plen; p++) {
-        const float *kp = K + ((size_t)p * kv_heads + kvh) * hd;
-        float s = 0.0f;
-        for (int d = 0; d < hd; d++)
-            s += kp[d] * qh[d];
-        s = gqa_cap(s * scale, cap);
-        if (s > m)
-            m = s;
-    }
-
     float sum = 0.0f;
     for (int p = 0; p < plen; p++) {
         const float *kp = K + ((size_t)p * kv_heads + kvh) * hd;
         float s = 0.0f;
         for (int d = 0; d < hd; d++)
             s += kp[d] * qh[d];
-        sum += expf(gqa_cap(s * scale, cap) - m);
+        s = gqa_cap(s * scale, cap);
+        if (s > m) {
+            sum *= expf(m - s);
+            m = s;
+        }
+        sum += expf(s - m);
     }
 
     float *oh = out + h * hd;

@@ -61,6 +61,14 @@ static unsigned long llm_advisory_n;
 static unsigned long long llm_stream_bytes_n;
 static unsigned long llm_stream_launch_n;
 static unsigned long llm_launch_n;
+/* QC fused decode kernels are opt-in (LLM_QC_AN=1) and regime-gated: they
+ * cut the launch count ~30% but collapse workgroup parallelism (FFN 1280
+ * -> 64 groups), which costs ~8% tg under the batched driver that already
+ * amortizes launch round trips.  They win ~33% only when every launch pays
+ * a full round trip (KUDA_Q8B_SYNC=1 or KUDA_Q8B_BATCH=0), so the gate
+ * below declines them under the batched driver: no reachable configuration
+ * may run slower than the unfused path. */
+static int qc_an_on;
 
 unsigned long long llm_stream_bytes(void) { return llm_stream_bytes_n; }
 unsigned long llm_stream_launches(void) { return llm_stream_launch_n; }
@@ -2185,6 +2193,7 @@ static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
                   f_route, f_idx_pool, f_idx_scores,
                   f_qkv_an, f_qkv46_an, f_ffn_an,
                   f_qkv_an_2560, f_qkv46_an_2560, f_ffn_an_2560,
+                  f_qk_rope_qc_an, f_qk_qc_an, f_q6k_an_qc_an, f_ffn46_qc_an,
                   f_gelu_mul, f_rms_add, f_rms_add_scale, f_q4k_r8s1,
                   f_gqa4_rows, f_rms_add_scale_norm, f_gelu_mul_rows;
 /* i-quant expert GEMV family (q4e MoE stage 9); f NULL with a cubin that
@@ -2314,6 +2323,24 @@ static void launch1d(CUfunction f, int n, int block, void **p)
     if (block > launch_block_max)
         block = launch_block_max;
     llm_launch_n++;
+    if (llm_launch_n == 1) {
+        const char *qon = getenv("LLM_QC_AN");
+        qc_an_on = qon && strcmp(qon, "0") != 0;
+        if (qc_an_on) {
+            /* mirror backend.c q8b_ctx_create: the batched driver already
+             * amortizes launch round trips, so fusion's parallelism cost
+             * outweighs its launch-count win there (-8% tg measured).  Only
+             * engage when every launch pays its own round trip. */
+            const char *ksync = getenv("KUDA_Q8B_SYNC");
+            const char *kbatch = getenv("KUDA_Q8B_BATCH");
+            int dsync = ksync && *ksync && *ksync != '0';
+            int dbatch = !dsync && !(kbatch && *kbatch == '0');
+            if (dbatch) {
+                qc_an_on = 0;
+                printf("llm: qc an declined: batched driver amortizes launches\n");
+            }
+        }
+    }
     if (llm_launch_n <= 20)
         printf("llm: launch #%lu cat=%s n=%d block=%d\n", llm_launch_n,
                prof_cat < P_N ? prof_name[prof_cat] : "?", n, block);
@@ -2899,9 +2926,34 @@ static int an_ok(CUdeviceptr a, CUdeviceptr b, CUdeviceptr s_, CUdeviceptr g,
  * separate per-head norm + rope_qk launches afterwards. */
 static CUfunction qkv_an_func(int l, int *warps)
 {
-    if (ad->fused_qkv || ad->qkv_bias || !q4_packed ||
+    if (ad->fused_qkv || ad->qkv_bias ||
         w_q[l].ti->type != GGML_TYPE_Q4_K ||
         w_k[l].ti->type != GGML_TYPE_Q4_K)
+        return NULL;
+    /* portable Adreno form: standard weight layout, 256-thread workgroups
+     * of 64 Q4 rows split statically by blockIdx.  The 8-SSBO blob cap keeps
+     * v in a companion q6k_gemv_an launch (norm rebuilt from the stored
+     * residual sum).  rope runs in the kernel only when it needs no extra
+     * inputs: the rope_freqs scaling pointer would be a 9th SSBO and qk_norm
+     * must run before rope, so those models take the rope-less q4k_qk_an
+     * and keep the regular rope_qk launch afterwards. */
+    if (qc_an_on && !q4_packed && !q6_packed && !q6_pad &&
+        f_q6k_an_qc_an && f_q4k_gemv3 &&
+        w_v[l].ti->type == GGML_TYPE_Q6_K &&
+        cfg->n_embd <= 2048 && cfg->head_dim <= 64 &&
+        (64 % cfg->head_dim) == 0) {
+        int gq = (cfg->n_head * cfg->head_dim + 63) / 64;
+        int gk = (cfg->n_head_kv * cfg->head_dim + 63) / 64;
+        if (!ad->qk_norm && !E.has_rope_freqs && f_qk_rope_qc_an) {
+            *warps = (gq + gk) * 8;
+            return f_qk_rope_qc_an;
+        }
+        if (f_qk_qc_an) {
+            *warps = (gq + gk) * 8;
+            return f_qk_qc_an;
+        }
+    }
+    if (!q4_packed)
         return NULL;
     if (!ad->qk_norm && !d_rope_cs)
         return NULL;
@@ -3128,17 +3180,48 @@ static void step(int tok, int pos, float *logits)
             CUdeviceptr W[3] = { w_q[l].ptr, w_k[l].ptr, w_v[l].ptr };
             CUdeviceptr Y[3] = { dq, dk, dv };
             int NN[3] = { QD, KD, KD }, hd = cfg->head_dim;
-            /* qk_norm: rope must follow the per-head norm, so the fused
-             * launch skips it (cs = NULL) and rope_qk runs afterwards */
-            CUdeviceptr cs = ad->qk_norm ? 0 :
-                             d_rope_cs + (size_t)pos * hd * 4;
-            void *p[17] = { &W[0], &Y[0], &NN[0], &W[1], &Y[1], &NN[1],
-                            &W[2], &Y[2], &NN[2], &an_a, &an_b, &an_s, &an_g,
-                            &E_, &eps, &cs, &hd };
             prof_cat = P_Q4K;
-            launch1d(an_f, an_warps * 32, 256, p);
+            if (an_f == f_qk_rope_qc_an) {
+                /* portable Adreno form: rope is computed in the kernel
+                 * (rope_qk FP order), one 256-thread workgroup per 64 Q4
+                 * rows, an_warps*32 = workgroups*256.  v follows as a
+                 * q6k_gemv_an launch rebuilding the same normalized x from
+                 * the residual sum an_s the qk launch stores. */
+                int neox = ad->rope != ROPE_PAIR;
+                float theta = cfg->rope_theta;
+                void *p[16] = { &W[0], &Y[0], &NN[0], &W[1], &Y[1], &NN[1],
+                                &an_a, &an_b, &an_s, &an_g, &E_, &eps,
+                                &pos, &theta, &neox, &hd };
+                launch1d(an_f, an_warps * 32, 256, p);
+                CUdeviceptr wv = w_v[l].ptr;
+                void *pv[7] = { &wv, &Y[2], &NN[2], &an_s, &an_g, &E_,
+                                &eps };
+                launch1d(f_q6k_an_qc_an, ((NN[2] + 15) / 16) * 256, 256, pv);
+                rope_done = 1;
+            } else if (an_f == f_qk_qc_an) {
+                /* rope-less form (rope_freqs / qk_norm models): same fused
+                 * add+norm+q/k and v companion, the regular rope_qk (with
+                 * the freqs table or after the per-head norm) runs below */
+                void *p[12] = { &W[0], &Y[0], &NN[0], &W[1], &Y[1], &NN[1],
+                                &an_a, &an_b, &an_s, &an_g, &E_, &eps };
+                launch1d(an_f, an_warps * 32, 256, p);
+                CUdeviceptr wv = w_v[l].ptr;
+                void *pv[7] = { &wv, &Y[2], &NN[2], &an_s, &an_g, &E_,
+                                &eps };
+                launch1d(f_q6k_an_qc_an, ((NN[2] + 15) / 16) * 256, 256, pv);
+                rope_done = 0;
+            } else {
+                /* qk_norm: rope must follow the per-head norm, so the fused
+                 * launch skips it (cs = NULL) and rope_qk runs afterwards */
+                CUdeviceptr cs = ad->qk_norm ? 0 :
+                                 d_rope_cs + (size_t)pos * hd * 4;
+                void *p[17] = { &W[0], &Y[0], &NN[0], &W[1], &Y[1], &NN[1],
+                                &W[2], &Y[2], &NN[2], &an_a, &an_b, &an_s,
+                                &an_g, &E_, &eps, &cs, &hd };
+                launch1d(an_f, an_warps * 32, 256, p);
+                rope_done = !ad->qk_norm;
+            }
             an_f = NULL;
-            rope_done = !ad->qk_norm;
         } else {
             /* k/v are produced straight into their KV-cache slot */
             const weight *wq[3] = { &w_q[l], &w_k[l], &w_v[l] };
@@ -3167,7 +3250,23 @@ static void step(int tok, int pos, float *logits)
             k_rms(dao2, w_attn_post_norm[l].ptr, dao2, 1, E_);
         int ffg = (FF + 15) / 16;
         CUfunction ffn_an = E_ <= 2048 ? f_ffn_an : f_ffn_an_2560;
-        if (!ad->fused_gate_up && ffn_an && q4_packed && ffg >= 8 &&
+        if (qc_an_on && !ad->fused_gate_up && f_ffn46_qc_an &&
+            !q4_packed && !q6_packed && !q6_pad && f_q4k_r8s1 && E_ <= 2048 &&
+            FF >= 4096 && ffg >= 8 && w_gate[l].ptr && w_up[l].ptr &&
+            w_gate[l].ti->type == GGML_TYPE_Q4_K &&
+            w_up[l].ti->type == GGML_TYPE_Q6_K &&
+            an_ok(xs, dao2, dx2, w_ffn_norm[l].ptr, E_, 2048)) {
+            /* portable Adreno form: add + norm, Q4_K gate (r8s1 FP order)
+             * + Q6_K up and silu*mul in one launch; the gate condition
+             * mirrors w_gemv's r8s1 pick so the fallback would run the
+             * same per-lane arithmetic */
+            CUdeviceptr wg = w_gate[l].ptr, wu = w_up[l].ptr;
+            CUdeviceptr gn = w_ffn_norm[l].ptr;
+            void *p[10] = { &wg, &wu, &dhid, &FF, &xs, &dao2, &dx2, &gn,
+                            &E_, &eps };
+            prof_cat = P_Q4K;
+            launch1d(f_ffn46_qc_an, ((FF + 63) / 64) * 256, 256, p);
+        } else if (!ad->fused_gate_up && ffn_an && q4_packed && ffg >= 8 &&
             w_gate[l].ptr && w_up[l].ptr &&
             w_gate[l].ti->type == GGML_TYPE_Q4_K &&
             w_up[l].ti->type == GGML_TYPE_Q4_K &&
@@ -8299,6 +8398,10 @@ static int kuda_setup(const char *cubin_path)
         { &f_qkv_an_2560, "q4k_gemv3r_rope_an_2560" },
         { &f_qkv46_an_2560, "q4q6k_gemv3r_rope_an_2560" },
         { &f_ffn_an_2560, "q4k_ffn_an_2560" },
+        { &f_qk_rope_qc_an, "q4k_qk_rope_an" },
+        { &f_qk_qc_an, "q4k_qk_an" },
+        { &f_q6k_an_qc_an, "q6k_gemv_an" },
+        { &f_ffn46_qc_an, "q4q6k_ffn_an" },
         { &f_q4k_gemv2, "q4k_gemv2" }, { &f_q6k_gemv2, "q6k_gemv2" },
         { &f_q4k_gemv3x2, "q4k_gemv3x2" },
         { &f_q4k_gemvc3, "q4k_gemvc3" }, { &f_q4k_gemvc3s1, "q4k_gemvc3s1" },

@@ -36,12 +36,12 @@ iq1s_gemv                        emit                       emit
 iq1m_gemv                        emit                       emit
 iq4xs_gemv                       emit                       emit
 iq4nl_gemv                       emit                       emit
-q4k_gemv3r_rope_an               decline:warp_shuffle       decline:warp_shuffle
-q4k_gemv3r_rope_an_2560          decline:warp_shuffle       decline:warp_shuffle
-q4q6k_gemv3r_rope_an             decline:warp_shuffle       decline:warp_shuffle
-q4q6k_gemv3r_rope_an_2560        decline:warp_shuffle       decline:warp_shuffle
-q4k_ffn_an                       decline:warp_shuffle       decline:warp_shuffle
-q4k_ffn_an_2560                  decline:warp_shuffle       decline:warp_shuffle
+q4k_gemv3r_rope_an               decline:warp_shuffle       decline:preprocess
+q4k_gemv3r_rope_an_2560          decline:warp_shuffle       decline:preprocess
+q4q6k_gemv3r_rope_an             decline:warp_shuffle       decline:preprocess
+q4q6k_gemv3r_rope_an_2560        decline:warp_shuffle       decline:preprocess
+q4k_ffn_an                       decline:warp_shuffle       decline:preprocess
+q4k_ffn_an_2560                  decline:warp_shuffle       decline:preprocess
 q4k_row                          emit                       emit
 q4k_rowr                         emit                       emit
 q6k_row                          emit                       emit
@@ -84,3 +84,7 @@ q4k_gemv3x2                      decline:preprocess         emit
 q6k_gemv2                        decline:preprocess         emit
 q6k_gemv3                        decline:preprocess         emit
 q6k_gemvc3                       decline:preprocess         emit
+q4k_qk_rope_an                   decline:preprocess         emit
+q4k_qk_an                        decline:preprocess         emit
+q6k_gemv_an                      decline:preprocess         emit
+q4q6k_ffn_an                     decline:preprocess         emit

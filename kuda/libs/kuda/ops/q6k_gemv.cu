@@ -864,6 +864,7 @@ extern "C" {
  * time with rows nb*210 apart.  blockDim.x must be a multiple of 32. */
 // v3d_grid_stride
 #ifndef KUDACC_QC
+#ifdef KUDACC_RV
 __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
@@ -901,6 +902,21 @@ __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
             y[row] = acc;
     }
 }
+#else
+/* V3D CSD CL route: no warp shuffle, so the engine-contract q6k_gemv name
+ * carries the scalar one-thread-per-row body over the 210-byte layout (the
+ * byte-wise row dot: the 2-byte block stride defeats word loads).  The
+ * decode hot path uses the 212-byte padded q6k_gemvw below. */
+// v3d_grid_stride
+__global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
+                         int N, int K)
+{
+    int nb = K / 256;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N;
+         i += gridDim.x * blockDim.x)
+        y[i] = q6k_row_dot(W + (size_t)i * nb * 210, x, nb);
+}
+#endif /* KUDACC_RV */
 #endif /* !KUDACC_QC */
 
 #ifdef KUDACC_QC

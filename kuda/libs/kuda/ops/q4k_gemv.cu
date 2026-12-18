@@ -1018,6 +1018,7 @@ extern "C" {
  * of 32. */
 // v3d_grid_stride
 #ifndef KUDACC_QC
+#ifdef KUDACC_RV
 __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
@@ -1057,6 +1058,20 @@ __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
             y[row] = acc;
     }
 }
+#else
+/* V3D CSD CL route: no warp shuffle, so the engine-contract q4k_gemv name
+ * carries the scalar one-thread-per-row word-dot body (the q4k_gemvr8s1
+ * form); the warp body above stays the RV path. */
+// v3d_grid_stride
+__global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
+                         int N, int K)
+{
+    int nb = K / 256;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N;
+         i += gridDim.x * blockDim.x)
+        y[i] = q4k_row_dot(W + (size_t)i * nb * 144, x, nb);
+}
+#endif /* KUDACC_RV */
 // v3d_grid_stride
 __global__ void q4k_gemvr8s1(const uint8_t *W, const float *x, float *y,
                              int N, int K)
@@ -1569,9 +1584,9 @@ __global__ void __launch_bounds__(64) q4k_gemv2(const uint8_t *W, const float *x
         __syncthreads();
         if (lane < 4u) {
             uint32_t sb = li * 4u + lane;
-            float pg0 = ((red[sb + 0u] + red[sb + 16u]) + (red[sb + 32u] + red[sb + 48u]));
+            float pg0 = (((red[sb + 0u] + red[sb + 16u]) + (red[sb + 32u] + red[sb + 48u])) + ((red[sb + 64u] + red[sb + 80u]) + (red[sb + 96u] + red[sb + 112u])));
             red[sb] = pg0;
-            float pg1 = ((red[512u + sb + 0u] + red[512u + sb + 16u]) + (red[512u + sb + 32u] + red[512u + sb + 48u]));
+            float pg1 = (((red[512u + sb + 0u] + red[512u + sb + 16u]) + (red[512u + sb + 32u] + red[512u + sb + 48u])) + ((red[512u + sb + 64u] + red[512u + sb + 80u]) + (red[512u + sb + 96u] + red[512u + sb + 112u])));
             red[512u + sb] = pg1;
         }
         __syncthreads();
