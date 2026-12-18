@@ -61,9 +61,13 @@
  * Must be set before the first glLinkProgram, which triggers the on-device
  * compile.  Belongs to the mesa compiler merged into libGLESv2. */
 extern "C" void pglc_compile_set_cs_local_size(unsigned x, unsigned y);
+#endif
+#ifdef PGL_G3D_V3D
 /* mesa v3d compiler debug mask (v3d_debug.h; 1<<4 = dump the QPU assembly
  * of every compiled shader to stderr): argv "qpudump", for tuning only. */
 extern "C" uint32_t v3d_mesa_debug;
+#endif
+#ifdef PGL_G3D
 /* Engine knob: render the fullscreen faithful compute at 1/N resolution and
  * upscale to the window (the lever wave/ocean/waterdrop ship).  The grass
  * raymarcher is ALU-bound on V3D CSD and its cost scales with the shaded pixel
@@ -91,8 +95,11 @@ static int scr_height = 600;
 static int g_steps = 96;
 
 #ifdef PGL_G3D
-static int g_scale = 1;   /* faithful-compute render-scale denominator; argv "scaleN"
-                             (N=1..9) overrides, 1 = native full-res */
+#if defined(__x86_64__)
+static int g_scale = 3; /* Strix Halo 4K target 60 FPS */
+#else
+static int g_scale = 1; /* faithful-compute render-scale denominator; argv "scaleN" overrides */
+#endif
 #endif
 
 static EGLDisplay egl_dpy = EGL_NO_DISPLAY;
@@ -602,11 +609,13 @@ int main(int argc, char** argv)
             g_dump = n;
             continue;
         }
-#ifdef PGL_G3D
+#ifdef PGL_G3D_V3D
         if (strcmp(argv[ai], "qpudump") == 0) {
             v3d_mesa_debug |= (1u << 4);   /* V3D_DEBUG_QPU */
             continue;
         }
+#endif
+#ifdef PGL_G3D
         if (strncmp(argv[ai], "scale", 5) == 0 &&
             argv[ai][5] >= '1' && argv[ai][5] <= '9' && argv[ai][6] == '\0') {
             g_scale = argv[ai][5] - '0';

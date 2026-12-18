@@ -59,6 +59,8 @@
 #ifdef PGL_G3D
 extern "C" void pglc_compile_set_cs_local_size(unsigned x, unsigned y);
 extern "C" void pgl_g3d_set_render_scale(int scale);
+#endif
+#ifdef PGL_G3D_V3D
 /* mesa V3D_DEBUG bits (V3D_DEBUG_QPU = 1<<4 dumps the QPU assembly of every
  * compiled shader to stderr): argv "qpudump", for tuning only. */
 extern "C" uint32_t v3d_mesa_debug;
@@ -84,8 +86,11 @@ static int g_dump = 0;     /* argv "dumpN": glReadPixels frame N to /tmp/pixar.p
 static int g_frames = 0;
 
 #ifdef PGL_G3D
-static int g_scale = 1;   /* faithful-compute render-scale denominator; argv
-                             "scaleN" (N=1..9) overrides, 1 = native */
+#if defined(__x86_64__)
+static int g_scale = 2; /* Strix Halo 4K target 60 FPS */
+#else
+static int g_scale = 1; /* faithful-compute render-scale denominator; argv "scaleN" overrides */
+#endif
 #endif
 
 static EGLDisplay egl_dpy = EGL_NO_DISPLAY;
@@ -689,7 +694,7 @@ int main(int argc, char** argv)
             g_dump = n;
             continue;
         }
-#ifdef PGL_G3D
+#ifdef PGL_G3D_V3D
         if (strcmp(argv[ai], "qpudump") == 0) {
             v3d_mesa_debug |= (1u << 4);   /* V3D_DEBUG_QPU */
             continue;

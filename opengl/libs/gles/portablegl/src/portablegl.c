@@ -8784,7 +8784,13 @@ PGLDEF void pgl_Clear(GLbitfield mask)
 #endif
     if (!c->scissor_test) {
         if (mask & GL_COLOR_BUFFER_BIT) {
-            CLEAR_COLOR_SPAN((pix_t*)c->back_buffer.buf, sz);
+#ifdef PGL_G3D
+            /* On the GPU target the adopted back buffer is NOCACHE shm;
+               pgli g3d clears it GPU-side (daemon first-frame fill, or a GPU
+               clean when a CPU fallback draw consumes the frame clear). */
+            if (!(_pgl_gpu_active && pgl_g3d_enabled() && !_pgl_gpu_frame_cpu))
+#endif
+                CLEAR_COLOR_SPAN((pix_t*)c->back_buffer.buf, sz);
         }
 #ifndef PGL_NO_DEPTH_NO_STENCIL
         if (mask & GL_DEPTH_BUFFER_BIT && c->depth_mask) {

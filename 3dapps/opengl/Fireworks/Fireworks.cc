@@ -66,11 +66,12 @@
 #define MAX_FIREWORKS 5
 
 /* PGL_G3D_MAX_VERTS: the engine's per-glDrawElements ceiling on the texcol
- * route (20480 expanded vertices, one per index).  One draw with more indices
+ * route (131072 expanded vertices, one per index).  One draw with more indices
  * silently falls back to the CPU interpreter, so the per-frame quad list is
- * submitted in chunks no larger than this: 6 indices per quad -> 3413 quads
- * per draw (20478 indices). */
-#define GPU_CHUNK_VERTS 20480
+ * submitted in chunks no larger than this: 6 indices per quad -> 21840 quads
+ * per draw (131040 indices).  Keeping the whole particle burst in one chunk
+ * avoids several synchronous GPU round trips per frame. */
+#define GPU_CHUNK_VERTS 131040
 #define QUADS_PER_CHUNK (GPU_CHUNK_VERTS / 6)
 /* Per-frame emission ceiling: one 4-vertex quad per dot, capped at 200K
  * quads (800K verts, 1.2M indices).  At impossible overloads the last trail
@@ -858,7 +859,7 @@ static void loop(void* p)
         return;
     }
     render_frame();
-    usleep(16000);
+    usleep(1000);
 }
 
 static int init_egl(xwin_t* xwin)

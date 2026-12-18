@@ -535,6 +535,11 @@ static void render_frame(void)
     /* ImGui leaves its own program bound after RenderDrawData, so re-bind. */
     glUseProgram(program);
 
+    /* Re-assert default clear state each frame: ImGui's GLES2 backend can leave
+     * scissor/blend state behind, which would pin glClear to the CPU clear
+     * path via the engine's scissored-clear guard. */
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
     glClearColor(0.05f, 0.06f, 0.09f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 

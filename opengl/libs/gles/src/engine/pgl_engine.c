@@ -3579,6 +3579,68 @@ static int gpu_tessellate_elements(gpu_stage *st, GLenum mode, GLsizei count,
 {
     GLsizei i;
     long c0, c1, c2;
+    /* Fast path for the common Fireworks/imgui float attribute triplet:
+     * read the three float streams directly instead of calling
+     * gpu_read_attrib() three times per expanded vertex. */
+    if (mode == GL_TRIANGLES &&
+        va[0].type == GL_FLOAT && va[1].type == GL_FLOAT &&
+        va[2].type == GL_FLOAT && va[0].size >= 2 && va[1].size >= 2 &&
+        va[2].size >= 4 &&
+        va[0].buf < (GLuint)g_ctx.buffers.size &&
+        va[1].buf < (GLuint)g_ctx.buffers.size &&
+        va[2].buf < (GLuint)g_ctx.buffers.size &&
+        va[0].offset >= 0 && va[1].offset >= 0 && va[2].offset >= 0 &&
+        (va[0].stride % 4) == 0 && (va[1].stride % 4) == 0 &&
+        (va[2].stride % 4) == 0 &&
+        (va[0].offset % 4) == 0 && (va[1].offset % 4) == 0 &&
+        (va[2].offset % 4) == 0) {
+        const glBuffer *b0 = &g_ctx.buffers.a[va[0].buf];
+        const glBuffer *b1 = &g_ctx.buffers.a[va[1].buf];
+        const glBuffer *b2 = &g_ctx.buffers.a[va[2].buf];
+        if (b0->data && b1->data && b2->data &&
+            (GLsizeiptr)va[0].offset + 8 <= b0->size &&
+            (GLsizeiptr)va[1].offset + 8 <= b1->size &&
+            (GLsizeiptr)va[2].offset + 16 <= b2->size) {
+            const size_t st0 = (size_t)va[0].stride;
+            const size_t st1 = (size_t)va[1].stride;
+            const size_t st2 = (size_t)va[2].stride;
+            const size_t s0 = st0 / 4u;
+            const size_t s1 = st1 / 4u;
+            const size_t s2 = st2 / 4u;
+            const size_t n0 = st0 ? (size_t)(b0->size - (GLsizeiptr)va[0].offset - 8) / st0 : 1u << 30;
+            const size_t n1 = st1 ? (size_t)(b1->size - (GLsizeiptr)va[1].offset - 8) / st1 : 1u << 30;
+            const size_t n2 = st2 ? (size_t)(b2->size - (GLsizeiptr)va[2].offset - 16) / st2 : 1u << 30;
+            size_t maxv = n0 < n1 ? n0 : n1;
+            if (n2 < maxv) maxv = n2;
+            if ((GLsizei)((count / 3) * 3) + st->n > st->cap) return 0;
+            const float *p0 = (const float *)((const uint8_t *)b0->data + va[0].offset);
+            const float *p1 = (const float *)((const uint8_t *)b1->data + va[1].offset);
+            const float *p2 = (const float *)((const uint8_t *)b2->data + va[2].offset);
+            for (i = 0; i + 2 < count; i += 3) {
+                long idx[3];
+                idx[0] = gpu_read_index(base, type, i);
+                idx[1] = gpu_read_index(base, type, i + 1);
+                idx[2] = gpu_read_index(base, type, i + 2);
+                if (idx[0] < 0 || idx[1] < 0 || idx[2] < 0 ||
+                    (size_t)idx[0] > maxv || (size_t)idx[1] > maxv ||
+                    (size_t)idx[2] > maxv) return 0;
+                for (int k = 0; k < 3; k++) {
+                    size_t vi = (size_t)idx[k];
+                    float *dst = st->v + (size_t)(st->n + k) * GPU_TEXCOL_STRIDE;
+                    const float *q0 = p0 + vi * s0;
+                    const float *q1 = p1 + vi * s1;
+                    const float *q2 = p2 + vi * s2;
+                    dst[0] = q0[0]; dst[1] = q0[1]; dst[2] = 0.0f;
+                    dst[3] = q1[0]; dst[4] = q1[1];
+                    dst[5] = q2[0]; dst[6] = q2[1];
+                    dst[7] = q2[2]; dst[8] = q2[3];
+                    dst[9] = 0.0f;
+                }
+                st->n += 3;
+            }
+            return 1;
+        }
+    }
     if (mode == GL_TRIANGLES) {
         for (i = 0; i + 2 < count; i += 3) {
             c0 = gpu_read_index(base, type, i);

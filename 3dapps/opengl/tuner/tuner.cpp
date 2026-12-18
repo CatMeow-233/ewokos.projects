@@ -70,11 +70,16 @@ static float freeze_time = -1.0f;
 static int g_steps = 32;     /* primary march iterations (domarch(ro,rd,N)) */
 static int g_shsteps = 30;   /* per-light shadow march iterations           */
 #ifdef PGL_G3D
+#if defined(__x86_64__)
+static int g_scale = 1;
+static int g_fsnum = 3, g_fsden = 2; /* Strix Halo: 2/3 res hits 60 FPS at 4K */
+#else
 static int g_scale = 1;      /* faithful-compute render-scale denominator; bare
                              * launch stays native full-res; argv "scaleN"
                              * (N=1..9) overrides, e.g. scale2 = 1/2 res */
 static int g_fsnum = 0, g_fsden = 1; /* fractional render-scale num/den via argv
                              * "fscaleNxM" (e.g. fscale3x2 = 2/3 res); 0 = use g_scale */
+#endif
 #endif
 static uint32_t start_time, fps_time;
 static int fps_frames;
@@ -534,8 +539,10 @@ int main(int argc, char **argv)
             } else return 1;
         }
         else if (!strncmp(argv[i], "scale", 5) && argv[i][5] >= '1' &&
-                 argv[i][5] <= '9' && argv[i][6] == '\0')
+                 argv[i][5] <= '9' && argv[i][6] == '\0') {
+            g_fsnum = 0; g_fsden = 1;
             g_scale = argv[i][5] - '0';
+        }
         else if (!strcmp(argv[i], "taa")) g_taa = true;
         else if (sscanf(argv[i], "%ux%u", &lx, &ly) == 2 && lx > 0 && ly > 0)
             pglc_compile_set_cs_local_size(lx, ly);
