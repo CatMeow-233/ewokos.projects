@@ -3022,7 +3022,7 @@ static int w_gemv_n(const weight *const *w, const CUdeviceptr *y, const int *N,
             /* The portable fused body is one row per warp.  Keep more than
              * the generic 512-warp cap so a 3-matrix QKV or 2-matrix gate/up
              * launch still fills all 40 CUs instead of serialising rows. */
-            int cap3 = 1536;
+            int cap3 = 3072;
             const char *e = getenv("KUDA_GEMV3_WARPS");
             if (e && *e) {
                 int v = atoi(e);
