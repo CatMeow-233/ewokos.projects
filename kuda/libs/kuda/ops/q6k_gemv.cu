@@ -476,7 +476,7 @@ __device__ static inline int t6_sc(uint32_t word, int s, int is)
     int s0 = t6_sc((s) < 2 ? sc0.x : sc0.y, (s), is); \
     int s1 = t6_sc((s) < 2 ? sc1.x : sc1.y, (s), is); \
     for (int q = 0; q < T; q++) { \
-        uint2 bb = bp0[q * bstride + (b * 8 + (nh) * 4 + (s)) * bst]; \
+        uint2 bb = BT[base + (b * 8 + (nh) * 4 + (s)) * bst + q * bstride]; \
         int c[4]; \
         T6_IMMA(c, a, bb, zero); \
         lo[q][0] += s0 * c[0]; lo[q][1] += s0 * c[1]; \
@@ -504,19 +504,16 @@ __device__ __forceinline__ void t6_runT(const uint8_t *W, float *y, int N,
 {
     __shared__ uint2 BT[T * (SEG * 8 * 16 + 1)];
     __shared__ uint32_t XB[T * SEG * 32];
-    __shared__ float X[T * SEG * 16];
-    __shared__ float M[T * SEG * 16];
-    __shared__ float QF[T * SEG], XS[T * SEG], QX[T * SEG], XX[T * SEG];
+    __shared__ float XS[T * SEG], XX[T * SEG];
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     int nw = (gridDim.x * blockDim.x) >> 5;
     int nb = K / 256;
-    if (((uintptr_t)x & 15) != 0 || ((uintptr_t)W & 1) != 0 ||
+    if (((uintptr_t)x & 15) != 0 || ((uintptr_t)W & 7) != 0 ||
         (blockDim.x & 31) != 0) {
-        if (lane != 0)
-            return;
+        int stride = gridDim.x * blockDim.x;
         for (int c = 0; c < T; c++)
-            for (int i = warp; i < N; i += nw)
+            for (int i = tid; i < N; i += stride)
                 y[(size_t)c * N + i] = q6kr_row_dot(W, x + (size_t)c * K, i, nb);
         return;
     }
@@ -527,90 +524,70 @@ __device__ __forceinline__ void t6_runT(const uint8_t *W, float *y, int N,
     float pw = (t & 1) ? 65536.0f : 1.0f;
     int zero = 0;
     uint32_t km = T6_M0F * (uint32_t)(nb > 0);
-    if (nb > SEG) {
-        for (int lg = warp; lg < groups; lg += nw) {
-            int i0 = lg * 16 + g, i1 = i0 + 8;
-            for (int c = 0; c < T; c++) {
-                float *yc = y + (size_t)c * N;
-                if (t == 0 && i0 < N) yc[i0] = 0.0f;
-                if (t == 0 && i1 < N) yc[i1] = 0.0f;
-            }
-        }
-        __syncthreads();
-    }
     int live = (g < 4) == (t < 2);
     int bstride = SEG * 8 * 16 + 1;
-    const uint2 *bp0 = live ? BT + (is * 8 + (g & 3) * 2 + (t & 1))
-                            : BT + SEG * 8 * 16;
+    int base = live ? is * 8 + (g & 3) * 2 + (t & 1) : SEG * 8 * 16;
     int bst = live ? 16 : 0;
     if (threadIdx.x == 0)
         for (int c = 0; c < T; c++)
             BT[c * bstride + SEG * 8 * 16] = make_uint2(0, 0);
     for (int sb0 = 0; sb0 < nb; sb0 += SEG) {
         int ns = nb - sb0 < SEG ? nb - sb0 : SEG;
-        for (int j = threadIdx.x; j < T * ns * 16; j += blockDim.x) {
-            int c = j / (ns * 16), jj = j - c * ns * 16;
+        for (int e = threadIdx.x >> 5; e < T * ns; e += blockDim.x >> 5) {
+            int b = e / T, c = e - b * T, slot = c * SEG + b;
             const float4 *p = (const float4 *)(x + (size_t)c * K +
-                                               sb0 * 256 + jj * 16);
-            float s = 0.0f, m = 0.0f;
-            for (int i = 0; i < 4; i++) {
-                float4 v = p[i];
-                s += (v.x + v.y) + (v.z + v.w);
-                m = fmaxf(fmaxf(m, fmaxf(fabsf(v.x), fabsf(v.y))),
-                          fmaxf(fabsf(v.z), fabsf(v.w)));
+                                              (sb0 + b) * 256 + lane * 8);
+            float4 a = p[0], d = p[1];
+            float v[8] = {a.x, a.y, a.z, a.w, d.x, d.y, d.z, d.w};
+            float m = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; i++) m = fmaxf(m, fabsf(v[i]));
+            float u0 = (a.x + a.y) + (a.z + a.w);
+            float u1 = (d.x + d.y) + (d.z + d.w);
+            /* Even lanes keep the four float4 sums in their original order. */
+            float sum = u0 + u1;
+            sum += __shfl_xor_sync(0xffffffffu, u0, 1);
+            sum += __shfl_xor_sync(0xffffffffu, u1, 1);
+            float mx = fabsf(sum);
+            #pragma unroll
+            for (int h = 16; h > 1; h >>= 1) {
+                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, h));
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, h));
             }
-            X[c * SEG * 16 + jj] = s;
-            M[c * SEG * 16 + jj] = m;
-        }
-        __syncthreads();
-        for (int e = threadIdx.x; e < T * ns; e += blockDim.x) {
-            int c = e / ns, b = e - c * ns;
-            float m = 0.0f, mx = 0.0f;
-            for (int i = 0; i < 16; i++) {
-                m = fmaxf(m, M[c * SEG * 16 + b * 16 + i]);
-                mx = fmaxf(mx, fabsf(X[c * SEG * 16 + b * 16 + i]));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+            float qs = m > 0.0f ? T6_LIM / m : 0.0f;
+            float qx = mx > 0.0f ? T6_LIM / mx : 0.0f;
+            if (lane == 0) {
+                XS[slot] = m / T6_LIM;
+                XX[slot] = mx / T6_LIM;
             }
-            QF[c * SEG + b] = m > 0.0f ? T6_LIM / m : 0.0f;
-            XS[c * SEG + b] = m / T6_LIM;
-            QX[c * SEG + b] = mx > 0.0f ? T6_LIM / mx : 0.0f;
-            XX[c * SEG + b] = mx / T6_LIM;
-        }
-        __syncthreads();
-        for (int e = threadIdx.x; e < T * ns * 32; e += blockDim.x) {
-            int c = e / (ns * 32), ee = e - c * ns * 32;
-            int b = ee >> 5, u = (ee >> 2) & 7, tt = ee & 3;
-            float qs = QF[c * SEG + b];
-            const float *xe = x + (size_t)c * K + sb0 * 256 + b * 256 +
-                              (u >> 2) * 128 + (u & 3) * 32 + 8 * tt;
             uint32_t q[8];
+            #pragma unroll
             for (int i = 0; i < 8; i++)
-                q[i] = ((uint32_t)__float2int_rn(xe[i] * qs) + 0x80808080u) ^ 0x80808080u;
+                q[i] = ((uint32_t)__float2int_rn(v[i] * qs) + 0x80808080u) ^ 0x80808080u;
+            #pragma unroll
             for (int dg = 0; dg < 4; dg++) {
                 uint32_t sel = (uint32_t)dg | ((uint32_t)(4 + dg) << 4);
                 uint32_t b0 = __byte_perm(__byte_perm(q[0], q[1], sel),
                                           __byte_perm(q[2], q[3], sel), 0x5410u);
                 uint32_t b1 = __byte_perm(__byte_perm(q[4], q[5], sel),
                                           __byte_perm(q[6], q[7], sel), 0x5410u);
-                BT[c * bstride + (b * 8 + u) * 16 + (tt >> 1) * 8 + dg * 2 +
-                   (tt & 1)] = make_uint2(b0, b1);
+                BT[c * bstride + (b * 8 + g) * 16 + (t >> 1) * 8 + dg * 2 +
+                   (t & 1)] = make_uint2(b0, b1);
             }
-        }
-        for (int e = threadIdx.x; e < T * ns * 32; e += blockDim.x) {
-            int c = e / (ns * 32), ee = e - c * ns * 32;
-            int b = ee >> 5, n = (ee >> 2) & 7, tt = ee & 3;
-            uint32_t v = 0;
-            if (n < 4) {
-                float qx = QX[c * SEG + b];
-                uint32_t q[4];
-                for (int i = 0; i < 4; i++)
-                    q[i] = ((uint32_t)__float2int_rn(
-                                X[c * SEG * 16 + b * 16 + 4 * tt + i] * qx) +
-                            0x80808080u) ^ 0x80808080u;
-                uint32_t sel = (uint32_t)n | ((uint32_t)(4 + n) << 4);
-                v = __byte_perm(__byte_perm(q[0], q[1], sel),
-                                __byte_perm(q[2], q[3], sel), 0x5410u);
+            uint32_t r0 = ((uint32_t)__float2int_rn(sum * qx) + 0x80808080u) ^ 0x80808080u;
+            uint32_t r1 = __shfl_xor_sync(0xffffffffu, r0, 2);
+            uint32_t r2 = __shfl_xor_sync(0xffffffffu, r0, 4);
+            uint32_t r3 = __shfl_xor_sync(0xffffffffu, r0, 6);
+            if ((lane & 7) == 0) {
+                #pragma unroll
+                for (int n = 0; n < 4; n++) {
+                    uint32_t sel = (uint32_t)n | ((uint32_t)(4 + n) << 4);
+                    XB[slot * 32 + n * 4 + (lane >> 3)] =
+                        __byte_perm(__byte_perm(r0, r1, sel), __byte_perm(r2, r3, sel), 0x5410u);
+                }
             }
-            XB[c * SEG * 32 + ee] = v;
+            if (lane >= 16) XB[slot * 32 + lane] = 0;
         }
         __syncthreads();
         for (int lg = warp; lg < groups; lg += nw) {
@@ -649,9 +626,9 @@ __device__ __forceinline__ void t6_runT(const uint8_t *W, float *y, int N,
                 a1 += __shfl_xor_sync(0xffffffffu, a1, 2);
                 if (t == 0) {
                     float *yc = y + (size_t)c * N;
-                    if (ns == nb) {
-                        if (i0 < N) yc[i0] = a0;
-                        if (i1 < N) yc[i1] = a1;
+                    if (sb0 == 0) {
+                        if (i0 < N) yc[i0] = ns == nb ? a0 : 0.0f + a0;
+                        if (i1 < N) yc[i1] = ns == nb ? a1 : 0.0f + a1;
                     } else {
                         if (i0 < N) yc[i0] += a0;
                         if (i1 < N) yc[i1] += a1;

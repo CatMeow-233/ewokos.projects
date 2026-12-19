@@ -8,9 +8,8 @@
  * block-per-head path (GPU: warp per position for the scores with float4
  * lanes over hd, smem softmax with block reductions, output accumulated by
  * groups of hd lanes; requires plen <= 2048, hd <= 128, blockDim % hd == 0).
- * Any other config runs the legacy one-thread-per-head path (three
- * recomputed passes, no scratch).  The sim twin accepts both configs and
- * computes each head scalar-wise on thread 0 of its block.
+ * Orin tensor builds also vectorize hd=256 for plen <= 64. Larger heads
+ * use the position-split path or fall back to scalar attention.
  *
  * attention_decode_gqa_sc adds Gemma-2 style attention logit softcapping:
  * score = cap * tanh(score / cap) after scaling (cap <= 0 disables, which
@@ -34,7 +33,13 @@ extern "C" {
 #endif
 
 #define GQA_MAX_PLEN 2048
+#if defined(KUDA_SIM) || (defined(KUDACC) && !defined(KUDACC_PORTABLE) && \
+                         !defined(KUDACC_QC) && !defined(KUDACC_RV))
+#define GQA_ORIN_TENSOR
+#define GQA_MAX_HD 256
+#else
 #define GQA_MAX_HD 128
+#endif
 
 __device__ static inline int gqa_block_per_head(int heads, int hd, int plen)
 {
@@ -56,6 +61,28 @@ __device__ static void gqa_head_scalar(const float *q, const float *K,
     int kvh = h * kv_heads / heads;
     const float *qh = q + h * hd;
 
+#ifdef GQA_ORIN_TENSOR
+    /* Match the tensor path's fixed-max normalization order in the simulator. */
+    float m = -3.402823466e38f;
+    for (int p = 0; p < plen; p++) {
+        const float *kp = K + ((size_t)p * kv_heads + kvh) * hd;
+        float s = 0.0f;
+        for (int d = 0; d < hd; d++)
+            s += kp[d] * qh[d];
+        s = gqa_cap(s * scale, cap);
+        if (s > m)
+            m = s;
+    }
+
+    float sum = 0.0f;
+    for (int p = 0; p < plen; p++) {
+        const float *kp = K + ((size_t)p * kv_heads + kvh) * hd;
+        float s = 0.0f;
+        for (int d = 0; d < hd; d++)
+            s += kp[d] * qh[d];
+        sum += expf(gqa_cap(s * scale, cap) - m);
+    }
+#else
     /* Online softmax: the max and exp-sum passes fuse into one running
      * (m, sum) update, so K is dotted twice instead of three times.  The
      * rescale is scalar-only (no hd-wide accumulator to keep live), which
@@ -75,6 +102,7 @@ __device__ static void gqa_head_scalar(const float *q, const float *K,
         }
         sum += expf(s - m);
     }
+#endif
 
     float *oh = out + h * hd;
     for (int d = 0; d < hd; d++)
@@ -184,7 +212,11 @@ __device__ static void gqa_body(const float *q, const float *K,
         gqa_head_scalar(q, K, V, out, h, heads, kv_heads, hd, plen,
                         scale, cap);
 #else
+#ifdef GQA_ORIN_TENSOR
+    if (gqa_block_per_head(heads, hd, plen) && (hd <= 128 || plen <= 64)) {
+#else
     if (gqa_block_per_head(heads, hd, plen)) {
+#endif
         __shared__ float sc[GQA_MAX_PLEN];
         __shared__ __align__(16) float qh[GQA_MAX_HD];
         __shared__ float partial[256];
@@ -233,9 +265,40 @@ __device__ static void gqa_body(const float *q, const float *K,
         /* output: groups of hd lanes, each group sums a position subset */
         int groups = blockDim.x / hd;
         int g = tid / hd, d = tid % hd;
+#ifdef GQA_ORIN_TENSOR
+        int vs = kv_heads * hd, vb = kvh * hd + d;
+        const float *Vd = V + vb;
+        float acc = 0.0f;
+        int p = g;
+        for (; p + 7 * groups < plen; p += 8 * groups) {
+            float w0 = sc[p], w1 = sc[p + groups];
+            float w2 = sc[p + 2 * groups], w3 = sc[p + 3 * groups];
+            float w4 = sc[p + 4 * groups], w5 = sc[p + 5 * groups];
+            float w6 = sc[p + 6 * groups], w7 = sc[p + 7 * groups];
+            float v0 = Vd[(size_t)p * vs];
+            float v1 = Vd[(size_t)(p + groups) * vs];
+            float v2 = Vd[(size_t)(p + 2 * groups) * vs];
+            float v3 = Vd[(size_t)(p + 3 * groups) * vs];
+            float v4 = Vd[(size_t)(p + 4 * groups) * vs];
+            float v5 = Vd[(size_t)(p + 5 * groups) * vs];
+            float v6 = Vd[(size_t)(p + 6 * groups) * vs];
+            float v7 = Vd[(size_t)(p + 7 * groups) * vs];
+            acc += w0 * v0;
+            acc += w1 * v1;
+            acc += w2 * v2;
+            acc += w3 * v3;
+            acc += w4 * v4;
+            acc += w5 * v5;
+            acc += w6 * v6;
+            acc += w7 * v7;
+        }
+        for (; p < plen; p += groups)
+            acc += sc[p] * Vd[(size_t)p * vs];
+#else
         float acc = 0.0f;
         for (int p = g; p < plen; p += groups)
             acc += sc[p] * V[((size_t)p * kv_heads + kvh) * hd + d];
+#endif
         partial[tid] = acc * inv;
         __syncthreads();
         if (tid < hd) {

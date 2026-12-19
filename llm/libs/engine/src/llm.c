@@ -2233,9 +2233,10 @@ static CUdeviceptr d_ksigns, d_iq4nl;
 /* greedy decode on device: argmax over dlogits, 4-byte read-back */
 static int gpu_greedy, greedy_tok;
 /* 256 measured best for the multi-x prefill path (78 ms vs 80 at 128 and
- * 83 at 512, same-boot A/B) with decode unchanged; N=8192 shapes were
- * previously capped at 128 of 512 row-groups. */
-static int gemv_warp_cap = 256;
+ * 83 at 512, same-boot A/B); single-column/decode launches use 512: Gemma's
+ * N=10240 gate/up fused GEMV gains ~4% decode while Llama/Qwen stay flat. */
+static int gemv_warp_cap = 512;
+static int gemv_mx_warp_cap = 256;
 /* device workgroup ceiling: launch1d clamps block to this so the warps==128
  * -> 512-thread heuristic stays valid on backends capped at 256 (V3D CSD). */
 static int launch_block_max = 1024;
@@ -2341,7 +2342,12 @@ static void launch1d(CUfunction f, int n, int block, void **p)
             }
         }
     }
-    if (llm_launch_n <= 20)
+    static int launch_trace = -1;
+    if (launch_trace < 0) {
+        const char *e = getenv("LLM_TRACE");
+        launch_trace = e && *e && e[0] != '0';
+    }
+    if (launch_trace && llm_launch_n <= 20)
         printf("llm: launch #%lu cat=%s n=%d block=%d\n", llm_launch_n,
                prof_cat < P_N ? prof_name[prof_cat] : "?", n, block);
     /* the launch trace goes to a slow serial console; timing it charged ~10 ms
@@ -2626,10 +2632,10 @@ static void k_gqa(CUdeviceptr q, CUdeviceptr Kc, CUdeviceptr Vc,
                 w = gqa3_warp_cap;
             launch1d(f_gqa3, kv * w * 32, w * 32, p);
         } else if (f_gqa2 && hd <= 128 && (hd & 3) == 0) {
-            /* block-per-head online softmax: one pass, 4.6 KB smem */
+            /* The online kernel holds a single float4 per lane. */
             launch1d(f_gqa2, heads * 256, 256, p);
         } else {
-            /* grid == heads, block 256: block-per-head path when hd <= 128 */
+            /* A full block lets Orin vectorize short hd=256 queries. */
             launch1d(f_gqa, heads * 256, 256, p);
         }
     }
@@ -3437,8 +3443,9 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
             if (prof_on)
                 prof_bytes[prof_cat] += (double)gguf_tensor_nbytes(w->ti);
             int warps = (N + 15) / 16;
-            if (warps > gemv_warp_cap)
-                warps = gemv_warp_cap;
+            int wcap = T > 1 ? gemv_mx_warp_cap : gemv_warp_cap;
+            if (warps > wcap)
+                warps = wcap;
             void *p[6] = { &wp, &x, &y, &T, &N, &K };
             launch1d(fg, warps * 32, 256, p);
             return;
@@ -3499,8 +3506,9 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
     if (prof_on)
         prof_bytes[prof_cat] += (double)gguf_tensor_nbytes(w->ti);
     int warps = (N + 15) / 16;
-    if (warps > gemv_warp_cap)
-        warps = gemv_warp_cap;
+    int wcap = T > 1 ? gemv_mx_warp_cap : gemv_warp_cap;
+    if (warps > wcap)
+        warps = wcap;
     void *p[5] = { &wp, &x, &y, &N, &K };
     /* Q6_K multi-x kernels approach or exceed the 64K register file with 512
      * threads; keep them at 256.  Q4_K may use the larger block. */
@@ -8303,6 +8311,7 @@ static int kuda_setup(const char *cubin_path)
             return 0;
         }
         gemv_warp_cap = v;
+        gemv_mx_warp_cap = v;
         printf("llm: GEMV warp cap %d\n", v);
     }
     CHECK(kuInit(0));
@@ -8326,8 +8335,10 @@ static int kuda_setup(const char *cubin_path)
     if (!cap || !*cap) {
         int warp_size = 0;
         if (kuDeviceGetAttribute(&warp_size, KU_DEVICE_ATTRIBUTE_WARP_SIZE, dev) == KUDA_SUCCESS &&
-            warp_size == 64)
+            warp_size == 64) {
             gemv_warp_cap = 1024;
+            gemv_mx_warp_cap = 1024;
+        }
     }
     CHECK(kuCtxCreate(&ctx_handle, 0, dev));
     CHECK(kuStreamCreate(&stream, KU_STREAM_DEFAULT));
