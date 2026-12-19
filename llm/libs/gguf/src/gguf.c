@@ -98,13 +98,29 @@ uint32_t ggml_block_size(uint32_t type)
  * with bulk reads instead. */
 #define GGUF_META_WINDOW (1u << 20)
 
+typedef struct gguf_strblk {
+	struct gguf_strblk *next;
+	size_t cap, used;
+	char data[];
+} gguf_strblk;
+
 typedef struct {
 	FILE *fp;
 	uint8_t *buf;
 	size_t len;
 	size_t pos;
 	uint64_t base;   /* file offset of buf[0] */
+	gguf_strblk *str_arena;
 } gguf_src;
+
+static void str_arena_free(gguf_strblk *b)
+{
+	while (b) {
+		gguf_strblk *n = b->next;
+		free(b);
+		b = n;
+	}
+}
 
 static int src_fill(gguf_src *s)
 {
@@ -162,30 +178,32 @@ static char *rd_str(gguf_src *fp)
 	uint64_t len;
 	if (!rd_u64(fp, &len) || len > GGUF_MAX_STR)
 		return NULL;
-	char *s = malloc((size_t)len + 1);
-	if (!s)
-		return NULL;
-	if (len && !rd(fp, s, len)) {
-		free(s);
-		return NULL;
+	size_t need = (size_t)len + 1;
+	gguf_strblk *b = fp->str_arena;
+	if (!b || b->used + need > b->cap) {
+		size_t cap = 1u << 20;
+		if (need > cap)
+			cap = need;
+		b = malloc(sizeof(*b) + cap);
+		if (!b)
+			return NULL;
+		b->next = fp->str_arena;
+		b->cap = cap;
+		b->used = 0;
+		fp->str_arena = b;
 	}
+	char *s = b->data + b->used;
+	b->used += need;
+	if (len && !rd(fp, s, len))
+		return NULL;
 	s[len] = 0;
 	return s;
 }
 
 static void kv_free(gguf_kv *kv)
 {
-	free(kv->key);
-	if (kv->type == GGUF_TYPE_STRING) {
-		free(kv->v.str);
-	} else if (kv->type == GGUF_TYPE_ARRAY) {
-		if (kv->v.arr.elem_type == GGUF_TYPE_STRING) {
-			char **sa = (char **)kv->v.arr.data;
-			for (uint64_t i = 0; i < kv->v.arr.count; i++)
-				free(sa[i]);
-		}
+	if (kv->type == GGUF_TYPE_ARRAY)
 		free(kv->v.arr.data);
-	}
 }
 
 static int rd_arr(gguf_src *fp, gguf_kv *kv)
@@ -311,10 +329,13 @@ gguf_context *gguf_open(const char *path)
 	ctx->file_size = ctx->data_offset + max_end;
 	if (ctx->data_offset > ctx->file_size)
 		goto fail;
+	ctx->str_arena = src.str_arena;
+	src.str_arena = NULL;
 	return ctx;
 
 fail:
 	free(src.buf);
+	str_arena_free(src.str_arena);
 	gguf_close(ctx);
 	return NULL;
 }
@@ -328,11 +349,9 @@ void gguf_close(gguf_context *ctx)
 			kv_free(&ctx->kv[i]);
 		free(ctx->kv);
 	}
-	if (ctx->tensors) {
-		for (uint64_t i = 0; i < ctx->n_tensors; i++)
-			free(ctx->tensors[i].name);
+	if (ctx->tensors)
 		free(ctx->tensors);
-	}
+	str_arena_free((gguf_strblk *)ctx->str_arena);
 	if (ctx->fp)
 		fclose(ctx->fp);
 	free(ctx);

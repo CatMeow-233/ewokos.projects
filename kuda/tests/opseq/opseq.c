@@ -332,6 +332,18 @@ static void case_gqa3_llama(struct ctx *c)
 { gqa_case_shape(c, "attention_decode_gqa3", 8, 384, 64, 11, 2048); }
 static void case_gqa3_llama_w8(struct ctx *c)
 { gqa_case_shape(c, "attention_decode_gqa3", 8, 256, 64, 11, 2048); }
+static void gqa3_hd64_case(struct ctx *c, int plen)
+{
+    gqa_case_shape(c, "attention_decode_gqa3_hd64", 8, 640, 64, plen, 2048);
+    memset(c->h[0], 0, c->bytes[0]);
+    memset(c->h[1], 0, c->bytes[1]);
+    float *v = (float *)c->h[2];
+    for (size_t i = 0; i < c->bytes[2] / 4; i++)
+        v[i] = (float)((int)((i / (8 * 64)) % 17) - (int)(i % 5));
+}
+static void case_gqa3_hd64_p1(struct ctx *c) { gqa3_hd64_case(c, 1); }
+static void case_gqa3_hd64_p512(struct ctx *c) { gqa3_hd64_case(c, 512); }
+static void case_gqa3_hd64_p513(struct ctx *c) { gqa3_hd64_case(c, 513); }
 static void case_gqa3_debug(struct ctx *c)
 {
     gqa_case_shape(c, "attention_decode_gqa3_probe", 8, 256, 64, 11, 2048);
@@ -1738,6 +1750,9 @@ static const struct case_def cases[] = {
     { "gqa3_p1",      case_gqa3_p1,     ref_gqa3_p1 },
     { "gqa3_llama",   case_gqa3_llama,  ref_gqa3_llama },
     { "gqa3_llama_w8",case_gqa3_llama_w8,ref_gqa3_llama },
+    { "gqa3_hd64_p1",case_gqa3_hd64_p1,ref_gqa3_llama },
+    { "gqa3_hd64_p512",case_gqa3_hd64_p512,ref_gqa3_llama },
+    { "gqa3_hd64_p513",case_gqa3_hd64_p513,ref_gqa3_llama },
     { "gqa3_debug",   case_gqa3_debug,  ref_gqa3_llama },
     { "gqa2_p1",      case_gqa2_p1,     NULL },
     { "gqa2_p1_w1",   case_gqa2_p1_w1,  NULL },
@@ -2303,6 +2318,8 @@ int main(int argc, char **argv)
         ctx_init(&ca); ctx_init(&cb);
         rng = 0x12345678u; cases[k].setup(&ca);
         rng = 0x12345678u; cases[k].setup(&cb);
+        if (strcmp(cb.name, "attention_decode_gqa3_hd64") == 0)
+            ca.name = "attention_decode_gqa3";
 
         int ra = run(&ca, ma);
         int rb = run(&cb, mb);

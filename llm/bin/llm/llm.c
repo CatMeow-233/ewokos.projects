@@ -3224,13 +3224,41 @@ static int selftest(const char *cubin_arg)
 
 static char reply[65536];
 static size_t reply_len;
+static char outbuf[4096];
+static size_t outbuf_len;
+static int outbuf_tty = -1;
+
+static void print_flush(void)
+{
+    if (outbuf_len) {
+        fwrite(outbuf, 1, outbuf_len, stdout);
+        outbuf_len = 0;
+    }
+    fflush(stdout);
+}
 
 static int print_cb(const char *piece, int32_t id, void *user)
 {
-    (void)id; (void)user;
+    (void)user;
     size_t l = strlen(piece);
-    fwrite(piece, 1, l, stdout);
-    fflush(stdout);
+    if (outbuf_tty < 0)
+        outbuf_tty = isatty(1) ? 1 : 0;
+    if (outbuf_tty) {
+        if (l)
+            fwrite(piece, 1, l, stdout);
+        fflush(stdout);
+    } else {
+        if (l > sizeof(outbuf) - outbuf_len)
+            print_flush();
+        if (l >= sizeof(outbuf)) {
+            fwrite(piece, 1, l, stdout);
+        } else if (l) {
+            memcpy(outbuf + outbuf_len, piece, l);
+            outbuf_len += l;
+        }
+        if (id < 0 || outbuf_len >= sizeof(outbuf) - 512)
+            print_flush();
+    }
     if (reply_len + l < sizeof(reply)) {
         memcpy(reply + reply_len, piece, l);
         reply_len += l;
@@ -3258,6 +3286,7 @@ static int chat_prompt_len(llm_engine *e, const tok_msg *msgs, int n)
 
 static void print_stats(const llm_stats *st)
 {
+    print_flush();
     const char *fin = st->finish == LLM_FINISH_STOP ? "stop" :
                       st->finish == LLM_FINISH_ABORT ? "abort" : "length";
     char cached[32] = "";

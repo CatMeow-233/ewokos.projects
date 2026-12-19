@@ -1807,6 +1807,16 @@ static void k3_prepack_all(void)
     k3_prepack_ti(head);
 }
 
+static int llm_verbose_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("LLM_VERBOSE");
+        v = e && atoi(e) != 0;
+    }
+    return v;
+}
+
 static size_t g4_upload_q4_emb(void)
 {
     const gguf_tensor_info *ti = w_emb.ti;
@@ -1819,7 +1829,8 @@ static size_t g4_upload_q4_emb(void)
     /* Claim the contiguous device run before host staging fragments it. */
     size_t rb = row_bytes(&w_emb, K);
     size_t bytes = ((size_t)N + 15) / 16 * 16 * rb;
-    printf("llm: load %s %.1f MiB\n", ti->name, (double)bytes / 1048576.0);
+    if (llm_verbose_on())
+        printf("llm: load %s %.1f MiB\n", ti->name, (double)bytes / 1048576.0);
     CUdeviceptr p;
     CUresult rc = kuMemAlloc(&p, bytes);
     if (rc != KUDA_SUCCESS) {
@@ -1849,18 +1860,42 @@ static size_t g4_upload_q4_emb(void)
     }
     free(buf);
     w_emb.ptr = p;
-    printf("llm: dev ok %s\n", ti->name);
+    if (llm_verbose_on())
+        printf("llm: dev ok %s\n", ti->name);
     return bytes;
+}
+
+static double now_ms(void);
+
+static uint8_t *stage_reserve(uint8_t **buf, size_t *cap, size_t need)
+{
+    if (need <= *cap)
+        return *buf;
+    free(*buf);
+    *buf = malloc(need);
+    if (!*buf) {
+        *cap = 0;
+        return NULL;
+    }
+    *cap = need;
+    return *buf;
 }
 
 static int weights_upload(void)
 {
+    double ph_read = 0, ph_repack = 0, ph_h2d = 0, ph_tmp, ph_tile = 0,
+           ph_deq = 0, ph_alloc = 0, ph_copy = 0, ph_malloc = 0,
+           ph_bf16 = 0, ph_w0 = now_ms();
     uint64_t total = 0, q8_bytes = 0, q5_bytes = 0;
+    uint8_t *stg[2] = { NULL, NULL };
+    size_t stg_cap[2] = { 0, 0 };
     int n_up = 0;
     int tiled_emb = is_g4() && q4_packed && w_emb.ti->type == GGML_TYPE_Q4_K &&
                     !w_host_kind(w_emb.ti);
     if (tiled_emb) {
+        ph_tmp = now_ms();
         total = g4_upload_q4_emb();
+        ph_tile += now_ms() - ph_tmp;
         if (!total)
             return 0;
         n_up++;
@@ -1908,27 +1943,37 @@ static int weights_upload(void)
                    (double)nb / 1048576.0);
             continue;
         }
-        if (nb >= (1u << 20))
+        if (llm_verbose_on() && nb >= (1u << 20))
             printf("llm: load %s %.1f MiB\n", ti->name,
                    (double)nb / 1048576.0);
-        uint8_t *buf = malloc((size_t)nb);
+        int hk = w_host_kind(ti);
+        int cur = 0;
+        ph_tmp = now_ms();
+        uint8_t *buf = hk == 1 ? malloc((size_t)nb)
+                               : stage_reserve(&stg[0], &stg_cap[0], (size_t)nb);
+        ph_malloc += now_ms() - ph_tmp;
         if (!buf) {
             printf("llm: oom hosting %s (%" PRIu64 " B)\n", ti->name, nb);
             return 0;
         }
-        if (gguf_tensor_read(gguf, ti, 0, buf, nb)) {
+        ph_tmp = now_ms();
+        int ph_rr = gguf_tensor_read(gguf, ti, 0, buf, nb);
+        ph_read += now_ms() - ph_tmp;
+        if (ph_rr) {
             printf("llm: read failed %s\n", ti->name);
-            free(buf);
+            if (hk == 1)
+                free(buf);
             return 0;
         }
-        if (nb >= (1u << 20))
+        if (llm_verbose_on() && nb >= (1u << 20))
             printf("llm: read ok %s\n", ti->name);
         if (q35_is_qgate(ti) && !q35_regroup_qgate(buf, ti)) {
             printf("llm: cannot regroup %s\n", ti->name);
-            free(buf);
+            if (hk == 1)
+                free(buf);
             return 0;
         }
-        if (w_host_kind(ti) == 1) {
+        if (hk == 1) {
             if (w_host_n >= W_HOST_MAX) {
                 printf("llm: host weight table full at %s\n", ti->name);
                 free(buf);
@@ -1938,7 +1983,7 @@ static int weights_upload(void)
             w_host_buf[w_host_n] = buf;
             w_host_n++;
             w_host_bytes += nb;
-            if (nb >= (1u << 20))
+            if (llm_verbose_on() && nb >= (1u << 20))
                 printf("llm: host ok %s\n", ti->name);
             continue;
         }
@@ -1954,37 +1999,42 @@ static int weights_upload(void)
             for (uint64_t k = 0; k < nb / 4; k++)
                 fp[k] *= 0.7071067811865475244f;
         }
+        ph_tmp = now_ms();
         if (ti->type == GGML_TYPE_BF16) {
             size_t nf = (size_t)nb / 2;
             uint16_t *src = (uint16_t *)buf;
-            uint32_t *dst = malloc((size_t)nb * 2);
+            int nxt = cur ^ 1;
+            uint32_t *dst = (uint32_t *)stage_reserve(&stg[nxt], &stg_cap[nxt],
+                                                       (size_t)nb * 2);
             if (!dst) {
                 printf("llm: oom converting %s to F32\n", ti->name);
-                free(buf);
                 return 0;
             }
             for (size_t k = 0; k < nf; k++)
                 dst[k] = (uint32_t)src[k] << 16;
-            free(buf);
+            cur = nxt;
             buf = (uint8_t *)dst;
             nb *= 2;
         }
+        ph_bf16 += now_ms() - ph_tmp;
         uint32_t device_type = device_weight_type(ti);
+        ph_tmp = now_ms();
         if (device_type == GGML_TYPE_F32 && ti->type != GGML_TYPE_F32 &&
             ti->type != GGML_TYPE_BF16) {
             uint64_t nf = nb / ggml_type_size(ti->type) *
                           ggml_block_size(ti->type);
-            float *dst = malloc((size_t)nf * 4);
+            int nxt = cur ^ 1;
+            float *dst = (float *)stage_reserve(&stg[nxt], &stg_cap[nxt],
+                                                (size_t)nf * 4);
             if (!dst || ggml_dequantize(ti->type, buf, dst, nf)) {
                 printf("llm: oom/dequant %s\n", ti->name);
-                free(dst);
-                free(buf);
                 return 0;
             }
-            free(buf);
+            cur = nxt;
             buf = (uint8_t *)dst;
             nb = nf * 4;
         }
+        ph_deq += now_ms() - ph_tmp;
         /* LLM_Q4F=1: shrink the gemma4 F32 PLE/gate tensors to Q4_K on
          * upload; =2 also re-quantizes the Q6_K down/v tensors.  Real-model
          * runs only; the double reference reads the original file, so
@@ -2011,7 +2061,6 @@ static int weights_upload(void)
                                              (uint64_t)nf)) {
                     printf("llm: oom/dequant %s\n", ti->name);
                     free(fbuf);
-                    free(buf);
                     return 0;
                 }
                 xf = fbuf;
@@ -2020,16 +2069,16 @@ static int weights_upload(void)
                 xf = (const float *)buf;
             }
             size_t qnb = (size_t)(nf / 256) * 144;
-            uint8_t *q = malloc(qnb);
+            int nxt = cur ^ 1;
+            uint8_t *q = stage_reserve(&stg[nxt], &stg_cap[nxt], qnb);
             if (!q) {
                 printf("llm: oom quantizing %s\n", ti->name);
                 free(fbuf);
-                free(buf);
                 return 0;
             }
             ggml_quantize_q4_K(xf, q, nf);
             free(fbuf);
-            free(buf);
+            cur = nxt;
             buf = q;
             nb = qnb;
             ((gguf_tensor_info *)ti)->type = GGML_TYPE_Q4_K;
@@ -2037,50 +2086,56 @@ static int weights_upload(void)
         }
         int is_q4 = q4_packed && ti->type == GGML_TYPE_Q4_K;
         int is_q6 = q6_packed && ti->type == GGML_TYPE_Q6_K;
+        ph_tmp = now_ms();
         if (is_q4 || is_q6) {
             int N = (int)ti->dims[1], K = (int)ti->dims[0];
             size_t pnb = (size_t)((N + 15) / 16) * (K / 256) *
                          (is_q4 ? 2304 : 3360);
-            uint8_t *packed = malloc(pnb);
+            int nxt = cur ^ 1;
+            uint8_t *packed = stage_reserve(&stg[nxt], &stg_cap[nxt], pnb);
             if (!packed) {
                 printf("llm: oom repacking %s\n", ti->name);
-                free(buf);
                 return 0;
             }
             if (is_q4)
                 q4k_repack(packed, buf, N, K);
             else
                 q6k_repack(packed, buf, N, K);
-            free(buf);
+            cur = nxt;
             buf = packed;
             nb = pnb;
         }
         if (q6_pad && ti->type == GGML_TYPE_Q6_K && ti->n_dims >= 2) {
             size_t nblk = (size_t)ti->dims[1] * ((size_t)ti->dims[0] / 256);
             size_t pnb = nblk * 212;
-            uint8_t *pad = malloc(pnb);
+            int nxt = cur ^ 1;
+            uint8_t *pad = stage_reserve(&stg[nxt], &stg_cap[nxt], pnb);
             if (!pad) {
                 printf("llm: oom padding %s\n", ti->name);
-                free(buf);
                 return 0;
             }
             q6k_repack_pad(pad, buf, nblk);
-            free(buf);
+            cur = nxt;
             buf = pad;
             nb = pnb;
         }
+        ph_repack += now_ms() - ph_tmp;
+        ph_tmp = now_ms();
         CUdeviceptr p;
         CUresult alloc_rc = kuMemAlloc(&p, (size_t)nb);
         if (alloc_rc != KUDA_SUCCESS) {
             printf("llm: device alloc failed %s (%" PRIu64 " B), rc=%d\n",
                    ti->name, nb, alloc_rc);
-            free(buf);
             return 0;
         }
+        ph_alloc += now_ms() - ph_tmp;
+        ph_tmp = now_ms();
         CHECK(kuMemcpyHtoD(p, buf, (size_t)nb));
+        ph_copy += now_ms() - ph_tmp;
         if (nb >= (1u << 20))
-            printf("llm: dev ok %s\n", ti->name);
-        free(buf);
+            if (llm_verbose_on())
+        printf("llm: dev ok %s\n", ti->name);
+        ph_h2d += now_ms() - ph_tmp;
         total += nb;
         if (device_type == GGML_TYPE_Q8_0)
             q8_bytes += nb;
@@ -2099,6 +2154,8 @@ static int weights_upload(void)
         }
     }
     }
+    free(stg[0]);
+    free(stg[1]);
     /* fused slices: offset the device pointers by whole rows */
     int E_ = cfg->n_embd, QD = cfg->n_head * cfg->head_dim,
         KD = cfg->n_head_kv * cfg->head_dim;
@@ -2146,6 +2203,11 @@ static int weights_upload(void)
             }
         }
     }
+    if (getenv("LLM_PHASE"))
+        fprintf(stderr, "PHASE wupload total=%.0f read=%.0f repack=%.0f h2d=%.0f tile=%.0f deq=%.0f alloc=%.0f copy=%.0f malloc=%.0f bf16=%.0f other=%.0f\n",
+                now_ms() - ph_w0, ph_read, ph_repack, ph_h2d, ph_tile,
+                ph_deq, ph_alloc, ph_copy, ph_malloc, ph_bf16,
+                (now_ms() - ph_w0) - ph_read - ph_repack - (ph_copy + 52) - ph_tile - ph_deq - ph_alloc - ph_malloc - ph_bf16);
     printf("llm: %d tensors, %.2f GiB on device\n",
            n_up, (double)total / (1024.0 * 1024.0 * 1024.0));
     if (w_host_n)
@@ -2185,17 +2247,19 @@ static CUfunction f_q4k_gemv2, f_q6k_gemv2, f_q4k_gemv3x2, f_add_rms_rows,
                   f_q6k_gemvc7r, f_q6k_gemvc8r, f_q4k_gemvc8r2;
 
 /* fused decode-step kernels; NULL with an older cubin (plain ops are used) */
-static int gqa3_warp_cap = 16;
+static int gqa3_warp_cap = 19;
+static int gqa3_hd64_warp_cap;
 static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
-                  f_gqa2, f_q4k_gemvr, f_q4k_gemv3r, f_q4k_rowr,
+                  f_gqa2, f_gqa2w, f_q4k_gemvr, f_q4k_gemv3r, f_q4k_rowr,
                   f_q6k_gemvr, f_q6k_gemv3r, f_q6k_rowr, f_q4q6k_gemv3r,
-                  f_q4q6k_gemv3r_rope, f_q4k_gemv3r_rope, f_argmax, f_gqa3,
+                  f_q4q6k_gemv3r_rope, f_q4k_gemv3r_rope, f_argmax, f_gqa3, f_gqa3_hd64,
                   f_route, f_idx_pool, f_idx_scores,
                   f_qkv_an, f_qkv46_an, f_ffn_an,
                   f_qkv_an_2560, f_qkv46_an_2560, f_ffn_an_2560,
                   f_qk_rope_qc_an, f_qk_qc_an, f_q6k_an_qc_an, f_ffn46_qc_an,
                   f_gelu_mul, f_rms_add, f_rms_add_scale, f_q4k_r8s1,
-                  f_gqa4_rows, f_rms_add_scale_norm, f_gelu_mul_rows;
+                  f_gqa4_rows, f_rms_add_scale_norm, f_gelu_mul_rows,
+                  f_rms_rope_qk, f_rms_rope_qkv, f_f32_gelu;
 /* i-quant expert GEMV family (q4e MoE stage 9); f NULL with a cubin that
  * lacks the kernel.  grid/dgrid: the uploaded codebook bytes passed as a
  * kernel param (never device globals, so no loader relocation); ksigns
@@ -2237,6 +2301,7 @@ static int gpu_greedy, greedy_tok;
  * N=10240 gate/up fused GEMV gains ~4% decode while Llama/Qwen stay flat. */
 static int gemv_warp_cap = 512;
 static int gemv_mx_warp_cap = 256;
+static int q4_small_block = 512;
 /* device workgroup ceiling: launch1d clamps block to this so the warps==128
  * -> 512-thread heuristic stays valid on backends capped at 256 (V3D CSD). */
 static int launch_block_max = 1024;
@@ -2244,7 +2309,7 @@ static CUdeviceptr dK, dV;   /* [L, ctx_max, n_head_kv, hd] each */
 static CUdeviceptr dx, dxn, dq, dqkv, dao, dao2, dx2, dxn2,
                    dgate, d_up, dgu, dhid, dff, dxa, dxb, dlogits, d_greedy,
                    d_greedy2;
-static CUdeviceptr d_ff_ones, d_escale, d_rope_cs;
+static CUdeviceptr d_ff_ones, d_escale, d_rope_cs, d_zeros;
 /* batch scratch (verification only) */
 static CUdeviceptr bx, bxn, bq, bqkv, bao, bx2, bxn2, bg, bu, bgu, bh, bf, bl,
                    bxm;
@@ -2363,6 +2428,20 @@ static void launch1d(CUfunction f, int n, int block, void **p)
     }
 }
 
+static void launch2d(CUfunction f, int nx, int ny, int block, void **p)
+{
+    if (block > launch_block_max)
+        block = launch_block_max;
+    llm_launch_n++;
+    double t0 = prof_on ? now_ms() : 0;
+    CHECK(kuLaunchKernel(f, nx, ny, 1, block, 1, 1, 0, stream, p, NULL));
+    if (prof_on) {
+        CHECK(kuStreamSynchronize(stream));
+        prof_ms[prof_cat] += now_ms() - t0;
+        prof_cnt[prof_cat]++;
+    }
+}
+
 static void k_rms_eps(CUdeviceptr x, CUdeviceptr g, CUdeviceptr y,
                       int rows, int cols, float eps)
 {
@@ -2446,7 +2525,8 @@ static void k_rms_add(CUdeviceptr x, CUdeviceptr g, CUdeviceptr r,
     float eps = cfg->rms_eps;
     void *p[7] = { &x, &g, &r, &y, &rows, &cols, &eps };
     prof_cat = P_RMS;
-    launch1d(f_rms_add, rows * 64, 64, p);
+    int blk = (cols & 3) == 0 ? 512 : 64;
+    launch1d(f_rms_add, rows * blk, blk, p);
 }
 
 /* y = (residual + rmsnorm(x) * gain) * scale[0] */
@@ -2478,7 +2558,8 @@ static void k_rms_add_scale_norm(CUdeviceptr x, CUdeviceptr g, CUdeviceptr r,
     float eps = cfg->rms_eps;
     void *p[10] = { &x, &g, &r, &s, &y, &g2, &y2, &rows, &cols, &eps };
     prof_cat = P_RMS;
-    launch1d(f_rms_add_scale_norm, rows * 64, 64, p);
+    int blk = (cols & 3) == 0 ? 512 : 64;
+    launch1d(f_rms_add_scale_norm, rows * blk, blk, p);
 }
 
 static void k_scale(CUdeviceptr x, CUdeviceptr scale, int n)
@@ -2596,7 +2677,14 @@ static void k_gqa4(CUdeviceptr q, CUdeviceptr Kc, CUdeviceptr Vc,
     void *p[10] = { &q, &Kc, &Vc, &out, &heads, &kv, &hd, &plen,
                     &ctx_max, &scale };
     prof_cat = P_GQA;
-    launch1d(f_gqa, heads * 256, 256, p);
+    static int g42w = -1;
+    if (g42w < 0) { const char *e = getenv("LLM_G4_GQA2W"); g42w = e && e[0] == '1'; }
+    if (g42w && f_gqa2w && (hd == 256 || hd == 512)) {
+        launch1d(f_gqa2w, heads * 512, 512, p);
+        return;
+    }
+    int block = hd == 256 ? 768 : 512;
+    launch1d(f_gqa, heads * block, block, p);
 }
 
 static size_t g4_kv_offset(int l)
@@ -2622,14 +2710,20 @@ static void k_gqa(CUdeviceptr q, CUdeviceptr Kc, CUdeviceptr Vc,
         void *p[10] = { &q, &Kc, &Vc, &out, &heads, &kv, &hd, &plen,
                         &ctx_max, &scale };
         int G = kv > 0 && heads % kv == 0 ? heads / kv : 0;
-        if (f_gqa3 && (G == 1 || G == 2 || G == 4) && hd <= 128 &&
+        if (f_gqa3_hd64 && G == 4 && hd == 64) {
+            launch1d(f_gqa3_hd64, kv * gqa3_hd64_warp_cap * 32,
+                     gqa3_hd64_warp_cap * 32, p);
+        } else if (f_gqa3 && (G == 1 || G == 2 || G == 4) && hd <= 128 &&
             (hd & 3) == 0) {
             /* block-per-KV-head: each K/V row is fetched once for its whole
              * query group.  Warps are bounded by the kernel's merge scratch
              * (GQA3_SMEM floats in attention_decode_gqa.cu). */
-            int w = (8192 - 3) / (G * (hd + 3));
-            if (w > gqa3_warp_cap)
-                w = gqa3_warp_cap;
+            int w = (10240 - 3) / (G * (hd + 3));
+            int wcap = gqa3_warp_cap;
+            if (hd <= 64 && wcap > 16)
+                wcap = 16;
+            if (w > wcap)
+                w = wcap;
             launch1d(f_gqa3, kv * w * 32, w * 32, p);
         } else if (f_gqa2 && hd <= 128 && (hd & 3) == 0) {
             /* The online kernel holds a single float4 per lane. */
@@ -2760,7 +2854,8 @@ static void w_gemv(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
     if (type == GGML_TYPE_F32) {
         CUdeviceptr nb = 0;
         void *p[6] = { &wp, &x, &nb, &y, &N, &K };
-        launch1d(f_gemv, N * 32, 64, p);
+        int warps = N > 384 ? 384 : N;
+        launch1d(f_gemv, warps * 32, 128, p);
     } else if (type == GGML_TYPE_Q4_0 && f_q4_0_gemv) {
         void *p[5] = { &wp, &x, &y, &N, &K };
         int warps = (N + 15) / 16;
@@ -2802,8 +2897,22 @@ static void w_gemv(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
                 warps = gemv_warp_cap;
             /* Orin: 512 maximises resident warps (one block per SM).  The
              * padded q6_K path keeps its own sizing. */
-            launch1d(f, warps * 32,
-                     q6_pad ? (warps == 128 ? 512 : 256) : 512, p);
+            int block = q6_pad ? (warps == 128 ? 512 : 256) : 512;
+            if (f == f_q4k_gemvr && nr == 2048 && K <= 2048)
+                block = q4_small_block;
+            if (f == f_q6k_gemvr && !q6_pad &&
+                w->ti->type == GGML_TYPE_Q6_K &&
+                (((uintptr_t)x | (uintptr_t)wr) & 15) == 0) {
+                int groups = (nr + 15) / 16;
+                if (groups >= 144 && groups <= 256) {
+                    int ks = 2, gpb = 8;
+                    int nb = (groups + gpb - 1) / gpb;
+                    int gx = (nb + ks - 1) / ks;
+                    launch2d(f, gx, ks, 512, p);
+                    continue;
+                }
+            }
+            launch1d(f, warps * 32, block, p);
         }
     }
 }
@@ -2969,7 +3078,7 @@ static CUfunction qkv_an_func(int l, int *warps)
     int gq = (cfg->n_head * cfg->head_dim + 15) / 16;
     int gk = (cfg->n_head_kv * cfg->head_dim + 15) / 16;
     if (w_v[l].ti->type == GGML_TYPE_Q4_K) {
-        *warps = gq + 2 * gk > 192 ? 128 : gq + 2 * gk;
+        *warps = gq + 2 * gk > 192 ? 192 : gq + 2 * gk;
         return fq4;
     }
     if (w_v[l].ti->type != GGML_TYPE_Q6_K || !q6_packed)
@@ -2994,6 +3103,22 @@ static void k_silu_mul(CUdeviceptr g, CUdeviceptr u, CUdeviceptr h, int n)
 }
 
 /* rope of the query rows and the key rows of one position */
+static int k_rms_rope_qk(CUdeviceptr xq, CUdeviceptr gq, int rq, int hq,
+                         CUdeviceptr xk, CUdeviceptr gk, int rk, int hk,
+                         int cols, int pos0, float base, CUdeviceptr ff,
+                         int neox)
+{
+    if (!f_rms_rope_qk)
+        return 0;
+    float eps = cfg->rms_eps;
+    void *p[14] = { &xq, &gq, &rq, &hq, &xk, &gk, &rk, &hk,
+                    &cols, &pos0, &base, &ff, &neox, &eps };
+    prof_cat = P_ROPE;
+    int blk = (cols / 2) >= 256 ? 256 : ((cols / 2) >= 128 ? 128 : 64);
+    launch1d(f_rms_rope_qk, (rq + rk) * blk, blk, p);
+    return 1;
+}
+
 static void k_rope_qk(CUdeviceptr q, CUdeviceptr k, int pos0)
 {
     int hq = cfg->n_head, hk = cfg->n_head_kv;
@@ -3076,10 +3201,12 @@ static void emb_row(int tok, CUdeviceptr y)
     } else {
         void *p[4] = { &w_emb.ptr, &y, &tok, &K };
         prof_cat = P_EMB;
-        launch1d(w_emb.ti->type == GGML_TYPE_Q4_K ?
-                 (q4_packed ? f_q4k_rowr : f_q4k_row) :
-                 (q6_packed ? f_q6k_rowr : q6_pad ? f_q6k_roww : f_q6k_row),
-                 K / 256, 64, p);
+        if (w_emb.ti->type == GGML_TYPE_Q4_K)
+            launch1d(q4_packed ? f_q4k_rowr : f_q4k_row, K / 256, 64, p);
+        else if (q6_packed)
+            launch1d(f_q6k_rowr, K, 64, p);
+        else
+            launch1d(q6_pad ? f_q6k_roww : f_q6k_row, K / 256, 64, p);
     }
 }
 
@@ -3240,12 +3367,22 @@ static void step(int tok, int pos, float *logits)
                 k_add(dv, w_vb[l].ptr, dv, KD);
             }
         }
-        if (ad->qk_norm) {
-            k_rms(dq, w_q_norm[l].ptr, dq, cfg->n_head, cfg->head_dim);
-            k_rms(dk, w_k_norm[l].ptr, dk, cfg->n_head_kv, cfg->head_dim);
+        if (ad->qk_norm && !rope_done && w_q_norm[l].ptr && w_k_norm[l].ptr &&
+            k_rms_rope_qk(dq, w_q_norm[l].ptr, cfg->n_head, cfg->n_head,
+                          dk, w_k_norm[l].ptr, cfg->n_head_kv,
+                          cfg->n_head_kv, cfg->head_dim, pos,
+                          cfg->rope_theta,
+                          E.has_rope_freqs ? w_rope_freqs.ptr : 0,
+                          ad->rope != ROPE_PAIR)) {
+            rope_done = 1;
+        } else {
+            if (ad->qk_norm) {
+                k_rms(dq, w_q_norm[l].ptr, dq, cfg->n_head, cfg->head_dim);
+                k_rms(dk, w_k_norm[l].ptr, dk, cfg->n_head_kv, cfg->head_dim);
+            }
+            if (!rope_done)
+                k_rope_qk(dq, dk, pos);
         }
-        if (!rope_done)
-            k_rope_qk(dq, dk, pos);
         if (l == 0) { dbg_nan("qkv", dq, QD); dbg_nan("rope", dq, QD); }
         k_gqa(dq, dK + (size_t)l * kv_layer_stride() * 4,
               dV + (size_t)l * kv_layer_stride() * 4, dao, pos + 1);
@@ -3282,10 +3419,12 @@ static void step(int tok, int pos, float *logits)
             CUdeviceptr wg = w_gate[l].ptr, wu = w_up[l].ptr;
             CUdeviceptr gn = w_ffn_norm[l].ptr;
             int warps = ffg > 192 ? 192 : ffg;
+            int fblk = warps == 128 ? 512 : 256;
+            if (ffg >= 576 && ffg <= 1024) { warps = 160; fblk = 320; }
             void *p[10] = { &wg, &wu, &dhid, &FF, &xs, &dao2, &dx2, &gn,
                             &E_, &eps };
             prof_cat = P_Q4K;
-            launch1d(ffn_an, warps * 32, warps == 128 ? 512 : 256, p);
+            launch1d(ffn_an, warps * 32, fblk, p);
         } else {
             k_add_rms(xs, dao2, dx2, w_ffn_norm[l].ptr, dxn2, E_);
             if (l == 0) dbg_nan("ffn_norm", dxn2, E_);
@@ -3754,22 +3893,45 @@ static void g4_forward_device(const int *toks, int T, int pos0, int *out,
     k_rms(xs, w_attn_norm[0].ptr, bxn, T, E_);
     for (int l = 0; l < L; l++) {
         int hd = g4_layers[l].hd, QD = nh * hd, KD = nkv * hd;
+        CUdeviceptr ff = g4_layers[l].swa ? 0 : w_rope_freqs.ptr;
+        int g4_fr = f_rms_rope_qk && T == 1 && w_q_norm[l].ptr;
         if (l < g4_producer) {
             CUdeviceptr bk = dK + (g4_kv_offset(l) + (size_t)pos0 * KD) * 4;
             CUdeviceptr bv = dV + (g4_kv_offset(l) + (size_t)pos0 * KD) * 4;
             w_gemv3_fused(&w_q[l], &w_k[l], &w_v[l], bxn, bq, bk, bv,
                           QD, KD, E_, T);
-            k_rms(bq, w_q_norm[l].ptr, bq, T * nh, hd);
-            k_rms(bk, w_k_norm[l].ptr, bk, T * nkv, hd);
-            k_rms(bv, d_ones4, bv, T * nkv, hd);
-            CUdeviceptr ff = g4_layers[l].swa ? 0 : w_rope_freqs.ptr;
-            k_rope4(bk, T * nkv, nkv, pos0, hd, g4_layers[l].rope_base, ff);
+            if (g4_fr && w_k_norm[l].ptr && f_rms_rope_qkv) {
+                float eps = cfg->rms_eps;
+                int neox = 1;
+                void *p[14] = { &bq, &w_q_norm[l].ptr, &bk, &w_k_norm[l].ptr,
+                                &bv, &d_ones4, &nh, &nkv, &hd, &pos0,
+                                &g4_layers[l].rope_base, &ff, &neox, &eps };
+                int blk = hd / 2 >= 256 ? 256 : hd / 2 >= 128 ? 128 : 64;
+                prof_cat = P_ROPE;
+                launch1d(f_rms_rope_qkv, (nh + 2 * nkv) * blk, blk, p);
+            } else {
+                if (!g4_fr || !k_rms_rope_qk(bq, w_q_norm[l].ptr, nh, nh, 0, 0, 0, 0,
+                                             hd, pos0, g4_layers[l].rope_base, ff, 1)) {
+                    k_rms(bq, w_q_norm[l].ptr, bq, T * nh, hd);
+                    k_rope4(bq, T * nh, nh, pos0, hd, g4_layers[l].rope_base, ff);
+                }
+                if (!g4_fr || !w_k_norm[l].ptr ||
+                    !k_rms_rope_qk(bk, w_k_norm[l].ptr, nkv, nkv, 0, 0, 0, 0,
+                                             hd, pos0, g4_layers[l].rope_base, ff, 1)) {
+                    k_rms(bk, w_k_norm[l].ptr, bk, T * nkv, hd);
+                    k_rope4(bk, T * nkv, nkv, pos0, hd, g4_layers[l].rope_base, ff);
+                }
+                k_rms(bv, d_ones4, bv, T * nkv, hd);
+            }
         } else {
             w_gemvN(&w_q[l], bxn, bq, QD, E_, T);
-            k_rms(bq, w_q_norm[l].ptr, bq, T * nh, hd);
+            if (!g4_fr || !k_rms_rope_qk(bq, w_q_norm[l].ptr, nh, nh,
+                                         0, 0, 0, 0, hd, pos0,
+                                         g4_layers[l].rope_base, ff, 1)) {
+                k_rms(bq, w_q_norm[l].ptr, bq, T * nh, hd);
+                k_rope4(bq, T * nh, nh, pos0, hd, g4_layers[l].rope_base, ff);
+            }
         }
-        CUdeviceptr ff = g4_layers[l].swa ? 0 : w_rope_freqs.ptr;
-        k_rope4(bq, T * nh, nh, pos0, hd, g4_layers[l].rope_base, ff);
         int src = g4_layers[l].kv_source;
         if (f_gqa4_rows && T > 1 && pos0 + T <= 2048) {
             /* one launch for all T rows; the kernel clips each row's KV
@@ -3794,16 +3956,46 @@ static void g4_forward_device(const int *toks, int T, int pos0, int *out,
             }
         }
         w_gemvN(&w_o[l], bao, bx2, E_, QD, T);
-        k_rms_add(bx2, w_attn_post_norm[l].ptr, xs, bx2, T, E_);
-        k_rms(bx2, w_ffn_norm[l].ptr, bxn2, T, E_);
         int FFl = g4_layers[l].ff > 0 ? g4_layers[l].ff : FF;
-        w_gemv2_fused(&w_gate[l], &w_up[l], bxn2, bg, bu, FFl, E_, T);
-        k_gelu_mul(bg, bu, bh, T * FFl);
+        int g4_an = f_ffn_an_2560 && q4_packed && T == 1 &&
+                    an_ok(bx2, d_zeros, bxn2, w_ffn_norm[l].ptr, E_, 2560) &&
+                    w_gate[l].ptr && w_up[l].ptr &&
+                    w_gate[l].ti->type == GGML_TYPE_Q4_K &&
+                    w_up[l].ti->type == GGML_TYPE_Q4_K &&
+                    cfg->n_embd <= 2560;
+        if (g4_an) {
+            k_rms_add(bx2, w_attn_post_norm[l].ptr, xs, bx2, T, E_);
+            CUdeviceptr wg = w_gate[l].ptr, wu = w_up[l].ptr;
+            float eps = -cfg->rms_eps;  /* negative selects GELU in q4k_ffn_an */
+            void *p[10] = { &wg, &wu, &bh, &FFl, &bx2, &d_zeros, &bxn2,
+                            &w_ffn_norm[l].ptr, &E_, &eps };
+            prof_cat = P_Q4K;
+            int ffg = (FFl + 15) / 16;
+            int warps = ffg > 192 ? 192 : ffg;
+            int fblk = warps == 128 ? 512 : 256;
+            if (ffg >= 576 && ffg <= 1024) { warps = 160; fblk = 320; }
+            launch1d(f_ffn_an_2560, warps * 32, fblk, p);
+        } else {
+            k_rms_add(bx2, w_attn_post_norm[l].ptr, xs, bx2, T, E_);
+            k_rms(bx2, w_ffn_norm[l].ptr, bxn2, T, E_);
+            w_gemv2_fused(&w_gate[l], &w_up[l], bxn2, bg, bu, FFl, E_, T);
+            k_gelu_mul(bg, bu, bh, T * FFl);
+        }
         w_gemvN(&w_down[l], bh, bf, E_, FFl, T);
         CUdeviceptr xo = xs == bx ? bxm : bx;
         k_rms_add(bf, w_ffn_post_norm[l].ptr, bx2, xo, T, E_);
-        w_gemvN(&w_inp_gate[l], xo, bg, P, E_, T);
-        k_gelu_mul_rows(bg, g4u + (size_t)l * P * 4, bg, T, P, L * P);
+        if (T == 1 && f_f32_gelu && w_inp_gate[l].ptr &&
+            device_weight_type(w_inp_gate[l].ti) == GGML_TYPE_F32) {
+            CUdeviceptr wp = w_inp_gate[l].ptr, xx = xo, yy = bg,
+                        gg = g4u + (size_t)l * P * 4;
+            void *p[6] = { &wp, &xx, &yy, &gg, &P, &E_ };
+            prof_cat = P_F32;
+            int warps = P > 384 ? 384 : P;
+            launch1d(f_f32_gelu, warps * 32, 128, p);
+        } else {
+            w_gemvN(&w_inp_gate[l], xo, bg, P, E_, T);
+            k_gelu_mul_rows(bg, g4u + (size_t)l * P * 4, bg, T, P, L * P);
+        }
         w_gemvN(&w_proj[l], bg, bxn, E_, P, T);
         /* the layer-end scale also produces the next layer's input norm
          * (out_norm after the last layer), saving one launch per layer */
@@ -7866,6 +8058,10 @@ static int kv_alloc(int with_batch, int T)
     CHECK(kuMemAlloc(&d_greedy, sizeof(int)));
     CHECK(kuMemAlloc(&d_greedy2, (size_t)(T > 8 ? T : 8) * sizeof(int)));
     d_ff_ones = upload_const(1.0f, cfg->head_dim / 2);
+    if (is_g4()) {
+        d_zeros = allocf((size_t)E_);
+        CHECK(kuMemsetD32(d_zeros, 0, (size_t)E_));
+    }
     /* scale rows tiled so a flat T-row mul stays in bounds */
     d_escale = upload_const(sqrtf((float)E_), (T > 8 ? T : 8) * E_);
     /* row-lookup scratch: T contiguous rows so a T-token step copies all
@@ -8183,6 +8379,10 @@ static void dev_free(int with_batch)
         CHECK(kuMemFree(d_rope_cs));
         d_rope_cs = 0;
     }
+    if (d_zeros) {
+        CHECK(kuMemFree(d_zeros));
+        d_zeros = 0;
+    }
     if (w_stream_dev[0]) {
         for (int i = 0; i < W_STREAM_RING_MAX; i++) {
             if (w_stream_dev[i]) {
@@ -8303,6 +8503,7 @@ static void dev_free(int with_batch)
 
 static int kuda_setup(const char *cubin_path)
 {
+    double kt0 = now_ms(), ktc = 0, ktm = 0, ktf = 0;
     const char *cap = getenv("KUDA_GEMV_WARPS");
     if (cap && *cap) {
         int v = atoi(cap);
@@ -8342,6 +8543,7 @@ static int kuda_setup(const char *cubin_path)
     }
     CHECK(kuCtxCreate(&ctx_handle, 0, dev));
     CHECK(kuStreamCreate(&stream, KU_STREAM_DEFAULT));
+    ktc = now_ms();
 #ifdef LLM_HOST
     /* host selftest: a prebuilt cubin may predate kernels (the qwen35 /
      * qwen4exp delta-net ops).  LLM_SIM_OPS=1 loads the sim descriptor with
@@ -8351,6 +8553,7 @@ static int kuda_setup(const char *cubin_path)
     else
 #endif
     CHECK(kuModuleLoad(&mod_handle, cubin_path));
+    ktm = now_ms();
     CUmodule mod = mod_handle;
     CHECK(kuModuleGetFunction(&f_rms, mod, "rmsnorm"));
     CHECK(kuModuleGetFunction(&f_gemv, mod, "gemv"));
@@ -8382,6 +8585,7 @@ static int kuda_setup(const char *cubin_path)
         { &f_rope_qk, "rope_qk" }, { &f_rope_plain, "rope_neox" },
         { &f_q4k_gemv3, "q4k_gemv3" },
         { &f_q6k_gemv3, "q6k_gemv3" }, { &f_gqa2, "attention_decode_gqa2" },
+        { &f_gqa2w, "attention_decode_gqa2w" },
         { &f_q4k_gemvr, "q4k_gemvr" }, { &f_q4k_gemv3r, "q4k_gemv3r" },
         { &f_q4k_rowr, "q4k_rowr" }, { &f_q6k_gemvr, "q6k_gemvr" },
         { &f_q6k_gemv3r, "q6k_gemv3r" }, { &f_q6k_rowr, "q6k_rowr" },
@@ -8402,7 +8606,12 @@ static int kuda_setup(const char *cubin_path)
         { &f_gqa4_rows, "attention_decode_gqa4_rows" },
         { &f_rms_add_scale_norm, "rms_add_scale_norm" },
         { &f_gelu_mul_rows, "gelu_mul_rows" },
+        { &f_rms_rope_qk, "rms_rope_qk" },
+        { &f_rms_rope_qkv, "rms_rope_qkv" },
+        { &f_f32_gelu, "gemv_f32_gelu" },
         { &f_gqa3, "attention_decode_gqa3" },
+        { &f_gqa3_hd64, "attention_decode_gqa3_hd64" },
+
         { &f_qkv_an, "q4k_gemv3r_rope_an" },
         { &f_qkv46_an, "q4q6k_gemv3r_rope_an" },
         { &f_ffn_an, "q4k_ffn_an" },
@@ -8442,7 +8651,15 @@ static int kuda_setup(const char *cubin_path)
     for (unsigned i = 0; i < sizeof(opt) / sizeof(opt[0]); i++)
         if (kuModuleGetFunction(opt[i].f, mod, opt[i].name) != KUDA_SUCCESS)
             *opt[i].f = NULL;
-    gqa3_warp_cap = 16;
+    q4_small_block = 512;
+    if (f_q4k_gemvr) {
+        int regs = 0;
+        CHECK(kuFuncGetAttribute(&regs, KU_FUNC_ATTRIBUTE_NUM_REGS, f_q4k_gemvr));
+        if (regs <= 64)
+            q4_small_block = 256;
+    }
+    ktf = now_ms();
+    gqa3_warp_cap = 19;
     if (f_gqa3) {
         int blocks = 0;
         for (; gqa3_warp_cap > 0; gqa3_warp_cap--) {
@@ -8453,6 +8670,20 @@ static int kuda_setup(const char *cubin_path)
         }
         if (gqa3_warp_cap == 0) {
             printf("llm: GQA has no legal block size\n");
+            return 0;
+        }
+    }
+    gqa3_hd64_warp_cap = 24;
+    if (f_gqa3_hd64) {
+        int blocks = 0;
+        for (; gqa3_hd64_warp_cap > 0; gqa3_hd64_warp_cap -= 4) {
+            CHECK(kuOccupancyMaxActiveBlocksPerMultiprocessor(
+                &blocks, f_gqa3_hd64, gqa3_hd64_warp_cap * 32, 0));
+            if (blocks > 0)
+                break;
+        }
+        if (gqa3_hd64_warp_cap == 0) {
+            printf("llm: hd64 GQA has no legal block size\n");
             return 0;
         }
     }
@@ -8482,6 +8713,9 @@ static int kuda_setup(const char *cubin_path)
     CHECK(kuModuleGetFunction(&f_q6k_gemv, mod, "q6k_gemv"));
     CHECK(kuModuleGetFunction(&f_q4k_row, mod, "q4k_row"));
     CHECK(kuModuleGetFunction(&f_q6k_row, mod, "q6k_row"));
+    if (getenv("LLM_PHASE"))
+        fprintf(stderr, "PHASE kuda ctx=%.0f modload=%.0f lookups=%.0f tail=%.0f total=%.0f\n",
+                ktc - kt0, ktm - ktc, ktf - ktm, now_ms() - ktf, now_ms() - kt0);
     return 1;
 }
 
@@ -8779,6 +9013,8 @@ static stop_match *stops_init(const llm_params *p)
 static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
                         llm_token_cb cb, void *user, llm_stats *st)
 {
+    double ph_g0 = now_ms(), ph_tokdec = 0.0, ph_cb = 0.0;
+
     memset(st, 0, sizeof(*st));
     st->prompt_tokens = n_ids;
     int max_new = p->max_tokens > 0 ? p->max_tokens : 64;
@@ -8936,9 +9172,12 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
         }
         char piece[512];
         int32_t tid = tok;
+        double ph_td0 = getenv("LLM_PHASE") ? now_ms() : 0.0;
         int pl = E.tok ? tok_decode(E.tok, &tid, 1, piece, sizeof(piece)) : 0;
         if (pl < 0)
             pl = 0;
+        if (getenv("LLM_PHASE"))
+            ph_tokdec += now_ms() - ph_td0;
         /* SPM completions start with an escaped leading space */
         char *emit = piece;
         if (first_piece && E.tok && tok_is_spm(E.tok) && pl > 0 && piece[0] == ' ') {
@@ -9002,7 +9241,10 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
         if (cb && (out_len > sent || (pl > 0 && piece_len == 0))) {
             char save = out[safe];
             out[safe] = 0;
+            double ph_cb0 = getenv("LLM_PHASE") ? now_ms() : 0.0;
             int ab = cb(out + sent, tok, user);
+            if (getenv("LLM_PHASE"))
+                ph_cb += now_ms() - ph_cb0;
             out[safe] = save;
             if (ab) {
                 st->finish = LLM_FINISH_ABORT;
@@ -9076,9 +9318,14 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
     if (is_q35())
         q35_live = hist && exact == pos && pos <= nh ? pos : -1;
     free(hist);
-    if (st->finish != LLM_FINISH_ABORT && cb && out_len > sent &&
-        cb(out + sent, -1, user))
-        st->finish = LLM_FINISH_ABORT;
+    if (st->finish != LLM_FINISH_ABORT && cb && out_len > sent) {
+        double ph_cb0 = getenv("LLM_PHASE") ? now_ms() : 0.0;
+        int abf = cb(out + sent, -1, user);
+        if (getenv("LLM_PHASE"))
+            ph_cb += now_ms() - ph_cb0;
+        if (abf)
+            st->finish = LLM_FINISH_ABORT;
+    }
     st->decode_ms = t_dec;
     free(out);
     free(logits);
@@ -9087,6 +9334,13 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
     q35_mtp_on = q35_mtp_user;
     if (prof_on)
         prof_report();
+    if (getenv("LLM_PHASE")) {
+        double ph_g1 = now_ms();
+        fprintf(stderr, "PHASE gen total=%.1f prefill=%.1f decode=%.1f tokdec=%.1f cb=%.1f other=%.1f\n",
+               ph_g1 - ph_g0, st->prefill_ms, st->decode_ms, ph_tokdec,
+               ph_cb, (ph_g1 - ph_g0) - st->prefill_ms - st->decode_ms -
+                      ph_tokdec - ph_cb);
+    }
     return 0;
 }
 
@@ -9127,9 +9381,12 @@ tok *llm_tokenizer(llm_engine *e)
 {
     (void)e;
     if (!E.tok && gguf) {
+        double ph_t = now_ms();
         E.tok = tok_load(gguf);
         if (E.tok)
             resolve_eos();
+        if (getenv("LLM_PHASE"))
+            fprintf(stderr, "PHASE tok_load=%.0f\n", now_ms() - ph_t);
     }
     return E.tok;
 }
@@ -9315,6 +9572,7 @@ static void mx_check(void)
 
 llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
 {
+    double ph_t0 = now_ms();
     if (e_loaded) {
         printf("llm: one model per process (call llm_free first)\n");
         return NULL;
@@ -9368,6 +9626,7 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
            "vocab %d | ctx %d\n",
            llm_name(NULL), ad->arch, cfg->n_layers, cfg->n_embd,
            cfg->n_head, cfg->n_head_kv, cfg->head_dim, cfg->n_vocab, ctx_max);
+    double ph_cfg = now_ms();
     if (!kuda_setup(cubin_path)) {
         q4e_ple_shard_close();
         gguf_close(gguf);
@@ -9382,6 +9641,7 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
         return NULL;
     }
 #endif
+    double ph_cubin = now_ms();
     w_host_init();
     if (w_host_thresh && !w_stream_init()) {
         printf("llm: oom weight stream scratch\n");
@@ -9394,7 +9654,11 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
         if (is_g4()) alloc_T = 32;
         else         alloc_T = 128;
     }
-    if (!kv_alloc(1, alloc_T) || !weights_upload()) {
+    int ph_kv_ok = kv_alloc(1, alloc_T);
+    double ph_kv = now_ms();
+    int ph_w_ok = ph_kv_ok ? weights_upload() : 0;
+    double ph_w = now_ms();
+    if (!ph_kv_ok || !ph_w_ok) {
         q4e_ple_shard_close();
         gguf_close(gguf);
         gguf = NULL;
@@ -9411,6 +9675,10 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
     kv_n = 0;
     kv_cap = 0;
     e_loaded = 1;
+    if (getenv("LLM_PHASE"))
+        fprintf(stderr, "PHASE load cfg=%.0f cubin=%.0f kv=%.0f weights=%.0f total=%.0f\n",
+               ph_cfg - ph_t0, ph_cubin - ph_cfg, ph_kv - ph_cubin,
+               ph_w - ph_kv, now_ms() - ph_t0);
     return &E;
 }
 
@@ -9419,11 +9687,13 @@ void llm_free(llm_engine *e)
     (void)e;
     if (!e_loaded)
         return;
+    double ph_f0 = now_ms();
     q4e_pool_destroy();   /* join prefetch workers, free pool arenas */
     dev_free(1);
     CHECK(kuStreamDestroy(stream));
     CHECK(kuModuleUnload(mod_handle));
     CHECK(kuCtxDestroy(ctx_handle));
+    double ph_fgpu = now_ms();
 #define FREEW(arr) do { \
         if (arr) { \
             for (int l = 0; l < layer_count_all(); l++) \
@@ -9500,9 +9770,12 @@ void llm_free(llm_engine *e)
     free(q35_draft_ids);
     q35_draft_ids = NULL;
     q35_n_draft = q35_mtp = q35_mtp_on = q35_mtp_user = 0;
+    double ph_fh1 = now_ms();
     if (E.tok)
         tok_free(E.tok);
+    double ph_fh2 = now_ms();
     gguf_close(gguf);
+    double ph_fh3 = now_ms();
     gguf = NULL;
     free(kv_ids);
     kv_ids = NULL;
@@ -9510,12 +9783,18 @@ void llm_free(llm_engine *e)
     kv_cap = 0;
     memset(&E, 0, sizeof(E));
     e_loaded = 0;
+    if (getenv("LLM_PHASE"))
+        fprintf(stderr, "PHASE free gpu=%.0f weights=%.0f tok=%.0f gguf=%.0f rest=%.0f host=%.0f\n",
+               ph_fgpu - ph_f0, ph_fh1 - ph_fgpu, ph_fh2 - ph_fh1,
+               ph_fh3 - ph_fh2, now_ms() - ph_fh3,
+               ph_fh3 - ph_fgpu);
 }
 
 int llm_chat(llm_engine *e, const tok_msg *msgs, int n,
              const llm_params *p, llm_token_cb cb, void *user, llm_stats *st)
 {
     (void)e;
+    double ph_h0 = now_ms();
     tok *t = llm_tokenizer(NULL);
     if (!t) {
         printf("llm: no tokenizer metadata in GGUF\n");
@@ -9542,7 +9821,12 @@ int llm_chat(llm_engine *e, const tok_msg *msgs, int n,
         ids[0] = bos;
         n_ids++;
     }
-    return generate_ids(ids, n_ids, p, cb, user, st);
+    double ph_h1 = now_ms();
+    int ph_rc = generate_ids(ids, n_ids, p, cb, user, st);
+    if (getenv("LLM_PHASE"))
+        fprintf(stderr, "PHASE chat_prep=%.1f chat_total=%.1f\n",
+               ph_h1 - ph_h0, now_ms() - ph_h0);
+    return ph_rc;
 }
 
 int llm_complete(llm_engine *e, const char *prompt, int add_bos,

@@ -6,7 +6,7 @@
  * K % 256 == 0, 16-byte aligned a/b/s/gamma, blocks of >= 256 threads, s not
  * aliasing a/b.  cs == NULL skips the rope (qk_norm models rope after norm).
  * Two shared-memory sizes are instantiated: 2048 (llama-class E) and 2560
- * (qwen3-4b-class E); the 2048 kernels keep their original codegen.
+ * (qwen3-4b-class E).
  * The nvcc aggregation TU includes this file after q4k/q6k/q46k_gemv.cu.
  */
 #ifdef KUDA_SIM
@@ -791,11 +791,9 @@ __global__ void __launch_bounds__(256) q4q6k_ffn_an(
 
 #else
 
-template<bool FFN>
 __device__ __forceinline__ void an_build(const float *res, const float *add,
                                          float *s, const float *gamma, int K,
-                                         float eps, float *xn, float *red,
-                                         float *xsum, float *xmax)
+                                         float eps, float *xn, float *red)
 {
     int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
     const float4 *a4 = (const float4 *)res, *b4 = (const float4 *)add;
@@ -822,35 +820,10 @@ __device__ __forceinline__ void an_build(const float *res, const float *add,
         tot += red[w];
     float inv = rsqrtf(tot / (float)K + eps);
     if (tid < 256) {
-        if (FFN) {
-            for (int k = tid; k < K >> 2; k += 256) {
-                float4 w = x4[k], g = g4[k];
-                float4 v = make_float4(w.x * inv * g.x, w.y * inv * g.y,
-                                       w.z * inv * g.z, w.w * inv * g.w);
-                x4[k] = v;
-                float sm = (v.x + v.y) + (v.z + v.w);
-                float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)),
-                                fmaxf(fabsf(v.z), fabsf(v.w)));
-                int base = lane & ~7;
-                for (int i = 1; i < 8; i++) {
-                    float os = __shfl_sync(0xffffffffu, sm, base + i);
-                    float om = __shfl_sync(0xffffffffu, m, base + i);
-                    if (lane == base) {
-                        sm += os;
-                        m = fmaxf(m, om);
-                    }
-                }
-                if (lane == base) {
-                    xsum[k >> 3] = sm;
-                    xmax[k >> 3] = m;
-                }
-            }
-        } else {
-            for (int j = tid; j < K >> 2; j += 256) {
-                float4 w = x4[j], g = g4[j];
-                x4[j] = make_float4(w.x * inv * g.x, w.y * inv * g.y,
-                                    w.z * inv * g.z, w.w * inv * g.w);
-            }
+        for (int j = tid; j < K >> 2; j += 256) {
+            float4 w = x4[j], g = g4[j];
+            x4[j] = make_float4(w.x * inv * g.x, w.y * inv * g.y,
+                                w.z * inv * g.z, w.w * inv * g.w);
         }
     }
     __syncthreads();
@@ -867,33 +840,33 @@ __device__ __forceinline__ void an_build(const float *res, const float *add,
 #define ROPE_AN_ARGS W0, y0, N0, W1, y1, N1, W2, y2, N2, res, add, s, \
                      gamma, K, eps, cs, hd
 
-template<int KMAX>
+template<int KMAX, int SEG>
 __device__ __forceinline__ void q4k_rope_an_body(ROPE_AN_PARAMS)
 {
     __shared__ __align__(16) float XN[KMAX];
     __shared__ float red[8];
     if (K > KMAX)
         return;
-    an_build<false>(res, add, s, gamma, K, eps, XN, red, NULL, NULL);
-    t4_run<8, 1>(W0, y0, N0, W1, y1, N1, W2, y2, N2, XN, K, 1, cs, hd, NULL);
+    an_build(res, add, s, gamma, K, eps, XN, red);
+    t4_run<SEG, 1>(W0, y0, N0, W1, y1, N1, W2, y2, N2, XN, K, 1, cs, hd, NULL);
 }
 
-template<int KMAX>
+template<int KMAX, int SEG>
 __device__ __forceinline__ void q4q6_rope_an_body(ROPE_AN_PARAMS)
 {
     __shared__ __align__(16) float XN[KMAX];
     __shared__ float red[8];
     if (K > KMAX)
         return;
-    an_build<false>(res, add, s, gamma, K, eps, XN, red, NULL, NULL);
+    an_build(res, add, s, gamma, K, eps, XN, red);
     int wpb = blockDim.x >> 5;
     int g4 = (N0 + 15) / 16 + (N1 + 15) / 16;
     int b4 = (g4 + wpb - 1) / wpb;
     if (blockIdx.x < b4) {
-        t4_run<8, 1>(W0, y0, N0, W1, y1, N1, NULL, NULL, 0, XN, K, 1, cs, hd, NULL);
+        t4_run<SEG, 1>(W0, y0, N0, W1, y1, N1, NULL, NULL, 0, XN, K, 1, cs, hd, NULL);
     } else {
-        t6_run_at<8>(W2, y2, N2, NULL, NULL, 0, NULL, NULL, 0,
-                     XN, K, 1, b4 * wpb);
+        t6_run_at_an<SEG>(W2, y2, N2, NULL, NULL, 0, NULL, NULL, 0,
+                       XN, K, 1, b4 * wpb);
     }
 }
 
@@ -910,11 +883,13 @@ __device__ __forceinline__ void q4k_ffn_an_body(const uint8_t *Wg,
     __shared__ float red[8];
     __shared__ uint2 BT[KMAX / 256 * 4 * 32];
     __shared__ float X[KMAX / 256 * 8];
-    __shared__ float M[KMAX / 256 * 8];
     __shared__ float XS[KMAX / 256];
     if (K > KMAX)
         return;
-    an_build<true>(res, add, s, gamma, K, eps, XN, red, X, M);
+    int gelu = eps < 0.0f;
+    if (gelu)
+        eps = -eps;
+    an_build(res, add, s, gamma, K, eps, XN, red);
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     int nw = (gridDim.x * blockDim.x) >> 5;
@@ -925,37 +900,8 @@ __device__ __forceinline__ void q4k_ffn_an_body(const uint8_t *Wg,
     float pw = t == 0 ? 1.0f : t == 1 ? 256.0f : t == 2 ? 65536.0f : 16777216.0f;
     int zero = 0;
     const int packed = 1;
-    for (int b = threadIdx.x; b < nb; b += blockDim.x) {
-        float m = 0.0f;
-        for (int i = 0; i < 8; i++)
-            m = fmaxf(m, M[b * 8 + i]);
-        XS[b] = m / T4_LIM;
-    }
-    for (int e = threadIdx.x; e < nb * 16; e += blockDim.x) {
-        int b = e >> 4, p = (e >> 2) & 3, tt = e & 3;
-        float m = M[b * 8 + (e & 7)];
-        unsigned qmask = 0xffu << (threadIdx.x & 24);
-        for (int o = 1; o < 8; o <<= 1)
-            m = fmaxf(m, __shfl_xor_sync(qmask, m, o));
-        float qs = m > 0.0f ? T4_LIM / m : 0.0f;
-        const float *xl = XN + b * 256 + (2 * p) * 32 + 8 * tt;
-        const float *xh = xl + 32;
-        uint32_t ev[8], od[8];
-        for (int i = 0; i < 8; i++) {
-            uint32_t l = ((uint32_t)__float2int_rn(xl[i] * qs) + 0x88888888u) ^ 0x88888888u;
-            uint32_t hh = ((uint32_t)__float2int_rn(xh[i] * qs) + 0x88888888u) ^ 0x88888888u;
-            ev[i] = (l & 0x0f0f0f0fu) | ((hh << 4) & 0xf0f0f0f0u);
-            od[i] = ((l >> 4) & 0x0f0f0f0fu) | (hh & 0xf0f0f0f0u);
-        }
-        for (int n = 0; n < 8; n++) {
-            const uint32_t *v = (n & 1) ? od : ev;
-            uint32_t sel = (uint32_t)(n >> 1) | ((uint32_t)(4 + (n >> 1)) << 4);
-            uint32_t b0 = __byte_perm(__byte_perm(v[0], v[1], sel),
-                                      __byte_perm(v[2], v[3], sel), 0x5410u);
-            uint32_t b1 = __byte_perm(__byte_perm(v[4], v[5], sel),
-                                      __byte_perm(v[6], v[7], sel), 0x5410u);
-            BT[(b * 4 + p) * 32 + n * 4 + tt] = make_uint2(b0, b1);
-        }
+    for (int b = threadIdx.x >> 5; b < nb; b += blockDim.x >> 5) {
+        T4_PACK_WARP_STRIDE(XN + b * 256, b, 32);
     }
     __syncthreads();
     for (int lg = warp; lg < groups; lg += nw) {
@@ -965,10 +911,10 @@ __device__ __forceinline__ void q4k_ffn_an_body(const uint8_t *Wg,
             float ra0 = 0.0f, ra1 = 0.0f;
             for (int b = 0; b < nb; b++) {
                 const uint8_t *G = W + ((size_t)lg * nb + b) * 2304;
-                uint4 h0 = *((const uint4 *)G + g);
-                uint4 h1 = *((const uint4 *)G + g + 8);
                 const uint8_t *B0 = G + 256 + lane * 8;
                 const uint8_t *B1 = B0 + 256;
+                uint4 h0 = *((const uint4 *)G + g);
+                uint4 h1 = *((const uint4 *)G + g + 8);
                 int acc0 = 0, acc1 = 0;
                 T4_PAIR(0);
                 T4_PAIR(1);
@@ -994,37 +940,52 @@ __device__ __forceinline__ void q4k_ffn_an_body(const uint8_t *Wg,
         if (t == 0) {
             int i0 = lg * 16 + g, i1 = i0 + 8;
             if (i0 < N) {
-                float d = 1.0f + expf(-r0[0]);
-                h[i0] = (d == INFINITY ? r0[0] * 0.0f : r0[0] / d) * r0[1];
+                float v = r0[0];
+                if (gelu) {
+                    float tt = (0.044715f * v) * v;
+                    float inner = 0.7978845608f * fmaf(v, tt, v);
+                    h[i0] = 0.5f * v * (1.0f + tanhf(inner)) * r0[1];
+                } else {
+                    float d = 1.0f + expf(-v);
+                    h[i0] = (d == INFINITY ? v * 0.0f : v / d) * r0[1];
+                }
             }
             if (i1 < N) {
-                float d = 1.0f + expf(-r1[0]);
-                h[i1] = (d == INFINITY ? r1[0] * 0.0f : r1[0] / d) * r1[1];
+                float v = r1[0];
+                if (gelu) {
+                    float tt = (0.044715f * v) * v;
+                    float inner = 0.7978845608f * fmaf(v, tt, v);
+                    h[i1] = 0.5f * v * (1.0f + tanhf(inner)) * r1[1];
+                } else {
+                    float d = 1.0f + expf(-v);
+                    h[i1] = (d == INFINITY ? v * 0.0f : v / d) * r1[1];
+                }
             }
         }
     }
 }
+#undef T4_PACK_WARP
 
 extern "C" {
 
 __global__ void q4k_gemv3r_rope_an(ROPE_AN_PARAMS)
 {
-    q4k_rope_an_body<GEMV_AN_KMAX>(ROPE_AN_ARGS);
+    q4k_rope_an_body<GEMV_AN_KMAX, 8>(ROPE_AN_ARGS);
 }
 
 __global__ void q4k_gemv3r_rope_an_2560(ROPE_AN_PARAMS)
 {
-    q4k_rope_an_body<GEMV_AN_KMAX2>(ROPE_AN_ARGS);
+    q4k_rope_an_body<GEMV_AN_KMAX2, 10>(ROPE_AN_ARGS);
 }
 
 __global__ void q4q6k_gemv3r_rope_an(ROPE_AN_PARAMS)
 {
-    q4q6_rope_an_body<GEMV_AN_KMAX>(ROPE_AN_ARGS);
+    q4q6_rope_an_body<GEMV_AN_KMAX, 8>(ROPE_AN_ARGS);
 }
 
 __global__ void q4q6k_gemv3r_rope_an_2560(ROPE_AN_PARAMS)
 {
-    q4q6_rope_an_body<GEMV_AN_KMAX2>(ROPE_AN_ARGS);
+    q4q6_rope_an_body<GEMV_AN_KMAX2, 10>(ROPE_AN_ARGS);
 }
 
 __global__ void q4k_ffn_an(const uint8_t *Wg, const uint8_t *Wu, float *h, int N,

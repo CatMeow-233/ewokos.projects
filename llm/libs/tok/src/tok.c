@@ -25,6 +25,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <stdio.h>
+#include <time.h>
 #include "unicode_tables.h"
 
 /* ---------------- hash tables (open addressing) ---------------- */
@@ -35,6 +37,13 @@ typedef struct {
 	uint32_t cap;   /* power of two */
 	uint32_t mask;
 } strtab;
+
+static double tok_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
+}
 
 static uint32_t str_hash(const char *s)
 {
@@ -134,7 +143,8 @@ enum pretoken_mode {
 };
 
 struct tok {
-	char **tokens;      /* id -> string */
+	char **tokens;      /* id -> string (borrowed from gguf when owns_tokens=0) */
+	int owns_tokens;
 	uint8_t *ttype;     /* ggml token type */
 	int n_vocab;
 	strtab vocab;       /* string -> id */
@@ -144,6 +154,9 @@ struct tok {
 	strtab symbols;     /* interned BPE symbols */
 	char **symstr;
 	uint32_t n_sym, cap_sym;
+	char **symblk;
+	uint32_t n_symblk, cap_symblk;
+	size_t symblk_used, symblk_cap;
 	pairtab merges;
 	enum pretoken_mode pre;
 	/* SPM */
@@ -185,8 +198,33 @@ static uint32_t sym_intern(tok *b, const char *s)
 		slot = strtab_slot(&b->symbols, s, &found);
 	}
 	uint32_t id = b->n_sym++;
-	b->symstr[id] = strdup(s);
-	b->symbols.keys[slot] = b->symstr[id];
+	size_t sl = strlen(s) + 1;
+	if (b->n_symblk == 0 || b->symblk_used + sl > b->symblk_cap) {
+		size_t bc = 256 * 1024;
+		if (sl > bc)
+			bc = sl;
+		char *blk = malloc(bc);
+		if (!blk)
+			return UINT32_MAX;
+		if (b->n_symblk == b->cap_symblk) {
+			uint32_t nc = b->cap_symblk ? b->cap_symblk * 2 : 8;
+			char **nb = realloc(b->symblk, nc * sizeof(char *));
+			if (!nb) {
+				free(blk);
+				return UINT32_MAX;
+			}
+			b->symblk = nb;
+			b->cap_symblk = nc;
+		}
+		b->symblk[b->n_symblk++] = blk;
+		b->symblk_cap = bc;
+		b->symblk_used = 0;
+	}
+	char *dst = b->symblk[b->n_symblk - 1] + b->symblk_used;
+	memcpy(dst, s, sl);
+	b->symblk_used += sl;
+	b->symstr[id] = dst;
+	b->symbols.keys[slot] = dst;
 	b->symbols.vals[slot] = id;
 	return id;
 }
@@ -350,13 +388,13 @@ tok *tok_load(const gguf_context *g)
 	for (int i = 0; i < 256; i++)
 		b->byte_ids[i] = -1;
 	b->n_vocab = (int)kt->v.arr.count;
-	b->tokens = calloc((size_t)b->n_vocab, sizeof(char *));
-	b->ttype = calloc((size_t)b->n_vocab, 1);
 	char **toks = (char **)kt->v.arr.data;
-	for (int i = 0; i < b->n_vocab; i++) {
-		b->tokens[i] = strdup(toks[i]);
+	double tt0 = tok_ms(), tt1 = 0, tt2 = 0;
+	b->tokens = toks;
+	b->owns_tokens = 0;
+	b->ttype = calloc((size_t)b->n_vocab, 1);
+	for (int i = 0; i < b->n_vocab; i++)
 		b->ttype[i] = 1;
-	}
 	if (ky && ky->type == GGUF_TYPE_ARRAY && ky->v.arr.count == (uint64_t)b->n_vocab) {
 		const int32_t *ty = (const int32_t *)ky->v.arr.data;
 		for (int i = 0; i < b->n_vocab; i++)
@@ -374,6 +412,7 @@ tok *tok_load(const gguf_context *g)
 			b->vocab.vals[slot] = (uint32_t)i;
 		}
 	}
+	tt1 = tok_ms();
 	if (!is_spm) {
 		if (!is_gemma4) {
 			const char *pre = gguf_str(g, "tokenizer.ggml.pre");
@@ -392,7 +431,19 @@ tok *tok_load(const gguf_context *g)
 		while (mcap < km->v.arr.count * 2)
 			mcap *= 2;
 		pairtab_init(&b->merges, mcap);
-		strtab_init(&b->symbols, 4096);
+		uint32_t expect_sym = (uint32_t)b->n_vocab;
+		if (expect_sym < 4096)
+			expect_sym = 4096;
+		b->symstr = malloc((size_t)expect_sym * sizeof(char *));
+		if (!b->symstr) {
+			tok_free(b);
+			return NULL;
+		}
+		b->cap_sym = expect_sym;
+		uint32_t sc = 4096;
+		while ((uint64_t)sc < (uint64_t)expect_sym * 2)
+			sc *= 2;
+		strtab_init(&b->symbols, sc);
 		char **merges = (char **)km->v.arr.data;
 		for (uint64_t i = 0; i < km->v.arr.count; i++) {
 			char *sp = strchr(merges[i], ' ');
@@ -402,14 +453,6 @@ tok *tok_load(const gguf_context *g)
 			uint32_t a = sym_intern(b, merges[i]);
 			uint32_t bb = sym_intern(b, sp + 1);
 			*sp = ' ';
-			size_t la = strlen(merges[i]), lb = strlen(sp + 1);
-			char *joined = malloc(la + lb + 1);
-			if (joined) {
-				memcpy(joined, merges[i], la);
-				memcpy(joined + la, sp + 1, lb + 1);
-				sym_intern(b, joined);
-				free(joined);
-			}
 			pairtab_put(&b->merges, ((uint64_t)a << 32) | bb, (uint32_t)i);
 		}
 	} else {
@@ -434,6 +477,7 @@ tok *tok_load(const gguf_context *g)
 		if (b->ttype[i] == 3 || b->ttype[i] == 4)
 			b->specials[b->n_specials++] = i;
 	}
+	tt2 = tok_ms();
 	uint64_t v;
 	if (kv_u64(g, "tokenizer.ggml.bos_token_id", &v))
 		b->bos_id = (int32_t)v;
@@ -442,6 +486,11 @@ tok *tok_load(const gguf_context *g)
 	const gguf_kv *kb = gguf_kv_find(g, "tokenizer.ggml.add_bos_token");
 	if (kb && kb->type == GGUF_TYPE_BOOL)
 		b->add_bos = kb->v.boolean != 0;
+	if (getenv("LLM_PHASE"))
+		fprintf(stderr, "PHASE tok_counts vocab=%d merges=%llu sym=%u specials=%d prep=%.0f build=%.0f tail=%.0f\n",
+			b->n_vocab,
+			(unsigned long long)(km ? km->v.arr.count : 0),
+			b->n_sym, b->n_specials, tt1 - tt0, tt2 - tt1, tok_ms() - tt2);
 	return b;
 }
 
@@ -449,15 +498,18 @@ void tok_free(tok *b)
 {
 	if (!b)
 		return;
-	for (int i = 0; i < b->n_vocab; i++)
-		free(b->tokens[i]);
-	free(b->tokens);
+	if (b->owns_tokens) {
+		for (int i = 0; i < b->n_vocab; i++)
+			free(b->tokens[i]);
+		free(b->tokens);
+	}
 	free(b->ttype);
 	free(b->specials);
 	strtab_free(&b->vocab);
 	strtab_free(&b->symbols);
-	for (uint32_t i = 0; i < b->n_sym; i++)
-		free(b->symstr[i]);
+	for (uint32_t i = 0; i < b->n_symblk; i++)
+		free(b->symblk[i]);
+	free(b->symblk);
 	free(b->symstr);
 	pairtab_free(&b->merges);
 	free(b);

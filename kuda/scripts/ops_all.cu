@@ -48,6 +48,7 @@
 #include "../libs/kuda/ops/add_rmsnorm.cu"
 #include "../libs/kuda/ops/silu_mul.cu"
 #include "../libs/kuda/ops/rope_qk.cu"
+#include "../libs/kuda/ops/rms_rope_qk.cu"
 #include "../libs/kuda/ops/argmax_f32.cu"
 #include "../libs/kuda/ops/route_topk.cu"
 #include "../libs/kuda/ops/ssm_conv.cu"

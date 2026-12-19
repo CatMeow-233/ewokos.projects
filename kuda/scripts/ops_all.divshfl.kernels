@@ -65,6 +65,8 @@ add_rmsnorm                      emit                       emit
 add_rmsnorm_rows                 emit                       emit
 silu_mul                         emit                       emit
 rope_qk                          emit                       emit
+rms_rope_qk                      emit                       emit
+gemv_f32_gelu                    emit                       emit
 argmax_f32                       emit                       emit
 route_topk                       emit                       diverge:fp64
 ssm_conv_silu                    emit                       emit

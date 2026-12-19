@@ -146,25 +146,20 @@ __global__ void q6k_roww(const uint8_t *W, float *y, int row, int K)
 
 __global__ void q6k_rowr(const uint8_t *W, float *y, int row, int K)
 {
-    int b = blockIdx.x * blockDim.x + threadIdx.x;
-    int nb = K / 256;
-    if (b >= nb)
+    int o = blockIdx.x * blockDim.x + threadIdx.x;
+    if (o >= K)
         return;
+    int nb = K / 256;
+    int b = o >> 8, r = o & 255;
+    int nh = r >> 7, rr = r & 127;
+    int slot = rr >> 5, l = rr & 31;
     int rg = row >> 4, gr = row & 15;
     const uint8_t *G = W + ((size_t)rg * nb + b) * 3360;
     float d = qk_h2f(qk_rd16(G + 256 + gr * 2));
-    float *yb = y + b * 256;
-    for (int n = 0; n < 256; n += 128) {
-        int nh = n / 128;
-        const int8_t *sc = (const int8_t *)(G + gr * 16) + nh * 8;
-        for (int l = 0; l < 32; l++) {
-            int is = l / 16;
-            yb[n + l]      = d * (float)sc[is]     * (float)qk_q6qr(G, gr, nh, l, 0);
-            yb[n + l + 32] = d * (float)sc[is + 2] * (float)qk_q6qr(G, gr, nh, l, 1);
-            yb[n + l + 64] = d * (float)sc[is + 4] * (float)qk_q6qr(G, gr, nh, l, 2);
-            yb[n + l + 96] = d * (float)sc[is + 6] * (float)qk_q6qr(G, gr, nh, l, 3);
-        }
-    }
+    const int8_t *sc = (const int8_t *)(G + gr * 16) + nh * 8;
+    int is = l >> 4;
+    y[o] = d * (float)sc[is + 2 * slot] *
+           (float)qk_q6qr(G, gr, nh, l, slot);
 }
 
 #ifdef __cplusplus

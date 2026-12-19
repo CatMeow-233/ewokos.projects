@@ -103,6 +103,7 @@ typedef struct {
 	uint64_t data_offset;
 	uint64_t file_size;
 	FILE *fp;
+	void *str_arena;
 } gguf_context;
 
 /* Parses header + metadata + tensor directory; tensor payloads stay on disk

@@ -43,7 +43,7 @@ __global__ void q4q6k_gemv3r(const uint8_t *W0, float *y0, int N0,
     if (blockIdx.x < b4) {
         t4_run<16, 1>(W0, y0, N0, W1, y1, N1, NULL, NULL, 0, x, K, 1, NULL, 0, NULL);
     } else {
-        t6_run_at<8>(W2, y2, N2, NULL, NULL, 0, NULL, NULL, 0,
+        t6_run_at_an<8>(W2, y2, N2, NULL, NULL, 0, NULL, NULL, 0,
                   x, K, 1, b4 * wpb);
     }
 #endif
@@ -102,7 +102,7 @@ __global__ void q4q6k_gemv3r_rope(const uint8_t *W0, float *y0, int N0,
     if (blockIdx.x < b4) {
         t4_run<16, 1>(W0, y0, N0, W1, y1, N1, NULL, NULL, 0, x, K, 1, cs, hd, NULL);
     } else {
-        t6_run_at<8>(W2, y2, N2, NULL, NULL, 0, NULL, NULL, 0,
+        t6_run_at_an<8>(W2, y2, N2, NULL, NULL, 0, NULL, NULL, 0,
                   x, K, 1, b4 * wpb);
     }
 #endif

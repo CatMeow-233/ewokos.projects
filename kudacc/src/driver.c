@@ -548,12 +548,17 @@ static void enforce_coverage(const struct opts *o, struct target_run *tr,
         die("%s", err);
 
     for (j = 0; j < man.n; j++) {
+        const struct kcap_expect *e = &man.e[j];
+        int nv_gated = e->nv_state == KCAP_DECLINE && e->nv_feature == KCAP_PREPROCESS;
+        int qc_gated = e->qc_state == KCAP_DECLINE && e->qc_feature == KCAP_PREPROCESS;
+        if (nv_gated && qc_gated)
+            die("%s: '%s' gated out of both targets", o->expect, e->name);
         for (i = 0; i < n; i++)
-            if (!strcmp(man.e[j].name, names[i])) break;
-        /* A single-target build cannot see the other target's macro-gated
-         * kernels, so ghost detection applies when both ledger targets are
-         * requested (the full gpu/all run). */
-        if (i == n && tr[0].want && tr[1].want)
+            if (!strcmp(e->name, names[i])) break;
+        /* V3D shares NV preprocessing; RV only requires names common to both columns. */
+        if (i == n && (((tr[0].want || tr[2].want) && !nv_gated) ||
+                       (tr[1].want && !qc_gated) ||
+                       (tr[3].want && !nv_gated && !qc_gated)))
             die("%s: ledger names '%s', not a __global__ kernel in this TU",
                 o->expect, man.e[j].name);
     }
@@ -588,6 +593,9 @@ static void enforce_coverage(const struct opts *o, struct target_run *tr,
             in_sc = sidecar_has(r->sc, r->sc_n, name);
             want = e ? (t == 0 ? e->nv_state : e->qc_state) : KCAP_EMIT;
             feat = e ? (t == 0 ? e->nv_feature : e->qc_feature) : -1;
+            if (want == KCAP_DECLINE && feat == KCAP_PREPROCESS)
+                die("%s: '%s' present for %s but registered decline:preprocess",
+                    o->expect, name, r->name);
             got = kcap_list_find(&r->rep, name);
             for (j = 0; j < (uint32_t)r->ndeclines; j++)
                 if (!strcmp(r->declines[j].name, name)) { cd = &r->declines[j]; break; }
@@ -649,7 +657,7 @@ static void enforce_coverage(const struct opts *o, struct target_run *tr,
         for (j = 0; j < r->rep.n; j++) {
             for (i = 0; i < n; i++)
                 if (!strcmp(r->rep.e[j].name, names[i])) break;
-            if (i == n)
+            if (i == n || !present[t][i])
                 die("%s backend reported '%s', not a __global__ kernel in this TU",
                     r->name, r->rep.e[j].name);
         }

@@ -73,12 +73,15 @@ rope_scaled                      emit                       emit
 attention_decode_gqa             emit                       emit
 attention_decode_gqa_rows        emit                       emit
 attention_decode_gqa2            emit                       emit
+attention_decode_gqa2w             emit                       decline:preprocess
 attention_decode_gqa_sc          emit                       emit
 attention_decode_gqa3            emit                       emit
 add_rmsnorm                      emit                       emit
 add_rmsnorm_rows                 emit                       emit
 silu_mul                         emit                       emit
 rope_qk                          emit                       emit
+rms_rope_qk                      emit                       emit
+gemv_f32_gelu                    emit                       emit
 argmax_f32                       emit                       emit
 route_topk                       emit                       diverge:fp64
 ssm_conv_silu                    emit                       emit
@@ -91,6 +94,8 @@ tiled_gemm                       decline:aggregate_ptr      decline:aggregate_pt
 wmma_gemm                        decline:dynamic_shared     decline:dynamic_shared
 tf32rate_gemm                    decline:aggregate_ptr      decline:aggregate_ptr
 atomic_hist                      emit                       emit
+attention_decode_gqa3_hd64       emit                       decline:preprocess
+rms_rope_qkv                     emit                       decline:preprocess
 q4k_qk_rope_an                   decline:preprocess         emit
 q4k_qk_an                        decline:preprocess         emit
 q6k_gemv_an                      decline:preprocess         emit

@@ -33,18 +33,14 @@ extern "C" {
 #endif
 
 #define GQA_MAX_PLEN 2048
-#if defined(KUDA_SIM) || (defined(KUDACC) && !defined(KUDACC_PORTABLE) && \
-                         !defined(KUDACC_QC) && !defined(KUDACC_RV))
-#define GQA_ORIN_TENSOR
-#define GQA_MAX_HD 256
-#else
-#define GQA_MAX_HD 128
-#endif
+#define GQA_MAX_HD 512
 
 __device__ static inline int gqa_block_per_head(int heads, int hd, int plen)
 {
     return gridDim.x == (unsigned)heads &&
-           (blockDim.x == 128 || blockDim.x == 256) && blockDim.y == 1 &&
+           (blockDim.x == 128 || blockDim.x == 256 || blockDim.x == 512 ||
+            blockDim.x == 768) &&
+           blockDim.y == 1 &&
            plen <= GQA_MAX_PLEN && hd <= GQA_MAX_HD && (blockDim.x % hd) == 0;
 }
 
@@ -61,7 +57,6 @@ __device__ static void gqa_head_scalar(const float *q, const float *K,
     int kvh = h * kv_heads / heads;
     const float *qh = q + h * hd;
 
-#ifdef GQA_ORIN_TENSOR
     /* Match the tensor path's fixed-max normalization order in the simulator. */
     float m = -3.402823466e38f;
     for (int p = 0; p < plen; p++) {
@@ -82,27 +77,6 @@ __device__ static void gqa_head_scalar(const float *q, const float *K,
             s += kp[d] * qh[d];
         sum += expf(gqa_cap(s * scale, cap) - m);
     }
-#else
-    /* Online softmax: the max and exp-sum passes fuse into one running
-     * (m, sum) update, so K is dotted twice instead of three times.  The
-     * rescale is scalar-only (no hd-wide accumulator to keep live), which
-     * matters on the CSD CL route where local arrays spill to TMU
-     * scratch.  exp args stay <= 0, so the running form cannot overflow. */
-    float m = -3.402823466e38f;
-    float sum = 0.0f;
-    for (int p = 0; p < plen; p++) {
-        const float *kp = K + ((size_t)p * kv_heads + kvh) * hd;
-        float s = 0.0f;
-        for (int d = 0; d < hd; d++)
-            s += kp[d] * qh[d];
-        s = gqa_cap(s * scale, cap);
-        if (s > m) {
-            sum *= expf(m - s);
-            m = s;
-        }
-        sum += expf(s - m);
-    }
-#endif
 
     float *oh = out + h * hd;
     for (int d = 0; d < hd; d++)
@@ -201,7 +175,7 @@ __device__ static void gqa_body(const float *q, const float *K,
                                 int kv_heads, int hd, int plen,
                                 float scale, float cap)
 {
-#if defined(KUDACC_PORTABLE) && !defined(KUDACC_RV)
+#if (defined(KUDACC_PORTABLE) && !defined(KUDACC_RV)) || defined(KUDACC_QC)
     /* V3D / portable: no shared memory on the CSD CL route, so one thread
      * per query head runs the three-pass scalar softmax.  Grid-stride over
      * heads: any 1D launch covers every head and the launcher may collapse
@@ -212,14 +186,11 @@ __device__ static void gqa_body(const float *q, const float *K,
         gqa_head_scalar(q, K, V, out, h, heads, kv_heads, hd, plen,
                         scale, cap);
 #else
-#ifdef GQA_ORIN_TENSOR
-    if (gqa_block_per_head(heads, hd, plen) && (hd <= 128 || plen <= 64)) {
-#else
-    if (gqa_block_per_head(heads, hd, plen)) {
-#endif
+    if (gqa_block_per_head(heads, hd, plen) &&
+        (hd <= 128 || plen <= 64)) {
         __shared__ float sc[GQA_MAX_PLEN];
         __shared__ __align__(16) float qh[GQA_MAX_HD];
-        __shared__ float partial[256];
+        __shared__ float partial[768];
         __shared__ float red[32];
         int h = blockIdx.x;
         int kvh = h * kv_heads / heads;
@@ -265,7 +236,6 @@ __device__ static void gqa_body(const float *q, const float *K,
         /* output: groups of hd lanes, each group sums a position subset */
         int groups = blockDim.x / hd;
         int g = tid / hd, d = tid % hd;
-#ifdef GQA_ORIN_TENSOR
         int vs = kv_heads * hd, vb = kvh * hd + d;
         const float *Vd = V + vb;
         float acc = 0.0f;
@@ -294,11 +264,6 @@ __device__ static void gqa_body(const float *q, const float *K,
         }
         for (; p < plen; p += groups)
             acc += sc[p] * Vd[(size_t)p * vs];
-#else
-        float acc = 0.0f;
-        for (int p = g; p < plen; p += groups)
-            acc += sc[p] * V[((size_t)p * kv_heads + kvh) * hd + d];
-#endif
         partial[tid] = acc * inv;
         __syncthreads();
         if (tid < hd) {
@@ -315,6 +280,7 @@ __device__ static void gqa_body(const float *q, const float *K,
          * hd for the output accumulation.  No hd upper bound. */
         __shared__ float sc[GQA_MAX_PLEN];
         __shared__ float red[32];
+        __shared__ float partial[1024];
         int h = blockIdx.x;
         int kvh = h * kv_heads / heads;
         const float *qh = q + (size_t)h * hd;
@@ -391,6 +357,52 @@ __device__ static void gqa_body(const float *q, const float *K,
         }
 #else
         int vs = kv_heads * hd;
+        int groups = (int)(blockDim.x / hd);
+        if (groups >= 2) {
+            int chunk = (plen + groups - 1) / groups;
+            int g = tid / hd, d = tid - g * hd;
+            if (g < groups && d < hd) {
+                int p0 = g * chunk;
+                if (p0 > plen)
+                    p0 = plen;
+                int p1 = p0 + chunk;
+                if (p1 > plen)
+                    p1 = plen;
+                float acc = 0.0f;
+                int vb = kvh * hd + d + p0 * vs;
+                int p = p0;
+                if (vs == 512) {
+                    for (; p + 8 <= p1; p += 8) {
+                        acc = gqa_v8(sc, V, p, vb, 512, acc);
+                        vb += 8 * 512;
+                    }
+                }
+                if (vs == 1024) {
+                    for (; p + 8 <= p1; p += 8) {
+                        acc = gqa_v8(sc, V, p, vb, 1024, acc);
+                        vb += 8 * 1024;
+                    }
+                }
+                for (; p + 4 <= p1; p += 4) {
+                    acc += ((sc[p] * V[vb] + sc[p + 1] * V[vb + vs]) +
+                            (sc[p + 2] * V[vb + 2 * vs] + sc[p + 3] * V[vb + 3 * vs]));
+                    vb += 4 * vs;
+                }
+                for (; p < p1; p++) {
+                    acc += sc[p] * V[vb];
+                    vb += vs;
+                }
+                partial[g * hd + d] = acc;
+            }
+            __syncthreads();
+            if (tid < hd) {
+                float o = partial[tid];
+                for (int gg = 1; gg < groups; gg++)
+                    o += partial[gg * hd + tid];
+                out[(size_t)h * hd + tid] = o * inv;
+            }
+            return;
+        }
         for (int d = tid; d < hd; d += blockDim.x) {
             float acc = 0.0f;
             int vb = kvh * hd + d;
@@ -814,6 +826,95 @@ __device__ static void gqa2_body(const float *q, const float *K,
 }
 #endif
 
+#if !defined(KUDACC_QC) && !defined(KUDA_SIM) && !defined(KUDACC_PORTABLE)
+#define GQA2_WIDE_RUN(CH) do { \
+    for (int d = tid; d < hd; d += blockDim.x) \
+        qh[d] = q[h * hd + d]; \
+    __syncthreads(); \
+    const float4 *qh4 = (const float4 *)qh; \
+    float4 qv[CH], a[CH]; \
+    _Pragma("unroll") \
+    for (int c = 0; c < CH; c++) { \
+        qv[c] = qh4[lane + c * 32]; \
+        a[c] = make_float4(0.0f, 0.0f, 0.0f, 0.0f); \
+    } \
+    float m = -INFINITY, l = 0.0f; \
+    size_t row = (size_t)kv_heads * hd; \
+    const float *Kh = K + (size_t)kvh * hd; \
+    const float *Vh = V + (size_t)kvh * hd; \
+    for (int p = wid; p < plen; p += nwarp) { \
+        const float4 *kp = (const float4 *)(Kh + (size_t)p * row); \
+        float s = 0.0f; \
+        _Pragma("unroll") \
+        for (int c = 0; c < CH; c++) { \
+            float4 k = kp[lane + c * 32], qq = qv[c]; \
+            s += k.x * qq.x + k.y * qq.y + k.z * qq.z + k.w * qq.w; \
+        } \
+        s = gqa_cap(gqa2_wsum(s) * scale, cap); \
+        float mn = fmaxf(m, s); \
+        float r = expf(m - mn), e = expf(s - mn); \
+        l = l * r + e; \
+        const float4 *vp = (const float4 *)(Vh + (size_t)p * row); \
+        _Pragma("unroll") \
+        for (int c = 0; c < CH; c++) { \
+            float4 v = vp[lane + c * 32]; \
+            a[c].x = a[c].x * r + e * v.x; \
+            a[c].y = a[c].y * r + e * v.y; \
+            a[c].z = a[c].z * r + e * v.z; \
+            a[c].w = a[c].w * r + e * v.w; \
+        } \
+        m = mn; \
+    } \
+    if (lane == 0) { pm[wid] = m; pl[wid] = l; } \
+    _Pragma("unroll") \
+    for (int c = 0; c < CH; c++) { \
+        int d = (lane + c * 32) * 4; \
+        pa[wid][d + 0] = a[c].x; \
+        pa[wid][d + 1] = a[c].y; \
+        pa[wid][d + 2] = a[c].z; \
+        pa[wid][d + 3] = a[c].w; \
+    } \
+    __syncthreads(); \
+    if (tid < hd) { \
+        float M = pm[0]; \
+        for (int w = 1; w < nwarp; w++) M = fmaxf(M, pm[w]); \
+        float acc = 0.0f, L = 0.0f; \
+        for (int w = 0; w < nwarp; w++) { \
+            float r = expf(pm[w] - M); \
+            acc += r * pa[w][tid]; \
+            L += r * pl[w]; \
+        } \
+        out[h * hd + tid] = acc / L; \
+    } \
+} while (0)
+
+__global__ void attention_decode_gqa2w(const float *q, const float *K,
+                                       const float *V, float *out, int heads,
+                                       int kv_heads, int hd, int plen,
+                                       int maxpos, float scale)
+{
+    (void)maxpos;
+    __shared__ __align__(16) float qh[GQA_MAX_HD];
+    __shared__ float pm[16], pl[16];
+    __shared__ float pa[16][GQA_MAX_HD];
+    int h = blockIdx.x;
+    if (h >= heads)
+        return;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nwarp = blockDim.x >> 5;
+    int kvh = h * kv_heads / heads;
+    float cap = 0.0f;
+    if (hd == 256) {
+        GQA2_WIDE_RUN(2);
+    } else if (hd == 512) {
+        GQA2_WIDE_RUN(4);
+    } else if (tid == 0) {
+        gqa_head_scalar(q, K, V, out, h, heads, kv_heads, hd, plen,
+                        scale, cap);
+    }
+}
+#endif
+
 // q8b_rows_per_group 1 heads
 __global__ void attention_decode_gqa2(const float *q, const float *K,
                                       const float *V, float *out, int heads,
@@ -919,7 +1020,11 @@ __global__ void attention_decode_gqa_sc(const float *q, const float *K,
  * Launch gridDim.x == kv_heads, blockDim.x = 32 * W with
  * W * G * (hd + 3) + 3 <= GQA3_SMEM; G in {1, 2, 4}, hd <= 128, hd % 4 == 0,
  * q/K/V 16-byte aligned.  Any other config runs one thread per query head. */
+#ifdef KUDACC_QC
 #define GQA3_SMEM 8192
+#else
+#define GQA3_SMEM 10240
+#endif
 #define GQA3_NEG (-3.0e38f)
 
 __device__ static inline int gqa3_fast(const float *q, const float *K,
@@ -938,12 +1043,14 @@ __device__ static inline int gqa3_fast(const float *q, const float *K,
 #ifndef KUDA_SIM
 }   /* templates need C++ linkage */
 
-template<int G, int full>
+template<int G, int full, int HD>
 __device__ __forceinline__ void gqa3_run(const float *q, const float *K,
                                          const float *V, float *out,
                                          int kv_heads, int hd, int plen,
                                          float scale, float *sm)
 {
+    if (HD)
+        hd = HD;
     int kvh = blockIdx.x;
     int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     int W = blockDim.x >> 5;
@@ -1185,21 +1292,37 @@ __global__ void attention_decode_gqa3(const float *q, const float *K,
 #else
     switch (heads / kv_heads) {
     case 1:
-        gqa3_run<1, 0>(q, K, V, out, kv_heads, hd, plen, scale, sm);
+        gqa3_run<1, 0, 0>(q, K, V, out, kv_heads, hd, plen, scale, sm);
         break;
     case 2:
-        gqa3_run<2, 0>(q, K, V, out, kv_heads, hd, plen, scale, sm);
+        gqa3_run<2, 0, 0>(q, K, V, out, kv_heads, hd, plen, scale, sm);
         break;
     default:
         if (hd == 128) {
-            gqa3_run<4, 1>(q, K, V, out, kv_heads, hd, plen, scale, sm);
+            gqa3_run<4, 1, 0>(q, K, V, out, kv_heads, hd, plen, scale, sm);
+        } else if (hd == 64) {
+            gqa3_run<4, 0, 64>(q, K, V, out, kv_heads, hd, plen, scale, sm);
         } else {
-            gqa3_run<4, 0>(q, K, V, out, kv_heads, hd, plen, scale, sm);
+            gqa3_run<4, 0, 0>(q, K, V, out, kv_heads, hd, plen, scale, sm);
         }
         break;
     }
 #endif
 }
+
+#if !defined(KUDA_SIM) && !defined(KUDACC_QC) && !defined(KUDACC_PORTABLE)
+__global__ void attention_decode_gqa3_hd64(const float *q, const float *K,
+                                           const float *V, float *out, int heads,
+                                           int kv_heads, int hd, int plen,
+                                           int maxpos, float scale)
+{
+    (void)maxpos;
+    __shared__ __align__(16) float sm[GQA3_SMEM];
+    if (hd != 64 || heads != 4 * kv_heads || !gqa3_fast(q, K, V, heads, kv_heads, 64))
+        return;
+    gqa3_run<4, 0, 64>(q, K, V, out, kv_heads, 64, plen, scale, sm);
+}
+#endif
 
 #ifdef __cplusplus
 }

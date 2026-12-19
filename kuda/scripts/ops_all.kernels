@@ -40,8 +40,8 @@ q4k_gemv3r_rope_an               decline:warp_shuffle       decline:preprocess
 q4k_gemv3r_rope_an_2560          decline:warp_shuffle       decline:preprocess
 q4q6k_gemv3r_rope_an             decline:warp_shuffle       decline:preprocess
 q4q6k_gemv3r_rope_an_2560        decline:warp_shuffle       decline:preprocess
-q4k_ffn_an                       decline:warp_shuffle       decline:preprocess
-q4k_ffn_an_2560                  decline:warp_shuffle       decline:preprocess
+q4k_ffn_an                       emit                       decline:preprocess
+q4k_ffn_an_2560                  emit                       decline:preprocess
 q4k_row                          emit                       emit
 q4k_rowr                         emit                       emit
 q6k_row                          emit                       emit
@@ -65,6 +65,8 @@ add_rmsnorm                      emit                       emit
 add_rmsnorm_rows                 emit                       emit
 silu_mul                         emit                       emit
 rope_qk                          emit                       emit
+rms_rope_qk                      emit                       emit
+gemv_f32_gelu                    emit                       emit
 argmax_f32                       emit                       emit
 route_topk                       emit                       diverge:fp64
 ssm_conv_silu                    emit                       emit

@@ -434,12 +434,12 @@ __device__ static inline float t4_min(uint4 h, int t, int c)
     return t4_minf(t4_msrc(h, t), t, c);
 }
 
-#define T4_PAIR(p) do { \
+#define T4_PAIR_STRIDE(p, stride) do { \
     uint2 w0 = packed ? *(const uint2 *)(B0 + 512 * (p)) : \
                         *(const uint2 *)(B0 + 16 + 32 * (p) + 8 * t); \
     uint2 w1 = packed ? *(const uint2 *)(B1 + 512 * (p)) : \
                         *(const uint2 *)(B1 + 16 + 32 * (p) + 8 * t); \
-    uint2 bb = BT[(b * 4 + (p)) * 32 + lane]; \
+    uint2 bb = BT[(b * 4 + (p)) * (stride) + lane]; \
     uint32_t al[4] = { w0.x & 0x0f0f0f0fu, w1.x & 0x0f0f0f0fu, \
                        w0.y & 0x0f0f0f0fu, w1.y & 0x0f0f0f0fu }; \
     uint32_t ah[4] = { w0.x & 0xf0f0f0f0u, w1.x & 0xf0f0f0f0u, \
@@ -452,6 +452,53 @@ __device__ static inline float t4_min(uint4 h, int t, int c)
     acc0 += t4_scale(h0, 2 * (p) + 1) * (c[0] + 16 * c[1]); \
     acc1 += t4_scale(h1, 2 * (p) + 1) * (c[2] + 16 * c[3]); \
 } while (0)
+
+#define T4_PAIR(p) T4_PAIR_STRIDE(p, 32)
+
+#define T4_PACK_WARP_STRIDE(src, slot, stride) do { \
+    const float4 *ptr = (const float4 *)((src) + lane * 8); \
+    float4 lo = ptr[0], hi = ptr[1]; \
+    float v[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w}; \
+    float m = 0.0f; \
+    _Pragma("unroll") \
+    for (int i = 0; i < 8; i++) m = fmaxf(m, fabsf(v[i])); \
+    _Pragma("unroll") \
+    for (int h = 16; h; h >>= 1) \
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, h)); \
+    float qs = m > 0.0f ? T4_LIM / m : 0.0f; \
+    float u0 = (lo.x + lo.y) + (lo.z + lo.w); \
+    float u1 = (hi.x + hi.y) + (hi.z + hi.w); \
+    /* Only lane 0 of each quartet writes the ordered float4 sum. */ \
+    float sum = u0 + u1; \
+    _Pragma("unroll") \
+    for (int i = 1; i < 4; i++) { \
+        sum += __shfl_xor_sync(0xffffffffu, u0, i); \
+        sum += __shfl_xor_sync(0xffffffffu, u1, i); \
+    } \
+    if (t == 0) X[(slot) * 8 + g] = sum; \
+    if (lane == 0) XS[(slot)] = m / T4_LIM; \
+    /* Adjacent 32-value groups carry opposite nibbles of each digit. */ \
+    int odd = g & 1; \
+    uint32_t digits[8]; \
+    _Pragma("unroll") \
+    for (int i = 0; i < 8; i++) { \
+        uint32_t a = ((uint32_t)__float2int_rn(v[i] * qs) + 0x88888888u) ^ 0x88888888u; \
+        uint32_t d = __shfl_xor_sync(0xffffffffu, a, 4); \
+        digits[i] = odd ? ((d >> 4) & 0x0f0f0f0fu) | (a & 0xf0f0f0f0u) : \
+                          (a & 0x0f0f0f0fu) | ((d << 4) & 0xf0f0f0f0u); \
+    } \
+    _Pragma("unroll") \
+    for (int n = 0; n < 4; n++) { \
+        uint32_t sel = (uint32_t)n | ((uint32_t)(4 + n) << 4); \
+        uint32_t b0 = __byte_perm(__byte_perm(digits[0], digits[1], sel), \
+                                  __byte_perm(digits[2], digits[3], sel), 0x5410u); \
+        uint32_t b1 = __byte_perm(__byte_perm(digits[4], digits[5], sel), \
+                                  __byte_perm(digits[6], digits[7], sel), 0x5410u); \
+        BT[((slot) * 4 + (lane >> 3)) * (stride) + n * 8 + (lane & 7)] = make_uint2(b0, b1); \
+    } \
+} while (0)
+
+#define T4_PACK_WARP(src, slot) T4_PACK_WARP_STRIDE(src, slot, 32)
 
 /* Up to three matrices against the same x in one launch (q/k/v, gate/up):
  * the digit tables are built once and the 16-row groups of the matrices are
@@ -514,49 +561,55 @@ __device__ __forceinline__ void t4_run(const uint8_t *W0, float *y0, int N0,
     for (int sb0 = 0; sb0 < nb; sb0 += SEG) {
         int ns = nb - sb0 < SEG ? nb - sb0 : SEG;
         const float *xs0 = x + sb0 * 256;
-        for (int j = threadIdx.x; j < ns * 8; j += blockDim.x) {
-            const float4 *p = (const float4 *)(xs0 + j * 32);
-            float s = 0.0f, m = 0.0f;
-            for (int i = 0; i < 8; i++) {
-                float4 v = p[i];
-                s += (v.x + v.y) + (v.z + v.w);
-                m = fmaxf(fmaxf(m, fmaxf(fabsf(v.x), fabsf(v.y))),
-                          fmaxf(fabsf(v.z), fabsf(v.w)));
+        if (DIRECTV) {
+            for (int b = threadIdx.x >> 5; b < ns; b += blockDim.x >> 5) {
+                T4_PACK_WARP(xs0 + b * 256, b);
             }
-            X[j] = s;
-            M[j] = m;
-        }
-        __syncthreads();
-        for (int b = threadIdx.x; b < ns; b += blockDim.x) {
-            float m = 0.0f;
-            for (int i = 0; i < 8; i++)
-                m = fmaxf(m, M[b * 8 + i]);
-            QS[b] = m > 0.0f ? T4_LIM / m : 0.0f;
-            XS[b] = m / T4_LIM;
-        }
-        __syncthreads();
-        for (int e = threadIdx.x; e < ns * 16; e += blockDim.x) {
-            int b = e >> 4, p = (e >> 2) & 3, tt = e & 3;
-            float qs = QS[b];
-            const float *xl = xs0 + b * 256 + (2 * p) * 32 + 8 * tt;
-            const float *xh = xl + 32;
-            /* byte k of ev[i] / od[i]: digits 2k / 2k+1 of the low-nibble
-             * weight's x (low nibble) and the high-nibble weight's x */
-            uint32_t ev[8], od[8];
-            for (int i = 0; i < 8; i++) {
-                uint32_t l = ((uint32_t)__float2int_rn(xl[i] * qs) + 0x88888888u) ^ 0x88888888u;
-                uint32_t h = ((uint32_t)__float2int_rn(xh[i] * qs) + 0x88888888u) ^ 0x88888888u;
-                ev[i] = (l & 0x0f0f0f0fu) | ((h << 4) & 0xf0f0f0f0u);
-                od[i] = ((l >> 4) & 0x0f0f0f0fu) | (h & 0xf0f0f0f0u);
+        } else {
+            for (int j = threadIdx.x; j < ns * 8; j += blockDim.x) {
+                const float4 *p = (const float4 *)(xs0 + j * 32);
+                float s = 0.0f, m = 0.0f;
+                for (int i = 0; i < 8; i++) {
+                    float4 v = p[i];
+                    s += (v.x + v.y) + (v.z + v.w);
+                    m = fmaxf(fmaxf(m, fmaxf(fabsf(v.x), fabsf(v.y))),
+                              fmaxf(fabsf(v.z), fabsf(v.w)));
+                }
+                X[j] = s;
+                M[j] = m;
             }
-            for (int n = 0; n < 8; n++) {
-                const uint32_t *v = (n & 1) ? od : ev;
-                uint32_t sel = (uint32_t)(n >> 1) | ((uint32_t)(4 + (n >> 1)) << 4);
-                uint32_t b0 = __byte_perm(__byte_perm(v[0], v[1], sel),
-                                          __byte_perm(v[2], v[3], sel), 0x5410u);
-                uint32_t b1 = __byte_perm(__byte_perm(v[4], v[5], sel),
-                                          __byte_perm(v[6], v[7], sel), 0x5410u);
-                BT[(b * 4 + p) * 32 + n * 4 + tt] = make_uint2(b0, b1);
+            __syncthreads();
+            for (int b = threadIdx.x; b < ns; b += blockDim.x) {
+                float m = 0.0f;
+                for (int i = 0; i < 8; i++)
+                    m = fmaxf(m, M[b * 8 + i]);
+                QS[b] = m > 0.0f ? T4_LIM / m : 0.0f;
+                XS[b] = m / T4_LIM;
+            }
+            __syncthreads();
+            for (int e = threadIdx.x; e < ns * 16; e += blockDim.x) {
+                int b = e >> 4, p = (e >> 2) & 3, tt = e & 3;
+                float qs = QS[b];
+                const float *xl = xs0 + b * 256 + (2 * p) * 32 + 8 * tt;
+                const float *xh = xl + 32;
+                /* byte k of ev[i] / od[i]: digits 2k / 2k+1 of the low-nibble
+                 * weight's x (low nibble) and the high-nibble weight's x */
+                uint32_t ev[8], od[8];
+                for (int i = 0; i < 8; i++) {
+                    uint32_t l = ((uint32_t)__float2int_rn(xl[i] * qs) + 0x88888888u) ^ 0x88888888u;
+                    uint32_t h = ((uint32_t)__float2int_rn(xh[i] * qs) + 0x88888888u) ^ 0x88888888u;
+                    ev[i] = (l & 0x0f0f0f0fu) | ((h << 4) & 0xf0f0f0f0u);
+                    od[i] = ((l >> 4) & 0x0f0f0f0fu) | (h & 0xf0f0f0f0u);
+                }
+                for (int n = 0; n < 8; n++) {
+                    const uint32_t *v = (n & 1) ? od : ev;
+                    uint32_t sel = (uint32_t)(n >> 1) | ((uint32_t)(4 + (n >> 1)) << 4);
+                    uint32_t b0 = __byte_perm(__byte_perm(v[0], v[1], sel),
+                                              __byte_perm(v[2], v[3], sel), 0x5410u);
+                    uint32_t b1 = __byte_perm(__byte_perm(v[4], v[5], sel),
+                                              __byte_perm(v[6], v[7], sel), 0x5410u);
+                    BT[(b * 4 + p) * 32 + n * 4 + tt] = make_uint2(b0, b1);
+                }
             }
         }
         __syncthreads();
@@ -654,49 +707,6 @@ __device__ __forceinline__ void t4_run(const uint8_t *W0, float *y0, int N0,
     }
 }
 
-#define T4_PACK_WARP(src, slot) do { \
-    const float4 *ptr = (const float4 *)((src) + lane * 8); \
-    float4 lo = ptr[0], hi = ptr[1]; \
-    float v[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w}; \
-    float m = 0.0f; \
-    _Pragma("unroll") \
-    for (int i = 0; i < 8; i++) m = fmaxf(m, fabsf(v[i])); \
-    _Pragma("unroll") \
-    for (int h = 16; h; h >>= 1) \
-        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, h)); \
-    float qs = m > 0.0f ? T4_LIM / m : 0.0f; \
-    float u0 = (lo.x + lo.y) + (lo.z + lo.w); \
-    float u1 = (hi.x + hi.y) + (hi.z + hi.w); \
-    /* Only lane 0 of each quartet writes the ordered float4 sum. */ \
-    float sum = u0 + u1; \
-    _Pragma("unroll") \
-    for (int i = 1; i < 4; i++) { \
-        sum += __shfl_xor_sync(0xffffffffu, u0, i); \
-        sum += __shfl_xor_sync(0xffffffffu, u1, i); \
-    } \
-    if (t == 0) X[(slot) * 8 + g] = sum; \
-    if (lane == 0) XS[(slot)] = m / T4_LIM; \
-    /* Adjacent 32-value groups carry opposite nibbles of each digit. */ \
-    int odd = g & 1; \
-    uint32_t digits[8]; \
-    _Pragma("unroll") \
-    for (int i = 0; i < 8; i++) { \
-        uint32_t a = ((uint32_t)__float2int_rn(v[i] * qs) + 0x88888888u) ^ 0x88888888u; \
-        uint32_t d = __shfl_xor_sync(0xffffffffu, a, 4); \
-        digits[i] = odd ? ((d >> 4) & 0x0f0f0f0fu) | (a & 0xf0f0f0f0u) : \
-                          (a & 0x0f0f0f0fu) | ((d << 4) & 0xf0f0f0f0u); \
-    } \
-    _Pragma("unroll") \
-    for (int n = 0; n < 4; n++) { \
-        uint32_t sel = (uint32_t)n | ((uint32_t)(4 + n) << 4); \
-        uint32_t b0 = __byte_perm(__byte_perm(digits[0], digits[1], sel), \
-                                  __byte_perm(digits[2], digits[3], sel), 0x5410u); \
-        uint32_t b1 = __byte_perm(__byte_perm(digits[4], digits[5], sel), \
-                                  __byte_perm(digits[6], digits[7], sel), 0x5410u); \
-        BT[((slot) * 4 + (lane >> 3)) * 32 + n * 8 + (lane & 7)] = make_uint2(b0, b1); \
-    } \
-} while (0)
-
 template<int SEG, int SINGLE>
 __device__ __forceinline__ void t4_packed(const uint8_t *W0, float *y0, int N0,
                                           const uint8_t *W1, float *y1, int N1,
@@ -704,7 +714,9 @@ __device__ __forceinline__ void t4_packed(const uint8_t *W0, float *y0, int N0,
                                           const float *x, int K)
 {
     const int packed = 1;
-    __shared__ uint2 BT[SEG * 4 * 32];
+    /* Shift adjacent rows by 16 banks to avoid paired STS.64 conflicts. */
+    const int bt_stride = 32 + 8 * SINGLE;
+    __shared__ uint2 BT[SEG * 4 * (32 + 8 * SINGLE)];
     __shared__ float X[SEG * 8];
     __shared__ float XS[SEG];
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -738,7 +750,7 @@ __device__ __forceinline__ void t4_packed(const uint8_t *W0, float *y0, int N0,
         int ns = nb - sb0 < SEG ? nb - sb0 : SEG;
         const float *xs0 = x + sb0 * 256;
         for (int b = threadIdx.x >> 5; b < ns; b += blockDim.x >> 5) {
-            T4_PACK_WARP(xs0 + b * 256, b);
+            T4_PACK_WARP_STRIDE(xs0 + b * 256, b, bt_stride);
         }
         __syncthreads();
         for (int rg = warp; rg < groups; rg += nw) {
@@ -754,18 +766,17 @@ __device__ __forceinline__ void t4_packed(const uint8_t *W0, float *y0, int N0,
             }
             float ra0 = 0.0f, ra1 = 0.0f;
             for (int b = 0; b < ns; b++) {
-                const uint8_t *B0, *B1;
-                uint4 h0, h1;
                 const uint8_t *G = W + ((size_t)lg * nb + sb0 + b) * 2304;
+                const uint8_t *B0 = G + 256 + lane * 8;
+                const uint8_t *B1 = B0 + 256;
+                uint4 h0, h1;
                 h0 = *((const uint4 *)G + g);
                 h1 = *((const uint4 *)G + g + 8);
-                B0 = G + 256 + lane * 8;
-                B1 = B0 + 256;
                 int acc0 = 0, acc1 = 0;
-                T4_PAIR(0);
-                T4_PAIR(1);
-                T4_PAIR(2);
-                T4_PAIR(3);
+                T4_PAIR_STRIDE(0, bt_stride);
+                T4_PAIR_STRIDE(1, bt_stride);
+                T4_PAIR_STRIDE(2, bt_stride);
+                T4_PAIR_STRIDE(3, bt_stride);
                 float xa = X[b * 8 + 2 * t], xb = X[b * 8 + 2 * t + 1];
                 uint32_t ms0 = t4_msrc(h0, t), ms1 = t4_msrc(h1, t);
                 float mt0 = t4_minf(ms0, t, 0) * xa + t4_minf(ms0, t, 1) * xb;
@@ -1112,7 +1123,6 @@ extern "C" {
  * of 32. */
 // v3d_grid_stride
 #ifndef KUDACC_QC
-#ifdef KUDACC_RV
 __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
@@ -1152,20 +1162,6 @@ __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
             y[row] = acc;
     }
 }
-#else
-/* V3D CSD CL route: no warp shuffle, so the engine-contract q4k_gemv name
- * carries the scalar one-thread-per-row word-dot body (the q4k_gemvr8s1
- * form); the warp body above stays the RV path. */
-// v3d_grid_stride
-__global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
-                         int N, int K)
-{
-    int nb = K / 256;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N;
-         i += gridDim.x * blockDim.x)
-        y[i] = q4k_row_dot(W + (size_t)i * nb * 144, x, nb);
-}
-#endif /* KUDACC_RV */
 // v3d_grid_stride
 __global__ void q4k_gemvr8s1(const uint8_t *W, const float *x, float *y,
                              int N, int K)
@@ -1678,9 +1674,9 @@ __global__ void __launch_bounds__(64) q4k_gemv2(const uint8_t *W, const float *x
         __syncthreads();
         if (lane < 4u) {
             uint32_t sb = li * 4u + lane;
-            float pg0 = (((red[sb + 0u] + red[sb + 16u]) + (red[sb + 32u] + red[sb + 48u])) + ((red[sb + 64u] + red[sb + 80u]) + (red[sb + 96u] + red[sb + 112u])));
+            float pg0 = ((red[sb + 0u] + red[sb + 16u]) + (red[sb + 32u] + red[sb + 48u]));
             red[sb] = pg0;
-            float pg1 = (((red[512u + sb + 0u] + red[512u + sb + 16u]) + (red[512u + sb + 32u] + red[512u + sb + 48u])) + ((red[512u + sb + 64u] + red[512u + sb + 80u]) + (red[512u + sb + 96u] + red[512u + sb + 112u])));
+            float pg1 = ((red[512u + sb + 0u] + red[512u + sb + 16u]) + (red[512u + sb + 32u] + red[512u + sb + 48u]));
             red[512u + sb] = pg1;
         }
         __syncthreads();

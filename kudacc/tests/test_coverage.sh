@@ -83,6 +83,13 @@ run "$work/reason.kernels" 1 "wrong decline feature fails" "ledger says"
 tamper q4k_gemv3r_rope_an diverge:fp64 diverge:fp64 "$work/diverge.kernels"
 run "$work/diverge.kernels" 1 "diverge on a non-emitted kernel fails" "declined by codegen"
 
+tamper q4k_gemv3x2 decline:preprocess decline:preprocess "$work/both-gated.kernels"
+run "$work/both-gated.kernels" 1 "kernel gated out on both targets fails" "gated out of both"
+tamper vec_add emit decline:preprocess "$work/false-gate.kernels"
+run "$work/false-gate.kernels" 1 "present QC kernel marked gated fails" "registered decline:preprocess"
+tamper q4k_gemv3x2 emit emit "$work/qc-only.kernels"
+run "$work/qc-only.kernels" 1 "QC-only kernel required on NV fails" "macro-gated out"
+
 # an unregistered kernel must fail
 grep -v '^softmax ' "$ledger" > "$work/unreg.kernels"
 run "$work/unreg.kernels" 1 "unregistered kernel fails" "not registered"
