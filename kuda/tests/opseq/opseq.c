@@ -296,6 +296,36 @@ static void gqa_case(struct ctx *c, const char *name, unsigned grid, unsigned bl
 {
     gqa_case_shape(c, name, grid, block, hd, 16, 64);
 }
+static void gqa4_case(struct ctx *c, int hd, int plen)
+{
+    enum { H = 8, KV = 2 };
+    float *q = falloc(H * hd), *K = falloc(plen * KV * hd);
+    float *V = falloc(plen * KV * hd), *o = falloc(H * hd);
+    memset(q, 0, (size_t)H * hd * 4);
+    memset(K, 0, (size_t)plen * KV * hd * 4);
+    for (int p = 0; p < plen; p++)
+        for (int h = 0; h < KV; h++)
+            for (int d = 0; d < hd; d++)
+                V[((size_t)p * KV + h) * hd + d] = (float)(p % 7 + 8 * h + d % 13) * 0.0625f;
+    memset(o, 0, (size_t)H * hd * 4);
+    c->name = "attention_decode_gqa";
+    c->grid[0] = H; c->block[0] = hd == 256 ? 768 : 512;
+    buf(c, q, (size_t)H * hd * 4, 0);
+    buf(c, K, (size_t)plen * KV * hd * 4, 0);
+    buf(c, V, (size_t)plen * KV * hd * 4, 0);
+    buf(c, o, (size_t)H * hd * 4, 1);
+    si(c, H); si(c, KV); si(c, hd); si(c, plen); si(c, plen);
+    sf(c, 1.0f / sqrtf((float)hd));
+    free(q); free(K); free(V); free(o);
+}
+
+static void case_gqa4_hd256_p1(struct ctx *c) { gqa4_case(c, 256, 1); }
+static void case_gqa4_hd256_p512(struct ctx *c) { gqa4_case(c, 256, 512); }
+static void case_gqa4_hd256_p513(struct ctx *c) { gqa4_case(c, 256, 513); }
+static void case_gqa4_hd512_p1(struct ctx *c) { gqa4_case(c, 512, 1); }
+static void case_gqa4_hd512_p512(struct ctx *c) { gqa4_case(c, 512, 512); }
+static void case_gqa4_hd512_p513(struct ctx *c) { gqa4_case(c, 512, 513); }
+
 static void case_gqa2(struct ctx *c) { gqa_case(c, "attention_decode_gqa2", 32, 256, 128); }
 /* plen=1: online softmax degenerates to out = V[0], isolating the V read /
  * pa write path from the softmax accumulation */
@@ -402,7 +432,11 @@ static int ref_gqa3_p1(struct ctx *c)
     return 0;
 }
 static void case_gqa_rows(struct ctx *c) { gqa_case(c, "attention_decode_gqa_rows", 32, 64, 128); }
-static void case_gqa_sc(struct ctx *c) { gqa_case(c, "attention_decode_gqa_sc", 32, 256, 128); }
+static void case_gqa_sc(struct ctx *c)
+{
+    gqa_case(c, "attention_decode_gqa_sc", 32, 256, 128);
+    sf(c, 1.0f);
+}
 
 /* real output-head shape: N=8192 rows, K=2048 (opseq only ever used N=64,K=256,
  * which never exercises the multi-iteration row loop) */
@@ -1744,6 +1778,12 @@ static const struct case_def cases[] = {
     { "gelu",         case_gelu,        NULL },
     { "rms_add",      case_rms_add,     NULL },
     { "add_rms_rows", case_add_rms_rows, NULL },
+    { "gqa4_hd256_p1", case_gqa4_hd256_p1, NULL },
+    { "gqa4_hd256_p512",case_gqa4_hd256_p512,NULL },
+    { "gqa4_hd256_p513",case_gqa4_hd256_p513,NULL },
+    { "gqa4_hd512_p1", case_gqa4_hd512_p1, NULL },
+    { "gqa4_hd512_p512",case_gqa4_hd512_p512,NULL },
+    { "gqa4_hd512_p513",case_gqa4_hd512_p513,NULL },
     { "gqa2",         case_gqa2,        NULL },
     { "gqa2_hd64",    case_gqa2_hd64,   NULL },
     { "gqa2_llama",   case_gqa2_llama,  NULL },
