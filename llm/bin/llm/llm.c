@@ -3040,7 +3040,8 @@ static void resolve_cubin(const char *arg, char *path, size_t cap)
         (alen > 4 && strcmp(arg + alen - 4, ".rvk") == 0) ||
         (alen > 4 && strcmp(arg + alen - 4, ".v3d") == 0) ||
         (alen > 5 && strcmp(arg + alen - 5, ".a100") == 0) ||
-        (alen > 4 && strcmp(arg + alen - 4, ".q8b") == 0))
+        (alen > 4 && strcmp(arg + alen - 4, ".q8b") == 0) ||
+        (alen > 8 && strcmp(arg + alen - 8, ".gfx1151") == 0))
         snprintf(path, cap, "%s", arg);
     else
         snprintf(path, cap, "%s/ops.cubin", arg);

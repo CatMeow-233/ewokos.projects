@@ -89,7 +89,12 @@ V3DFLAGS = $(V3DINC) -include $(V3DKUDA)/tools/host_config.h \
 
 .PHONY: all rv test test-coverage test-kcaps check-ops check-rv check-passes clean
 
-all: bin/kudacc bin/kudacc-nv bin/kudacc-qc bin/kudacc-rv bin/kudacc-v3d
+all: bin/kudacc bin/kudacc-nv bin/kudacc-qc bin/kudacc-rv bin/kudacc-v3d bin/kudacc-amdgpu
+
+bin/kudacc-amdgpu: backends/amdgpu/kudacc_amdgpu.py
+	@mkdir -p bin
+	cp backends/amdgpu/kudacc_amdgpu.py $@
+	chmod +x bin/kudacc-amdgpu
 
 rv: bin/kudacc bin/kudacc-rv
 

@@ -1195,6 +1195,7 @@ extern "C" {
 #endif
 
 // q8b_rows_per_group 1 kv_heads
+#ifndef KUDACC_AMDGPU
 __global__ void attention_decode_gqa3(const float *q, const float *K,
                                       const float *V, float *out, int heads,
                                       int kv_heads, int hd, int plen,
@@ -1309,6 +1310,7 @@ __global__ void attention_decode_gqa3(const float *q, const float *K,
     }
 #endif
 }
+#endif /* !KUDACC_AMDGPU: gfx1151 backend has no scratch backing */
 
 #if !defined(KUDA_SIM) && !defined(KUDACC_QC) && !defined(KUDACC_PORTABLE)
 __global__ void attention_decode_gqa3_hd64(const float *q, const float *K,

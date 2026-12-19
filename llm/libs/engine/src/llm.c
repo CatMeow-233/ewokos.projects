@@ -2250,6 +2250,7 @@ static CUfunction f_q4k_gemv2, f_q6k_gemv2, f_q4k_gemv3x2, f_add_rms_rows,
 static int gqa3_warp_cap = 19;
 static int gqa3_hd64_warp_cap;
 static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
+                  f_q4k_gemv3p,
                   f_gqa2, f_gqa2w, f_q4k_gemvr, f_q4k_gemv3r, f_q4k_rowr,
                   f_q6k_gemvr, f_q6k_gemv3r, f_q6k_rowr, f_q4q6k_gemv3r,
                   f_q4q6k_gemv3r_rope, f_q4k_gemv3r_rope, f_argmax, f_gqa3, f_gqa3_hd64,
@@ -2955,8 +2956,15 @@ static int w_gemv_n(const weight *const *w, const CUdeviceptr *y, const int *N,
                         q4_packed && f_q4k_gemv3r_rope && d_rope_cs &&
                         w[0]->ptr && w[1]->ptr && w[2]->ptr &&
                         !ad->qkv_bias && !ad->qk_norm;
+        int portable3 = t == GGML_TYPE_Q4_K && f_q4k_gemv3p;
+        if (portable3) {
+            const char *e3 = getenv("KUDA_GEMV3");
+            if (e3 && *e3 && atoi(e3) == 0)
+                portable3 = 0;
+        }
         CUfunction f3 = t == GGML_TYPE_Q4_K ?
-                        (q4_packed ? f_q4k_gemv3r : f_q4k_gemv3) :
+                        (portable3 ? f_q4k_gemv3p :
+                         q4_packed ? f_q4k_gemv3r : f_q4k_gemv3) :
                         t == GGML_TYPE_Q6_K ?
                         (q6_packed ? f_q6k_gemv3r :
                          q6_pad ? NULL : f_q6k_gemv3) :
@@ -2993,21 +3001,42 @@ static int w_gemv_n(const weight *const *w, const CUdeviceptr *y, const int *N,
             W[m - i] = w[m]->ptr;
             Y[m - i] = y[m];
             NN[m - i] = N[m];
-            warps += (N[m] + 15) / 16;
+            warps += portable3 ? N[m] : (N[m] + 15) / 16;
             if (prof_on)
                 prof_bytes[prof_cat] += (double)gguf_tensor_nbytes(w[m]->ti);
         }
         /* Q/K/V and Q/K need 192/160 groups: one warp each avoids a second
          * half-empty wave.  Larger launches keep the 16-block table amortization. */
-        if (gemv_warp_cap > 192) {
-            if (warps > gemv_warp_cap)
-                warps = gemv_warp_cap;
-        } else if (warps > 192) {
-            warps = 128;
+        if (!portable3) {
+            if (gemv_warp_cap > 192) {
+                if (warps > gemv_warp_cap)
+                    warps = gemv_warp_cap;
+            } else if (warps > 192) {
+                warps = 128;
+            }
         }
         void *p[11] = { &W[0], &Y[0], &NN[0], &W[1], &Y[1], &NN[1],
                         &W[2], &Y[2], &NN[2], &x, &K };
-        launch1d(f3, warps * 32, warps == 128 ? 512 : 256, p);
+        int block = portable3 ? 256 : (warps == 128 ? 512 : 256);
+        if (portable3) {
+            /* The portable fused body is one row per warp.  Keep more than
+             * the generic 512-warp cap so a 3-matrix QKV or 2-matrix gate/up
+             * launch still fills all 40 CUs instead of serialising rows. */
+            int cap3 = 1536;
+            const char *e = getenv("KUDA_GEMV3_WARPS");
+            if (e && *e) {
+                int v = atoi(e);
+                if (v >= 32 && v <= 4096) cap3 = v;
+            }
+            if (warps > cap3) warps = cap3;
+        }
+        const char *gb = getenv("KUDA_GEMV_BLOCK");
+        if (gb && *gb) {
+            int v = atoi(gb);
+            if (v >= 64 && v <= 1024 && (v & 31) == 0)
+                block = v;
+        }
+        launch1d(f3, warps * 32, block, p);
         i = j;
     }
     return 0;
@@ -8584,6 +8613,7 @@ static int kuda_setup(const char *cubin_path)
         { &f_add_rms, "add_rmsnorm" }, { &f_silu_mul, "silu_mul" },
         { &f_rope_qk, "rope_qk" }, { &f_rope_plain, "rope_neox" },
         { &f_q4k_gemv3, "q4k_gemv3" },
+        { &f_q4k_gemv3p, "q4k_gemv3p" },
         { &f_q6k_gemv3, "q6k_gemv3" }, { &f_gqa2, "attention_decode_gqa2" },
         { &f_gqa2w, "attention_decode_gqa2w" },
         { &f_q4k_gemvr, "q4k_gemvr" }, { &f_q4k_gemv3r, "q4k_gemv3r" },

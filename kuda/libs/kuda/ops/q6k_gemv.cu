@@ -1162,7 +1162,7 @@ extern "C" {
  * time with rows nb*210 apart.  blockDim.x must be a multiple of 32. */
 // v3d_grid_stride
 #ifndef KUDACC_QC
-#ifdef KUDACC_RV
+#if defined(KUDACC_RV) || defined(KUDACC_AMDGPU)
 __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
@@ -1170,12 +1170,53 @@ __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
     int lane = threadIdx.x & 31;
     int nw = (gridDim.x * blockDim.x) >> 5;
     int is = lane >> 4;
+    const float *xg = x;
     for (int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; row < N;
          row += nw) {
         const uint8_t *rowp = W + (size_t)row * nb * 210;
         float acc = 0.0f;
         for (int b = 0; b < nb; b++) {
             const uint8_t *blk = rowp + b * 210;
+            float d = qk_h2f(qk_rd16(blk + 208));
+            const float *xb = xg + b * 256;
+            for (int n = 0; n < 256; n += 128) {
+                const uint8_t *ql = blk + n / 2;
+                const uint8_t *qh = blk + 128 + n / 4;
+                const int8_t *sc = (const int8_t *)(blk + 192) + n / 16;
+                int b0 = ql[lane], b1 = ql[lane + 32], h = qh[lane];
+                int v0 = ((b0 & 0xF) | ((h & 3) << 4)) - 32;
+                int v1 = ((b1 & 0xF) | (((h >> 2) & 3) << 4)) - 32;
+                int v2 = ((b0 >> 4) | (((h >> 4) & 3) << 4)) - 32;
+                int v3 = ((b1 >> 4) | (((h >> 6) & 3) << 4)) - 32;
+                float dot = (float)sc[is] * (float)v0 * xb[n + lane]
+                          + (float)sc[is + 2] * (float)v1 * xb[n + lane + 32]
+                          + (float)sc[is + 4] * (float)v2 * xb[n + lane + 64]
+                          + (float)sc[is + 6] * (float)v3 * xb[n + lane + 96];
+                acc += d * dot;
+            }
+        }
+        for (int k = 16; k > 0; k >>= 1)
+            acc += __shfl_down_sync(0xffffffffu, acc, k);
+        if (lane == 0)
+            y[row] = acc;
+    }
+}
+#ifdef KUDACC_AMDGPU
+/* 16-row interleaved Q6_K layout: [row-group][super-block][row][210B]. */
+__global__ void q6k_gemv16(const uint8_t *W, const float *x, float *y,
+                           int N, int K)
+{
+    int nb = K / 256;
+    int lane = threadIdx.x & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int is = lane >> 4;
+    for (int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; row < N;
+         row += nw) {
+        int rg = row >> 4, ri = row & 15;
+        const uint8_t *rowp = W + ((size_t)rg * nb * 16 + ri) * 210;
+        float acc = 0.0f;
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *blk = rowp + (size_t)b * 3360;
             float d = qk_h2f(qk_rd16(blk + 208));
             const float *xb = x + b * 256;
             for (int n = 0; n < 256; n += 128) {
@@ -1200,6 +1241,7 @@ __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
             y[row] = acc;
     }
 }
+#endif
 #else
 /* V3D CSD CL route: no warp shuffle, so the engine-contract q6k_gemv name
  * carries the scalar one-thread-per-row body over the 210-byte layout (the
@@ -2099,7 +2141,7 @@ __global__ void __launch_bounds__(64) q6k_gemvc3(const uint8_t *W, const float *
 #undef Q6K_C3_ROW
 #endif /* KUDACC_QC */
 
-#ifndef KUDACC_RV
+#if !defined(KUDACC_RV) && !defined(KUDACC_AMDGPU)
 #ifndef KUDACC_QC
 /* 212-byte padded layout (engine q6k_repack_pad): aligned word loads.
  * Omitted on QC: its presence makes the engine repack Q6_K to the padded

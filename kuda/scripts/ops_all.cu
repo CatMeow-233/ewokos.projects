@@ -22,7 +22,9 @@
 #ifdef KUDACC_PORTABLE
 #include "../libs/kuda/ops/q4_0_gemv.cu"
 #endif
+#ifndef KUDACC_AMDGPU
 #include "../libs/kuda/ops/q46k_gemv.cu"
+#endif
 #include "../libs/kuda/ops/iq2s_gemv.cu"
 #include "../libs/kuda/ops/iq2xxs_gemv.cu"
 #include "../libs/kuda/ops/iq2xs_gemv.cu"
@@ -32,7 +34,9 @@
 #include "../libs/kuda/ops/iq1m_gemv.cu"
 #include "../libs/kuda/ops/iq4xs_gemv.cu"
 #include "../libs/kuda/ops/iq4nl_gemv.cu"
+#ifndef KUDACC_AMDGPU
 #include "../libs/kuda/ops/gemv_an.cu"
+#endif
 #include "../libs/kuda/ops/q4k_row.cu"
 #include "../libs/kuda/ops/q6k_row.cu"
 #include "../libs/kuda/ops/q5k_row.cu"
@@ -58,8 +62,11 @@
 #include "../libs/kuda/ops/idx_pool.cu"
 #include "../libs/kuda/ops/idx_scores.cu"
 /* GPU-only performance kernels (shared memory / WMMA): nvcc compiles these,
- * the sim builds sequential C twins from ops/sim_perf.c instead. */
+ * the sim builds sequential C twins from ops/sim_perf.c instead.  Not part of
+ * the gfx1151 target: they carry PTX (mma.sync/ldmatrix/cp.async). */
+#ifndef KUDACC_AMDGPU
 #include "../libs/kuda/ops/gpu/tiled_gemm.cu"
 #include "../libs/kuda/ops/gpu/wmma_gemm.cu"
 #include "../libs/kuda/ops/gpu/tf32rate_gemm.cu"  /* research rate probe (lossy) */
 #include "../libs/kuda/ops/atomic_hist.cu"      /* integer SSBO atomic probe */
+#endif

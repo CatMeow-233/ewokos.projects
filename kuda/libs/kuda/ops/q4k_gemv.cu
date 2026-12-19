@@ -1123,6 +1123,32 @@ extern "C" {
  * of 32. */
 // v3d_grid_stride
 #ifndef KUDACC_QC
+#ifdef KUDACC_AMDGPU
+/* Branchless 6-bit scale/min decode for the two sub-blocks this lane owns.
+ * The generic qk_scale_min() reads bytes from global memory with a
+ * lane-divergent branch; the whole 16-byte block header is already here, so
+ * decode both j<4 and j>=4 forms and select by p>>1. */
+static inline __device__ void q4k_scale_pair(uint32_t w0, uint32_t w1,
+        uint32_t w2, int p, float *s0, float *m0, float *s1, float *m1)
+{
+    int sh = 8 * (2 * (p & 1));
+    uint32_t ls0 = (w0 >> sh) & 63u, lm0 = (w1 >> sh) & 63u;
+    uint32_t ls1 = (w0 >> (sh + 8)) & 63u, lm1 = (w1 >> (sh + 8)) & 63u;
+    uint32_t b0 = (w2 >> sh) & 0xffu, bm0 = (w0 >> sh) & 0xffu;
+    uint32_t bn0 = (w1 >> sh) & 0xffu;
+    uint32_t hs0 = (b0 & 15u) | ((bm0 >> 6) << 4);
+    uint32_t hm0 = (b0 >> 4) | ((bn0 >> 6) << 4);
+    b0 = (w2 >> (sh + 8)) & 0xffu; bm0 = (w0 >> (sh + 8)) & 0xffu;
+    bn0 = (w1 >> (sh + 8)) & 0xffu;
+    uint32_t hs1 = (b0 & 15u) | ((bm0 >> 6) << 4);
+    uint32_t hm1 = (b0 >> 4) | ((bn0 >> 6) << 4);
+    uint32_t mask = -(uint32_t)(p >> 1);
+    *s0 = (float)((ls0 & ~mask) | (hs0 & mask));
+    *m0 = (float)((lm0 & ~mask) | (hm0 & mask));
+    *s1 = (float)((ls1 & ~mask) | (hs1 & mask));
+    *m1 = (float)((lm1 & ~mask) | (hm1 & mask));
+}
+#endif
 __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
@@ -1134,14 +1160,24 @@ __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
          row += nw) {
         const uint8_t *rowp = W + (size_t)row * nb * 144;
         float acc = 0.0f;
+#pragma unroll 2
         for (int b = 0; b < nb; b++) {
             const uint8_t *blk = rowp + b * 144;
+#ifdef KUDACC_AMDGPU
+            uint4 hd = *(const uint4 *)blk;
+            float d = qk_h2f((uint16_t)(hd.x & 0xffffu));
+            float dmin = qk_h2f((uint16_t)(hd.x >> 16));
+            uint32_t q = *(const uint32_t *)(blk + 16 + lane * 4);
+            float s0, m0, s1, m1;
+            q4k_scale_pair(hd.y, hd.z, hd.w, p, &s0, &m0, &s1, &m1);
+#else
             float d = qk_h2f(qk_rd16(blk));
             float dmin = qk_h2f(qk_rd16(blk + 2));
             uint32_t q = *(const uint32_t *)(blk + 16 + lane * 4);
             float s0, m0, s1, m1;
             qk_scale_min(blk + 4, 2 * p, &s0, &m0);
             qk_scale_min(blk + 4, 2 * p + 1, &s1, &m1);
+#endif
             float ds0 = d * s0, mm0 = dmin * m0;
             float ds1 = d * s1, mm1 = dmin * m1;
             const float *xb = x + b * 256 + 64 * p + off;
@@ -1163,6 +1199,9 @@ __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
     }
 }
 // v3d_grid_stride
+/* gfx1151: the portable r8s1 body is one row per thread; the warp-per-row
+ * q4k_gemv above is coalesced and wins on decode. */
+#ifndef KUDACC_AMDGPU
 __global__ void q4k_gemvr8s1(const uint8_t *W, const float *x, float *y,
                              int N, int K)
 {
@@ -1171,6 +1210,108 @@ __global__ void q4k_gemvr8s1(const uint8_t *W, const float *x, float *y,
          i += gridDim.x * blockDim.x)
         y[i] = q4k_row_dot(W + (size_t)i * nb * 144, x, nb);
 }
+#endif /* KUDACC_AMDGPU */
+
+#ifdef KUDACC_AMDGPU
+/* gfx1151 16-row interleaved layout: [row-group][super-block][row][144B].
+ * All 16 warps of a block then read one contiguous 2304-byte run per block
+ * instead of 16 streams 1152 bytes apart.  q4k_repack16() builds the layout
+ * on the host before upload (the LLM keeps only Q4K matmul tensors in it). */
+__global__ void q4k_gemv16(const uint8_t *W, const float *x, float *y,
+                           int N, int K)
+{
+    int nb = K / 256;
+    int lane = threadIdx.x & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int p = lane >> 3, off = (lane & 7) * 4;
+    for (int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; row < N;
+         row += nw) {
+        int rg = row >> 4, ri = row & 15;
+        const uint8_t *rowp = W + ((size_t)rg * nb * 16 + ri) * 144;
+        float acc = 0.0f;
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *blk = rowp + (size_t)b * 2304;
+            uint4 hd = *(const uint4 *)blk;
+            float d = qk_h2f((uint16_t)(hd.x & 0xffffu));
+            float dmin = qk_h2f((uint16_t)(hd.x >> 16));
+            uint32_t q = *(const uint32_t *)(blk + 16 + lane * 4);
+            float s0, m0, s1, m1;
+            q4k_scale_pair(hd.y, hd.z, hd.w, p, &s0, &m0, &s1, &m1);
+            float ds0 = d * s0, mm0 = dmin * m0;
+            float ds1 = d * s1, mm1 = dmin * m1;
+            const float *xb = x + b * 256 + 64 * p + off;
+            float4 a = *(const float4 *)xb;
+            float4 c = *(const float4 *)(xb + 32);
+            acc += (ds0 * (float)(q & 0xFu) - mm0) * a.x;
+            acc += (ds1 * (float)((q >> 4) & 0xFu) - mm1) * c.x;
+            acc += (ds0 * (float)((q >> 8) & 0xFu) - mm0) * a.y;
+            acc += (ds1 * (float)((q >> 12) & 0xFu) - mm1) * c.y;
+            acc += (ds0 * (float)((q >> 16) & 0xFu) - mm0) * a.z;
+            acc += (ds1 * (float)((q >> 20) & 0xFu) - mm1) * c.z;
+            acc += (ds0 * (float)((q >> 24) & 0xFu) - mm0) * a.w;
+            acc += (ds1 * (float)(q >> 28) - mm1) * c.w;
+        }
+        for (int k = 16; k > 0; k >>= 1)
+            acc += __shfl_down_sync(0xffffffffu, acc, k);
+        if (lane == 0)
+            y[row] = acc;
+    }
+}
+#endif /* KUDACC_AMDGPU */
+
+#ifdef KUDACC_AMDGPU
+/* Portable fused q/k/v or gate/up: one row per warp over the concatenation
+ * of up to three row-major Q4_K matrices.  The engine's w_gemv_n launches it
+ * with warps = total rows; one launch keeps the memory pipe busy instead of
+ * three short kernels. */
+__global__ void q4k_gemv3p(const uint8_t *W0, float *y0, int N0,
+                           const uint8_t *W1, float *y1, int N1,
+                           const uint8_t *W2, float *y2, int N2,
+                           const float *x, int K)
+{
+    int nb = K / 256;
+    int lane = threadIdx.x & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int p = lane >> 3, off = (lane & 7) * 4;
+    int total = N0 + N1 + N2;
+    for (int r = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; r < total;
+         r += nw) {
+        const uint8_t *W; float *y; int row;
+        if (r < N0) { W = W0; y = y0; row = r; }
+        else if (r < N0 + N1) { W = W1; y = y1; row = r - N0; }
+        else { W = W2; y = y2; row = r - N0 - N1; }
+        const uint8_t *rowp = W + (size_t)row * nb * 144;
+        float acc = 0.0f;
+#pragma unroll 2
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *blk = rowp + b * 144;
+            uint4 hd = *(const uint4 *)blk;
+            float d = qk_h2f((uint16_t)(hd.x & 0xffffu));
+            float dmin = qk_h2f((uint16_t)(hd.x >> 16));
+            uint32_t q = *(const uint32_t *)(blk + 16 + lane * 4);
+            float s0, m0, s1, m1;
+            q4k_scale_pair(hd.y, hd.z, hd.w, p, &s0, &m0, &s1, &m1);
+            float ds0 = d * s0, mm0 = dmin * m0;
+            float ds1 = d * s1, mm1 = dmin * m1;
+            const float *xb = x + b * 256 + 64 * p + off;
+            float4 a = *(const float4 *)xb;
+            float4 c = *(const float4 *)(xb + 32);
+            acc += (ds0 * (float)(q & 0xFu) - mm0) * a.x;
+            acc += (ds1 * (float)((q >> 4) & 0xFu) - mm1) * c.x;
+            acc += (ds0 * (float)((q >> 8) & 0xFu) - mm0) * a.y;
+            acc += (ds1 * (float)((q >> 12) & 0xFu) - mm1) * c.y;
+            acc += (ds0 * (float)((q >> 16) & 0xFu) - mm0) * a.z;
+            acc += (ds1 * (float)((q >> 20) & 0xFu) - mm1) * c.z;
+            acc += (ds0 * (float)((q >> 24) & 0xFu) - mm0) * a.w;
+            acc += (ds1 * (float)(q >> 28) - mm1) * c.w;
+        }
+        for (int k = 16; k > 0; k >>= 1)
+            acc += __shfl_down_sync(0xffffffffu, acc, k);
+        if (lane == 0)
+            y[row] = acc;
+    }
+}
+#endif /* KUDACC_AMDGPU */
 #endif /* !KUDACC_QC */
 
 #ifdef KUDACC_QC

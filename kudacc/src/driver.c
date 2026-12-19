@@ -49,7 +49,7 @@ struct opts {
     const char *rv_target;
     const char *rv_march;
     int mode;
-    int want_nv, want_qc, want_rv, want_v3d, target_set;
+    int want_nv, want_qc, want_rv, want_v3d, want_amd, target_set;
     int strict_fp32;
     int keep, verbose, dryrun, caps;
     const char *expect;
@@ -96,7 +96,7 @@ static void usage(FILE *out)
 "  --rvk                emit RISC-V RV64+RVV .rvk image only\n"
 "  --kfatbin            emit KUDA multi-arch container (default)\n"
 "  -E                   preprocess only (like nvcc -E)\n"
-"  --target <t>         qcom8gen3 | orin.nano | raspi5 | riscv64 | spacemit.k3 | gpu | all\n"
+"  --target <t>         qcom8gen3 | orin.nano | raspi5 | riscv64 | spacemit.k3 | strix.halo | gpu | all\n"
 "  --rv-march=<isa>     override RISC-V -march for kudacc-rv\n"
 "  --caps               print backend capability declarations (JSON lines)\n"
 "  --expect <file>      kernel manifest: per-target emit | decline:<feature>\n"
@@ -268,6 +268,7 @@ static void parse_gencode(const char *v)
 static void parse_target(struct opts *o, const char *v)
 {
     o->target_set = 1;
+    o->want_amd = 0;
     if (!strcmp(v, "orin.nano")) {
         o->want_nv = 1; o->want_qc = 0; o->want_rv = 0; o->want_v3d = 0;
     } else if (!strcmp(v, "qcom8gen3")) {
@@ -280,6 +281,9 @@ static void parse_target(struct opts *o, const char *v)
     } else if (!strcmp(v, "spacemit.k3") || !strcmp(v, "k3")) {
         o->want_nv = 0; o->want_qc = 0; o->want_rv = 1; o->want_v3d = 0;
         o->rv_target = "spacemit.k3";
+    } else if (!strcmp(v, "strix.halo") || !strcmp(v, "gfx1151")) {
+        o->want_nv = 0; o->want_qc = 0; o->want_rv = 0; o->want_v3d = 0;
+        o->want_amd = 1;
     } else if (!strcmp(v, "gpu")) {
         /* the two targets the coverage ledger has columns for; rv/v3d need a
          * cross-toolchain and are not ledger-checked, so keep them out */
@@ -300,6 +304,7 @@ static void parse_args(int argc, char **argv, struct opts *o)
     o->want_nv = o->want_qc = 1;
     o->want_rv = 0;
     o->want_v3d = 0;
+    o->want_amd = 0;
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         const char *val;
@@ -718,6 +723,35 @@ static void run_preprocess(const struct opts *o, const char *incdir,
     if (st != 0) die("preprocessing failed (%s -E)", "cc");
 }
 
+static void run_preprocess_amd(const struct opts *o, const char *amdinc,
+                               const char *out_path)
+{
+    const char *av[MAX_EXTRA + 32];
+    int n = 0, j, st;
+    struct opts run_o = *o;
+    av[n++] = "cc";
+    av[n++] = "-E";
+    av[n++] = "-C";
+    av[n++] = "-nostdinc";
+    av[n++] = "-x"; av[n++] = "c++";
+    av[n++] = "-D__CUDACC__";
+    av[n++] = "-DKUDACC";
+    av[n++] = "-DKUDACC_PORTABLE";
+    av[n++] = "-DKUDACC_AMDGPU";
+    av[n++] = "-I";
+    av[n++] = amdinc;
+    av[n++] = "-include";
+    av[n++] = "amdgpu_shim.h";
+    for (j = 0; j < o->nextra; j++) av[n++] = o->extra[j];
+    if (o->std) av[n++] = o->std;
+    av[n++] = o->input;
+    if (out_path) { av[n++] = "-o"; av[n++] = out_path; }
+    av[n] = NULL;
+    run_o.dryrun = 0;
+    st = run_cmd((char *const *)av, &run_o);
+    if (st != 0) die("preprocessing failed (cc -E, amdgpu)");
+}
+
 int main(int argc, char **argv)
 {
     struct opts o;
@@ -745,6 +779,54 @@ int main(int argc, char **argv)
     snprintf(qcpath, sizeof qcpath, "%s/kudacc-qc", dir);
     snprintf(rvpath, sizeof rvpath, "%s/kudacc-rv", dir);
     snprintf(v3dpath, sizeof v3dpath, "%s/kudacc-v3d", dir);
+
+    if (o.want_amd) {
+        char amdinc[PATH_MAX], amdpp[PATH_MAX], amdout[PATH_MAX];
+        const char *exe;
+        int an = 0;
+        const char *av[8];
+        snprintf(amdinc, sizeof amdinc, "%s/../amdgpu/include", dir);
+        exe = (o.want_nv || o.want_qc || o.want_rv || o.want_v3d)
+                  ? "<amd-multi-unsupported>" : NULL;
+        if (!exe) {
+            const char *base_path = o.output;
+            if (o.keep) snprintf(amdpp, sizeof amdpp, "%s.amd.i", o.input);
+            else {
+                char tdir[] = "/tmp/kudacc-amd.XXXXXX";
+                if (!mkdtemp(tdir)) die("mkdtemp: %s", strerror(errno));
+                base_name(o.input, amdout, sizeof amdout);
+                snprintf(amdpp, sizeof amdpp, "%s/%s.i", tdir, amdout);
+            }
+            if (o.mode == MODE_E) {
+                run_preprocess_amd(&o, amdinc, o.output);
+                return 0;
+            }
+            run_preprocess_amd(&o, amdinc, amdpp);
+            if (!base_path) {
+                base_name(o.input, amdout, sizeof amdout);
+                snprintf(amdout + strlen(amdout), sizeof amdout - strlen(amdout), ".gfx1151");
+                base_path = amdout;
+            }
+            {
+                char exep[PATH_MAX];
+                snprintf(exep, sizeof exep, "%s/kudacc-amdgpu", dir);
+                if (!o.dryrun && access(exep, X_OK) != 0)
+                    die("backend %s not found (build it: make -C projects/kudacc)", exep);
+                av[an++] = exep;
+                av[an++] = amdpp;
+                av[an++] = "-o"; av[an++] = base_path;
+                if (o.verbose) av[an++] = "-v";
+                if (o.keep) av[an++] = "-keep";
+                av[an] = NULL;
+                st = run_cmd((char *const *)av, &o);
+                if (st != 0) die("%s failed (status %d)", exep, st);
+            }
+            if (!o.keep && !o.dryrun) unlink(amdpp);
+            if (o.verbose) fprintf(stderr, "# output: %s\n", base_path);
+            return 0;
+        }
+        die("--target strix.halo cannot be combined with other targets");
+    }
 
     /* When --target was not explicitly set, also include RV64 / V3D if their
      * backends are built alongside kudacc. */
