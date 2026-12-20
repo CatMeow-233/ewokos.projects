@@ -20,6 +20,7 @@ DIRS = sdl2 \
 	imgui \
 	3dapps \
 	games \
+	apps \
 	ereader \
 	video \
 	camera \
@@ -79,6 +80,12 @@ vulkan: opengl
 # build_$(ARCH)/$(HW), so order 3dapps after all three: the parallel machine build
 # then finds every archive staged before any app links it.
 3dapps: opengl vulkan imgui
+
+# apps (moved here from system/xwin/apps) holds the small desktop apps
+# calculator, SndPlayer, calendar and clock.  Like games, they link only the
+# libx/graph/widget and codec archives the system build stages into
+# build_$(ARCH)/$(HW) before projs runs, so apps carries no prerequisites of
+# its own and still installs into rootfs/apps/<name> (launcher paths unchanged).
 
 # sdl2 (moved here from system/xwin/libs/SDL2) stages libSDL2 + the
 # image/mixer/gfx/ttf companions into build_$(ARCH)/$(HW).  It compiles against
