@@ -434,12 +434,12 @@ __device__ static inline float t4_min(uint4 h, int t, int c)
     return t4_minf(t4_msrc(h, t), t, c);
 }
 
-#define T4_PAIR_STRIDE(p, stride) do { \
+#define T4_PAIR_B(p, operand) do { \
     uint2 w0 = packed ? *(const uint2 *)(B0 + 512 * (p)) : \
                         *(const uint2 *)(B0 + 16 + 32 * (p) + 8 * t); \
     uint2 w1 = packed ? *(const uint2 *)(B1 + 512 * (p)) : \
                         *(const uint2 *)(B1 + 16 + 32 * (p) + 8 * t); \
-    uint2 bb = BT[(b * 4 + (p)) * (stride) + lane]; \
+    uint2 bb = (operand); \
     uint32_t al[4] = { w0.x & 0x0f0f0f0fu, w1.x & 0x0f0f0f0fu, \
                        w0.y & 0x0f0f0f0fu, w1.y & 0x0f0f0f0fu }; \
     uint32_t ah[4] = { w0.x & 0xf0f0f0f0u, w1.x & 0xf0f0f0f0u, \
@@ -453,6 +453,7 @@ __device__ static inline float t4_min(uint4 h, int t, int c)
     acc1 += t4_scale(h1, 2 * (p) + 1) * (c[2] + 16 * c[3]); \
 } while (0)
 
+#define T4_PAIR_STRIDE(p, stride) T4_PAIR_B(p, BT[(b * 4 + (p)) * (stride) + lane])
 #define T4_PAIR(p) T4_PAIR_STRIDE(p, 32)
 
 #define T4_PACK_WARP_STRIDE(src, slot, stride) do { \
@@ -769,14 +770,28 @@ __device__ __forceinline__ void t4_packed(const uint8_t *W0, float *y0, int N0,
                 const uint8_t *G = W + ((size_t)lg * nb + sb0 + b) * 2304;
                 const uint8_t *B0 = G + 256 + lane * 8;
                 const uint8_t *B1 = B0 + 256;
+                uint2 digit[2];
+                /* Keep table indices separate from the post-MMA X/XS offsets. */
+                if (SINGLE)
+                    for (int p = 0; p < 2; p++)
+                        digit[p] = BT[b * (4 * bt_stride) + p * bt_stride + lane];
                 uint4 h0, h1;
                 h0 = *((const uint4 *)G + g);
                 h1 = *((const uint4 *)G + g + 8);
                 int acc0 = 0, acc1 = 0;
-                T4_PAIR_STRIDE(0, bt_stride);
-                T4_PAIR_STRIDE(1, bt_stride);
-                T4_PAIR_STRIDE(2, bt_stride);
-                T4_PAIR_STRIDE(3, bt_stride);
+                if (SINGLE) {
+                    T4_PAIR_B(0, digit[0]);
+                    T4_PAIR_B(1, digit[1]);
+                    for (int p = 0; p < 2; p++)
+                        digit[p] = BT[b * (4 * bt_stride) + (p + 2) * bt_stride + lane];
+                    T4_PAIR_B(2, digit[0]);
+                    T4_PAIR_B(3, digit[1]);
+                } else {
+                    T4_PAIR_STRIDE(0, bt_stride);
+                    T4_PAIR_STRIDE(1, bt_stride);
+                    T4_PAIR_STRIDE(2, bt_stride);
+                    T4_PAIR_STRIDE(3, bt_stride);
+                }
                 float xa = X[b * 8 + 2 * t], xb = X[b * 8 + 2 * t + 1];
                 uint32_t ms0 = t4_msrc(h0, t), ms1 = t4_msrc(h1, t);
                 float mt0 = t4_minf(ms0, t, 0) * xa + t4_minf(ms0, t, 1) * xb;

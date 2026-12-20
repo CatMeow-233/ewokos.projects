@@ -374,6 +374,20 @@ static void gqa3_hd64_case(struct ctx *c, int plen)
 static void case_gqa3_hd64_p1(struct ctx *c) { gqa3_hd64_case(c, 1); }
 static void case_gqa3_hd64_p512(struct ctx *c) { gqa3_hd64_case(c, 512); }
 static void case_gqa3_hd64_p513(struct ctx *c) { gqa3_hd64_case(c, 513); }
+static void case_gqa3_hd64_llama(struct ctx *c)
+{ gqa_case_shape(c, "attention_decode_gqa3_hd64", 8, 640, 64, 11, 2048); }
+static void case_gqa3_hd64_random_p513(struct ctx *c)
+{ gqa_case_shape(c, "attention_decode_gqa3_hd64", 8, 640, 64, 513, 2048); }
+static void case_gqa3_hd64_w4(struct ctx *c)
+{ gqa_case_shape(c, "attention_decode_gqa3_hd64", 8, 128, 64, 11, 2048); }
+static void case_gqa3_hd64_bad_heads(struct ctx *c)
+{ gqa3_hd64_case(c, 1); c->scal[0] = 31; }
+static void case_gqa3_hd64_bad_hd(struct ctx *c)
+{ gqa3_hd64_case(c, 1); c->scal[2] = 128; }
+static void case_gqa3_hd64_bad_kv(struct ctx *c)
+{ gqa3_hd64_case(c, 1); c->scal[1] = 0; }
+static int ref_gqa3_rejected(struct ctx *c)
+{ return memcmp(c->h[3], c->hout[3], c->bytes[3]) != 0; }
 static void case_gqa3_debug(struct ctx *c)
 {
     gqa_case_shape(c, "attention_decode_gqa3_probe", 8, 256, 64, 11, 2048);
@@ -1140,6 +1154,65 @@ static void case_q4k_gemv2r_real(struct ctx *c)
 { qgemv_realb(c, "q4k_gemv2r", 2304, 2, 2048, 2048, 32, 256); }
 static void case_q4k_gemvr_real(struct ctx *c)
 { qgemv_realb(c, "q4k_gemvr", 2304, 1, 2048, 2048, 8, 512); }
+static void q4_packed_random(struct ctx *c, int N, int K, unsigned grid,
+                             unsigned block)
+{
+    c->randw = 1;
+    qgemv_realb(c, "q4k_gemvr", 2304, 1, N, K, grid, block);
+    uint16_t one = 0x3c00, zero = 0;
+    for (int group = 0; group < (N + 15) / 16; group++)
+        for (int b = 0; b < K / 256; b++)
+            for (int row = 0; row < 16; row++) {
+                uint8_t *p = c->h[0] + ((size_t)group * (K / 256) + b) * 2304 + row * 16;
+                memcpy(p, &one, 2);
+                memcpy(p + 2, &zero, 2);
+            }
+}
+static void q4_packed_finite(struct ctx *c, int N, int K, unsigned grid,
+                             unsigned block, int subnormal)
+{
+    q4_packed_random(c, N, K, grid, block);
+    for (int group = 0; group < (N + 15) / 16; group++)
+        for (int b = 0; b < K / 256; b++)
+            for (int row = 0; row < 16; row++) {
+                uint16_t d = subnormal ? 1 + xr() % 1023 :
+                    ((8 + xr() % 7) << 10) | (xr() & 1023);
+                uint16_t dm = subnormal ? 1 + xr() % 1023 :
+                    ((8 + xr() % 7) << 10) | (xr() & 1023);
+                d |= (xr() & 1) << 15;
+                uint8_t *p = c->h[0] + ((size_t)group * (K / 256) + b) * 2304 + row * 16;
+                memcpy(p, &d, 2);
+                memcpy(p + 2, &dm, 2);
+            }
+}
+static void case_q4_factor_nb1(struct ctx *c)
+{ q4_packed_finite(c, 33, 256, 1, 128, 0); }
+static void case_q4_factor_nb31(struct ctx *c)
+{ q4_packed_finite(c, 33, 7936, 1, 128, 0); }
+static void case_q4_factor_nb32(struct ctx *c)
+{ q4_packed_finite(c, 33, 8192, 1, 128, 0); }
+static void case_q4_factor_nb33(struct ctx *c)
+{ q4_packed_finite(c, 33, 8448, 1, 128, 0); }
+static void case_q4_factor_nb65(struct ctx *c)
+{ q4_packed_finite(c, 33, 16640, 1, 128, 0); }
+static void case_q4_factor_block32(struct ctx *c)
+{ q4_packed_finite(c, 33, 2048, 3, 32, 0); }
+static void case_q4_factor_block256(struct ctx *c)
+{ q4_packed_finite(c, 2048, 2048, 16, 256, 0); }
+static void case_q4_factor_block512(struct ctx *c)
+{ q4_packed_finite(c, 2048, 2048, 8, 512, 0); }
+static void case_q4_factor_subnormal(struct ctx *c)
+{ q4_packed_finite(c, 33, 8448, 1, 128, 1); }
+static void case_q4_factor_zero(struct ctx *c)
+{ q4_packed_finite(c, 33, 8448, 1, 128, 0); memset(c->h[1], 0, c->bytes[1]); }
+static void case_q4_next_256(struct ctx *c)
+{ q4_packed_random(c, 2048, 2048, 16, 256); }
+static void case_q4_next_512(struct ctx *c)
+{ q4_packed_random(c, 2048, 2048, 8, 512); }
+static void case_q4_next_tail(struct ctx *c)
+{ q4_packed_random(c, 33, 8448, 1, 128); }
+static void case_q4_next_zero(struct ctx *c)
+{ q4_packed_random(c, 33, 8448, 1, 128); memset(c->h[1], 0, c->bytes[1]); }
 static void case_q6k_gemvr_real(struct ctx *c)
 { qgemv_realb(c, "q6k_gemvr", 3360, 1, 2048, 2048, 8, 512); }
 static void case_q6k_down(struct ctx *c)
@@ -1793,6 +1866,12 @@ static const struct case_def cases[] = {
     { "gqa3_hd64_p1",case_gqa3_hd64_p1,ref_gqa3_llama },
     { "gqa3_hd64_p512",case_gqa3_hd64_p512,ref_gqa3_llama },
     { "gqa3_hd64_p513",case_gqa3_hd64_p513,ref_gqa3_llama },
+    { "gqa3_hd64_llama",case_gqa3_hd64_llama,ref_gqa3_llama },
+    { "gqa3_hd64_random_p513",case_gqa3_hd64_random_p513,ref_gqa3_llama },
+    { "gqa3_hd64_w4",case_gqa3_hd64_w4,ref_gqa3_llama },
+    { "gqa3_hd64_bad_heads",case_gqa3_hd64_bad_heads,ref_gqa3_rejected },
+    { "gqa3_hd64_bad_hd",case_gqa3_hd64_bad_hd,ref_gqa3_rejected },
+    { "gqa3_hd64_bad_kv",case_gqa3_hd64_bad_kv,ref_gqa3_rejected },
     { "gqa3_debug",   case_gqa3_debug,  ref_gqa3_llama },
     { "gqa2_p1",      case_gqa2_p1,     NULL },
     { "gqa2_p1_w1",   case_gqa2_p1_w1,  NULL },
@@ -1866,6 +1945,20 @@ static const struct case_def cases[] = {
     { "q4k_c8r_batch", case_q4k_c8r_batch, NULL },
     { "q4k_gemv2r_real", case_q4k_gemv2r_real, NULL },
     { "q4k_gemvr_real", case_q4k_gemvr_real, NULL },
+    { "q4_factor_nb1", case_q4_factor_nb1, NULL },
+    { "q4_factor_nb31", case_q4_factor_nb31, NULL },
+    { "q4_factor_nb32", case_q4_factor_nb32, NULL },
+    { "q4_factor_nb33", case_q4_factor_nb33, NULL },
+    { "q4_factor_nb65", case_q4_factor_nb65, NULL },
+    { "q4_factor_block32", case_q4_factor_block32, NULL },
+    { "q4_factor_block256", case_q4_factor_block256, NULL },
+    { "q4_factor_block512", case_q4_factor_block512, NULL },
+    { "q4_factor_subnormal", case_q4_factor_subnormal, NULL },
+    { "q4_factor_zero", case_q4_factor_zero, NULL },
+    { "q4_next_256", case_q4_next_256, NULL },
+    { "q4_next_512", case_q4_next_512, NULL },
+    { "q4_next_tail", case_q4_next_tail, NULL },
+    { "q4_next_zero", case_q4_next_zero, NULL },
     { "q6k_gemvr_real", case_q6k_gemvr_real, NULL },
     { "q6k_c8r_rand", case_q6k_c8r_rand, NULL },
     { "q4k_c8r_rand", case_q4k_c8r_rand, NULL },
@@ -2358,9 +2451,6 @@ int main(int argc, char **argv)
         ctx_init(&ca); ctx_init(&cb);
         rng = 0x12345678u; cases[k].setup(&ca);
         rng = 0x12345678u; cases[k].setup(&cb);
-        if (strcmp(cb.name, "attention_decode_gqa3_hd64") == 0)
-            ca.name = "attention_decode_gqa3";
-
         int ra = run(&ca, ma);
         int rb = run(&cb, mb);
         /* Re-run B and compare against its own first result: a deterministic

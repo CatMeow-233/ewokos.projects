@@ -1169,7 +1169,7 @@ __device__ __forceinline__ void gqa3_run(const float *q, const float *K,
         int g = i / hd, d = i - g * hd;
         float acc = 0.0f, L = 0.0f;
         int w = 0;
-        if (full) {
+        if (full || HD == 64) {
             int rb = 2 * WG + g, lb = WG + g, ab = ((3 * WG + 3) & ~3) + i;
             for (; w + 5 <= W; w += 5) {
                 for (int j = 0; j < 5; j++) {
