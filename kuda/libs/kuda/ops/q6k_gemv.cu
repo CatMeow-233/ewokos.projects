@@ -1175,24 +1175,31 @@ __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
     int nb = K / 256;
     int lane = threadIdx.x & 31;
     int nw = (gridDim.x * blockDim.x) >> 5;
-    int c = lane >> 4;          /* which 128-weight chunk */
-    int j = lane & 15;          /* which 4 ql bytes inside the chunk */
-    int fo = (j >> 3) * 2;      /* qh field offset of the low weights */
-    int is = j >> 2;            /* scale group */
+    int c = lane >> 4;          /* which block of the pair */
+    int k = lane & 15;          /* which 8 ql bytes inside the block */
+    int ck = k >> 3;            /* which 64-byte ql half, i.e. which chunk */
+    int kk = k & 7;             /* which 8 ql bytes inside the chunk */
+    int fo = 2 * (kk >> 2);           /* qh field offset of the low weights */
+    int is = ck * 8 + (kk >> 1);      /* scale group */
     for (int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; row < N;
          row += nw) {
         const uint8_t *rowp = W + (size_t)row * nb * 210;
         float acc = 0.0f;
-        for (int b = 0; b < nb; b++) {
-            const uint8_t *blk = rowp + (size_t)b * 210;
+        for (int b = 0; b < nb; b += 2) {
+            int bb = b + c;
+            if (bb >= nb)
+                continue;
+            const uint8_t *blk = rowp + (size_t)bb * 210;
             float d = qk_h2f(qk_rd16(blk + 208));
-            uint32_t q = *(const uint32_t *)(blk + lane * 4);
-            uint32_t h = *(const uint32_t *)(blk + 128 + c * 32 + ((4 * j) & 31));
-            float s0 = d * (float)((const int8_t *)blk)[192 + c * 8 + is];
-            float s1 = d * (float)((const int8_t *)blk)[192 + c * 8 + 4 + is];
-            const float *xb = x + (size_t)b * 256 + c * 128 + 4 * j;
+            uint64_t q = *(const uint64_t *)(blk + k * 8);
+            uint64_t h = *(const uint64_t *)(blk + 128 + ck * 32 + ((kk * 8) & 31));
+            float s0 = d * (float)((const int8_t *)blk)[192 + is];
+            float s1 = d * (float)((const int8_t *)blk)[192 + 4 + is];
+            const float *xb = x + (size_t)bb * 256 + ck * 128 + kk * 8;
             float4 x0 = *(const float4 *)xb;
-            float4 x1 = *(const float4 *)(xb + 64);
+            float4 x1 = *(const float4 *)(xb + 4);
+            float4 x2 = *(const float4 *)(xb + 64);
+            float4 x3 = *(const float4 *)(xb + 68);
             float dl = 0.0f, xl = 0.0f, dh = 0.0f, xh = 0.0f;
 #define Q6L(i, xv) { \
                 int u = (int)((q >> (8 * (i))) & 0xF) | \
@@ -1205,7 +1212,9 @@ __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
                 dh += (float)u * (xv); \
                 xh += (xv); }
             Q6L(0, x0.x) Q6L(1, x0.y) Q6L(2, x0.z) Q6L(3, x0.w)
-            Q6H(0, x1.x) Q6H(1, x1.y) Q6H(2, x1.z) Q6H(3, x1.w)
+            Q6L(4, x1.x) Q6L(5, x1.y) Q6L(6, x1.z) Q6L(7, x1.w)
+            Q6H(0, x2.x) Q6H(1, x2.y) Q6H(2, x2.z) Q6H(3, x2.w)
+            Q6H(4, x3.x) Q6H(5, x3.y) Q6H(6, x3.z) Q6H(7, x3.w)
 #undef Q6L
 #undef Q6H
             acc += s0 * (dl - 32.0f * xl) + s1 * (dh - 32.0f * xh);
