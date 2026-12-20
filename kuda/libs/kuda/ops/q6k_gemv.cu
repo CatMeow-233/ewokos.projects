@@ -1163,37 +1163,52 @@ extern "C" {
 // v3d_grid_stride
 #ifndef KUDACC_QC
 #if defined(KUDACC_RV) || defined(KUDACC_AMDGPU)
+/* 32 lanes x 4 bytes covers the block's 128 ql bytes in one contiguous
+ * request, where the byte-at-a-time version asked for 32 bytes at a time and
+ * issued 22 loads per 8 weights instead of 6.  The layout is ggml's: within a
+ * 128-weight chunk, ql byte m holds weight m in its low nibble and weight
+ * m+64 in its high nibble, and qh byte (m % 32) holds the 2-bit field at
+ * (m / 32) * 2. */
 __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
     int nb = K / 256;
     int lane = threadIdx.x & 31;
     int nw = (gridDim.x * blockDim.x) >> 5;
-    int is = lane >> 4;
-    const float *xg = x;
+    int c = lane >> 4;          /* which 128-weight chunk */
+    int j = lane & 15;          /* which 4 ql bytes inside the chunk */
+    int fo = (j >> 3) * 2;      /* qh field offset of the low weights */
+    int is = j >> 2;            /* scale group */
     for (int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; row < N;
          row += nw) {
         const uint8_t *rowp = W + (size_t)row * nb * 210;
         float acc = 0.0f;
         for (int b = 0; b < nb; b++) {
-            const uint8_t *blk = rowp + b * 210;
+            const uint8_t *blk = rowp + (size_t)b * 210;
             float d = qk_h2f(qk_rd16(blk + 208));
-            const float *xb = xg + b * 256;
-            for (int n = 0; n < 256; n += 128) {
-                const uint8_t *ql = blk + n / 2;
-                const uint8_t *qh = blk + 128 + n / 4;
-                const int8_t *sc = (const int8_t *)(blk + 192) + n / 16;
-                int b0 = ql[lane], b1 = ql[lane + 32], h = qh[lane];
-                int v0 = ((b0 & 0xF) | ((h & 3) << 4)) - 32;
-                int v1 = ((b1 & 0xF) | (((h >> 2) & 3) << 4)) - 32;
-                int v2 = ((b0 >> 4) | (((h >> 4) & 3) << 4)) - 32;
-                int v3 = ((b1 >> 4) | (((h >> 6) & 3) << 4)) - 32;
-                float dot = (float)sc[is] * (float)v0 * xb[n + lane]
-                          + (float)sc[is + 2] * (float)v1 * xb[n + lane + 32]
-                          + (float)sc[is + 4] * (float)v2 * xb[n + lane + 64]
-                          + (float)sc[is + 6] * (float)v3 * xb[n + lane + 96];
-                acc += d * dot;
-            }
+            uint32_t q = *(const uint32_t *)(blk + lane * 4);
+            uint32_t h = *(const uint32_t *)(blk + 128 + c * 32 + ((4 * j) & 31));
+            float s0 = d * (float)((const int8_t *)blk)[192 + c * 8 + is];
+            float s1 = d * (float)((const int8_t *)blk)[192 + c * 8 + 4 + is];
+            const float *xb = x + (size_t)b * 256 + c * 128 + 4 * j;
+            float4 x0 = *(const float4 *)xb;
+            float4 x1 = *(const float4 *)(xb + 64);
+            float dl = 0.0f, xl = 0.0f, dh = 0.0f, xh = 0.0f;
+#define Q6L(i, xv) { \
+                int u = (int)((q >> (8 * (i))) & 0xF) | \
+                        ((int)((h >> (8 * (i) + fo)) & 3) << 4); \
+                dl += (float)u * (xv); \
+                xl += (xv); }
+#define Q6H(i, xv) { \
+                int u = (int)((q >> (8 * (i) + 4)) & 0xF) | \
+                        ((int)((h >> (8 * (i) + fo + 4)) & 3) << 4); \
+                dh += (float)u * (xv); \
+                xh += (xv); }
+            Q6L(0, x0.x) Q6L(1, x0.y) Q6L(2, x0.z) Q6L(3, x0.w)
+            Q6H(0, x1.x) Q6H(1, x1.y) Q6H(2, x1.z) Q6H(3, x1.w)
+#undef Q6L
+#undef Q6H
+            acc += s0 * (dl - 32.0f * xl) + s1 * (dh - 32.0f * xh);
         }
         for (int k = 16; k > 0; k >>= 1)
             acc += __shfl_down_sync(0xffffffffu, acc, k);
