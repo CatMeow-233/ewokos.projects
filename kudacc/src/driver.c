@@ -51,7 +51,7 @@ struct opts {
     int mode;
     int want_nv, want_qc, want_rv, want_v3d, want_amd, target_set;
     int strict_fp32;
-    int keep, verbose, dryrun, caps;
+    int keep, verbose, dryrun, caps, hardware_profile;
     const char *expect;
     const char *std;
     const char *extra[MAX_EXTRA];   /* forwarded to cpp: -I/-D/-U/-Xcompiler */
@@ -99,6 +99,7 @@ static void usage(FILE *out)
 "  --target <t>         qcom8gen3 | orin.nano | raspi5 | riscv64 | spacemit.k3 | strix.halo | gpu | all\n"
 "  --rv-march=<isa>     override RISC-V -march for kudacc-rv\n"
 "  --caps               print backend capability declarations (JSON lines)\n"
+"  --hardware-profile   print hardware resources and scheduling model (orin.nano)\n"
 "  --expect <file>      kernel manifest: per-target emit | decline:<feature>\n"
 "  -arch=sm_87          accepted; other architectures are declined\n"
 "  -gencode arch=compute_87,code=sm_87   accepted (sm_87 only)\n"
@@ -315,6 +316,7 @@ static void parse_args(int argc, char **argv, struct opts *o)
         }
         if (!strcmp(a, "--help") || !strcmp(a, "-h")) { usage(stdout); exit(0); }
         if (!strcmp(a, "--caps")) { o->caps = 1; continue; }
+        if (!strcmp(a, "--hardware-profile")) { o->hardware_profile = 1; continue; }
         if (!strncmp(a, "--expect", 8)) {
             val = a[8] == '=' ? a + 9 : (i + 1 < argc ? argv[++i] : NULL);
             if (!val) die("--expect needs a kernel manifest path");
@@ -411,7 +413,7 @@ static void parse_args(int argc, char **argv, struct opts *o)
         o->input = a;
     }
     if (!o->input) {
-        if (o->caps) return;
+        if (o->caps || o->hardware_profile) return;
         usage(stderr); exit(1);
     }
     if ((o->mode == MODE_CUBIN || o->mode == MODE_FATBIN)) {
@@ -779,6 +781,16 @@ int main(int argc, char **argv)
     snprintf(qcpath, sizeof qcpath, "%s/kudacc-qc", dir);
     snprintf(rvpath, sizeof rvpath, "%s/kudacc-rv", dir);
     snprintf(v3dpath, sizeof v3dpath, "%s/kudacc-v3d", dir);
+
+    if (o.hardware_profile) {
+        if (!o.target_set || !o.want_nv || o.want_qc || o.want_rv || o.want_v3d || o.want_amd)
+            die("--hardware-profile requires --target orin.nano");
+        if (o.caps) die("--caps and --hardware-profile are separate queries");
+        const char *av[] = { nvpath, "--hardware-profile", NULL };
+        if (run_cmd((char *const *)av, &o) != 0)
+            die("kudacc-nv --hardware-profile failed");
+        return 0;
+    }
 
     if (o.want_amd) {
         char amdinc[PATH_MAX], amdpp[PATH_MAX], amdout[PATH_MAX];

@@ -12,7 +12,7 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 trap 'rm -f /tmp/kcaps.$$.json' EXIT
 
 python3 - "$here" /tmp/kcaps.$$.json <<'PY'
-import json, re, sys
+import json, re, subprocess, sys
 here, path = sys.argv[1], sys.argv[2]
 lines = [l for l in open(path) if l.strip()]
 objs = [json.loads(l) for l in lines]
@@ -55,7 +55,32 @@ nv = by['orin.nano']
 ck(nv['arch'] == 'sm_87' and nv['container'] == 'cubin', "orin.nano: sm_87 cubin")
 ck(nv['resources']['shared_bytes'] == 48 * 1024, "orin.nano: 48KB shared gate declared")
 ck(nv['resources']['subgroup_lanes'] == 32, "orin.nano: physical warp 32")
+ck(nv.get('hardware_profile') == {'name': 'ga10b', 'version': 1},
+   "orin.nano: GA10B hardware profile selected independently of GLSL")
 qc = by['qcom8gen3']
+ck('hardware_profile' not in qc, "qcom8gen3: no NVIDIA hardware profile leakage")
+hp = json.loads(subprocess.check_output([here + '/bin/kudacc', '--target', 'orin.nano',
+                                        '--hardware-profile'], text=True))
+raw = json.loads(subprocess.check_output([here + '/bin/kudacc-nv', '--hardware-profile'], text=True))
+ck(hp == raw, "hardware profile: driver forwards the backend model unchanged")
+ck(hp['name'] == 'ga10b' and hp['version'] == 1 and hp['arch'] == 'sm_87',
+   "hardware profile: identity matches the selected target")
+ck(hp['resources']['static_shared_bytes'] == nv['resources']['shared_bytes'] and
+   hp['resources']['warp_lanes'] == nv['resources']['warp_lanes'],
+   "hardware profile: resources match capability declarations")
+ck(hp['resources']['registers_per_sm'] == 65536 and
+   hp['resources']['registers_per_warp_unit'] == 256 and
+   hp['resources']['sm_subpartitions'] == 4, "hardware profile: SM8x register allocation")
+ck(hp['timing']['lsu_address_slots'] == 8 and hp['timing']['predicate_guard_slots'] == 4 and
+   hp['timing']['wide_high_cycles'] == 13, "hardware profile: safety guards retained")
+ck(hp['policy']['load_shadow_slots'] == 64 and hp['policy']['shared_load_shadow_slots'] == 64,
+   "hardware profile: default scheduling windows retained")
+for args in [[], ['--target', 'qcom8gen3'], ['--target', 'strix.halo'],
+             ['--target', 'orin.nano', '--caps']]:
+    proc = subprocess.run([here + '/bin/kudacc', *args, '--hardware-profile'],
+                          capture_output=True, text=True)
+    ck(proc.returncode != 0 and not proc.stdout,
+       "hardware profile: rejects unsupported or ambiguous selection " + ' '.join(args))
 ck(qc['arch'] == 'a690' and qc['container'] == 'q8b', "qcom8gen3: a690 q8b")
 # a hardware bit alone must never read as supported
 ck(not any(s['compiler'] for n, s in nv['features'].items()

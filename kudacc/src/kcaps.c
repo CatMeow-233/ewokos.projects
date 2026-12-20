@@ -59,6 +59,9 @@ void kcaps_emit_json(const struct kcaps *c, FILE *out)
                  "\"backend\":\"%s\",\"container\":\"%s\",",
             KCAPS_VERSION, c->target, c->arch, c->backend, c->container);
     fprintf(out, "\"language\":{\"glsl_profile\":\"%s\"},", c->glsl_profile);
+    if (c->hardware_profile)
+        fprintf(out, "\"hardware_profile\":{\"name\":\"%s\",\"version\":%u},",
+                c->hardware_profile, c->hardware_profile_version);
     fprintf(out, "\"layout\":{\"pointer_bytes\":%u,\"param_base\":%u,"
                  "\"max_params\":%u,\"max_ssbo\":%u,\"cb0_bytes\":%u},",
             c->pointer_bytes, c->param_base, c->max_params, c->max_ssbo,

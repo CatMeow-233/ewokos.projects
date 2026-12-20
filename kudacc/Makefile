@@ -113,7 +113,7 @@ bin/kudacc-rv: backends/rv/main.c src/codegen/rv_c.h src/rvmeta_contract.h \
 bin/kudacc-nv: backends/nv/main.c src/kmeta.h src/kcaps.h src/kcaps.c \
                src/kmeta_contract.h $(CONTRACT_SRC) $(NVCOMP)/nv_meta.h \
                $(NVCOMP)/nv_backend.c $(NVCOMP)/nv_sass.c \
-               $(NVCOMP)/nv_cubin.c $(NVCOMP)/nv_tex.c
+               $(NVCOMP)/nv_hw_profile.h $(NVCOMP)/nv_cubin.c $(NVCOMP)/nv_tex.c
 	mkdir -p bin
 	$(MAKE) -C $(NVCOMP) -f tests/host/Makefile.host compiler OUT=$(NVOUT)
 	$(HOST_CC) $(NVFLAGS) -std=gnu11 -c $(NVCOMP)/tests/host/host_support.c \

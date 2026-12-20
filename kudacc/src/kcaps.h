@@ -78,6 +78,8 @@ struct kcaps {
     const char *backend;      /* kudacc-nv | kudacc-qc                      */
     const char *container;    /* cubin | q8b                                */
     const char *glsl_profile; /* GLSL version the frontend context accepts  */
+    const char *hardware_profile;
+    uint32_t hardware_profile_version;
     uint32_t pointer_bytes;
     uint32_t param_base;
     uint32_t max_params;

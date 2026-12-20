@@ -215,14 +215,17 @@ static void emit_caps(void)
     c.backend = "kudacc-nv";
     c.container = "cubin";
     c.glsl_profile = "320 es";
+    const struct nv_hw_profile *hw = nv_hw_ga10b();
+    c.hardware_profile = hw->name;
+    c.hardware_profile_version = hw->version;
     c.pointer_bytes = 8;
     c.param_base = KMETA_PARAM_BASE;
     c.max_params = KMETA_MAX_PARAMS;
     c.max_ssbo = NV_MAX_SSBO;
     c.cb0_bytes = NV_CB0_SIZE;
-    c.shared_bytes = 48u * 1024u;   /* nv_be_compile_compute shared gate */
-    c.warp_lanes = 32;              /* CUDA logical warp */
-    c.subgroup_lanes = 32;          /* GA10B physical warp */
+    c.shared_bytes = hw->resources.static_shared_bytes;
+    c.warp_lanes = hw->resources.warp_lanes;
+    c.subgroup_lanes = hw->resources.warp_lanes;
 
     /* int64/fp16: SASS has the instructions, but no lowering path is wired
      * through codegen -> NIR -> backend, so compiler/runtime/tested stay 0. */
@@ -282,6 +285,54 @@ static void emit_caps(void)
     kcaps_emit_json(&c, stdout);
 }
 
+static void emit_hardware_profile(void)
+{
+    const struct nv_hw_profile *p = nv_hw_ga10b();
+    printf("{\"name\":\"%s\",\"version\":%u,\"arch\":\"sm_%u\",",
+           p->name, p->version, p->sm);
+#define FIELD(group, field) printf("\"" #field "\":%u,", p->group.field)
+    printf("\"resources\":{");
+    FIELD(resources, warp_lanes);
+    FIELD(resources, static_shared_bytes);
+    FIELD(resources, allocatable_gprs);
+    FIELD(resources, reserved_gprs);
+    FIELD(resources, declared_gpr_granule);
+    FIELD(resources, min_declared_gprs);
+    FIELD(resources, registers_per_sm);
+    FIELD(resources, registers_per_block);
+    FIELD(resources, registers_per_warp_unit);
+    FIELD(resources, sm_subpartitions);
+    FIELD(resources, max_threads_per_block);
+    printf("\"max_warps_per_sm\":%u},", p->resources.max_warps_per_sm);
+    printf("\"timing\":{");
+    FIELD(timing, alu_cycles);
+    FIELD(timing, predicate_cycles);
+    FIELD(timing, conversion_cycles);
+    FIELD(timing, wide_high_cycles);
+    FIELD(timing, imma_cycles);
+    FIELD(timing, issue_cycles);
+    FIELD(timing, lsu_address_slots);
+    FIELD(timing, predicate_guard_slots);
+    FIELD(timing, shuffle_issue_cycles);
+    FIELD(timing, store_issue_cycles);
+    printf("\"branch_issue_cycles\":%u},", p->timing.branch_issue_cycles);
+    printf("\"policy\":{");
+    FIELD(policy, run_slots);
+    FIELD(policy, load_shadow_slots);
+    FIELD(policy, shared_load_shadow_slots);
+    FIELD(policy, dependency_penalty);
+    FIELD(policy, load_priority);
+    FIELD(policy, weight_priority);
+    FIELD(policy, address_pairs);
+    FIELD(policy, compact_address_pairs);
+    FIELD(policy, mixed_address_pairs);
+    FIELD(policy, imma_load_pairs);
+    FIELD(policy, compact_imma_load_pairs);
+    FIELD(policy, max_unroll_iterations);
+    printf("\"max_unroll_iterations_aggressive\":%u}}\n", p->policy.max_unroll_iterations_aggressive);
+#undef FIELD
+}
+
 int main(int argc, char **argv)
 {
     const char *inpath = NULL, *outpath = NULL, *reportpath = NULL;
@@ -289,6 +340,7 @@ int main(int argc, char **argv)
     memset(&report, 0, sizeof report);
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--caps")) { emit_caps(); return 0; }
+        else if (!strcmp(argv[i], "--hardware-profile")) { emit_hardware_profile(); return 0; }
         else if (!strcmp(argv[i], "-o") && i + 1 < argc) outpath = argv[++i];
         else if (!strcmp(argv[i], "--report") && i + 1 < argc)
             reportpath = argv[++i];
