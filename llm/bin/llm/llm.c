@@ -3033,6 +3033,12 @@ static void run_ckpt_checks(llm_engine *e, const char *label)
 
 static void resolve_cubin(const char *arg, char *path, size_t cap)
 {
+    /* --cubin is optional in the argument parser, so a missing image must
+     * not reach strlen() */
+    if (!arg || !arg[0]) {
+        path[0] = '\0';
+        return;
+    }
     size_t alen = strlen(arg);
     if ((alen > 6 && strcmp(arg + alen - 6, ".cubin") == 0) ||
         (alen > 7 && strcmp(arg + alen - 7, ".fatbin") == 0) ||
@@ -3858,6 +3864,10 @@ int main(int argc, char **argv)
     }
     char cubin_path[512];
     resolve_cubin(cubin, cubin_path, sizeof(cubin_path));
+    if (!cubin_path[0]) {
+        fprintf(stderr, "llm: --cubin <image> is required\n");
+        return 2;
+    }
     llm_set_prof(prof);
     if (!mode && !tokens_set)
         tokens = 512;   /* interactive default */
