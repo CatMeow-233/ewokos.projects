@@ -421,16 +421,30 @@ $(HOST)/obj/port/config.o: $(PORT)/config.c $(HOST)/pyconfig.h
 	@mkdir -p $(dir $@)
 	$(HOSTCC) $(HOST_CFLAGS) -c -o $@ $<
 
-# Python/asm_trampoline.S is deliberately not built. Upstream configure gates
-# the perf trampoline to the x86_64-linux-gnu / aarch64-linux-gnu triplets, so
-# PY_HAVE_PERF_TRAMPOLINE is undef in both host and target pyconfig.h and
-# perf_trampoline.c never references the _Py_trampoline_func_start/end bounds.
-# Assembling it on a Mach-O host would also fail outright: .note.GNU-stack is
-# an ELF-only marker and the macOS assembler rejects its @progbits flags.
+# Python/asm_trampoline.S is built for the HOST tool only, and only when the
+# host configure run enabled the perf trampoline. Upstream configure gates it
+# to the x86_64-linux-gnu / aarch64-linux-gnu triplets: on those hosts
+# PY_HAVE_PERF_TRAMPOLINE is defined in $(HOST)/pyconfig.h and
+# perf_trampoline.c references the _Py_trampoline_func_start/end bounds, so
+# the object is required (upstream's PERF_TRAMPOLINE_OBJ). Everywhere else
+# (macOS hosts, and the target's port pyconfig.h) the macro is undef and the
+# .S must NOT be assembled: .note.GNU-stack is an ELF-only marker and the
+# macOS assembler rejects its @progbits flags. pyconfig.h does not exist when
+# make parses this file, so the choice is made in the recipe; the empty
+# object keeps HOST_OBJS identical on every host.
 # Keeping upstream pristine means the fix belongs here, not in the .S file.
+HOST_TRAMPOLINE_OBJ = $(HOST)/obj/Python/asm_trampoline.o
 
-$(HOST)/_freeze_module: $(HOST_OBJS)
-	$(HOSTCC) $(HOST_OBJS) -o $@ -lm
+$(HOST_TRAMPOLINE_OBJ): $(UPSTREAM)/Python/asm_trampoline.S $(HOST)/pyconfig.h
+	@mkdir -p $(dir $@)
+	if grep -q '^#define PY_HAVE_PERF_TRAMPOLINE' $(HOST)/pyconfig.h; then \
+		$(HOSTCC) -c -o $@ $<; \
+	else \
+		$(HOSTCC) -x c -c -o $@ /dev/null; \
+	fi
+
+$(HOST)/_freeze_module: $(HOST_OBJS) $(HOST_TRAMPOLINE_OBJ)
+	$(HOSTCC) $(HOST_OBJS) $(HOST_TRAMPOLINE_OBJ) -o $@ -lm
 
 # --- frozen modules --------------------------------------------------------
 # name:source pairs (mirror FROZEN_FILES_IN + getpath in Makefile.pre.in).
