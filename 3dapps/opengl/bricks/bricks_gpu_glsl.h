@@ -8,7 +8,7 @@ precision highp float;
 precision highp int;
 uniform vec3 iResolution;
 uniform float iTime;
-uniform float uBrickHits[156];
+uniform sampler2D uBrickHits;
 uniform vec4 uGame0;
 uniform vec4 uGame1;
 
@@ -84,7 +84,13 @@ float doBrick(in ivec2 id, out vec3 col, out float glo, out vec2 cen)
     col = vec3(0.0);
     cen = vec2(0.0);
     if (id.x>0 && id.x<13 && id.y>=0 && id.y<12) {
-        float hitTime = uBrickHits[id.y*13+id.x];
+        float idxf = float(id.y*13+id.x);
+        vec2 hc = (vec2(mod(idxf,16.0),floor(idxf/16.0))+0.5)/16.0;
+        vec4 hb = texture2D(uBrickHits, hc);
+        float hq = floor(hb.r*255.0+0.5) +
+                   256.0*floor(hb.g*255.0+0.5) +
+                   65536.0*floor(hb.b*255.0+0.5);
+        float hitTime = hq/512.0-1.0;
         alp = 1.0;
         if (hitTime >= 0.0) {
             float t = max(0.0,iTime-hitTime-0.1);
