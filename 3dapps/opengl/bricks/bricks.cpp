@@ -570,7 +570,7 @@ typedef uint32_t pix_t;
 static EGLDisplay egl_dpy = EGL_NO_DISPLAY;
 static EGLSurface egl_surf = EGL_NO_SURFACE;
 static EGLContext egl_ctx = EGL_NO_CONTEXT;
-static GLuint program = 0, gpu_program = 0, quad_vbo = 0, texture = 0;
+static GLuint program = 0, gpu_program = 0, quad_vbo = 0, texture = 0, hit_tex = 0;
 static GLint loc_tex = -1;
 static GLint loc_gpu_time = -1, loc_gpu_res = -1, loc_gpu_hits = -1;
 static GLint loc_gpu_game0 = -1, loc_gpu_game1 = -1;
@@ -670,6 +670,19 @@ static void init_gl(void)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glUniform1i(loc_tex, 0);
+
+    glGenTextures(1, &hit_tex);
+    glBindTexture(GL_TEXTURE_2D, hit_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    {
+        uint8_t zero[16 * 16 * 4];
+        memset(zero, 0, sizeof(zero));
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, zero);
+    }
 
     /* Link the same fullscreen draw with the procedural image pass. The GLES
      * backend compiles it for V3D when supported; draw-time probing below keeps
@@ -815,9 +828,25 @@ static int render_gpu(void)
             gpu_hits[y * BRICK_CX + x] = (*g_curr)[y + 1][x][1];
 
     glUseProgram(gpu_program);
+    uint8_t hb[16 * 16 * 4];
+    memset(hb, 0, sizeof(hb));
+    for (int i = 0; i < BRICK_CX * BRICK_CY; ++i) {
+        float qf = (gpu_hits[i] + 1.0f) * 512.0f + 0.5f;
+        if (qf < 0.0f) qf = 0.0f;
+        if (qf > 16777215.0f) qf = 16777215.0f;
+        uint32_t q = (uint32_t)qf;
+        hb[i * 4 + 0] = (uint8_t)(q & 255u);
+        hb[i * 4 + 1] = (uint8_t)((q >> 8) & 255u);
+        hb[i * 4 + 2] = (uint8_t)((q >> 16) & 255u);
+        hb[i * 4 + 3] = 255;
+    }
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, hit_tex);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 16, 16, GL_RGBA,
+                    GL_UNSIGNED_BYTE, hb);
     glUniform1f(loc_gpu_time, g_time);
     glUniform3f(loc_gpu_res, (float)width, (float)height, 1.0f);
-    glUniform1fv(loc_gpu_hits, BRICK_CX * BRICK_CY, gpu_hits);
+    glUniform1i(loc_gpu_hits, 0);
     glUniform4f(loc_gpu_game0, (*g_curr)[0][0][0], (*g_curr)[0][0][1],
                 (*g_curr)[0][1][0], (*g_curr)[0][2][0]);
     glUniform4f(loc_gpu_game1, (*g_curr)[0][3][0], (*g_curr)[0][4][0],
