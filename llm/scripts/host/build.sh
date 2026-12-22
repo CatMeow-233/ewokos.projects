@@ -14,6 +14,7 @@
 #   sim 專用：HOST_SIM_IMAGE＝glue（預設，主機接合層 kuda/backends/sim_host/sim_image_host.c）
 #             或 bsp（主倉庫 hardwares 子模組裡機器 BSP 的 image.c；沒有檢出就停止）
 #   cuda 專用：CUDA_HOME CUDA_INC CUDA_LINK（設成空字串＝不連結 libcuda）、
+#              KUDA_CUDA_IMPL＝c（預設，C 轉接層）或 rust（Rust 轉接層 llm/experimental/rust/kuda-cuda）、
 #              CUDA_MOCK=1（沒有 CUDA Toolkit 時改用 B1 測試的假驅動，只用來檢查編譯與連結）
 #
 # 相對路徑的 OUT_DIR、EXTRA_SRCS、CUDA_INC 以「執行這支腳本時的目前目錄」為準
@@ -64,6 +65,10 @@ done
 host_require_sys || exit 1
 
 mkdir -p "$OUT_DIR"
+if [ "$FLAVOUR" = cuda ] && [ "$KUDA_CUDA_IMPL" = rust ]; then
+    echo "== 建置 Rust 轉接層（KUDA_CUDA_IMPL=rust，取代 kuda/backends/cuda_driver_b1 的 C 轉接層）=="
+    host_build_rust_shim "$(cd "$OUT_DIR" && pwd)/kuda_cuda_rs" || exit 1
+fi
 
 # 引擎、分詞器、GGUF（含 quant.c）、後端，以及伺服器需要的 tinyjson 與小型墊片。
 # 順序和以前的 build_linux_5090.sh 一樣：引擎、後端、系統庫、EXTRA_SRCS。

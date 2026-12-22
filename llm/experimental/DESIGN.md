@@ -18,9 +18,9 @@
 | 主機腳本的選項、環境變數、結束碼；合併上游之後怎麼做 | [llm/scripts/README.md](../scripts/README.md) |
 | 接手維護的人先看的摘要 | [CLAUDE.md](../../CLAUDE.md) |
 
-**未在 RTX 5090 上驗證。** 這裡沒有 GPU、沒有 nvcc、沒有 CUDA SDK。下面所有「測試斷言」都只在
-CPU 模擬器（libkuda 的 CPU sim）或 B1 測試用的假驅動上跑過；核心只以 C 對應版本（C twin）編譯過，
-並用 clang 編成 PTX 做參數版面檢查；這裡沒有產生過任何 cubin。
+**未在 RTX 5090 上驗證。** 這裡沒有 GPU。下面所有「測試斷言」都只在 CPU 模擬器（libkuda 的 CPU sim）或
+B1 測試用的假驅動上跑過；執行過的核心只有 C 對應版本（C twin）。閘門用 clang 把實驗核心編成 PTX 做參數版面檢查；
+另外用真的 nvcc 13.5.79 把全部核心編成過 sm_120 的 cubin（不在閘門裡，也沒有執行過）。
 
 ---
 
@@ -57,7 +57,7 @@ CPU 模擬器（libkuda 的 CPU sim）或 B1 測試用的假驅動上跑過；�
   CFLAGS_EXTRA EXTRA_SRCS`、同樣的產出 `llm/build/linux_5090/{llm,llm_server}`、同樣的前置檢查、
   訊息與結束碼）、`sh kuda/backends/cuda_driver_b1/tests/run_selfcheck.sh`。
 - **C3. 需要真顯卡才能確認的事，一律標成「待 RTX 5090 實測」，不當成量測結果。**
-  原因：這裡沒有顯卡也沒有 nvcc，只能在 CPU 模擬器或假驅動上驗證；把模擬結果寫成實測會誤導
+  原因：這裡沒有顯卡，只能在 CPU 模擬器或假驅動上驗證；把模擬結果寫成實測會誤導
   拿到卡的人。
 - **C4. 建置產物只放在 `llm/build/**`（或呼叫者指定的目錄），不寫進受版本控制的路徑。**
   原因：根目錄的 `.gitignore` 用 `**/build/*` 擋掉 `build/` 底下的東西；寫到別處就會弄髒檢出。
@@ -349,7 +349,8 @@ libkuda 的核心透過 BSP 掛鉤 `kuda_sim_module_load_image` 載入二進位�
 - 結束碼：0 有 `ops.cubin`；1 有必備核心編不過；2 工具鏈或輸出目錄、原始檔目錄、`ops_all.cu` 有問題；
   3 必備核心逐檔都過但合併失敗。結束碼 1 或 3 時不留 `ops.cubin`。
 
-這支腳本在這裡只用假的 nvcc 跑過（B1 自檢 [7]），從來沒有用真的 nvcc 跑過。
+B1 自檢 [7] 用假的 nvcc 測這支腳本的流程。用真的 nvcc 13.5.79 也跑過：結束碼 0，56 個穩定核心檔與 8 個實驗核心檔全部通過；
+產生的 cubin 沒有在顯卡上執行過。
 
 ### 1.7 API 鎖：`llm/scripts/host/api_lock.sh`
 
@@ -406,7 +407,7 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh
 EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --cc clang
 ```
 
-依序跑六項，每項的完整輸出存在 `<輸出目錄>/<項目>.log`，最後印總表：
+依序跑七項，每項的完整輸出存在 `<輸出目錄>/<項目>.log`，最後印總表：
 
 | 項目 | 內容 |
 | --- | --- |
@@ -416,6 +417,7 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --cc clang
 | `api` | API 鎖（1.7），加上 `--selftest` |
 | `x` | 實驗層全部測試 `llm/experimental/tests/run.sh`（2.4） |
 | `abi` | 實驗核心的參數版面檢查 `kuda/experimental/ops/tests/abi_check.sh`（2.2） |
+| `rust` | Rust 工作區的測試 `llm/experimental/rust/tests/run.sh`（`fnet` 與 `kuda-cuda`）；沒有 cargo 時略過 |
 
 **每一項的狀態**：
 

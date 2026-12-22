@@ -9,15 +9,18 @@ ewokos 主倉庫檢出。
 - **RTX 5090 路線（路線 B1）**：`kuda/backends/cuda_driver_b1/` 是一層轉接，在連結時取代 libkuda，把 llm
   用到的 24 個 `ku*` 函式轉給 NVIDIA 官方的 CUDA Driver API。sm_120 核心用
   `kuda/scripts/build_cubins_sm120.sh` 編，真顯卡版 `llm` 用 `llm/scripts/build_linux_5090.sh` 建置。
-  **未在 RTX 5090 上驗證**：轉接層只在假驅動上測過，這裡沒有產生過任何 cubin。
-- **主機閘門**：`llm/scripts/check_host.sh` 一次跑完六項離線檢查（B1 自檢、模擬自我測試與基準、模擬器
-  映像載入、API 鎖、實驗層測試、實驗核心 ABI）。不需要顯卡，也不需要 CUDA Toolkit。
+  **未在 RTX 5090 上驗證**：轉接層只在假驅動上執行過；核心用真的 nvcc 13.5.79 編過（全部編得成 sm_120），沒有在顯卡上執行過。
+- **主機閘門**：`llm/scripts/check_host.sh` 一次跑完七項離線檢查（B1 自檢、模擬自我測試與基準、模擬器
+  映像載入、API 鎖、實驗層測試、實驗核心 ABI、Rust 工作區）。不需要顯卡，也不需要 CUDA Toolkit。
 - **實驗層**：`llm/experimental/` 與 `kuda/experimental/`。三個訓練用的演算法（RMSNorm 權重折疊、分塊
   交叉熵、top-K 加尾桶的 KL 蒸餾損失）與它們的實驗核心模組 `ops_x`。只新增，不改穩定版的行為與 API。
   另有兩個只用 C 標準函式庫的自足模組：`llm/experimental/formula/`（無分支分段稀疏公式網路，工具 `fnetc`，
   Python 橋接 `formula/py/fnetpy.py`）與 `llm/experimental/ceql/`（CEQL 基底，只有基底，沒有樹狀執行器與訓練器）。
   兩個都是照公式寫的參考實作，沒有附訓練好的模型、訓練器或模型轉換器；見 [llm/experimental/README.md](llm/experimental/README.md) 4.5、4.6。
   模組的命令列工具放在 `llm/experimental/<模組>/bin/<工具>.c`，同樣靠慣例建置。
+- **Rust 工作區**：`llm/experimental/rust/`，兩個不依賴外部套件的 crate。`fnet` 是 formula 模組的 SIMD 執行環境（和 C 版逐位元相同）；
+  `kuda-cuda` 是 B1 轉接層的 Rust 版，多一個把整串發射併成少數幾次 `cuGraphLaunch` 的模式，建置時用 `KUDA_CUDA_IMPL=rust` 選用，
+  預設仍是 C 版。見 [llm/experimental/rust/README.md](llm/experimental/rust/README.md)。
 
 ## 檔案歸屬
 
@@ -58,6 +61,7 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --cc clang
 - `x` 的「部分略過」通常是一列 `test_<模組>_skips`：模組測試有小項因為主機缺東西沒跑（`formula` 要 3.8 以上的
   `python3` 與 numpy、C++ 編譯器、能產生 AArch64 組語的 clang 等）。在缺這些的主機上這是預期的，但那些項目沒檢查到；
   提交前要在東西齊全的主機上看到 `結果：全部通過`。細節見 [llm/experimental/README.md](llm/experimental/README.md) 3.3。
+- `rust` 需要 cargo（含 clippy 與 `aarch64-unknown-linux-gnu` 目標）；沒有 cargo 時整項略過。
 - 不要用 `--skip` 讓閘門變綠。
 - 改過的 shell 腳本用 `dash -n <腳本>` 檢查語法。
 - `git status` 不應出現建置產物：它們只能在 `llm/build/` 底下（git 不追蹤）。`fnetpy.py` 一律用 `python3 -B` 執行
@@ -96,7 +100,7 @@ fork 的哪個檔要跟著改），修 fork 的檔，再做產生的檔的步驟
 
 ## 寫結果時的誠實規則
 
-- 這裡沒有 GPU、沒有 nvcc、沒有 CUDA SDK。沒在真顯卡上跑過的事，一律寫「未在 RTX 5090 上驗證」；
+- 這裡沒有 GPU。沒在真顯卡上跑過的事，一律寫「未在 RTX 5090 上驗證」；
   真顯卡的速度、記憶體、每秒 token 數，在有人實測之前寫「待 RTX 5090 實測」。
 - 只引用量到的數字，並附上產生它的指令。模擬器與假驅動上的數字不是顯卡的結果。
 - 尾桶 KL 是把老師與學生都併成 K+1 個結果（K 個保留的 token 加一個尾桶）之後的精確 KL，是完整詞彙 KL 的

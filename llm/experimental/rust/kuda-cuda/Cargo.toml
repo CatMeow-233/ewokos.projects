@@ -1,0 +1,22 @@
+[package]
+name = "kuda-cuda"
+version = "0.1.0"
+edition = "2021"
+# Oldest toolchain the code is written for: std::sync::OnceLock (1.70) and
+# const Mutex::new (1.63).  Only 1.97 was actually used to build and test.
+rust-version = "1.70"
+publish = false
+description = "Drop-in replacement of the RTX 5090 C shim: ku* on the CUDA Driver API, direct or graph-batched"
+
+[lib]
+name = "kuda_cuda"
+path = "src/lib.rs"
+# staticlib: linked into llm in place of the C shim; rlib: for cargo test.
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = []
+# Reverse checks only: KUDA_RS_FAULT=<name> deliberately breaks one rule.
+fault-inject = []
+
+[dependencies]

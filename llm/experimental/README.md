@@ -22,7 +22,7 @@
 - **路線 B1**（真顯卡版）：在連結時把 libkuda 的 `ku*` 函式換成呼叫 NVIDIA 官方 CUDA Driver API 的轉接層
   （`kuda/backends/cuda_driver_b1/`），RTX 5090 走這條路。它的測試用一個「假驅動」代替真的 libcuda，
   假驅動的核心什麼都不做。見 [kuda/backends/README.md](../../kuda/backends/README.md)。
-- **總檢查**：`llm/scripts/check_host.sh`，一次跑完全部離線檢查（步驟 `b1 selftest simimg api x abi`）。
+- **總檢查**：`llm/scripts/check_host.sh`，一次跑完全部離線檢查（步驟 `b1 selftest simimg api x abi rust`）。
 
 ---
 
@@ -104,6 +104,9 @@ llm/experimental/
   ceql/include/ceql.h         ceql 模組的介面（CEQL_API_VERSION；導數、定義域、精度）
   ceql/src/ceql.c             CEQL 基底（只用 C 標準函式庫與 libm）
   ceql/tests/test_ceql.c      ceql 模組的測試
+  rust/fnet/                  formula 模組的 Rust 執行環境（SIMD、批次；和 C 版逐位元相同）
+  rust/kuda-cuda/             B1 轉接層的 Rust 版（KUDA_CUDA_IMPL=rust 選用）
+  rust/tests/run.sh           兩個 crate 的全部測試（總檢查的 rust 步驟；見 rust/README.md）
   tests/run.sh                建置並執行全部實驗測試
   tests/test_*.c              測試程式（見 3.3）
   tests/mksyn.c               寫出合成模型的小工具（測試與範例用）
@@ -231,7 +234,7 @@ sh llm/experimental/tests/run.sh
 
 `llm/scripts/check_host.sh` 的 `x` 步驟就是執行 `tests/run.sh`，建置目錄是 `<CHECK_HOST_OUT>/x_work`；
 執行前它會清掉 `LLMX_NO_WRAP`（並印出注意），所以總檢查一定跑完整的 `test_dev`。
-`abi` 步驟執行 `kuda/experimental/ops/tests/abi_check.sh`。
+`abi` 步驟執行 `kuda/experimental/ops/tests/abi_check.sh`，`rust` 步驟執行 `rust/tests/run.sh`（不屬於 `x`）。
 
 ```sh
 EWOKOS_SYS=<主倉庫>/system CHECK_HOST_OUT=llm/build/check_host sh llm/scripts/check_host.sh
@@ -1019,7 +1022,7 @@ clang 在預設與 `-ffp-contract=fast-honor-pragmas` 下遵守，但 clang 的 
 穩定版的上機步驟（驅動、`llm` 本身）見 [README_5090.md](../../kuda/backends/cuda_driver_b1/README_5090.md)。
 
 1. 產生核心檔。穩定版寫到 `kuda/cubin/sm_120/ops.cubin`，實驗模組寫到 `llm/build/cubin_sm_120/ops_x.cubin`
-   （實驗模組編不過不影響結束碼，摘要裡另外回報）。這支腳本只用假的 nvcc 測過流程，沒有用真的 nvcc 跑過：
+   （實驗模組編不過不影響結束碼，摘要裡另外回報）。用 nvcc 13.5.79 跑過，全部通過；產生的檔沒有在顯卡上執行過：
 
    ```sh
    sh kuda/scripts/build_cubins_sm120.sh
@@ -1198,7 +1201,8 @@ clang 在預設與 `-ffp-contract=fast-honor-pragmas` 下遵守，但 clang 的 
 - **核心參數的位移只有間接檢查。** `sim_xkernels.c` 裡每個核心的參數解包位移是手寫的。
   `abi_check.sh` 只比對 clang（sm_90）產生的 PTX 參數寬度和描述表的 `param_size[]`；位移本身只由
   `test_xkernels` 在模擬器上間接驗證（位移錯了結果就錯），而且只對有數值測試的核心有效：沒有數值測試的核心
-  位移寫錯也不會被發現。nvcc 為 sm_120 產生的版面沒有被比對過。
+  位移寫錯也不會被發現。nvcc 13.5.79 為 sm_120 產生的參數大小與位移（cubin 裡的 `KPARAM_INFO`）和描述表比對過一次：
+  8 個實驗核心與 82 個有 C 對應版本的穩定核心都相同。那是一次性的檢查，不在閘門裡。
 - **實驗核心模組是全有或全無。** `build_cubins_sm120.sh` 把全部實驗核心合成一個 `ops_x_all.cu` 編譯，
   這一步失敗就不產生 `ops_x.cubin`（不會拿掉某個核心再試）；`llmx_dev_open` 找不到 8 個核心中的任何一個就失敗。
   一個壞核心會讓全部裝置路徑都不能用。

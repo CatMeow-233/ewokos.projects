@@ -38,7 +38,7 @@ ewokos 主倉庫檢出；projects 是它的子模組時，`system/` 就在 proje
 
 | 檔案 | 歸屬 | 用途 |
 | --- | --- | --- |
-| `check_host.sh` | fork | 一次跑完六項離線檢查（第 2 節） |
+| `check_host.sh` | fork | 一次跑完七項離線檢查（第 2 節） |
 | `build_linux_5090.sh` | fork | 在裝了 NVIDIA 官方驅動的 Linux 上建置真顯卡版 `llm` 與 `llm_server`（見 [README_5090.md](../../kuda/backends/cuda_driver_b1/README_5090.md)） |
 | `host/targets.sh` | fork | 主機建置唯一的原始檔與旗標清單（第 3 節） |
 | `host/build.sh` | fork | 建置模擬版或真顯卡版的 `llm`、`llm_server`（第 3 節） |
@@ -74,7 +74,7 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --cc clang
 另有別的工作，負載平均從個位數變到 80 左右。合併之前約 100 秒。也可以把四組項目分開同時跑（`--only b1`、`--only selftest`、
 `--only simimg,api,abi`、`--only x`，各用自己的 `CHECK_HOST_OUT`，2.7），2.6 的秒數就是這樣量的（負載平均約 70 到 125，所以比較慢）。
 
-### 2.1 六個項目
+### 2.1 七個項目
 
 依序執行。每一項的完整輸出存在 `<輸出目錄>/<項目>.log`。
 
@@ -86,6 +86,7 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --cc clang
 | `api` | `llm/scripts/host/api_lock.sh`，再跑 `api_lock.sh --selftest` | 只要 sh 與 awk | 不會略過 |
 | `x` | `llm/experimental/tests/run.sh --cc <編譯器>`：實驗層的全部測試 | C 編譯器；用到穩定版 CLI 的小項（test_ext、test_e2e、smoke、cuda_mock 的一小項）需要 `system/`。`test_formula` 的一部分小檢查另外需要 PATH 上的 `python3`（3.8 以上，部分要 numpy）、C++ 編譯器（`c++`、`g++` 或 `clang++`）與 `clang`；缺了只略過那些小檢查（2.8） | `llm/experimental` 整個不存在。小項略過時算「部分略過」 |
 | `abi` | `kuda/experimental/ops/tests/abi_check.sh`：實驗核心的參數版面檢查 | 支援 CUDA 的 clang | `kuda/experimental` 整個不存在，或 clang 不能編 CUDA |
+| `rust` | `llm/experimental/rust/tests/run.sh --cc <編譯器>`：`fnet`（和 C 的 fnetc 差分比對）與 `kuda-cuda`（B1 轉接層的 Rust 版，對會執行的假驅動和 C 版比對） | cargo、C 編譯器、binutils；引擎的比對需要 `system/`；clippy、rustup 的 `aarch64-unknown-linux-gnu` 目標；`CUDA_INC` 指到真的 `cuda.h` 時多一項比對 | `llm/experimental/rust` 整個不存在，或沒有 cargo。缺 clippy、AArch64 目標或 `system/` 時算「部分略過」 |
 
 目錄還在、裡面的測試腳本卻不見了（例如 `llm/experimental` 在、`llm/experimental/tests/run.sh` 不在），
 算「失敗」，不是「略過」。
@@ -99,7 +100,7 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --cc clang
 | `--cc <編譯器>` | 指定 C 編譯器，等同 `CC=<編譯器>`；預設 `cc` |
 | `--image-fill` | selftest 只跑讀核心檔的補齊模式（比 `selftest_sim.fill.baseline`），傳給 `selftest_sim.sh` |
 | `--image-strict` | selftest 只跑嚴格模式（讀核心檔，不補也不拿；比 `selftest_sim.baseline`），傳給 `selftest_sim.sh`。和 `--image-fill` 只能選一個（結束碼 2）。合併上游 `f79e78c` 之後這一項一定失敗：嚴格模式在 `qwen3 F32` 之後中止（`kuLaunchKernel(...) -> named item not found`，原因在上游，4.1），又是和描述表模式的基準比；只用來查問題 |
-| `--list` | 印出六個項目的名稱後結束 |
+| `--list` | 印出七個項目的名稱後結束 |
 | `-h`、`--help` | 印出腳本開頭的說明 |
 
 不認得的項目名稱（例如 `--only foo`）是用法錯誤，結束碼 2。
@@ -113,6 +114,7 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --cc clang
 | `CHECK_HOST_STEP_TIMEOUT` | `3600` | 每一項的時間上限（秒）；`0` 表示不設上限。超過的項目列為失敗。沒有 `timeout` 指令時不設上限。不是非負整數時結束碼 2 |
 | `CC` | `cc` | C 編譯器；`--cc` 優先 |
 | `LLMX_NO_WRAP` | 不設定 | 閘門不用它：跑 `x` 之前如果有設定，會清掉並印一行 `注意  已清掉環境變數 LLMX_NO_WRAP（原本是「…」）…`，因為它會讓 test_dev 少跑錯誤注入與記憶體帳目的檢查 |
+| `CUDA_INC`、`CUDA_HOME` | 不設定 | 只有 `rust` 用：找得到真的 `cuda.h` 時多一項比對（Rust 版轉接層手寫的宣告）。其他項目一律用假驅動的標頭，不受影響 |
 
 projects、`system/` 與輸出目錄的路徑都不能含空白（結束碼 2）。
 
@@ -136,7 +138,7 @@ projects、`system/` 與輸出目錄的路徑都不能含空白（結束碼 2）
 
 | 最後一行 | 意思 | 結束碼 |
 | --- | --- | --- |
-| `結果：全部通過` | 六項都跑了而且都通過，沒有略過、部分略過、未執行或已接受的例外。只有這一種是乾淨的全綠 | 0 |
+| `結果：全部通過` | 七項都跑了而且都通過，沒有略過、部分略過、未執行或已接受的例外。只有這一種是乾淨的全綠 | 0 |
 | `結果：通過（<…>）` | 沒有失敗。括號裡依序列出有的部分，以「；」分隔：`N 項略過`、`N 項部分略過：<項目>`、`N 項未執行：<項目>`、`N 項用了已接受的例外：selftest` | 0 |
 | `結果：有 N 項失敗（記錄在 <輸出目錄>）` | 至少一項失敗 | 1 |
 | （沒有總表） | 用法錯誤、路徑含空白、輸出目錄無法建立、`CHECK_HOST_STEP_TIMEOUT` 不是非負整數、`--only`／`--skip` 沒選到任何項目、腳本所在的位置不是 projects 檢出（例如經由符號連結或複製到別處執行） | 2 |
@@ -149,8 +151,9 @@ projects、`system/` 與輸出目錄的路徑都不能含空白（結束碼 2）
 | fork 的樹，`EWOKOS_SYS` 指向不存在的目錄 | `結果：通過（1 項略過；2 項部分略過：b1 x）`（合併之前是 `1 項部分略過：b1`：現在的穩定版 CLI 需要 `system/`，x 也有三列略過） |
 | 基準裡有已接受的中止時 | `結果：通過（1 項用了已接受的例外：selftest）` |
 | fork 的樹，有 `system/`，PATH 上沒有 `python3` | `結果：通過（1 項部分略過：x）` |
+| 沒有 cargo（其他都有） | `結果：通過（1 項略過）`（略過的是 rust） |
 | fork 的樹，有 `system/`，PATH 上沒有 `python3`、C++ 編譯器與 `clang` | `結果：通過（1 項略過；1 項部分略過：x）`（略過的是 abi） |
-| `--only b1` | `結果：通過（5 項未執行：selftest simimg api x abi）` |
+| `--only b1` | `結果：通過（6 項未執行：selftest simimg api x abi rust）` |
 | `--skip b1,x` | `結果：通過（2 項未執行：b1 x）` |
 | `CHECK_HOST_STEP_TIMEOUT=3 … --only b1,api` | `結果：有 2 項失敗（記錄在 <輸出目錄>）`；兩列的說明都是 `超過時間上限 3 秒（CHECK_HOST_STEP_TIMEOUT），被中止；記錄：…` |
 
@@ -216,6 +219,7 @@ CHECK_HOST_OUT=llm/build/check_clang sh llm/scripts/check_host.sh --cc clang
 | `simimg` | `simimg.log` 的 `FAIL` 行 | 改了 `kuda/backends/sim_host/sim_image_host.c`，或上游換了核心檔、改了核心載入映像的方式（6.4） |
 | `api` | `api.log` 裡「失敗」後面列出的項目 | 穩定標頭的項目被改動或移除（第 5 節） |
 | `x` | `x.log` 的總表與 `FAIL` 行；有失敗時建置與執行目錄 `<輸出目錄>/x_work` 留著，每一列的記錄在 `x_work/logs/<列>.log` | 見下面的「x 的失敗列與略過列」與 [llm/experimental/README.md](../experimental/README.md) |
+| `rust` | `rust.log` 裡標了「失敗」的行；失敗時建置與執行目錄 `rust_work` 留著 | 改了 formula 的 C 程式卻沒有同步 `rust/fnet`（差分比對不同）；B1 的 C 轉接層或上游引擎多用了 `ku*` 函式（公開符號不是那 24 個、或引擎缺符號）；結構或簽名和真的 `cuda.h` 不一致 |
 | `abi` | `abi.log` | 實驗核心的參數寬度和描述表不一致、manifest 少一行、檔名不合規則；見 [kuda/experimental/README.md](../../kuda/experimental/README.md)。沒有支援 CUDA 的 `clang` 時這一項是「略過」（`略過：找不到 clang（clang），無法離線檢查 PTX 參數版面。`） |
 
 **x 的失敗列與略過列。** 實驗模組（`llm/experimental/<模組>/`）照慣例被建置與測試，所以 x 的總表除了固定的

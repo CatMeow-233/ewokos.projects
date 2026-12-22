@@ -1,0 +1,17 @@
+[package]
+name = "fnet"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+description = "Runtime for the formula networks of llm/experimental/formula (fnet.h)"
+publish = false
+build = "build.rs"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "fnet-rs"
+path = "src/bin/fnet-rs.rs"
+
+[dependencies]

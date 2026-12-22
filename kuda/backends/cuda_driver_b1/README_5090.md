@@ -5,8 +5,9 @@
 不經 libkuda 的核心，不需要 EwokOS，也不需要自己寫顯卡驅動。
 兩個主機後端（這個轉接層與模擬器的映像載入）的總覽在 [kuda/backends/README.md](../README.md)。
 
-**目前的狀態：程式寫完，只在沒有顯卡的 Linux 主機上用假驅動與假 nvcc 驗證過，未在 RTX 5090 上驗證。**
-沒有用真的 nvcc 編過任何核心，這個目錄裡也沒有任何 sm_120 的核心檔。
+**目前的狀態：程式寫完，只在沒有顯卡的 Linux 主機上驗證過，未在 RTX 5090 上驗證。** 執行只在假驅動上做過；
+編譯用真的 CUDA 13.5 做過（NVIDIA 的 nvcc 13.5.79 與 `cuda.h`）：全部核心都編得成 sm_120，轉接層以 `-Werror` 對真標頭編譯通過
+（見「待真機驗證」第 1、2、7、9 點）。這個目錄裡沒有任何 sm_120 的核心檔，要自己編（步驟 1）。
 哪些已經驗證、哪些要等真機，見「本機自檢」與「待真機驗證」兩節。
 
 以下指令都在 `projects/` 目錄下執行。`<主倉庫>` 是 ewokos 主倉庫的檢出（`projects` 是它的子模組）。
@@ -19,8 +20,8 @@
 EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh
 ```
 
-它依序跑六項：b1（這個目錄的本機自檢）、selftest（CPU 模擬自我測試與基準比對）、simimg（模擬器的映像載入）、
-api（穩定標頭的 API 鎖）、x（實驗層的測試）、abi（實驗核心的參數版面）。
+它依序跑七項：b1（這個目錄的本機自檢）、selftest（CPU 模擬自我測試與基準比對）、simimg（模擬器的映像載入）、
+api（穩定標頭的 API 鎖）、x（實驗層的測試）、abi（實驗核心的參數版面）、rust（Rust 工作區，沒有 cargo 時略過）。
 合併上游 `f79e78c` 之後要十幾分鐘以上（selftest 把上游完整的自我測試跑兩次；量到的秒數見
 [llm/scripts/README.md](../../../llm/scripts/README.md) 第 2 節）。最後一行要是 `結果：全部通過`，結束碼 0。
 選項、輸出目錄、各種最後一行的意思也在那份文件。
@@ -108,6 +109,11 @@ sh llm/scripts/build_linux_5090.sh
 | `OUT_DIR` | `llm/build/linux_5090` | 輸出目錄 |
 | `CFLAGS_EXTRA` | 空 | 額外的編譯參數 |
 | `EXTRA_SRCS` | 空 | 額外一起編譯的原始檔（本機自檢用來換成假驅動，平常不用） |
+| `KUDA_CUDA_IMPL` | `c` | 轉接層的版本。`rust` 改用 [llm/experimental/rust/kuda-cuda](../../../llm/experimental/rust/kuda-cuda/README.md)（實驗性，需要 cargo）：建置前先拿 `$CUDA_INC/cuda.h` 核對它手寫的宣告，不一致就停；執行時才載入 `libcuda.so.1`，所以不用 `CUDA_LINK` |
+
+Rust 版在執行時用 `KUDA_RS_MODE=graph` 打開批次模式：重複的發射序列建成一次 CUDA graph，之後每個 token 只更新引數有變的節點、
+再送出一次。在會執行的假驅動上，一個 16 層的合成模型每個 token 的驅動呼叫從 134.0 次變成 34.6 次（`llm/experimental/rust/kuda-cuda/tests/run.sh` 第 [6] 步的計數，不是速度）；
+真卡上有沒有變快待 RTX 5090 實測，做法見那份 README 第 6 節。不設時（`direct`）呼叫的驅動函式和 C 版完全相同。
 
 實際的原始檔清單與編譯參數在 `llm/scripts/host/targets.sh`，這支腳本做完檢查後轉呼叫 `llm/scripts/host/build.sh cuda`。
 
@@ -425,10 +431,11 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
 
 這些在沒有 RTX 5090 的機器上無法確認：
 
-1. **核心能不能編成 sm_120**，尤其是 `q4k_gemv.cu`（必備）與 `q6k_gemv.cu` 的行內 PTX 整數張量核心指令：
-   `mma.sync.aligned.m16n8k64` 的 4 位元（`u4.s4`）與 `m16n8k32` 的 8 位元（`s8`、`u8.s8`）。ptxas 不接受或改用模擬時，
-   步驟 1 以結束碼 1 停下，或核心變慢。步驟 1 會回答。
-2. **各 `.cu` 檔能不能單獨編譯**。試編腳本逐檔編譯時，先引入清單寫的相依檔；如果某個檔其實還依賴別的檔，逐檔會顯示失敗，但合併的結果才算數（腳本已經這樣處理）。
+1. **核心在 sm_120 上跑得多快**。編譯這一半已經有答案：nvcc 13.5.79 執行 `build_cubins_sm120.sh` 結束碼 0，必備 14、加速 32、
+   其他 7、純 GPU 3 個檔與實驗模組的 8 個檔全部通過，`ops.cubin` 有 89 個核心。但是反組譯顯示 sm_120 沒有原生的 `u4.s4` 矩陣指令：
+   ptxas 把 `mma.sync.aligned.m16n8k64` 的 4 位元形式換成呼叫一段用 `U8.S8` 指令做的副程式。`q4k_gemvr` 每處理一個
+   256 權重的區塊要呼叫它 8 次，所以 Q4_K 在這張卡上會比照 Orin 推算的慢；`q6k_gemv.cu` 的 8 位元形式是原生的。慢多少待 RTX 5090 實測。
+2. **各 `.cu` 檔能不能單獨編譯**：能，見第 1 點（nvcc 13.5.79）。別的 CUDA 版本沒有試過。
 3. **連結 `libcuda`**。預設的搜尋路徑是 `$CUDA_HOME/lib64/stubs` 與 `$CUDA_HOME/lib64`，實際位置依發行版而不同。
 4. **真的驅動的行為是否和假驅動模擬的一致**：預設 stream 上的同步複製是否確實等到先前的發射完成；跨執行緒 `cuCtxSetCurrent` 之後是否一切正常；
    核心出錯時回報的是不是 719（轉接層只改 719，見「719 的處理」）。
@@ -445,12 +452,15 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
    `attention_decode_gqa3_hd64` 從 24 個 warp 每次減 4，找 occupancy 回答至少 1 個區塊的大小（找不到就拒絕載入，
    `llm: GQA has no legal block size`）。待確認：官方驅動對超過限制的區塊大小是回答 0 個區塊（libkuda 與假驅動這樣做），還是回錯誤碼
    （引擎用 `CHECK` 包住，錯誤碼會讓載入停下）；沒有 occupancy 查詢的大區塊發射（`argmax_f32` 1024 個執行緒、`attention_decode_gqa`
-   在 hd=256 時 768 個執行緒）在 sm_120 的暫存器用量下會不會以資源不足失敗。有工具鏈時用 `nvcc -Xptxas -v` 看暫存器數。
+   在 hd=256 時 768 個執行緒）在 sm_120 的暫存器用量下會不會以資源不足失敗。nvcc 13.5.79 編出來的暫存器數（`cuobjdump -res-usage`）：
+   `q4k_gemvr` 66（所以引擎會用 512 個執行緒）、`q6k_gemvr` 70、`attention_decode_gqa3` 72、`attention_decode_gqa3_hd64` 64、
+   `attention_decode_gqa` 64、`argmax_f32` 40。以每個 SM 65536 個暫存器算，上面兩種大區塊都放得下（計算，沒有執行過）。
 8. **速度**。核心的區塊大小等常數是針對 Orin 的 GA10B 調的（例如 `llm.c` 的 `gemv_warp_cap`，合併後預設 512，可用環境變數
    `KUDA_GEMV_WARPS` 在 16 到 2048 之間改），5090 上需要重調。`idx_scores.cu`、`route_topk.cu` 用雙精度照主機的順序加總，
    消費級顯卡的 FP64 很慢。速度、記憶體、每秒 token 數都待 RTX 5090 實測。
-9. **對真的 CUDA 標頭編譯**。這裡的建置與連結都只對假的 `cuda.h` 做過；對真的 CUDA Toolkit 標頭與 libcuda 的完整建置還沒試過。
-   `cuda_bridge.c` 裡核對屬性編號的編譯期檢查，要等對真的 `<cuda.h>` 編譯時才真的比對到官方的數值。
+9. **連結真的 `libcuda`**。對真標頭的部分已經做過：`kuda_cuda.c` 與 `cuda_bridge.c` 用 gcc 13 與 clang 18、`-Wall -Wextra -Werror`
+   對 CUDA 13.5 的 `cuda.h` 編譯通過，`cuda_bridge.c` 核對屬性編號的編譯期檢查也因此真的比對過官方的數值；
+   `build_linux_5090.sh` 用同一份標頭建得出 `llm` 與 `llm_server`。這裡沒有 NVIDIA 驅動，連結用的是假的 `libcuda.so.1`。
 
 ## 已知限制
 

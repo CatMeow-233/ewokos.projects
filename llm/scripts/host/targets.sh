@@ -27,6 +27,15 @@
 #                the backend sources.  Equivalent to the explicit form used by
 #                kuda/backends/cuda_driver_b1/tests/run_selfcheck.sh [6]:
 #                  CUDA_INC=$B1/tests/mock_cuda CUDA_LINK= EXTRA_SRCS=$B1/tests/mock_cuda/mock_cuda.c
+#   KUDA_CUDA_IMPL which B1 shim the cuda flavour links:
+#                  c     (default; also when unset or empty) the C shim
+#                        kuda/backends/cuda_driver_b1/{kuda_cuda.c,cuda_bridge.c}.
+#                  rust  the Rust layer llm/experimental/rust/kuda-cuda, opt-in.
+#                        build.sh packs it into $KUDA_CUDA_RS_LIB first
+#                        (host_build_rust_shim).  It opens libcuda.so.1 at run
+#                        time, so CUDA_LINK is not used; CUDA_MOCK=1 cannot be
+#                        combined with it (the mock is linked, not dlopen'ed).
+#                  Any other value: sourcing fails (return 1, reason on stderr).
 #   HOST_SIM_IMAGE which binary image parser the sim links (SRC_KUDA_SIM):
 #                  glue  (default; also when unset or empty) the gated host
 #                        glue kuda/backends/sim_host/sim_image_host.c (fill
@@ -101,7 +110,8 @@
 #                        __threadfence/__syncthreads), clang at compile time
 #                        (implicit declaration).  Listed by hand below.
 #           SRC_KUDA_CUDA kuda/backends/cuda_driver_b1/{kuda_cuda.c,cuda_bridge.c}
-#                        (+ mock_cuda.c when CUDA_MOCK=1)
+#                        (+ mock_cuda.c when CUDA_MOCK=1); empty with
+#                        KUDA_CUDA_IMPL=rust
 #           SRC_X_KERNELS_SIM kuda/experimental/ops/x_*.cu + sim_xkernels.c
 #           SRC_X_ENGINE llm/experimental/engine/llm_ext_unit.c (replaces SRC_ENGINE)
 #           SRC_X_SPEED  llm/experimental/speed/src/*.c
@@ -145,6 +155,11 @@
 #                              HOST_LINK    = libs for the final link
 #                                             (cuda: $CUDA_LINK -lm -lpthread)
 #                            returns 1 on an unknown flavour.
+#   host_build_rust_shim <dir>  only for KUDA_CUDA_IMPL=rust: checks the
+#                            layer's declarations against $CUDA_INC/cuda.h
+#                            (compile only), builds and packs it into <dir>,
+#                            and appends the archive to HOST_LINK.  Call it
+#                            after host_select.  Messages go to stderr.
 #   host_obj_name <src>      prints the object file name used for <src>
 #                            (path relative to PROJS / system dir, '/' -> '_',
 #                            extension kept: unique per source).
@@ -191,6 +206,21 @@ else
     # "-" rather than ":-": an EMPTY CUDA_LINK is legal (mock driver link).
     CUDA_LINK=${CUDA_LINK--L$CUDA_HOME/lib64/stubs -L$CUDA_HOME/lib64 -lcuda}
 fi
+
+KUDA_CUDA_IMPL=${KUDA_CUDA_IMPL:-c}
+case $KUDA_CUDA_IMPL in
+    c) ;;
+    rust)
+        if [ "${CUDA_MOCK:-}" = 1 ]; then
+            echo "targets.sh：KUDA_CUDA_IMPL=rust 不能和 CUDA_MOCK=1 一起用（Rust 版在執行時才載入 libcuda；離線測試用 llm/experimental/rust/kuda-cuda/tests/run.sh）" >&2
+            return 1 2>/dev/null || exit 1
+        fi
+        ;;
+    *)
+        echo "targets.sh：不認得的 KUDA_CUDA_IMPL「$KUDA_CUDA_IMPL」（只有 c 或 rust；不設就是 c）" >&2
+        return 1 2>/dev/null || exit 1
+        ;;
+esac
 
 HOST_CFLAGS="-std=gnu99 $HOST_OPT -ffp-contract=off -Wall -Wextra"
 DEFS_SIM="-DKUDA_SIM -DLLM_HOST"
@@ -301,6 +331,7 @@ SRC_KUDA_CUDA="$HOST_B1/kuda_cuda.c $HOST_B1/cuda_bridge.c"
 if [ "${CUDA_MOCK:-}" = 1 ]; then
     SRC_KUDA_CUDA="$SRC_KUDA_CUDA $HOST_MOCK_DIR/mock_cuda.c"
 fi
+[ "$KUDA_CUDA_IMPL" != rust ] || SRC_KUDA_CUDA=
 
 # ---- experimental components (empty when absent) --------------------------
 SRC_X_KERNELS_SIM=$(host_list "$HOST_KUDA"/experimental/ops/x_*.cu "$HOST_KUDA/experimental/ops/sim_xkernels.c")
@@ -375,12 +406,38 @@ host_select() {
             HOST_INCS="$INC_LLM $INC_KUDA_CUDA $INC_SYS $INC_CUDA"
             HOST_BACKEND=$SRC_KUDA_CUDA
             HOST_LINK="$CUDA_LINK $HOST_LDLIBS"
+            # The archive itself is added by host_build_rust_shim.
+            [ "$KUDA_CUDA_IMPL" != rust ] || HOST_LINK="-ldl $HOST_LDLIBS"
             ;;
         *)
             echo "host_select：不認得的建置種類「${1:-}」（只有 sim 或 cuda）" >&2
             return 1
             ;;
     esac
+    return 0
+}
+
+host_build_rust_shim() {
+    _hr_dir=$1
+    _hr_crate=$HOST_LLM/experimental/rust/kuda-cuda
+    if [ ! -f "$_hr_crate/build_lib.sh" ]; then
+        echo "KUDA_CUDA_IMPL=rust：找不到 $_hr_crate/build_lib.sh" >&2
+        return 1
+    fi
+    if ! $CC -std=c11 -Wall -Werror -fsyntax-only "-I$CUDA_INC" "$_hr_crate/tests/c/check_cuda_h.c"; then
+        echo "KUDA_CUDA_IMPL=rust：$CUDA_INC/cuda.h 和 Rust 版手寫的宣告（$_hr_crate/src/sys.rs）不一致，停止建置。" >&2
+        echo "先用 C 轉接層（不設 KUDA_CUDA_IMPL），並把上面的錯誤訊息回報給維護者。" >&2
+        return 1
+    fi
+    sh "$_hr_crate/build_lib.sh" "$_hr_dir" > "$_hr_dir.log" 2>&1
+    _hr_rc=$?
+    if [ "$_hr_rc" -ne 0 ]; then
+        tail -20 "$_hr_dir.log" >&2
+        [ "$_hr_rc" -ne 4 ] ||
+            echo "KUDA_CUDA_IMPL=rust 需要 Rust 工具鏈（cargo）與 binutils；沒有時不設這個變數，用 C 轉接層。" >&2
+        return 1
+    fi
+    HOST_LINK="$_hr_dir/libkuda_cuda_rs.a -Wl,--gc-sections $HOST_LINK"
     return 0
 }
 

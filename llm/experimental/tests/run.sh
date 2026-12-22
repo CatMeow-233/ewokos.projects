@@ -506,7 +506,9 @@ T0=$(date +%s)
 if [ ! -f "$KUDA/backends/cuda_driver_b1/tests/mock_cuda/cuda.h" ]; then
     row cuda_mock 略過 - - 0 "找不到 B1 假驅動"
 else
-    if CUDA_MOCK=1 OUT_DIR=$M sh "$BUILD_SH" cuda >> "$CLOG" 2>&1; then
+    # A real toolkit named in the caller's environment must not replace the mock.
+    if (unset CUDA_HOME CUDA_INC CUDA_LINK KUDA_CUDA_IMPL
+        CUDA_MOCK=1 OUT_DIR=$M sh "$BUILD_SH" cuda) >> "$CLOG" 2>&1; then
         ck 1 "CUDA_MOCK=1 build.sh cuda：編譯與連結（只用轉接層的 ku* 函式）"
         MD=$W/run/cuda_mock
         mkdir -p "$MD"

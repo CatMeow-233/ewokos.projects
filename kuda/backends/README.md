@@ -45,9 +45,12 @@ CUDA_MOCK=1 sh llm/experimental/build.sh cuda      # 同上，但連結假驅動
 實驗層的 `formula`、`ceql` 兩個模組（與工具 `fnetc`）只在 CPU 上執行，不呼叫任何 `ku*` 函式，
 不需要這個轉接層；它們的測試在主機閘門的 `x` 步驟裡跑。
 
+另有一個 Rust 版 [llm/experimental/rust/kuda-cuda](../../llm/experimental/rust/kuda-cuda/README.md)：同樣的 24 個函式，建置時用
+`KUDA_CUDA_IMPL=rust` 選用，可以把整串發射併成少數幾次 `cuGraphLaunch`。預設仍是這個目錄的 C 版。
+
 ### 在這裡怎麼測
 
-這台主機沒有顯卡、沒有 nvcc、沒有 CUDA SDK。轉接層只對**假驅動**（`tests/mock_cuda/`）測過，
+這台主機沒有顯卡，也沒有 NVIDIA 驅動。轉接層只對**假驅動**（`tests/mock_cuda/`）執行過（對真的 CUDA 13.5 標頭編譯通過），
 **未在 RTX 5090 上驗證**。假驅動在兩件事上刻意比「什麼都放行」嚴格：沒有綁定 context 的執行緒呼叫會失敗；
 發射排在自己的 stream，讀回時若別條 stream 還有沒執行的發射就記錯。
 

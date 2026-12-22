@@ -50,7 +50,7 @@ case $SYS in
 esac
 MOCK="$TESTS/mock_cuda"
 # The mock's permissive mode is switched on for [8] only; all else runs strict.
-unset MOCK_CUDA_ANY_KERNEL MOCK_CUDA_STICKY_719_AT
+unset MOCK_CUDA_ANY_KERNEL MOCK_CUDA_STICKY_719_AT KUDA_CUDA_IMPL
 
 CC=${CC:-cc}
 # OWN_OUT=1: the scratch dir was created here by mktemp, so it is ours to

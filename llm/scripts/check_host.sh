@@ -22,12 +22,13 @@
 #   api       穩定版標頭的 API 鎖     llm/scripts/host/api_lock.sh（含 --selftest）
 #   x         實驗層全部測試          llm/experimental/tests/run.sh
 #   abi       實驗核心的參數版面檢查  kuda/experimental/ops/tests/abi_check.sh
+#   rust      Rust 工作區的全部測試    llm/experimental/rust/tests/run.sh（沒有 cargo 時略過）
 #
 # 每一項的完整輸出存在 <輸出目錄>/<項目>.log，建置與執行的暫存目錄也都在 <輸出目錄> 底下
 # （<項目>_work），最後印出總表。全部通過（略過、未執行不算失敗）時結束碼 0，有失敗時 1，
 # 用法錯誤（含路徑不合用）2。
 # 缺少前置條件的項目列為「略過」：例如沒有主倉庫的 system/ 目錄時，模擬自我測試略過，
-# B1 自檢裡需要它的小項也會各自略過；clang 不支援 CUDA 時 ABI 檢查略過；沒有實驗層
+# B1 自檢與 rust 裡需要它的小項也會各自略過；沒有 cargo 時 rust 略過；clang 不支援 CUDA 時 ABI 檢查略過；沒有實驗層
 # （llm/experimental 或 kuda/experimental 整個目錄不存在）時 x 或 abi 略過，但目錄還在、
 # 裡面的測試腳本不見了算失敗。simimg 也一樣：kuda/backends/sim_host 整個不存在才略過，
 # 它還在、tests/run.sh 卻不見了算失敗（那個腳本自己回報缺少前置條件時才略過）。
@@ -61,7 +62,7 @@ LLM=$PROJS/llm
 KUDA=$PROJS/kuda
 SYS=${EWOKOS_SYS:-$(dirname "$PROJS")/system}
 CH=${CHECK_HOST_OUT:-$LLM/build/check_host}
-ALL_STEPS="b1 selftest simimg api x abi"
+ALL_STEPS="b1 selftest simimg api x abi rust"
 SELFTEST_OPTS=
 
 usage_err() {
@@ -484,12 +485,42 @@ step_abi() {
     fi
 }
 
+# ---- rust -------------------------------------------------------------------------------
+step_rust() {
+    log=$CH/rust.log
+    : > "$log"
+    if [ ! -d "$LLM/experimental/rust" ]; then
+        row rust 略過 "$(elapsed)" "沒有 Rust 工作區（llm/experimental/rust 不存在）"
+        return
+    fi
+    if [ ! -f "$LLM/experimental/rust/tests/run.sh" ]; then
+        row rust 失敗 "$(elapsed)" "llm/experimental/rust 還在，但 llm/experimental/rust/tests/run.sh 不見了"
+        return
+    fi
+    rm -rf "$CH/rust_work"
+    RUST_TESTS_OUT=$CH/rust_work run_log "$log" sh "$LLM/experimental/rust/tests/run.sh" --cc "$CC"
+    rc=$?
+    timed_out rust "$log" && return
+    sum=$(grep '^rust: [0-9]* passed, [0-9]* failed, [0-9]* skipped$' "$log" | tail -1)
+    if [ "$rc" -eq 4 ]; then
+        row rust 略過 "$(elapsed)" "$(tail -1 "$log")"
+    elif [ "$rc" -eq 0 ] && [ -n "$sum" ]; then
+        row rust 通過 "$(elapsed)" "$sum"
+        case $sum in *" 0 skipped") ;; *) partly rust ;; esac
+        rm -rf "$CH/rust_work"
+    else
+        row rust 失敗 "$(elapsed)" "$(rc_note "$rc")；${sum:-沒有摘要行}；記錄：$log"
+        grep -E '^  失敗  ' "$log" | head -8 | sed 's/^/      /'
+    fi
+}
+
 TITLE_b1="B1 轉接層自檢"
 TITLE_selftest="模擬自我測試與基準"
 TITLE_simimg="主機模擬接合層"
 TITLE_api="API 鎖"
 TITLE_x="實驗層測試"
 TITLE_abi="實驗核心 ABI"
+TITLE_rust="Rust 工作區"
 
 for s in $ALL_STEPS; do
     if ! want "$s"; then

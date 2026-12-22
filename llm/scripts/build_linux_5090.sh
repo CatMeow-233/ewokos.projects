@@ -19,6 +19,9 @@
 #   OUT_DIR      輸出目錄（預設 projects/llm/build/linux_5090）
 #   CFLAGS_EXTRA 額外的編譯參數
 #   EXTRA_SRCS   額外一起編譯的原始檔（本機自檢用來換成假驅動）
+#   KUDA_CUDA_IMPL  轉接層的版本：c（預設）或 rust（llm/experimental/rust/kuda-cuda，實驗性；
+#                需要 cargo，執行時才載入 libcuda，不使用 CUDA_LINK；執行時可用 KUDA_RS_MODE=graph
+#                把每個 token 的發射併成少數幾次 cuGraphLaunch，效果待 RTX 5090 實測）
 #
 # 產出：$OUT_DIR/llm 與 $OUT_DIR/llm_server
 #
@@ -82,6 +85,8 @@ done
 # build.sh 另有的開關（HOST_OPT、CUDA_MOCK）不屬於這支腳本的介面，清掉以免改變行為。
 unset HOST_OPT CUDA_MOCK
 export CC CUDA_HOME CUDA_INC CUDA_LINK OUT_DIR CFLAGS_EXTRA EXTRA_SRCS
+KUDA_CUDA_IMPL=${KUDA_CUDA_IMPL:-c}
+export KUDA_CUDA_IMPL
 EWOKOS_SYS=$SYS
 export EWOKOS_SYS
 exec sh "$LLM_ROOT/scripts/host/build.sh" cuda

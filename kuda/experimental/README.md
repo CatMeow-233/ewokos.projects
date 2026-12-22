@@ -8,7 +8,8 @@
 怎麼建置與載入，以及限制。設計上的依據是 [DESIGN 2.2 與 3.4](../../llm/experimental/DESIGN.md)。
 
 > 這些核心都**未在 RTX 5090 上驗證**。在這裡它們只以兩種方式編譯過：用 `cc -DKUDA_SIM` 編成 C 對應
-> 版本在 CPU 模擬器上測試，以及用 clang 編成 PTX 做參數版面檢查。這裡沒有 nvcc，沒有建過 `ops_x.cubin`。
+> 版本在 CPU 模擬器上測試，以及編成裝置碼：閘門用 clang 編成 PTX 做參數版面檢查，另外用真的 nvcc 13.5.79 建過
+> sm_120 的 `ops_x.cubin`（8 個核心都通過，沒有在顯卡上執行過）。
 
 以下指令都在 projects 根目錄執行。
 
@@ -294,7 +295,7 @@ sh kuda/experimental/ops/tests/abi_check.sh <核心目錄>  # 檢查一份改過
 - `llm_x selftest` 與 `llm_x bench` 在真顯卡版一律要用 `--module` 指定。
 
 完整的上機步驟在 [README_5090.md](../backends/cuda_driver_b1/README_5090.md)。
-`build_cubins_sm120.sh` 只用 B1 自檢裡的假 nvcc 測過流程與結束碼，**沒有用真的 nvcc 跑過**。
+`build_cubins_sm120.sh` 的流程與結束碼由 B1 自檢用假的 nvcc 測；用真的 nvcc 13.5.79 也跑過一次，結束碼 0。
 
 ## 8. 模組怎麼載入 `ops_x`
 
@@ -316,7 +317,7 @@ sh kuda/experimental/ops/tests/abi_check.sh <核心目錄>  # 檢查一份改過
 
 ## 9. 限制
 
-- **未在 RTX 5090 上驗證。** 沒有用真的 nvcc 編過，沒有在 GPU 上跑過，速度沒有量過。
+- **未在 RTX 5090 上驗證。** 用真的 nvcc 13.5.79 編得過，但沒有在 GPU 上跑過，速度沒有量過。
   真卡上的結果預期和模擬器在同樣的 fp32 容許誤差內一致，但不會逐位元相同（FMA 合併、裝置的 `expf`）。
 - **每個模組最多 64 個核心**，每個核心最多 32 個參數。`abi_check.sh` 與 `test_xkernels` 都檢查這兩個上限。
   64 是合併上游 `f79e78c` 之前模擬器的 `KUDA_MAX_KERNELS`；現在核心的上限是 128，這兩個檢查還是 64（比核心嚴，不會放過
