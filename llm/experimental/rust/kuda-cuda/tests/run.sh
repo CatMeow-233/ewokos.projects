@@ -22,6 +22,9 @@
 #       --gen-ids，經 C 轉接層與 Rust 的各種模式執行，標準輸出、每次讀回資料的雜湊、讀回時
 #       全部裝置記憶體的雜湊（--gen-ids 每次讀回都算，自我測試每 256 次算一次）、執行的核心數都要完全相同；再故意跳過一次節點更新，雜湊必須不同。
 #       另外印出每產生一個 token 的驅動呼叫數（假驅動計數）。需要主倉庫的 system/（C7）。
+#       實驗版引擎（llm_ext_unit.c，LLM_ENGINE=ext 的那一份）經 Rust graph 跑同一個 --gen-ids 兩次：
+#       開著發射統計（掛鉤看得到每一次發射）時 token 與雜湊都要和 C 轉接層的穩定版相同，
+#       加 LLM_X5090=1（設定檔 sm120）時 token 相同；兩次的 graph 都要真的重播。
 #   [7] 空驅動上量轉接層自己每次發射的主機時間（多次執行的最小值與最大值）
 #
 # 環境變數：
@@ -75,6 +78,10 @@ unset KUDA_RS_MODE KUDA_RS_STAGING KUDA_RS_STAGING_BYTES KUDA_RS_STAGING_MAX \
       KUDA_RS_GRAPH_CACHE KUDA_RS_PARAMS KUDA_RS_STATS KUDA_RS_STATS_TIMING \
       KUDA_RS_FAULT KUDA_RS_LIBCUDA FAKE_CUDA_REPORT FAKE_CUDA_STATE_DIGEST \
       FAKE_CUDA_NO_PARAMINFO FAKE_CUDA_NO_GRAPHS KUDA_SIM_FILL_TWINS
+# ... and so does the experimental engine of [6]
+for _v in $(env | sed -n -e 's/^\(LLM_X5090\)=.*/\1/p' -e 's/^\(LLM_EXT_[A-Za-z0-9_]*\)=.*/\1/p'); do
+    unset "$_v"
+done
 
 PASS=0
 FAIL=0
@@ -208,7 +215,7 @@ fake_build() {
     $CC -shared -Wl,-soname,libcuda.so.1 -o "$FAKE/libcuda.so.1" $HOST_OBJS "$FAKE/obj/fake_cuda.o" -lm -lpthread || return 1
     ln -sf libcuda.so.1 "$FAKE/libcuda.so"
     $CC -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror -shared -Wl,-soname,libcuda.so.1 \
-        "$HERE/fake/null_cuda.c" -o "$NULLD/libcuda.so.1" || return 1
+        "$HERE/fake/null_cuda.c" -o "$NULLD/libcuda.so.1" -lm || return 1
     ln -sf libcuda.so.1 "$NULLD/libcuda.so"
 }
 if fake_build > "$LOG/fake.log" 2>&1; then
@@ -408,6 +415,20 @@ else
             # shellcheck disable=SC2086
             $CC $_eo "$RS_F" -ldl -lm -lpthread -o "$ENG/llm_rs_fault" || return 1
         fi
+        # the experimental engine (LLM_ENGINE=ext: llm_ext_unit.c in place of
+        # llm.c, the launch hook in front of every kuLaunchKernel)
+        if [ -n "$SRC_X_ENGINE" ]; then
+            # shellcheck disable=SC2086
+            host_compile_objs "$ENG/xobj" "$HOST_FLAGS $HOST_INCS $INC_X" $SRC_X_ENGINE || return 1
+            _xo=$HOST_OBJS
+            _se=$ENG/obj/$(host_obj_name "$SRC_ENGINE")
+            _eox=
+            for _o in $_eo; do
+                [ "$_o" = "$_se" ] || _eox="$_eox $_o"
+            done
+            # shellcheck disable=SC2086
+            $CC $_eox $_xo "$RS_A" -ldl -lm -lpthread -o "$ENG/llm_rs_ext" || return 1
+        fi
         # the ku* symbols the engine references are all provided
         nm -u $_eo | awk '$2 ~ /^ku/ { print $2 }' | sort -u > "$ENG/ku_used.txt"
     }
@@ -554,6 +575,36 @@ else
             S=$ENG/st_gen_g_$TOK_B.txt
             echo "      Rust graph 的統計（$TOK_B 個 token 的整次執行）：$(grep -E '^graph (graphs_instantiated|replays|replay_nodes|replays_rejected_too_many_updates|sequences_first_seen|sequences_too_short|nodes_updated_kernel|nodes_updated_memcpy|update_pct_hist) ' "$S" | sed 's/^graph //' | tr '\n' ';')"
             echo "      同步點：$(grep '^flush ' "$S" | sed 's/^flush //' | tr '\n' ';')"
+            # the experimental engine in graph mode: with the census the hook
+            # sees every launch (its slow path) and must not change what the
+            # driver runs; LLM_X5090=1 adds the sm120 profile (no ops_x.cubin
+            # here, so no substitution: the load line says why)
+            if [ -x "$ENG/llm_rs_ext" ]; then
+                er gen_gx "$ENG/llm_rs_ext" $G LLM_EXT_CENSUS=1 KUDA_RS_STATS="$ENG/st_gen_gx.txt" -- \
+                    --gen-ids "$MODEL" "$IDS" "$TOK_B" --cubin "$CUBIN" --ctx "$SHAPE_CTX"
+                grep '^ids:' "$ENG/run_gen_gx/out.txt" > "$ENG/run_gen_gx/ids.txt"
+                if cmp -s "$ENG/run_gen_c_$TOK_B/ids.txt" "$ENG/run_gen_gx/ids.txt" &&
+                   cmp -s "$ENG/run_gen_c_$TOK_B/rc" "$ENG/run_gen_gx/rc" &&
+                   [ "$(digest "$ENG/run_gen_c_$TOK_B/fake.txt")" = "$(digest "$ENG/run_gen_gx/fake.txt")" ] &&
+                   grep -q '^llm_ext：發射統計' "$ENG/run_gen_gx/out.txt" &&
+                   gt0 "$(stv "$ENG/st_gen_gx.txt" graph replays)"; then
+                    ok "實驗版引擎（掛鉤＋發射統計）經 Rust graph：token、雜湊和 C 轉接層的穩定版相同，graph 照樣重播（$(stv "$ENG/st_gen_gx.txt" graph replays) 次）"
+                else
+                    bad "實驗版引擎經 Rust graph：和 C 轉接層的穩定版不同，或沒有重播（$ENG/run_gen_gx）"
+                fi
+                er gen_gx5 "$ENG/llm_rs_ext" $G LLM_X5090=1 KUDA_RS_STATS="$ENG/st_gen_gx5.txt" -- \
+                    --gen-ids "$MODEL" "$IDS" "$TOK_B" --cubin "$CUBIN" --ctx "$SHAPE_CTX"
+                grep '^ids:' "$ENG/run_gen_gx5/out.txt" > "$ENG/run_gen_gx5/ids.txt"
+                if cmp -s "$ENG/run_gen_c_$TOK_B/ids.txt" "$ENG/run_gen_gx5/ids.txt" &&
+                   grep -q '^llm_ext：引擎 ext；LLM_X5090=1；設定檔 sm120' "$ENG/run_gen_gx5/out.txt" &&
+                   gt0 "$(stv "$ENG/st_gen_gx5.txt" graph replays)"; then
+                    ok "實驗版引擎加 LLM_X5090=1（設定檔 sm120）經 Rust graph：token 和穩定版相同，graph 照樣重播（$(stv "$ENG/st_gen_gx5.txt" graph replays) 次）"
+                else
+                    bad "實驗版引擎加 LLM_X5090=1 經 Rust graph：token 不同或沒有重播（$ENG/run_gen_gx5）"
+                fi
+            else
+                skip "[6] 實驗版引擎經 Rust graph：沒有 llm/experimental/engine/llm_ext_unit.c"
+            fi
             # reverse check on the engine: one skipped node update must show
             if [ -f "$ENG/llm_rs_fault" ]; then
                 er gen_rv "$ENG/llm_rs_fault" $G KUDA_RS_FAULT=node_update -- \

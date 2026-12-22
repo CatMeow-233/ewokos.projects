@@ -22,6 +22,11 @@
 #   KUDA_CUDA_IMPL  轉接層的版本：c（預設）或 rust（llm/experimental/rust/kuda-cuda，實驗性；
 #                需要 cargo，執行時才載入 libcuda，不使用 CUDA_LINK；執行時可用 KUDA_RS_MODE=graph
 #                把每個 token 的發射併成少數幾次 cuGraphLaunch，效果待 RTX 5090 實測）
+#   LLM_ENGINE   引擎：stable（預設，llm/libs/engine/src/llm.c）或 ext（實驗版引擎
+#                llm/experimental/engine/llm_ext_unit.c：掛鉤、發射設定檔、sm_120 實驗核心的轉接函式、
+#                精確的快速取樣器；執行時用 LLM_X5090=1 打開給 RTX 5090 的部分）。可以和
+#                KUDA_CUDA_IMPL=rust 一起用。細節見 scripts/host/build.sh 開頭與
+#                projects/kuda/backends/cuda_driver_b1/README_5090.md
 #
 # 產出：$OUT_DIR/llm 與 $OUT_DIR/llm_server
 #
@@ -87,6 +92,8 @@ unset HOST_OPT CUDA_MOCK
 export CC CUDA_HOME CUDA_INC CUDA_LINK OUT_DIR CFLAGS_EXTRA EXTRA_SRCS
 KUDA_CUDA_IMPL=${KUDA_CUDA_IMPL:-c}
 export KUDA_CUDA_IMPL
+LLM_ENGINE=${LLM_ENGINE:-stable}
+export LLM_ENGINE
 EWOKOS_SYS=$SYS
 export EWOKOS_SYS
 exec sh "$LLM_ROOT/scripts/host/build.sh" cuda

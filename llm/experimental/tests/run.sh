@@ -21,6 +21,9 @@
 #      說明還有幾行、記錄在哪裡；比對以位元組為準，不受語系影響），所以結果不會是
 #      「全部通過」。有 src/*.c 或
 #      bin/*.c、卻沒有 tests/test_*.c 的模組列一列「略過」（沒有測試），理由相同；
+#      模擬器測試（kuda/experimental/ops/tests/test_*.cpp，照慣例找到）由
+#      kuda/experimental/emu/emu_build.sh 用主機的 C++ 編譯器（由 CC 推導）建置，每個一列，
+#      規則同模組測試；沒有 C++ 編譯器時列一列「emu」略過；
 #      每個測試程式（上面的與模組的）執行時都有三個環境變數：
 #        X_MOD_BIN   放模組工具（llm/experimental/<模組>/bin/*.c）建好的執行檔的目錄（絕對路徑），
 #                    工具 <名稱> 就是 $X_MOD_BIN/<名稱>
@@ -36,6 +39,10 @@
 #   4. 真顯卡版的離線檢查：CUDA_MOCK=1 sh llm/experimental/build.sh cuda（B1 假驅動，
 #      只檢查編譯與連結），再用假驅動跑 llm_x：嚴格模式要回報 named symbol not found，
 #      寬鬆模式（MOCK_CUDA_ANY_KERNEL=1）要正常跑完、不能當掉（結果沒有意義）。
+#   5. 引擎 A/B（一列 engine_ab，llm/experimental/tests/engine_ab.sh）：用 LLM_ENGINE=stable 與
+#      ext 建置 llm／llm_server（sim，另外 ext 的真顯卡設定連結假驅動），比較 --selftest 的通過／失敗數、
+#      --gen-ids 與取樣生成的 token、伺服器的回答（也加 LLM_X5090=1），以及取樣器轉接的編譯期檢查。
+#      它在第 2 步開始時於背景執行，總表前收回；需要主倉庫的 system/，沒有時這一列「略過」。
 #   最後印出總表。全部通過時結束碼 0，有失敗時 1，用法錯誤 2。
 #   缺少前置條件（例如 kuda/cubin/ops.cubin）的項目列為「略過」，不算失敗。
 #
@@ -56,7 +63,7 @@
 # 所有產出都在 X_TESTS_OUT（預設在 git 不追蹤的 llm/build/ 底下），不會寫進程式碼庫。
 # 目錄安全：run.sh 在它建立或接手（原本是空的）的目錄裡寫一個標記檔 .x_tests_run；
 # 已經存在、不是空的、又沒有標記檔的目錄一律拒絕使用（結束碼 2）。清理時只刪它自己
-# 產生的子目錄與檔案（logs run sim cuda_mock table.txt 與標記檔），目錄本身只有在是
+# 產生的子目錄與檔案（logs run sim cuda_mock engine table.txt 與標記檔），目錄本身只有在是
 # run.sh 建立的、而且清完是空的時候才移除。
 
 TESTS_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -145,7 +152,7 @@ fi
 W=$(cd "$W" && pwd)
 # clean_work: removes the entries run.sh creates, never anything else
 clean_work() {
-    rm -rf "$W/logs" "$W/run" "$W/sim" "$W/cuda_mock"
+    rm -rf "$W/logs" "$W/run" "$W/sim" "$W/cuda_mock" "$W/engine"
     rm -f "$W/table.txt"
 }
 clean_work
@@ -208,7 +215,18 @@ run_test() {
     _t0=$(date +%s)
     (cd "$_cwd" && tmo "$@") > "$_log" 2>&1
     _rc=$?
-    _dt=$(($(date +%s) - _t0))
+    judge_test "$_name" "$_pfx" "$_rc" $(($(date +%s) - _t0))
+}
+
+# judge_test <名稱> <摘要前綴> <結束碼> <秒>: the row of a finished run_test
+# (log $W/logs/<名稱>.log, cwd $W/run/<名稱>)
+judge_test() {
+    _name=$1
+    _pfx=$2
+    _rc=$3
+    _dt=$4
+    _cwd=$W/run/$_name
+    _log=$W/logs/$_name.log
     _s=$(summary "$_log" "$_pfx")
     _p=${_s% *}
     _f=${_s#* }
@@ -290,6 +308,25 @@ X_MOD_SRC=$LLM/experimental
 X_TEST_CC=$CC
 export X_MOD_BIN X_MOD_SRC X_TEST_CC
 
+# ---- 5.（在這裡開始，總表前收回）引擎 A/B ----------------------------------------
+# engine_ab.sh builds llm/llm_server with LLM_ENGINE=stable and ext and
+# compares them (see its header); it needs the system dir.  It runs in the
+# background next to the tests below (it is the longest part of this step:
+# the self test of the ext engine); its row is added before the table.
+EAB=$TESTS_DIR/engine_ab.sh
+EAB_PID=
+EAB_SKIP=
+EAB_T0=$(date +%s)
+if [ ! -f "$EAB" ]; then
+    EAB_SKIP="缺少 $EAB"
+elif ! (. "$LLM/scripts/host/targets.sh" > /dev/null 2>&1 && host_have_sys); then
+    EAB_SKIP="找不到主倉庫的 system 目錄（${EWOKOS_SYS:-projects 旁邊的 system/}；用 EWOKOS_SYS 指定）：llm 與 llm_server 需要它"
+else
+    mkdir -p "$W/run/engine_ab"
+    (cd "$W/run/engine_ab" && tmo sh "$EAB" "$W/engine") > "$W/logs/engine_ab.log" 2>&1 &
+    EAB_PID=$!
+fi
+
 # ---- 2. 測試程式 --------------------------------------------------------------
 trun test_xkernels 1 xkernels "$B/test_xkernels" "$CUBIN"
 trun test_ref 0 ref "$B/test_ref"
@@ -313,6 +350,25 @@ if [ "$BUILT" = 1 ]; then
 else
     row llm_x_selftest 失敗 - - 0 "沒有執行（建置失敗）"
 fi
+# skip_lines <name>: sub-checks the test <name> skipped for lack of something
+# on this host (each printed as a line starting with "略過 "): not checked,
+# so one 略過 row and the run does not end with 全部通過 (as for
+# test_dev_wrap).  LC_ALL=C and -a: the match is on bytes, so a log line
+# that is not valid UTF-8 is still counted and shown (in a UTF-8 locale GNU
+# grep would call the log binary and stop showing lines).
+skip_lines() {
+    if [ -f "$W/logs/$1.log" ]; then
+        _xk=$(LC_ALL=C grep -a -c '^略過 ' "$W/logs/$1.log")
+        if [ "$_xk" -gt 0 ]; then
+            row "${1}_skips" 略過 - - 0 "$1 有 $_xk 項小檢查因為這台主機缺少條件而略過（各行以「略過」開頭，執行時印在這一列的下面，最多 10 行）"
+            LC_ALL=C grep -a '^略過 ' "$W/logs/$1.log" | head -10 | sed 's/^/      /'
+            if [ "$_xk" -gt 10 ]; then
+                echo "      …另外 $((_xk - 10)) 行沒有印出：見 $W/logs/$1.log（沒有失敗時這個記錄會被刪掉；要保留請加 --keep）"
+            fi
+        fi
+    fi
+}
+
 # Module tests: llm/experimental/<mod>/tests/test_*.c, found by convention
 # through targets.sh (X_MOD_TESTS); build.sh builds each as $B/test_<x> and
 # the test must end with "<x>: N passed, M failed".  One row each.
@@ -325,23 +381,37 @@ for _xs in $XMODT; do
     case $XSEEN in *" $_xn "*) continue ;; esac
     XSEEN="$XSEEN$_xn "
     trun "$_xn" 0 "${_xn#test_}" "$B/$_xn" "$CUBIN_DIR"
-    # Sub-checks the test skipped for lack of something on this host (each
-    # printed as a line starting with "略過 "): not checked, so one 略過 row
-    # and the run does not end with 全部通過 (as for test_dev_wrap).
-    # LC_ALL=C and -a: the match is on bytes, so a log line that is not
-    # valid UTF-8 is still counted and shown (in a UTF-8 locale GNU grep
-    # would call the log binary and stop showing lines).
-    if [ -f "$W/logs/$_xn.log" ]; then
-        _xk=$(LC_ALL=C grep -a -c '^略過 ' "$W/logs/$_xn.log")
-        if [ "$_xk" -gt 0 ]; then
-            row "${_xn}_skips" 略過 - - 0 "$_xn 有 $_xk 項小檢查因為這台主機缺少條件而略過（各行以「略過」開頭，執行時印在這一列的下面，最多 10 行）"
-            LC_ALL=C grep -a '^略過 ' "$W/logs/$_xn.log" | head -10 | sed 's/^/      /'
-            if [ "$_xk" -gt 10 ]; then
-                echo "      …另外 $((_xk - 10)) 行沒有印出：見 $W/logs/$_xn.log（沒有失敗時這個記錄會被刪掉；要保留請加 --keep）"
-            fi
-        fi
-    fi
+    skip_lines "$_xn"
 done
+# Emulator tests: kuda/experimental/ops/tests/test_*.cpp, found by
+# convention; kuda/experimental/emu/emu_build.sh builds each with the host
+# C++ compiler (derived from CC: gcc -> g++, clang -> clang++, cc -> c++)
+# into $B/emu and records it in $B/emu/emu.status.  One row each, run like
+# the module tests (own empty cwd, "<name>: N passed, M failed", 略過
+# lines); without a C++ compiler one 略過 row "emu".
+EMU_SH=$KUDA/experimental/emu/emu_build.sh
+if [ -f "$EMU_SH" ]; then
+    T0=$(date +%s)
+    CC=$CC sh "$EMU_SH" "$B/emu" > "$W/logs/emu_build.log" 2>&1
+    _erc=$?
+    _est=$B/emu/emu.status
+    if [ "$_erc" -eq 2 ] || [ ! -f "$_est" ]; then
+        row emu_build 失敗 - - $(($(date +%s) - T0)) "kuda/experimental/emu/emu_build.sh 結束碼 $_erc（記錄：$W/logs/emu_build.log）"
+        tail -5 "$W/logs/emu_build.log" | sed 's/^/      /'
+    else
+        while IFS='|' read -r _en _es _ew; do
+            case $_es in
+                skip) row emu 略過 - - 0 "$_ew" ;;
+                fail) row "$_en" 失敗 - - 0 "$_ew" ;;
+                ok)
+                    run_test "$_en" "${_en#test_}" "$B/emu/$_en" < /dev/null
+                    skip_lines "$_en"
+                    ;;
+            esac
+        done < "$_est"
+    fi
+fi
+
 # Module tools (llm/experimental/<mod>/bin/*.c): build.sh records each as
 # "tool:<name>" in targets.status; one 失敗 row per tool that was not built
 # (a tool that was built needs no row: the tests that use it run it).
@@ -568,6 +638,18 @@ else
     [ "$CF" -eq 0 ] || CNOTE="${CNOTE:+$CNOTE；}記錄：$CLOG"
     row cuda_mock "$( [ "$CF" -eq 0 ] && echo 通過 || echo 失敗 )" "$CP" "$CF" \
         $(($(date +%s) - T0)) "$CNOTE"
+fi
+
+# ---- 5.（收回）引擎 A/B --------------------------------------------------------------
+if [ -n "$EAB_PID" ]; then
+    wait "$EAB_PID"
+    _rc=$?
+    judge_test engine_ab engine_ab "$_rc" $(($(date +%s) - EAB_T0))
+    skip_lines engine_ab
+elif [ -f "$EAB" ]; then
+    row engine_ab 略過 - - 0 "$EAB_SKIP"
+else
+    row engine_ab 失敗 - - 0 "$EAB_SKIP"
 fi
 
 # ---- 總表 --------------------------------------------------------------------------

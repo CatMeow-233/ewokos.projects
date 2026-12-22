@@ -54,6 +54,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "xkernels.h"
+#include "x_attn_ref.h"
 
 #define NAN_BITS  0x7fc00000u  /* quiet NaN sentinel */
 #define NINF_BITS 0xff800000u  /* -inf */
@@ -264,7 +265,7 @@ static void k_scatter(const char *name, CUdeviceptr Z, int rows, int cols,
 struct expect_kernel {
     const char *name;
     unsigned nparams;
-    unsigned short size[8];
+    unsigned short size[16];
 };
 
 static const struct expect_kernel g_expect[] = {   /* DESIGN 3.4 */
@@ -276,6 +277,10 @@ static const struct expect_kernel g_expect[] = {   /* DESIGN 3.4 */
     { "x_softmax_scale", 5, { 8, 4, 4, 8, 8 } },
     { "x_scatter_add",   7, { 8, 4, 4, 8, 4, 4, 8 } },
     { "x_scatter_set",   7, { 8, 4, 4, 8, 4, 4, 8 } },
+    { "x_attn_split",   13, { 8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 8, 4, 8 } },
+    { "x_q4k_mv",       15, { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4, 4, 4, 8, 4 } },
+    { "x_q6k_mv",       15, { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4, 4, 4, 8, 4 } },
+    { "x_argmax",        4, { 8, 4, 8, 8 } },
 };
 #define NEXPECT ((int)(sizeof(g_expect) / sizeof(g_expect[0])))
 
@@ -1025,6 +1030,161 @@ static void test_scatter(void)
 static CUmodule g_core;
 static CUfunction g_vadd;
 
+/* ------------------------------------------------------ x_attn_split */
+
+/* relative error of xar_exp measured by test_x_attn_emu.cpp over every float
+ * of [-86, 0] (XA_EXP_ALL=1): at most 8.4e-8 (1.01 ulp); the bound uses 2e-7 */
+#define XA_EPS_E 2.0e-7
+
+static size_t xa_ws_floats(int kv, int G, int hd, int nsplit)
+{
+    return (size_t)((kv + 3) & ~3) + (size_t)kv * nsplit * ((size_t)G * hd + ((2 * G + 3) & ~3));
+}
+
+/* the twin through the descriptor module against xar_attn (bits), attention
+ * in double (derived bound) and the stable attention_decode_gqa3 / gqa2
+ * twins (1e-5 of the magnitude sum_i w_i |v_i| / Z); a second launch on the
+ * same workspace checks the counter reset. */
+static void test_attn_case(int kv, int G, int hd, int plen, int nsplit, int nw)
+{
+    int heads = kv * G;
+    size_t nq = (size_t)heads * hd, nkv = (size_t)plen * kv * hd;
+    float *q = (float *)xmalloc(nq * 4), *K = (float *)xmalloc(nkv * 4);
+    float *V = (float *)xmalloc(nkv * 4), *o = (float *)xmalloc(nq * 4);
+    float *ref = (float *)xmalloc(nq * 4), *st = (float *)xmalloc(nq * 4);
+    double *dref = (double *)xmalloc(nq * 8), *bnd = (double *)xmalloc(nq * 8);
+    double *mag = (double *)xmalloc(nq * 8);
+    for (size_t i = 0; i < nq; i++)
+        q[i] = frand(-1.7f, 1.7f);
+    for (size_t i = 0; i < nkv; i++) {
+        K[i] = frand(-1.7f, 1.7f);
+        V[i] = frand(-1.0f, 1.0f) * (i % 11 == 0 ? 6.0f : 1.0f);
+    }
+    float scale = 1.0f / sqrtf((float)hd);
+    CUdeviceptr dq = dup_h(q, nq * 4), dK = dup_h(K, nkv * 4), dV = dup_h(V, nkv * 4);
+    CUdeviceptr dO = dup_guarded(q, nq);   /* overwritten; guard behind it */
+    size_t wsn = xa_ws_floats(kv, G, hd, nsplit);
+    CUdeviceptr dW = dalloc(wsn * 4);
+    CK(kuMemsetD32(dW, 0, wsn));
+    CUdeviceptr pdev = 0;
+    int maxpos = plen;
+    void *p[] = { &dq, &dK, &dV, &dO, &heads, &kv, &hd, &plen, &maxpos, &scale, &dW,
+                  &nsplit, &pdev };
+    CUfunction f = xfn("x_attn_split");
+    xar_attn(q, K, V, ref, heads, kv, hd, plen, scale, nsplit, nw);
+    xar_attn_double(q, K, V, dref, heads, kv, hd, plen, scale);
+    xar_bound(q, K, V, dref, bnd, heads, kv, hd, plen, scale, nsplit, nw, XA_EPS_E);
+    xar_scale(q, K, V, mag, heads, kv, hd, plen, scale);
+    int same = 1, guard = 1, inb = 1, zero = 1;
+    for (int rep = 0; rep < 2; rep++) {
+        CK(kuMemsetD32(dO, NAN_BITS, nq));
+        CK(kuLaunchKernel(f, (unsigned)(kv * nsplit), 1, 1, (unsigned)(32 * nw), 1, 1, 0,
+                          g_st, p, NULL));
+        guard &= down_guarded(o, dO, nq);
+        same &= memcmp(o, ref, nq * 4) == 0;
+        unsigned cnt[16];
+        down(cnt, dW, 4 * (size_t)(kv < 16 ? kv : 16));
+        for (int i = 0; i < kv && i < 16; i++)
+            zero &= cnt[i] == 0;
+    }
+    double worst = 0.0;
+    for (size_t i = 0; i < nq; i++) {
+        double e = fabs((double)o[i] - dref[i]);
+        inb &= e <= bnd[i];
+        if (mag[i] > 0 && e / mag[i] > worst)
+            worst = e / mag[i];
+    }
+    report(same && guard && zero,
+           "x_attn_split kv %d G %d hd %d plen %d, %d splits, %d warps: twin == documented order "
+           "(bits, twice on one workspace, counters back to 0, guard intact)",
+           kv, G, hd, plen, nsplit, nw);
+    report(inb, "x_attn_split kv %d G %d hd %d plen %d: within the derived bound of attention "
+           "in double (error / magnitude %.2e)", kv, G, hd, plen, worst);
+    /* stable kernels: gqa3 for G in {1,2,4}, gqa2 for every G */
+    const char *names[2] = { "attention_decode_gqa3", "attention_decode_gqa2" };
+    for (int k = 0; k < 2; k++) {
+        if (k == 0 && !(G == 1 || G == 2 || G == 4))
+            continue;
+        CUfunction fs;
+        CK(kuModuleGetFunction(&fs, g_core, names[k]));
+        void *ps[] = { &dq, &dK, &dV, &dO, &heads, &kv, &hd, &plen, &maxpos, &scale };
+        unsigned grid = k == 0 ? (unsigned)kv : (unsigned)heads;
+        unsigned block = 256;
+        if (k == 0) {
+            int w = (10240 - 3) / (G * (hd + 3));
+            if (w > 16)
+                w = 16;
+            block = (unsigned)(32 * w);
+        }
+        CK(kuMemsetD32(dO, NAN_BITS, nq));
+        CK(kuLaunchKernel(fs, grid, 1, 1, block, 1, 1, 0, g_st, ps, NULL));
+        down(st, dO, nq * 4);
+        double w2 = 0.0;
+        for (size_t i = 0; i < nq; i++) {
+            double e = fabs((double)o[i] - (double)st[i]) / (mag[i] > 0 ? mag[i] : 1.0);
+            if (!(e <= w2))
+                w2 = e;
+        }
+        report(w2 <= 1e-5, "x_attn_split kv %d G %d hd %d plen %d vs stable %s twin: "
+               "difference / magnitude %.2e <= 1e-5", kv, G, hd, plen, names[k], w2);
+    }
+    free(q);
+    free(K);
+    free(V);
+    free(o);
+    free(ref);
+    free(st);
+    free(dref);
+    free(bnd);
+    free(mag);
+    dfree_all();
+}
+
+static void test_attn_split(void)
+{
+    static const int hds[4] = { 64, 80, 96, 128 };
+    for (int G = 1; G <= 8; G++)
+        test_attn_case(1 + G % 3, G, hds[G % 4], 37 + 61 * G, 1 + (G * 5) % 9, 1 + G % 8);
+    test_attn_case(8, 4, 128, 512, 16, 8);
+    test_attn_case(2, 4, 64, 4096, 42, 8);
+    test_attn_case(1, 1, 128, 1, 1, 8);
+    test_attn_case(1, 2, 128, 3, 64, 4);
+    /* device plen: the plen argument says 1, *plen_dev says 300 */
+    {
+        int kv = 2, G = 3, hd = 96, plen = 300, nsplit = 5, nw = 4, heads = 6, one = 1;
+        size_t nq = (size_t)heads * hd, nkv = (size_t)plen * kv * hd;
+        float *q = (float *)xmalloc(nq * 4), *K = (float *)xmalloc(nkv * 4);
+        float *V = (float *)xmalloc(nkv * 4), *o = (float *)xmalloc(nq * 4);
+        float *ref = (float *)xmalloc(nq * 4);
+        for (size_t i = 0; i < nq; i++)
+            q[i] = frand(-1.0f, 1.0f);
+        for (size_t i = 0; i < nkv; i++) {
+            K[i] = frand(-1.0f, 1.0f);
+            V[i] = frand(-1.0f, 1.0f);
+        }
+        float scale = 0.1f;
+        CUdeviceptr dq = dup_h(q, nq * 4), dK = dup_h(K, nkv * 4), dV = dup_h(V, nkv * 4);
+        CUdeviceptr dO = dup_guarded(q, nq), pdev = dup_h(&plen, 4);
+        size_t wsn = xa_ws_floats(kv, G, hd, nsplit);
+        CUdeviceptr dW = dalloc(wsn * 4);
+        CK(kuMemsetD32(dW, 0, wsn));
+        void *p[] = { &dq, &dK, &dV, &dO, &heads, &kv, &hd, &one, &plen, &scale, &dW,
+                      &nsplit, &pdev };
+        CK(kuLaunchKernel(xfn("x_attn_split"), (unsigned)(kv * nsplit), 1, 1,
+                          (unsigned)(32 * nw), 1, 1, 0, g_st, p, NULL));
+        int g = down_guarded(o, dO, nq);
+        xar_attn(q, K, V, ref, heads, kv, hd, plen, scale, nsplit, nw);
+        report(g && memcmp(o, ref, nq * 4) == 0,
+               "x_attn_split plen_dev: position count read from device memory (300, argument 1)");
+        free(q);
+        free(K);
+        free(V);
+        free(o);
+        free(ref);
+        dfree_all();
+    }
+}
+
 static int run_vec_add(int n)
 {
     float *a = (float *)xmalloc((size_t)n * 4), *b = (float *)xmalloc((size_t)n * 4);
@@ -1060,6 +1220,171 @@ static int run_x_small(void)
     dfree_all();
     /* [1 2 3; 4 5 6] * [1 0 -1; 2 1 0]^T = [-2 4; -2 13] */
     return C[0] == -2.0f && C[1] == 4.0f && C[2] == -2.0f && C[3] == 13.0f;
+}
+
+/* ------------------------------------- x_q4k_mv / x_q6k_mv / x_argmax */
+
+/* argmax_f32.cu's GPU rule (the twins follow it; the stable sim twin is a
+ * plain first-maximum scan that differs only for NaN / -inf at index 0) */
+static int xm_rule(const float *v, int n, int base)
+{
+    float bv = -3.402823466e38f;
+    int bi = 0x7fffffff;
+    for (int i = 0; i < n; i++)
+        if (v[i] > bv || (v[i] == bv && base + i < bi)) {
+            bv = v[i];
+            bi = base + i;
+        }
+    return bi == 0x7fffffff ? 0 : bi;
+}
+
+static uint16_t xm_half(void)
+{
+    /* 2^-6 .. 2^-2, random mantissa and sign */
+    return (uint16_t)(((9 + irand(5)) << 10) | irand(1024) | (irand(8) == 0 ? 0x8000 : 0));
+}
+
+static uint8_t *xm_weights(int q6, int N, int nb)
+{
+    size_t gb = q6 ? 3360 : 2304, n = (size_t)((N + 15) / 16) * nb * gb;
+    uint8_t *W = (uint8_t *)xmalloc(n ? n : 16);
+    for (size_t i = 0; i < n; i++)
+        W[i] = (uint8_t)irand(256);
+    for (int g = 0; g < (N + 15) / 16; g++)
+        for (int b = 0; b < nb; b++) {
+            uint8_t *G = W + ((size_t)g * nb + b) * gb;
+            for (int r = 0; r < 16; r++) {
+                uint16_t d = xm_half(), m = xm_half();
+                if (q6) {
+                    memcpy(G + 256 + 2 * r, &d, 2);
+                } else {
+                    memcpy(G + 16 * r, &d, 2);
+                    memcpy(G + 16 * r + 2, &m, 2);
+                }
+            }
+        }
+    return W;
+}
+
+/* the twin through the descriptor module against the stable packed twin
+ * (q4k_gemvr / q6k_gemvr of the stable module: same FP order, so bitwise),
+ * for three matrices in one launch, plus the fused argmax over matrix 0 */
+static void test_mv_case(int q6, const int N[3], int K, int row0)
+{
+    const char *xn = q6 ? "x_q6k_mv" : "x_q4k_mv", *sn = q6 ? "q6k_gemvr" : "q4k_gemvr";
+    int nb = K / 256;
+    float *x = (float *)xmalloc((size_t)(K ? K : 1) * 4);
+    for (int k = 0; k < K; k++)
+        x[k] = frand(-2.0f, 2.0f) * ((k / 256) % 3 == 1 ? 32.0f : 1.0f);
+    CUdeviceptr dx = dup_h(x, (size_t)(K ? K : 1) * 4);
+    uint8_t *W[3];
+    CUdeviceptr dW[3], dy[3], ds[3];
+    float *y[3], *ys[3];
+    for (int m = 0; m < 3; m++) {
+        int n = N[m] > 0 ? N[m] : 0;
+        size_t wb = (size_t)((n + 15) / 16) * nb * (q6 ? 3360 : 2304);
+        W[m] = xm_weights(q6, n, nb);
+        dW[m] = n ? dup_h(W[m], wb ? wb : 16) : 0;
+        y[m] = (float *)xmalloc((size_t)(n + 1) * 4);
+        ys[m] = (float *)xmalloc((size_t)(n + 1) * 4);
+        for (int i = 0; i < n; i++)
+            y[m][i] = 0.0f;
+        dy[m] = n ? dup_guarded(y[m], (size_t)n) : 0;
+        ds[m] = n ? dalloc((size_t)n * 4) : 0;
+    }
+    unsigned long long amx_h[4] = { 0, 0, 0, 0 };
+    CUdeviceptr damx = dup_h(amx_h, sizeof amx_h);
+    int ks = 4, fin = 1;
+    void *p[] = { &dW[0], &dy[0], (void *)&N[0], &dW[1], &dy[1], (void *)&N[1], &dW[2], &dy[2],
+                  (void *)&N[2], &dx, &K, &ks, &row0, &damx, &fin };
+    CK(kuLaunchKernel(xfn(xn), 3, 1, 1, 128, 1, 1, 0, g_st, p, NULL));
+    int same = 1, guard = 1;
+    for (int m = 0; m < 3; m++) {
+        int n = N[m] > 0 ? N[m] : 0;
+        if (!n)
+            continue;
+        guard &= down_guarded(y[m], dy[m], (size_t)n);
+        CUfunction fs;
+        CK(kuModuleGetFunction(&fs, g_core, sn));
+        int nn = n;
+        void *ps[] = { &dW[m], &dx, &ds[m], &nn, &K };
+        CK(kuLaunchKernel(fs, 2, 1, 1, 256, 1, 1, 0, g_st, ps, NULL));
+        down(ys[m], ds[m], (size_t)n * 4);
+        for (int i = 0; i < n; i++)
+            same &= fbits(y[m][i]) == fbits(ys[m][i]);
+    }
+    down(amx_h, damx, sizeof amx_h);
+    int want = N[0] > 0 ? xm_rule(y[0], N[0], row0) : 0;
+    report(same && guard, "%s N=%d/%d/%d K=%d: twin == stable %s twin bitwise, nothing written past N",
+           xn, N[0], N[1], N[2], K, sn);
+    report((int)(unsigned)amx_h[2] == want && amx_h[0] == 0 && amx_h[1] == 0,
+           "%s N0=%d row0=%d: fused argmax token %d (expected %d), key and ticket reset",
+           xn, N[0], row0, (int)(unsigned)amx_h[2], want);
+    for (int m = 0; m < 3; m++) {
+        free(W[m]);
+        free(y[m]);
+        free(ys[m]);
+    }
+    free(x);
+    dfree_all();
+}
+
+static void test_argmax_case(int n, int special)
+{
+    float *v = (float *)xmalloc((size_t)(n ? n : 1) * 4);
+    for (int i = 0; i < n; i++)
+        v[i] = frand(-8.0f, 8.0f);
+    if (special && n > 8) {
+        v[0] = bitsf(NAN_BITS);
+        v[1] = -INFINITY;
+        v[n / 2] = 9.0f;
+        v[n / 3] = 9.0f;                 /* tie: the lower index wins */
+        v[n - 1] = bitsf(0xffc00000u);   /* -NaN */
+    }
+    CUdeviceptr dv = dup_h(v, (size_t)(n ? n : 1) * 4);
+    CUdeviceptr dout = dalloc(16);
+    unsigned long long ws[2] = { 0, 0 };
+    CUdeviceptr dws = dup_h(ws, sizeof ws);
+    int got = -1, gs = -1;
+    for (int rep = 0; rep < 2; rep++) {   /* the second launch sees the reset ws */
+        void *p[] = { &dv, &n, &dout, &dws };
+        CK(kuLaunchKernel(xfn("x_argmax"), 4, 1, 1, 256, 1, 1, 0, g_st, p, NULL));
+        down(&got, dout, 4);
+    }
+    down(ws, dws, sizeof ws);
+    int want = xm_rule(v, n, 0);
+    if (!special) {
+        CUfunction fs;
+        CK(kuModuleGetFunction(&fs, g_core, "argmax_f32"));
+        CUdeviceptr ds = dalloc(16);
+        void *ps[] = { &dv, &n, &ds };
+        CK(kuLaunchKernel(fs, 1, 1, 1, 1024, 1, 1, 0, g_st, ps, NULL));
+        down(&gs, ds, 4);
+    }
+    report(got == want && ws[0] == 0 && ws[1] == 0 && (special || gs == want),
+           "x_argmax n=%d%s: %d (rule %d%s), ws reset", n, special ? " (NaN, -inf, tie)" : "",
+           got, want, special ? "" : ", stable argmax_f32 twin agrees");
+    free(v);
+    dfree_all();
+}
+
+static void test_mv_argmax(void)
+{
+    static const int sh[][4] = {
+        { 40, 17, 70, 512 }, { 16, 0, 0, 256 }, { 33, 0, 0, 1024 }, { 0, 0, 0, 256 },
+        { 64, 32, 0, 768 },  { 21, 5, 0, 0 },
+    };
+    for (int q6 = 0; q6 < 2; q6++)
+        for (size_t i = 0; i < sizeof(sh) / sizeof(sh[0]); i++) {
+            int N[3] = { sh[i][0], sh[i][1], sh[i][2] };
+            test_mv_case(q6, N, sh[i][3], i == 2 ? 65536 : 0);
+        }
+    static const int an[] = { 1, 5, 1000, 32000, 128256 };
+    for (size_t i = 0; i < sizeof(an) / sizeof(an[0]); i++) {
+        test_argmax_case(an[i], 0);
+        test_argmax_case(an[i], 1);
+    }
+    test_argmax_case(0, 0);
 }
 
 static void test_modules_before(const char *cubin)
@@ -1140,6 +1465,8 @@ int main(int argc, char **argv)
 
     test_descriptor();
     test_modules_before(argv[1]);
+    test_attn_split();
+    test_mv_argmax();
     test_gemms();
     test_lse();
     test_lse_edges();

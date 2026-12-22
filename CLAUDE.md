@@ -10,6 +10,13 @@ ewokos 主倉庫檢出。
   用到的 24 個 `ku*` 函式轉給 NVIDIA 官方的 CUDA Driver API。sm_120 核心用
   `kuda/scripts/build_cubins_sm120.sh` 編，真顯卡版 `llm` 用 `llm/scripts/build_linux_5090.sh` 建置。
   **未在 RTX 5090 上驗證**：轉接層只在假驅動上執行過；核心用真的 nvcc 13.5.79 編過（全部編得成 sm_120），沒有在顯卡上執行過。
+- **實驗版引擎給 `llm` 與 `llm_server`**：建置時 `LLM_ENGINE=ext`（`llm/scripts/host/build.sh`、`llm/scripts/build_linux_5090.sh`；
+  預設 `stable` 完全照舊）讓它們連結 `llm/experimental/engine/llm_ext_unit.c`。執行時 `LLM_X5090=1` 打開給這張卡的部分
+  （設定檔 `sm120`、穩定版模組也有的核心換成 `ops_x` 的實驗核心；不碰推測解碼），每一部分另有自己的變數且優先；
+  精確的快速取樣器在實驗版引擎裡預設就開（逐位元相同，`LLM_EXT_SAMPLER=stable` 改回）。載入時印一行
+  `llm_ext：引擎 ext；…`（`LLM_EXT_CENSUS=1` 才看得到真的執行了哪些取代、取樣器各呼叫幾次）。`build_linux_5090.sh` 的
+  `OUT_DIR` 從 `projects/llm` 算起，另外指定時寫絕對路徑。說明在 [README_5090.md](kuda/backends/cuda_driver_b1/README_5090.md) 步驟 6 與
+  [llm/experimental/README.md](llm/experimental/README.md) 4.8。**未在 RTX 5090 上驗證**。
 - **主機閘門**：`llm/scripts/check_host.sh` 一次跑完七項離線檢查（B1 自檢、模擬自我測試與基準、模擬器
   映像載入、API 鎖、實驗層測試、實驗核心 ABI、Rust 工作區）。不需要顯卡，也不需要 CUDA Toolkit。
 - **實驗層**：`llm/experimental/` 與 `kuda/experimental/`。三個訓練用的演算法（RMSNorm 權重折疊、分塊
@@ -104,7 +111,8 @@ fork 的哪個檔要跟著改），修 fork 的檔，再做產生的檔的步驟
   真顯卡的速度、記憶體、每秒 token 數，在有人實測之前寫「待 RTX 5090 實測」。
 - 只引用量到的數字，並附上產生它的指令。模擬器與假驅動上的數字不是顯卡的結果。
 - 尾桶 KL 是把老師與學生都併成 K+1 個結果（K 個保留的 token 加一個尾桶）之後的精確 KL，是完整詞彙 KL 的
-  **下界**；只有兩個分佈在尾巴裡的形狀相同時才相等。不要稱它為完整的 KL。
+  **下界**；只有兩個分佈在尾巴裡的形狀相同時才相等。不要稱它為完整的 KL。負責人自己的隔離主張清單的 C6 項
+  （那份清單的編號）記載尾桶這一組在一次比較裡輸給有偏的 top-k 組，而那次比較本身已標成無效、要重跑：不能宣稱它在品質上有優勢。
 - 不寫沒量過的加速。
 
 ## 慣例

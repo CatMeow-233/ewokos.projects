@@ -99,6 +99,41 @@ static void inv_x_scatter_set(const void *packed)
                   PTR(b, 32, const float *));
 }
 
+/* x_attn_split(q@0, K@8, V@16, out@24, heads@32, kv_heads@36, hd@40,
+ * plen@44, maxpos@48, scale@52, ws@56, nsplit@64, plen_dev@72) */
+static void inv_x_attn_split(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    x_attn_split(PTR(b, 0, const float *), PTR(b, 8, const float *),
+                 PTR(b, 16, const float *), PTR(b, 24, float *), INT(b, 32),
+                 INT(b, 36), INT(b, 40), INT(b, 44), INT(b, 48), FLT(b, 52),
+                 PTR(b, 56, float *), INT(b, 64), PTR(b, 72, const int *));
+}
+
+/* x_q4k_mv / x_q6k_mv (W0@0, y0@8, N0@16, W1@24, y1@32, N1@40, W2@48,
+ * y2@56, N2@64, x@72, K@80, ks@84, row0@88, amx@96, fin@104) */
+#define INV_MV(fn)                                                       \
+    static void inv_##fn(const void *packed)                             \
+    {                                                                    \
+        const uint8_t *b = (const uint8_t *)packed;                      \
+        fn(PTR(b, 0, const uint8_t *), PTR(b, 8, float *), INT(b, 16),   \
+           PTR(b, 24, const uint8_t *), PTR(b, 32, float *), INT(b, 40), \
+           PTR(b, 48, const uint8_t *), PTR(b, 56, float *), INT(b, 64), \
+           PTR(b, 72, const float *), INT(b, 80), INT(b, 84), INT(b, 88), \
+           PTR(b, 96, unsigned long long *), INT(b, 104));               \
+    }
+
+INV_MV(x_q4k_mv)
+INV_MV(x_q6k_mv)
+
+/* x_argmax(x@0, n@8, out@16, ws@24) */
+static void inv_x_argmax(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    x_argmax(PTR(b, 0, const float *), INT(b, 8), PTR(b, 16, int *),
+             PTR(b, 24, unsigned long long *));
+}
+
 static const struct kuda_sim_kernel x_kernels[] = {
     { "x_gemm_nt",       6, { 8, 8, 8, 4, 4, 4 },    inv_x_gemm_nt, 0 },
     { "x_gemm_nn_acc",   6, { 8, 8, 8, 4, 4, 4 },    inv_x_gemm_nn_acc, 0 },
@@ -108,6 +143,10 @@ static const struct kuda_sim_kernel x_kernels[] = {
     { "x_softmax_scale", 5, { 8, 4, 4, 8, 8 },       inv_x_softmax_scale, 0 },
     { "x_scatter_add",   7, { 8, 4, 4, 8, 4, 4, 8 }, inv_x_scatter_add, 0 },
     { "x_scatter_set",   7, { 8, 4, 4, 8, 4, 4, 8 }, inv_x_scatter_set, 0 },
+    { "x_attn_split",   13, { 8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 8, 4, 8 }, inv_x_attn_split, 0 },
+    { "x_q4k_mv",       15, { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4, 4, 4, 8, 4 }, inv_x_q4k_mv, 0 },
+    { "x_q6k_mv",       15, { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4, 4, 4, 8, 4 }, inv_x_q6k_mv, 0 },
+    { "x_argmax",        4, { 8, 4, 8, 8 },          inv_x_argmax, 0 },
 };
 
 const struct kuda_sim_module kuda_sim_module_ops_x = {

@@ -32,3 +32,7 @@ optional x_gather.cu
 optional x_softmax_scale.cu
 optional x_scatter_add.cu
 optional x_scatter_set.cu
+optional x_attn_split.cu
+optional x_q4k_mv.cu
+optional x_q6k_mv.cu
+optional x_argmax.cu

@@ -21,6 +21,7 @@ ewokos 主倉庫檢出；projects 是它的子模組時，`system/` 就在 proje
 4. [selftest_sim.sh：模擬自我測試與基準](#4-selftest_simsh模擬自我測試與基準)
 5. [api_lock.sh：穩定 API 的鎖](#5-api_locksh穩定-api-的鎖)
 6. [合併上游之後](#6-合併上游之後)
+7. [sass_audit_sm120.sh 與 get_nvcc.sh：不需要顯卡的 sm_120 機器碼稽核](#7-sass_audit_sm120sh-與-get_nvccsh不需要顯卡的-sm_120-機器碼稽核)
 
 相關文件：
 
@@ -47,6 +48,9 @@ ewokos 主倉庫檢出；projects 是它的子模組時，`system/` 就在 proje
 | `host/selftest_sim.fill.baseline` | fork，產生的檔 | 補齊模式（讀 `kuda/cubin`）的自我測試基準；只用 `selftest_sim.sh --image-fill --update --baseline host/selftest_sim.fill.baseline` 改寫（4.6） |
 | `host/api_lock.sh` | fork | 穩定 API 的鎖定檢查（第 5 節） |
 | `host/locks/*.lock` | fork，產生的檔 | 五個穩定標頭的鎖定清單；只用 `api_lock.sh --update` 改寫 |
+| `host/sass_audit_sm120.sh`、`host/probe_sm120.cu` | fork | 用 nvcc 與 cuobjdump 記錄 sm_120 的機器碼（第 7 節）；需要 nvcc，不需要顯卡 |
+| `host/get_nvcc.sh` | fork | 在你指定的目錄裡從 PyPI 安裝 NVIDIA 的編譯器套件（第 7 節）；只有你親自執行時才下載 |
+| `host/tests/test_sass_audit.sh`、`host/tests/sass_fixture_*.txt` | fork | 稽核腳本的測試與固定資料（不需要 nvcc） |
 | `run_sim_selftest.sh`、`build_host_server.sh`、`run_host_tests.sh`，以及伺服器 HTTP 介面的測試腳本（這個目錄裡唯一的 `test_*.sh`） | 上游 | 照原樣保留，不修改 |
 
 上游的四個腳本會把執行檔寫進 `llm/tests/` 底下（伺服器測試腳本經由 `build_host_server.sh`），其中
@@ -71,7 +75,9 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --cc clang
 腳本可以從任何目錄執行，它從自己的位置找到 projects 目錄。合併上游 `f79e78c` 之後，selftest 要把上游的完整自我測試
 跑兩次（4.1），一次完整的執行在這台主機上要十幾分鐘以上；時間主要看主機忙不忙。不帶選項、依序跑六項（`cc` 是 gcc 13）
 量到共 993 秒（b1 153、selftest 557、simimg 16、api 50、x 211、abi 1），最後一行 `結果：全部通過`；那時這台 4 個 CPU 的主機上
-另有別的工作，負載平均從個位數變到 80 左右。合併之前約 100 秒。也可以把四組項目分開同時跑（`--only b1`、`--only selftest`、
+另有別的工作，負載平均從個位數變到 80 左右。合併之前約 100 秒。現在的樹（七項，加了實驗核心、`engine_ab` 與 `rust`）在新的複本上
+同時跑 gcc 與 `--cc clang` 兩次：gcc 共 1293 秒（b1 77、selftest 265、simimg 9、api 12、x 330、abi 5、rust 594），
+clang 共 1194 秒（b1 72、selftest 211、simimg 7、api 12、x 328、abi 5、rust 559），兩次最後一行都是 `結果：全部通過`、結束碼 0。也可以把四組項目分開同時跑（`--only b1`、`--only selftest`、
 `--only simimg,api,abi`、`--only x`，各用自己的 `CHECK_HOST_OUT`，2.7），2.6 的秒數就是這樣量的（負載平均約 70 到 125，所以比較慢）。
 
 ### 2.1 七個項目
@@ -175,6 +181,9 @@ fork 的樹（合併上游 `f79e78c` 之後）、有 `system/`、gcc。下面的
   abi       通過     3 秒  實驗核心 ABI：abi_check：全部通過（8 個核心檔，clang sm_90）
 ```
 
+（上面是加實驗核心之前的樹；現在 abi 那一列是 `abi_check：全部通過（12 個核心檔，clang sm_90）`，另外多一列
+`rust  通過  594 秒  Rust 工作區：rust: 46 passed, 0 failed, 0 skipped`；`CUDA_INC` 指向真的 `cuda.h` 時多比對一項，是 47。）
+
 秒數是主機很忙時量的（2 節開頭）。selftest 那一列的兩份名單：`核心檔缺少、已補上的核心` 是上游提交的 `kuda/cubin/ops.cubin`
 沒有、補齊模式用 C 對應版本補上的核心；`沒有 C 對應版本、沒有檢查到的核心` 是核心檔裡有、模擬器跑不了、補齊模式從模組拿掉的
 核心（4.3）。後者在模擬器上**沒有被檢查到**；兩份基準都是 `失敗 0`，沒有已知的失敗。
@@ -182,11 +191,20 @@ fork 的樹（合併上游 `f79e78c` 之後）、有 `system/`、gcc。下面的
 `--cc clang`（同樣分開跑四次 `--only`，每次結束碼 0）各列的狀態與說明欄和上面完全相同，秒數是 b1 506、selftest 713、
 simimg 55、api 109、abi 4、x 519。
 
-x 的 12 列是 `build_sim` 1、`test_xkernels` 124、`test_ref` 143、`test_fold` 114、`test_dev` 5014、`test_ext` 249、
-`test_e2e` 311、`llm_x_selftest` 59、`test_ceql` 85、`test_formula` 346、`smoke` 39、`cuda_mock` 7（`x.log` 的總表），和合併之前相同。
+上面 x 那一列是加實驗核心與 `engine_ab` 之前（12 列）的。現在的樹（gcc，完整的一次 `check_host.sh`，結束碼 0）是
+`x  通過  330 秒  實驗層測試：結果：全部通過（24 項，檢查通過 7786、失敗 0）`（`--cc clang` 也是 7786，328 秒）。x 的 24 列（`x.log` 的總表）：
+`build_sim` 1、`test_xkernels` 215、`test_ref` 143、`test_fold` 114、`test_dev` 5014、`test_ext` 249、`test_e2e` 311、
+`llm_x_selftest` 59、`test_ceql` 85、`test_formula` 346、`test_hook` 165、`test_profile` 42、`test_sampler_exact` 2、
+`test_x_attn_e2e` 12、`test_x_mv_e2e` 17、`test_emu` 145、`test_emu_stable` 44、`test_x_argmax_emu` 160、`test_x_attn_emu` 411、
+`test_x_mv_bulk_emu` 61、`test_x_mv_emu` 98、`smoke` 39、`cuda_mock` 7、`engine_ab` 46。`engine_ab`
+（[llm/experimental/README.md](../experimental/README.md) 4.8）在 `tests/run.sh` 的第 2 步開始時於背景執行，總表前收回
+（上面那次它的一列是 298 秒，和別的列重疊）；它單獨跑時約 187 秒（`sh llm/experimental/tests/engine_ab.sh <空目錄>`，同一台主機，
+那時是 40 項；後來加的 6 項是每一種取樣設定換 seed 的檢查與取樣器呼叫的計數，多 7 次小模型的執行，每次不到 0.1 秒）。緊接著先後各跑一次
+`--only x`：沒有 `engine_ab` 的樹 365 秒、有的樹 349 秒，所以它多花的時間在這台主機（4 個 CPU）上量不出來（各一次，
+在負載的雜訊之內）；CPU 少或主機很忙時會變長。
 
 沒有 `system/` 時（`EWOKOS_SYS` 指向不存在的目錄，用 `cc`，結束碼 0）：b1 是 `共 47 項：通過 47、失敗 0（其中有 4 行略過訊息，見記錄）`，
-selftest 是 `略過`，x 是 `結果：通過（3 項略過）（12 項，檢查通過 5891、失敗 0）`（合併之後的穩定版 CLI 需要 `system/` 的標頭
+selftest 是 `略過`，x 是 `結果：通過（3 項略過）（12 項，檢查通過 5891、失敗 0）`（12 列的舊樹上量的；現在另外多一列 `engine_ab` 略過；合併之後的穩定版 CLI 需要 `system/` 的標頭
 `<ewoksys/vfsc.h>`，所以 test_ext、test_e2e、smoke 略過，`cuda_mock` 裡要用 mksyn 的一小項也略過，是 5 項），最後一行是
 `結果：通過（1 項略過；2 項部分略過：b1 x）`。
 
@@ -222,8 +240,8 @@ CHECK_HOST_OUT=llm/build/check_clang sh llm/scripts/check_host.sh --cc clang
 | `rust` | `rust.log` 裡標了「失敗」的行；失敗時建置與執行目錄 `rust_work` 留著 | 改了 formula 的 C 程式卻沒有同步 `rust/fnet`（差分比對不同）；B1 的 C 轉接層或上游引擎多用了 `ku*` 函式（公開符號不是那 24 個、或引擎缺符號）；結構或簽名和真的 `cuda.h` 不一致 |
 | `abi` | `abi.log` | 實驗核心的參數寬度和描述表不一致、manifest 少一行、檔名不合規則；見 [kuda/experimental/README.md](../../kuda/experimental/README.md)。沒有支援 CUDA 的 `clang` 時這一項是「略過」（`略過：找不到 clang（clang），無法離線檢查 PTX 參數版面。`） |
 
-**x 的失敗列與略過列。** 實驗模組（`llm/experimental/<模組>/`）照慣例被建置與測試，所以 x 的總表除了固定的
-12 列，還可能出現下面這些列。略過列不算失敗，但 x 的結果變成 `結果：通過（N 項略過）`，閘門那一列算
+**x 的失敗列與略過列。** 實驗模組（`llm/experimental/<模組>/`）照慣例被建置與測試，所以 x 的總表除了 2.6 列出的 24 列
+（其中模組測試與模擬器測試的列照慣例跟著目錄增減），還可能出現下面這些列。略過列不算失敗，但 x 的結果變成 `結果：通過（N 項略過）`，閘門那一列算
 「部分略過」，最後一行就不是 `結果：全部通過`。
 
 | 列 | 狀態 | 什麼時候出現 | 怎麼處理 |
@@ -232,6 +250,8 @@ CHECK_HOST_OUT=llm/build/check_clang sh llm/scripts/check_host.sh --cc clang
 | `mod:<名稱>` | 略過 | 模組有 `src/*.c` 或 `bin/*.c`，卻沒有 `tests/test_*.c`；說明是 `沒有測試：模組 llm/experimental/<名稱> 有 src/*.c，但沒有 tests/test_<名稱>.c（…）` | 補上測試程式，見 [llm/experimental/README.md](../experimental/README.md) 第 6 節 |
 | `<測試>_skips` | 略過 | 模組測試印了以「略過 」開頭的行：這台主機缺少某個條件，那些小檢查沒有做（不算通過）。執行時在這一列下面印出前 10 行；超過 10 行時另印一行 `…另外 N 行沒有印出：見 <記錄>（…）` | 看印出的原因，在主機上補齊後重跑；補不齊時，提交前換一台有這些東西的主機跑閘門 |
 | `test_dev_wrap` | 略過 | `test_dev` 沒有用 `--wrap` 建置（連結器不支援；閘門會清掉 `LLMX_NO_WRAP`） | 換支援 `--wrap` 的連結器 |
+| `engine_ab` | 略過 | 找不到主倉庫的 `system/`（`llm` 與 `llm_server` 需要它；C7） | 用 `EWOKOS_SYS=<主倉庫>/system` 指定 |
+| `engine_ab` | 失敗 | 穩定版與實驗版引擎（`LLM_ENGINE=ext`）的 A/B 有一項不同，或三個建置之一失敗。`x_work/logs/engine_ab.log` 列出每一項，失敗的那一項指向 `x_work/engine/` 底下的記錄（建置記錄 `build_*.log`、每次執行的輸出 `run/*.txt`、伺服器的 `run/srv_*.json` 與 `*.server.log`、編譯期檢查的 `mut/<名稱>.log`） | 實驗版和穩定版不同：先看是不是上游改了 `llm.c` 的取樣程式碼（`build_ext.log` 會說），再看 `llm_x5090.inc`、`llm_hook.inc`、`llm_ext.inc` 的改動；只有 `LLM_X5090=1` 那幾項不同時，看 `x_q4k_mv`／`x_q6k_mv`／`x_attn_split` 的改動與 `test_x_mv_e2e`、`test_x_attn_e2e` 那兩列。編譯期檢查「卻編譯成功」：取樣器的轉接被改壞了（`llm_ext_unit.c`） |
 
 目前會出現 `test_formula_skips` 的情況（這台主機上用拿掉某些指令的 PATH 實際看到的）：
 
@@ -300,6 +320,13 @@ CUDA_MOCK=1 sh llm/scripts/host/build.sh cuda   # 沒有 CUDA Toolkit：用假�
 
 結束碼：0 完成；2 用法錯誤；找不到 `cuda.h`、缺少原始檔或 `system/` 時 1；編譯失敗時是編譯器的結束碼
 （腳本用 `set -e`）。
+
+`LLM_ENGINE`：`stable`（預設；不設或空字串也是）時一切照舊。`ext` 時 `llm` 與 `llm_server` 改編實驗版引擎
+`llm/experimental/engine/llm_ext_unit.c`（取代 `llm.c`），加上 `INC_X`；`sim` 另外編進 `SRC_X_KERNELS_SIM`。
+編譯前先比對 `llm.c` 的取樣程式碼與 `llm/experimental/sampler/tests/test_sampler_exact.c` 的逐字副本，不同時結束碼 1。
+建置訊息多一行 `== 引擎：ext（…）==`，最後多幾行說明。其他值結束碼 2。`build_linux_5090.sh` 原樣傳下去，
+也可以和 `KUDA_CUDA_IMPL=rust` 一起用。執行時的開關（`LLM_X5090=1` 等）見
+[README_5090.md](../../kuda/backends/cuda_driver_b1/README_5090.md) 步驟 6 與 [llm/experimental/README.md](../experimental/README.md) 4.8。
 
 `build_linux_5090.sh` 是給 RTX 5090 用的既有入口：它先檢查 `cuda.h`、轉接層原始檔與 `system/`，再以
 `OUT_DIR` 預設 `llm/build/linux_5090` 轉呼叫 `build.sh cuda`。用法見
@@ -804,3 +831,31 @@ fork 這邊的處理寫在括號裡。
 
 **之後上游改了這些時**：上游加了 C 對應版本，補齊模式的「拿掉」名單會變短、通過數可能變多（`資訊` 行），照 4.6 用 `--update` 記錄；
 上游修好 719 的處理，轉接層的改碼可以留著（對其他碼沒有影響），但要重新讀一次 `CHECK()`。
+
+---
+
+## 7. sass_audit_sm120.sh 與 get_nvcc.sh：不需要顯卡的 sm_120 機器碼稽核
+
+有些問題只要編譯器就能回答，不需要顯卡：sm_120 有沒有原生的 u4.s4 矩陣指令、核心用了幾個暫存器、有沒有
+溢出、熱迴圈每一輪有幾個載入、TMA（`cp.async.bulk`）與 PDL（`griddepcontrol`）組不組得過。
+`host/sass_audit_sm120.sh` 把這些記錄成可以重現的文字檔，換一版工具鏈重跑一次就能比較。
+
+```sh
+sh llm/scripts/host/sass_audit_sm120.sh                     # 建置後稽核，輸出在 llm/build/sass_audit/
+sh llm/scripts/host/sass_audit_sm120.sh --cubin <ops.cubin> [--xcubin <ops_x.cubin>]   # 稽核現成的映像
+sh llm/scripts/host/tests/test_sass_audit.sh                # 稽核腳本自己的測試（不需要 nvcc）
+```
+
+- 建置交給 `kuda/scripts/build_cubins_sm120.sh`（`OUT_DIR`、`X_OUT_DIR` 指到輸出目錄底下），不動 `kuda/cubin/`。
+- `audit.txt` 依序是：工具鏈版本與兩個映像的 cksum；`host/probe_sm120.cu` 的七個探測（每個單獨編譯）；
+  摘要（原生或模擬 u4.s4 的核心、溢出、暫存器超過 64、靜態共享記憶體超過 48 KB）；名稱符合
+  `AUDIT_LOOP_RE` 的核心的細節。`audit.tsv` 是每個核心一行的表。
+- 「模擬」的意思：機器碼裡沒有 U4 的 IMMA，而是 CALL 一段內含 IMMA 的子程式（編譯器產生的軟體常式）。
+- 迴圈的「LDG 結果」是只看暫存器名稱的啟發式：載入的結果在同一輪被讀、先交給子程式、留到下一輪，
+  或沒用就被覆寫。「留到下一輪」是跨迭代預取的跡象，不是量測；實際的重疊程度待 RTX 5090 實測。
+- 沒有 nvcc 或 cuobjdump 時印出「略過」，結束碼 0。結束碼 1 是建置或 cuobjdump 失敗，2 是用法錯誤。
+
+沒有 CUDA Toolkit 時，`host/get_nvcc.sh <目錄>` 在那個目錄裡建一個獨立的 Python 環境，從 PyPI 安裝固定版本的
+NVIDIA 編譯器套件（`--list` 列出版本），最後印出要自己執行的 `export PATH=…`。它會下載 NVIDIA 的軟體，依
+NVIDIA 自己的授權條款使用；不需要顯卡；拒絕放進 projects 檢出裡的目錄（包括 `llm/build/`）；沒有任何腳本會
+自動呼叫它。

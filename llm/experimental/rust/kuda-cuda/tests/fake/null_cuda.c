@@ -6,7 +6,15 @@
  * overhead of the layer above (C shim or kuda-cuda), not of any driver.
  * cuFuncGetParamInfo reports the vec_add layout (8, 8, 8, 4 bytes) for
  * every function, which is what tests/c/bench_launch.c launches.
+ *
+ * NULL_CUDA_FILL=<sd> (a positive number; unset or 0 = off): every
+ * device-to-host copy of 64 KiB or more is filled with the same fixed table
+ * of normal deviates (standard deviation sd) as floats, so an engine reading
+ * back logits sees distinct, non-zero values (the same on every token)
+ * instead of the zeros it otherwise leaves untouched.  Used to measure the
+ * sampler's host cost (llm/experimental/README.md 4.8).
  */
+#include <math.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -68,8 +76,47 @@ API int cuMemsetD32(dptr d, unsigned v, size_t n) { (void)d; (void)v; (void)n; r
 API int cuMemcpyHtoD_v2(dptr d, const void *s, size_t n) { (void)d; (void)s; (void)n; return 0; }
 API int cuMemcpyHtoD(dptr d, const void *s, size_t n) { (void)d; (void)s; (void)n; return 0; }
 API int cuMemcpyHtoDAsync_v2(dptr d, const void *s, size_t n, void *st) { (void)d; (void)s; (void)n; (void)st; return 0; }
-API int cuMemcpyDtoH_v2(void *d, dptr s, size_t n) { (void)d; (void)s; (void)n; return 0; }
-API int cuMemcpyDtoH(void *d, dptr s, size_t n) { (void)d; (void)s; (void)n; return 0; }
+/* NULL_CUDA_FILL: a fixed table, built once, copied into large read-backs */
+static float *fill_tab;
+static size_t fill_n;
+static int fill_state;  /* 0 not read yet, 1 off, 2 on */
+static double fill_sd;
+
+static void fill_readback(void *d, size_t n)
+{
+    if (fill_state == 0) {
+        const char *v = getenv("NULL_CUDA_FILL");
+        fill_sd = v ? strtod(v, NULL) : 0.0;
+        fill_state = fill_sd > 0 ? 2 : 1;
+    }
+    if (fill_state != 2 || n < 65536)
+        return;
+    size_t m = n / sizeof(float);
+    if (m > fill_n) {
+        float *t = realloc(fill_tab, m * sizeof(float));
+        if (!t)
+            return;
+        /* xorshift64 + Box-Muller: deterministic, no libm beyond log/cos */
+        unsigned long long x = 0x9e3779b97f4a7c15ULL;
+        for (size_t i = 0; i < m; i += 2) {
+            double u[2];
+            for (int k = 0; k < 2; k++) {
+                x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                u[k] = ((double)(x >> 11) + 0.5) / 9007199254740992.0;
+            }
+            double r = sqrt(-2.0 * log(u[0])) * fill_sd;
+            t[i] = (float)(r * cos(6.283185307179586 * u[1]));
+            if (i + 1 < m)
+                t[i + 1] = (float)(r * sin(6.283185307179586 * u[1]));
+        }
+        fill_tab = t;
+        fill_n = m;
+    }
+    memcpy(d, fill_tab, m * sizeof(float));
+}
+
+API int cuMemcpyDtoH_v2(void *d, dptr s, size_t n) { (void)s; fill_readback(d, n); return 0; }
+API int cuMemcpyDtoH(void *d, dptr s, size_t n) { (void)s; fill_readback(d, n); return 0; }
 API int cuMemcpyDtoD_v2(dptr d, dptr s, size_t n) { (void)d; (void)s; (void)n; return 0; }
 API int cuMemcpyDtoD(dptr d, dptr s, size_t n) { (void)d; (void)s; (void)n; return 0; }
 API int cuLaunchKernel(void *f, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e,

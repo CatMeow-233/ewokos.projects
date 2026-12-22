@@ -9,7 +9,7 @@
 
 > 這些核心都**未在 RTX 5090 上驗證**。在這裡它們只以兩種方式編譯過：用 `cc -DKUDA_SIM` 編成 C 對應
 > 版本在 CPU 模擬器上測試，以及編成裝置碼：閘門用 clang 編成 PTX 做參數版面檢查，另外用真的 nvcc 13.5.79 建過
-> sm_120 的 `ops_x.cubin`（8 個核心都通過，沒有在顯卡上執行過）。
+> sm_120 的 `ops_x.cubin`（manifest 的 12 個核心檔都通過，沒有在顯卡上執行過；指令與數字見第 7 節）。
 
 以下指令都在 projects 根目錄執行。
 
@@ -27,7 +27,18 @@
   `kuda/libs/kuda/src/internal.h`；合併上游 `f79e78c` 之後是 128，之前是 64）。上游提交的 `kuda/cubin/ops.cubin`
   合併之前剛好用完 64 格，現在是 92 個核心；而且上游隨時可能再加。`ops_x` 是另一個模組，有自己的核心表。
 
-現有 8 個核心，都是**參考等級**：正確、簡單，沒有調校（不用張量核心、不做 tiling）。
+現有 12 個核心檔（`ops/manifest` 的 12 行）。最早的 8 個（`x_gemm_*`、`x_lse_acc`、`x_gather`、`x_softmax_scale`、
+`x_scatter_*`）是**參考等級**：正確、簡單，沒有調校（不用張量核心、不做 tiling）；後來的 4 個（`x_attn_split`、
+`x_q4k_mv`、`x_q6k_mv`、`x_argmax`）是給實驗版引擎取代穩定核心用的，有 GPU 本體。
+
+核心分兩種（規則在第 3 節）：
+
+- **(a) 彼此獨立的執行緒**：一份原始碼同時是 GPU 版與 C 對應版本。最早的 8 個都是這種。
+- **(b) 有 GPU 本體的核心**：`#ifndef KUDA_SIM` 底下是 GPU 本體，`#else` 底下是 C 對應版本（純量參考）。
+  GPU 本體可以用共享記憶體、barrier、warp 指令、atomic、`cp.async`、bulk 複製與 `mma.sync`，全部經過
+  `ops/x_gpu.h`，核心檔裡不寫內嵌組合語言。CPU 模擬器跑的是 C 對應版本，碰不到 GPU 本體；GPU 本體在主機上
+  由 `emu/` 的 **SIMT 模擬器**證明：測試程式 `ops/tests/test_*.cpp` 用主機的 C++ 編譯器把真正的 GPU 本體
+  編進來執行，和照文件順序寫的主機實作逐位元比較，再對雙精度參考檢查推導出來的誤差界（5.7）。
 
 | 核心 | 做什麼 | 參數大小 |
 |---|---|---|
@@ -55,6 +66,11 @@
 | `ops/tests/test_xkernels.c` | CPU 模擬器上的測試：描述表、兩個模組並存、每個核心的數值 |
 | `ops/tests/abi_check.sh` | 離線的參數 ABI 檢查（用 clang 編 PTX） |
 | `ops/tests/cuda_stub/` | `abi_check.sh` 用的替身標頭，不需要 CUDA SDK |
+| `ops/x_gpu.h` | GPU 本體用的函式（共享陣列、cp.async、mbarrier 與 bulk 複製、mma.sync、L2 提示、PDL）：nvcc、沒有 CUDA 標頭的 clang、模擬器三種形式 |
+| `ops/tests/test_*.cpp` | 模擬器測試（5.7），照慣例找到，主機閘門的 `x` 每個一列 |
+| `ops/tests/x_gpu_check.sh`、`x_gpu_probe.cu` | 用 nvcc 把 `x_gpu.h` 的每個函式編成 sm_120，檢查反組譯裡有預期的指令（沒有 nvcc 時略過） |
+| `emu/simt_emu.h`、`emu/mma_emu.h` | SIMT 模擬器與整數 MMA 的精確模擬（只有標頭，C++17） |
+| `emu/emu_build.sh`、`emu/emu_test.h`、`emu/include/` | 建置模擬器測試的腳本、測試用的小工具、`cuda_fp16.h` 的替身 |
 
 ## 3. 命名與核心規則
 
@@ -69,11 +85,15 @@
   `x_common.h` 在 `KUDA_SIM` 下引入 `kuda/libs/kuda/ops/kuda_sim_shim.h`，把 `__global__`、
   `blockIdx` 這些 CUDA 名稱對應到 C。
 
-**`x_common.h` 寫的規則**（模擬器依序跑每個執行緒，所以只允許彼此獨立的執行緒）：
+**`x_common.h` 寫的規則**：
 
-- 每個執行緒各自獨立：不用 `__shared__`、`__syncthreads`、atomic、warp 指令。
+- 一個核心是 (a) 或 (b)（第 1 節）。(a) 每個執行緒各自獨立：不用共享記憶體、`__syncthreads`、atomic、
+  warp 指令（模擬器依序跑每個執行緒）。(b) 的 GPU 本體可以用這些，但只能經過 `x_gpu.h`：共享記憶體用
+  `X_SHARED` 宣告，每個 CTA 靜態加動態最多 48 KB（B1 沒有 `kuFuncSetAttribute`，不能要求超過 48 KB）；
+  每個浮點乘、加與融合乘加都寫成 `__fmul_rn`、`__fadd_rn`（`__fsub_rn`）、`__fmaf_rn`，讓 nvcc 沒有合併的
+  自由，原始碼就決定了每一次捨入；不寫內嵌組合語言。(b) 的 C 對應版本是給循序模擬器的純量參考。
 - 資料是 fp32；參數只能是指標、`int`、`float`；入口要 `extern "C"`。
-- 一維發射，慣例是 block 256。元素索引用 64 位元的 `X_GID`，超出範圍的執行緒直接返回。
+- (a) 一維發射，慣例是 block 256；(b) 的發射形狀寫在核心檔開頭。元素索引用 64 位元的 `X_GID`，超出範圍的執行緒直接返回。
 - 維度的乘積一律用 `long long` 算。`X_COUNT2(a, b)` 在任一維度不是正數時給 0，
   不會讓兩個負數乘成正數。
 - 用 `__restrict__`（不用 C99 的 `restrict`），不用可變長度陣列，不假設 fast-math。
@@ -191,6 +211,7 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --only x,abi
 
 在樹的一份副本裡加了一個玩具核心 `x_toy_scale(float *Z, int n, float a)`（參數大小 `[8,4,4]`），
 一步一步做，下面是實際看到的訊息（節錄，省略「通過」的行）。
+這一節的數字是在只有 8 個核心檔的舊樹上量的；現在的樹有 12 個核心檔、`test_xkernels` 是 215 項，訊息的樣子不變，數字要照著加上去。
 
 只加了 `.cu` 檔，四個地方都沒改：`abi_check.sh` 結束碼 1：
 
@@ -223,6 +244,124 @@ abi_check：失敗（9 個核心檔）
 `xkernels: 127 passed, 0 failed`。注意這時玩具核心**還沒有任何數值測試**，測試卻全部通過；
 數值測試要自己寫（5.4），沒有檢查會提醒你。加上 3 項數值測試之後是 `xkernels: 130 passed, 0 failed`。
 
+### 5.7 有 GPU 本體的核心：模擬器測試
+
+有 GPU 本體的核心（第 1 節的 (b)）除了 5.1–5.4 的四個地方，再加**一個**測試檔，不必登記到任何清單。
+
+**核心檔的骨架**：
+
+```c
+#include "x_common.h"
+#ifdef KUDA_SIM
+#include "xkernels.h"
+#else
+#include "x_gpu.h"
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+#ifndef KUDA_SIM
+__global__ void x_<名稱>(...)      /* GPU 本體：X_SHARED、__syncthreads、__shfl_*_sync、
+                                      x_cp_async16、x_mma_u8s8_16832、__fadd_rn …… */
+{ ... }
+#else
+__global__ void x_<名稱>(...)      /* C 對應版本：純量參考，給循序模擬器 */
+{ ... }
+#endif
+#ifdef __cplusplus
+}
+#endif
+```
+
+`x_gpu.h` 開頭列出全部函式與它們在裝置上的意思。共享記憶體用 `X_SHARED(型別, 名稱, 個數)` 宣告，讀寫照
+一般陣列寫（`s[i]`、`&s[i]`）；要改用別的寬度讀寫時用 `X_SCAST(型別, 指標)`；向量元素（`uint4` 這類）先複製
+到區域變數再取 `.x`。模擬器下寫原始的 `__shared__` 編不過，這是故意的。
+
+**測試檔** `ops/tests/test_x_<名稱>_emu.cpp`（檔名是 `test_*.cpp` 就好）：
+
+```cpp
+#include "emu_test.h"              /* 引入 emu/simt_emu.h */
+#include "../x_<名稱>.cu"          /* 真正的 GPU 本體 */
+
+int main()
+{
+    float *x = (float *)emu::galloc(n * 4);   /* 裝置記憶體的替身：結尾緊接保護頁 */
+    ...
+    emu::Config c;
+    c.grid = dim3(blocks);
+    c.block = dim3(256);
+    c.seed = s;                               /* CTA 順序與執行緒交錯 */
+    c.name = "x_<名稱>";
+    emu::Result r = emu::launch(c, x_<名稱>, (const float *)x, y, n);
+    emu_expect_ok(r, "x_<名稱>");
+    EMU_CHECK(條件, "說明（正體中文）");
+    return emu_summary("x_<名稱>_emu");       /* 最後一行「x_<名稱>_emu: N passed, M failed」 */
+}
+```
+
+測試要做的事：
+
+- 和照文件順序寫的主機實作**逐位元**比較（用 `__fadd_rn` 這些函式寫，主機上和模擬器同義）；
+- 對雙精度參考檢查**推導出來的**誤差界，把推導寫在測試檔開頭；
+- 換幾個 `seed`（CTA 順序），有 atomic 或 ticket 時再加 `resident`（同時交錯的 CTA 數）與 `preempt_ppm`
+  （每次存取被搶先的機率，百萬分之一），結果要和順序無關；
+- 每項檢查都要有一個會被它抓到的變異（例如改掉加總順序）。
+
+在樹的一份副本裡用一個玩具核心 `x_toy_bsum`（每個 CTA 用 `cp.async` 把 256 個 float 搬進共享記憶體，warp 內
+xor 樹加總，再依序加 8 個 warp 的部分和）把整條路走過一次：`abi_check.sh` 全部通過（GPU 本體用替身標頭
+編得過）；`build_cubins_sm120.sh` 用 CUDA 13.5 的 nvcc 編出含它的 `ops_x.cubin`（反組譯裡有 `LDGSTS`、
+`SHFL.BFLY`、`FADD`）；它的模擬器測試 `x_toy_emu: 15 passed, 0 failed`；把 xor 樹改成反方向之後是
+`x_toy_emu: 10 passed, 5 failed`（逐位元比較在 5 個種子下全部失敗）。
+
+**跑起來。** `llm/experimental/tests/run.sh`（主機閘門的 `x`）用 `kuda/experimental/emu/emu_build.sh` 找到並建置
+每個 `ops/tests/test_*.cpp`，每個一列；C++ 編譯器由 `CC` 推導（gcc → g++、clang → clang++、cc → c++），
+找不到時列一列 `emu` 略過。單獨跑一個：
+
+```sh
+sh kuda/experimental/emu/emu_build.sh llm/build/emu kuda/experimental/ops/tests/test_x_<名稱>_emu.cpp
+(mkdir -p llm/build/emu/run && cd llm/build/emu/run && ../test_x_<名稱>_emu -v)
+```
+
+**模擬器抓得到的錯**（`emu::Result` 的 `err`，錯誤一出現發射就停下）：
+
+| 錯誤 | 例子 |
+|---|---|
+| `E_SHARED_OOB`、`E_SHARED_MISALIGN` | 共享陣列越界；1、2、4、8、16 位元組的存取沒有對齊到自己的寬度 |
+| `E_SHARED_UNINIT` | 讀了沒有寫過的共享記憶體 |
+| `E_SHARED_PENDING` | `cp.async` 還沒 `x_cp_async_wait`、bulk 複製還沒等到 mbarrier 就讀 |
+| `E_RACE` | 兩個執行緒的存取之間沒有 `__syncthreads`、同一 warp 的 `__syncwarp` 或 mbarrier 把它們排序（寫後讀、讀後寫、寫後寫） |
+| `E_SHARED_LIMIT` | 靜態加動態共享記憶體超過 48 KB |
+| `E_GLOBAL_OOB`、`E_GLOBAL_MISALIGN` | 經過 `x_ldg`、`x_ld`、`x_st`、atomic、`cp.async` 的全域存取不在一塊 `emu::galloc` 配置裡，或沒有對齊 |
+| `E_CANARY` | 直接（不經 `x_ld`／`x_st`）寫到配置之前或結尾的空隙；直接讀過結尾會碰到保護頁而收到 SIGSEGV |
+| `E_BARRIER`、`E_COLLECTIVE`、`E_DEADLOCK` | 部分執行緒結束後其餘的在 `__syncthreads` 等；warp 集體操作的遮罩、種類不一致或含已結束的 lane；mbarrier 階段永遠不會完成 |
+| `E_MBAR`、`E_ASYNC` | mbarrier 沒初始化、到達數超過、bulk 完成的位元組比 `expect_tx` 多；bulk 大小不是 16 的倍數 |
+
+執行緒以 fiber 執行，在 barrier、warp 集體操作與（`preempt_ppm` 不是 0 時）每次存取之間隨機交錯；資料競爭
+用影子狀態判斷，不靠交錯的運氣：`test_emu` 裡少了 `__syncthreads` 的變異在 20 個種子下每次都被抓到。
+`mma.sync` 照 PTX ISA 的片段版面算整數乘加（`emu/mma_emu.h`）；`__fmul_rn` 這些函式在主機上是嚴格的 IEEE
+單精度運算，測試要用 `-ffp-contract=off` 編譯（`emu_build.sh` 會加，`emu::launch` 也會檢查）；float 的
+`atomicAdd` 照裝置的 `ATOMG.E.ADD.F32.FTZ.RN` 把次正規數清成 0。
+
+**模擬器沒有模擬的事**：CTA 之間的等待（一個 CTA 不能等另一個 CTA 的進度；「最後一個 CTA 合併」這種一次性
+ticket 可以）、全域記憶體的資料競爭（只有隨機交錯）、比循序一致更弱的記憶體模型、時間與速度。直接寫的
+（不經 `x_ld`／`x_st`）全域存取只由保護頁與保護位元組把關，未對齊不會被發現。`expf` 這類函式用主機的
+實作，和裝置的結果可能差幾個 ulp。
+
+**穩定核心的校準**：`ops/tests/test_emu_stable.cpp` 在模擬器上執行穩定的 `q4k_gemvr`、`q6k_gemvr` GPU 本體
+（`emu_build.sh` 把 `kuda/libs/kuda/ops/` 複製到建置目錄的 `stable/`，複製時拿掉內嵌組合語言的 MMA 巨集；
+`emu/stable_mma.h` 用 `x_gpu.h` 的函式重新定義它們；上游的檔不動。測試在引入模擬器之前定義
+`KUDA_EMU_STABLE`，原始的 `__shared__` 才編得過，這時同一時間只能有一個 CTA；同一個測試裡只用 `X_SHARED`
+的新核心可以設 `c.raw_shared = false` 再用多個 CTA 交錯），隨機的 packed 權重下，它們與各自的 C 對應版本都在推導出來的
+誤差界之內。這校準的是模擬器（u4.s4、u8.s8、s8.s8 的片段版面、shuffle、barrier、`__byte_perm`），**不**表示
+模擬結果和真卡逐位元相同：nvcc 可以合併這些穩定核心裡的浮點運算，模擬器不會。
+
+**用 nvcc 檢查**：`sh kuda/experimental/ops/tests/x_gpu_check.sh` 把 `x_gpu.h` 的每個函式編成 sm_120，檢查反組譯
+裡有預期的指令（沒有 nvcc 時印「略過」、結束碼 0）。用 CUDA 13.5 的 nvcc 量到的：u8.s8 與 s8.s8 是原生的
+`IMMA.16832.U8.S8`／`.S8.S8`；sm_120 **沒有**原生的 u4.s4 MMA，`x_mma_u4s4_16864` 變成 `CALL` 到一個軟體常式，
+常式裡是兩個 `IMMA.16832.U8.S8`；`__fadd_rn(__fmul_rn(a, b), c)` 編成 `FMUL` 加 `FADD`，不是 `FFMA`。
+這些都只是編譯結果，**未在 RTX 5090 上驗證**。
+
 ## 6. `abi_check.sh`：參數版面檢查
 
 CPU 模擬器依描述表打包參數；真卡依 nvcc 編出來的版面讀參數。兩邊不一致時，模擬器上「看起來正常」，
@@ -253,7 +392,7 @@ sh kuda/experimental/ops/tests/abi_check.sh <核心目錄>  # 檢查一份改過
 結束碼：0 全部通過，或沒有可用的 clang、clang 不能產生 NVPTX（印「略過」）；1 有檢查失敗；
 2 用法錯誤（目錄不對、少了 `sim_xkernels.c` 或 `manifest`）。這支腳本沒有內建的自我測試。
 
-在這份樹上：`abi_check：全部通過（8 個核心檔，clang sm_90）`（clang 18）。
+在這份樹上：`abi_check：全部通過（12 個核心檔，clang sm_90）`（clang 18，主機閘門的 `abi` 一項）。
 
 ## 7. 建置
 
@@ -263,7 +402,7 @@ sh kuda/experimental/ops/tests/abi_check.sh <核心目錄>  # 檢查一份改過
 `sim_xkernels.c`，用 `-DKUDA_SIM` 編譯。`sh llm/experimental/build.sh sim --tests` 與
 `sh llm/experimental/tests/run.sh` 都經過這份清單，所以新的 `x_*.cu` 不必另外登記到建置清單。
 
-`test_xkernels` 在 `run.sh` 的總表裡是一列；在這份樹上是 124 項檢查、0 失敗
+`test_xkernels` 在 `run.sh` 的總表裡是一列；在這份樹上是 215 項檢查、0 失敗
 （`sh llm/experimental/tests/run.sh`）。
 
 ### 7.2 RTX 5090：`ops_x.cubin`
@@ -293,6 +432,10 @@ sh kuda/experimental/ops/tests/abi_check.sh <核心目錄>  # 檢查一份改過
   以及（穩定核心檔在 `kuda/cubin/<架構>/` 時）`llm/build/cubin_<架構>/ops_x.cubin`。
   都沒有就是用法錯誤（結束碼 2），而且在載入模型之前就停下。
 - `llm_x selftest` 與 `llm_x bench` 在真顯卡版一律要用 `--module` 指定。
+- 用實驗版引擎建置的 `llm` 與 `llm_server`（`LLM_ENGINE=ext`，見第 8 節）在需要取代核心時才載入它：
+  先看環境變數 `LLM_EXT_XMODULE`，再找穩定核心檔所在目錄（`--cubin` 給目錄時就是那個目錄）的 `ops_x.cubin`，
+  最後找（穩定核心檔在 `kuda/cubin/<架構>/` 時）`llm/build/cubin_<架構>/ops_x.cubin`。找不到不是錯誤：
+  全部照用穩定版核心，載入時那一行 `llm_ext：引擎 ext；…` 的「拒絕」寫出找過的路徑。
 
 完整的上機步驟在 [README_5090.md](../backends/cuda_driver_b1/README_5090.md)。
 `build_cubins_sm120.sh` 的流程與結束碼由 B1 自檢用假的 nvcc 測；用真的 nvcc 13.5.79 也跑過一次，結束碼 0。
@@ -312,6 +455,15 @@ sh kuda/experimental/ops/tests/abi_check.sh <核心目錄>  # 檢查一份改過
 用 `kuModuleGetFunction` 取自己要的核心（見 [llm/experimental/README.md](../../llm/experimental/README.md)
 的「新增一個實驗演算法」步驟 3）。真顯卡上，加了核心之後要重新產生 `ops_x.cubin`；舊的檔裡沒有新核心。
 
+**實驗版引擎的取代。** 實驗版引擎（`llm/experimental/engine/llm_ext_unit.c`）的發射掛鉤自己載入 `ops_x`
+（`llm_hook.inc` 的 `llmx_xmod_get`：模擬建置用內建的描述表，設了 `LLM_EXT_XMODULE` 時改讀那個檔；真顯卡照上一節的順序找 `ops_x.cubin`），
+並用內建的轉接函式把穩定核心換成 `x_attn_split`、`x_q4k_mv`、`x_q6k_mv`、`x_argmax`。這些取代只在
+`LLM_EXT_SUBST`、`LLM_EXT_X_ATTN`／`LLM_EXT_X_MV`／`LLM_EXT_X_ARGMAX` 或總開關 `LLM_X5090=1` 打開時發生，
+`llm_x` 與連結實驗引擎的測試程式也一樣。主機建置腳本的 `LLM_ENGINE=ext` 讓 `llm` 與 `llm_server` 也連結實驗版引擎；
+sim 建置那時另外編進這個目錄的 `x_*.cu` 與 `sim_xkernels.c`。每個取代和穩定版的結果是否逐位元相同
+（`x_argmax` 是，`x_attn_split`、`x_q4k_mv`、`x_q6k_mv` 不是，在端對端測試的界限內），見
+[README_5090.md](../backends/cuda_driver_b1/README_5090.md) 步驟 6 的表。真卡上的結果與速度待 RTX 5090 實測。
+
 實驗程式只能呼叫 B1 轉接層實作的 24 個 `ku*` 函式（清單在 DESIGN 的 C6），`kuModuleLoadData` 只能寫在 `KUDA_SIM` 的分支裡
 （DESIGN 的規則 C6）。B1 自檢的 [2] 會檢查這件事，見 [kuda/backends/README.md](../backends/README.md)。
 
@@ -324,7 +476,8 @@ sh kuda/experimental/ops/tests/abi_check.sh <核心目錄>  # 檢查一份改過
   核心載入不了的模組）。
 - **全有或全無。** 建置時合併的 `ops_x_all.cu` 編不過，就沒有 `ops_x.cubin`（不會拿掉某個核心再試）；
   載入時少任何一個用到的核心，`llmx_dev_open()` 就失敗。
-- **只能是彼此獨立的執行緒**：沒有共享記憶體、同步與 atomic，所以 GEMM 這類核心在真卡上不會快。
+- **(a) 只能是彼此獨立的執行緒**：沒有共享記憶體、同步與 atomic，所以 GEMM 這類核心在真卡上不會快。
+  (b) 的 GPU 本體在 CPU 模擬器上不會執行，只在 SIMT 模擬器上執行（5.7）；模擬器沒有模擬的事列在 5.7。
 - **參數只能是指標、`int`、`float`**，資料只有 fp32。
 - **`abi_check.sh` 不檢查核心算得對不對**，只檢查登記與版面；數值由 `test_xkernels` 負責，
   而新核心的數值測試要自己加。

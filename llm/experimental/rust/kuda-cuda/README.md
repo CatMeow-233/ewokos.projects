@@ -154,7 +154,7 @@ sh llm/experimental/rust/kuda-cuda/tests/run.sh [projects 根目錄]
 - **和真的 `cuda.h` 比對**（`tests/c/check_cuda_h.c`）：只編譯、不連結也不執行。標頭裡的結構配置、常數、屬性編號、
   函式簽名或帶版本的符號名稱和 `src/sys.rs` 不同時就編譯失敗；Rust 端由單元測試 `sys::tests::layout` 釘住同一組數字。
   `CUDA_INC`（或 `CUDA_HOME/include`）裡有 `cuda.h` 時 `run.sh` 會跑它，沒有時印一行說明，不算略過。
-- **空驅動**（`tests/fake/null_cuda.c`）：每個呼叫都立刻成功，用來量轉接層本身的主機時間。
+- **空驅動**（`tests/fake/null_cuda.c`）：每個呼叫都立刻成功，用來量轉接層本身的主機時間。`NULL_CUDA_FILL=<標準差>` 時 64 KiB 以上的裝置到主機複製填入固定的一組常態分布亂數（用來量取樣器的主機成本，[llm/experimental/README.md](../../README.md) 4.8）；不設時讀回的緩衝區不被寫。
 - `tests/c/test_layer.c`：同一份測試對 C 轉接層與 Rust 層的各種模式執行（基本、上傳順序、暫存環繞回、
   graph 重播與節點更新、晚到的錯誤、核心出錯（719）、被拒絕的發射之後的工作照樣執行、有錯誤排隊時呼叫自己的結果不被蓋掉、
   釋放前記錄的工作先執行、釋放並重新配置運算元之後不用舊的 graph、grid／block／共享記憶體屬於結構、跨執行緒、

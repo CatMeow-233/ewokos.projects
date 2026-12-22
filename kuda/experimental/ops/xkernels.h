@@ -12,6 +12,8 @@
 #ifndef KUDA_XKERNELS_H
 #define KUDA_XKERNELS_H
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -38,6 +40,26 @@ void x_scatter_add(float *Z, int rows, int cols, const int *idx, int k,
 /* Z[r, idx-off]  = val if in window   thread per row, serial       [8,4,4,8,4,4,8] */
 void x_scatter_set(float *Z, int rows, int cols, const int *idx, int k,
                    int off, const float *val);
+/* split-position GQA decode attention, last-CTA merge (GPU body + twin;
+ * grid kv_heads * nsplit, block 32..256)    [8,8,8,8,4,4,4,4,4,4,8,4,8] */
+void x_attn_split(const float *q, const float *K, const float *V, float *out,
+                  int heads, int kv_heads, int hd, int plen, int maxpos,
+                  float scale, float *ws, int nsplit, const int *plen_dev);
+
+/* y = W x for up to three packed Q4_K / Q6_K matrices, split-K ring GEMV,
+ * optional fused argmax over matrix 0 (GPU body + twin; block 128, grid at
+ * most occupancy x SMs)              [8,8,4,8,8,4,8,8,4,8,4,4,4,8,4] */
+void x_q4k_mv(const uint8_t *W0, float *y0, int N0, const uint8_t *W1,
+              float *y1, int N1, const uint8_t *W2, float *y2, int N2,
+              const float *x, int K, int ks, int row0,
+              unsigned long long *amx, int fin);
+void x_q6k_mv(const uint8_t *W0, float *y0, int N0, const uint8_t *W1,
+              float *y1, int N1, const uint8_t *W2, float *y2, int N2,
+              const float *x, int K, int ks, int row0,
+              unsigned long long *amx, int fin);
+/* exact argmax (argmax_f32 rule), multi-CTA, last-CTA ticket in ws[0..1]
+ * (GPU body + twin; block 256, any grid)                           [8,4,8,8] */
+void x_argmax(const float *x, int n, int *out, unsigned long long *ws);
 
 /* Descriptor module of the kernels above (sim_xkernels.c). */
 extern const struct kuda_sim_module kuda_sim_module_ops_x;

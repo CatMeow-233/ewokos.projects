@@ -477,13 +477,24 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --cc clang
 - **單一原始檔**：一個核心一個檔 `x_<名稱>.cu`（名稱只用英數字與底線），定義正好一個
   `extern "C" __global__` 入口，名稱就是 `x_<名稱>`。nvcc 把它編成 CUDA；`cc -x c -DKUDA_SIM` 經過
   `kuda/libs/kuda/ops/kuda_sim_shim.h` 把它編成 C 對應版本。共用的東西放 `x_common.h`。
-- **核心規則**：每個執行緒各自獨立（沒有 `__shared__`、`__syncthreads`、atomic、warp 指令；模擬器
-  依序跑執行緒）；資料是 fp32；參數只能是指標、int、float；用 `__restrict__`（不用 C99 的
-  `restrict`），不用 VLA，不假設 fast-math。
+- **核心規則**：資料是 fp32；參數只能是指標、int、float；用 `__restrict__`（不用 C99 的
+  `restrict`），不用 VLA，不假設 fast-math。一個核心是下面兩種之一：
+  (a) 每個執行緒各自獨立（沒有共享記憶體、`__syncthreads`、atomic、warp 指令；模擬器依序跑執行緒），
+  一份原始碼同時是 GPU 版與 C 對應版本；
+  (b) `#ifndef KUDA_SIM` 底下的 GPU 本體加 `#else` 底下的 C 對應版本（純量參考）。GPU 本體可以用共享記憶體
+  （`X_SHARED`，每個 CTA 靜態加動態最多 48 KB：B1 沒有 `kuFuncSetAttribute`，C6 的 24 個函式裡也沒有它）、
+  barrier、warp 指令、atomic、`__threadfence`、`cp.async`、mbarrier 與 bulk 複製、`mma.sync`，全部經過
+  `kuda/experimental/ops/x_gpu.h`，不寫內嵌組合語言；每個浮點乘、加與融合乘加都寫成 `__fmul_rn`／
+  `__fadd_rn`／`__fmaf_rn`，nvcc 沒有合併的自由。
+  原因：循序模擬器只證明 C 對應版本，拿新的 C 對應版本和舊的比，等於拿兩個參考互比，證明不了 GPU 上的
+  程式。(b) 的 GPU 本體由 `kuda/experimental/emu/` 的 SIMT 模擬器在主機上執行（`ops/tests/test_*.cpp`，
+  主機閘門 `x` 每個一列）：和照文件順序寫的主機實作逐位元比較，加上對雙精度參考推導出來的誤差界；
+  和穩定核心之間只比容許誤差。模擬器也會抓共享記憶體越界、未對齊、未初始化、非同步複製未完成就讀、
+  缺少同步與超過 48 KB（kuda/experimental/README.md 5.7）。真卡上的逐位元結果待 RTX 5090 實測。
 - **參數版面**：`param_size = sizeof(宣告的型別)`，依宣告順序（指標 8，int／float 4），每個參數對齊
   到自己的大小，最多 32 個參數；模組最多 64 個核心（`abi_check.sh` 與 `test_xkernels` 檢查的上限；核心的
   `KUDA_MAX_KERNELS` 在合併 `f79e78c` 之後是 128，這兩個檢查還是 64，比核心嚴）。
-- **發射**：一維，block 256；核心裡的元素索引是 64 位元
+- **發射**：(a) 一維，block 256（(b) 的發射形狀寫在核心檔開頭）；核心裡的元素索引是 64 位元
   `X_GID = (long long)blockIdx.x * blockDim.x + threadIdx.x`，超出範圍的執行緒直接返回；維度的乘積
   一律用 long long 算（`X_COUNT2`）。
 - **登記**：`xkernels.h`（C 原型與 `extern const struct kuda_sim_module kuda_sim_module_ops_x;`）、
@@ -509,8 +520,9 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --cc clang
 ### 2.3 引擎擴充介面：不改 `llm.c` 的「單一編譯單元」
 
 - `llm/experimental/engine/llm_ext_unit.c` ＝ `#include "../../libs/engine/src/llm.c"` 再
-  `#include "llm_ext.inc"`。實驗執行檔編它**取代** `llm.c`（絕不兩個都編）；穩定版建置完全不碰它。
-  上游改了擴充函式用到的內部名稱時，只有實驗建置會在編譯時失敗。
+  `#include "llm_hook.inc"`、`"llm_ext.inc"`、`"llm_x5090.inc"`。實驗執行檔編它**取代** `llm.c`（絕不兩個都編）；
+  穩定版建置（預設的 `LLM_ENGINE=stable` 與板端建置）完全不碰它，只有明寫 `LLM_ENGINE=ext` 的主機建置才讓
+  `llm`、`llm_server` 編它（2.5）。上游改了擴充函式用到的內部名稱時，只有實驗建置會在編譯時失敗。
 - `llm_ext.inc` 不引入任何系統標頭（尤其不引入 `<unistd.h>`：它的 `dup()` 和引擎檔案層級的 `dup`
   衝突），不使用也不重新定義引擎的 `CHECK`（它會結束行程），不呼叫 `exit()`，自己定義的名稱都以
   `llm_ext_`／`ext_` 開頭。
@@ -566,6 +578,32 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --cc clang
   需要新核心時照 2.2 加進 `ops_x`。
   模組測試與工具都連結「全部編譯成功的模組」的目的檔（一個模組不必知道別的模組在不在），代價是：某個模組編得過、
   卻有沒定義的符號時，每一個模組測試與工具都會連結失敗，總表不指出是哪個模組（README 第 7 節）。
+
+### 2.5 `llm` 與 `llm_server` 的引擎選項：`LLM_ENGINE` 與 `LLM_X5090`
+
+- `llm/scripts/host/build.sh`（sim、cuda）與 `llm/scripts/build_linux_5090.sh` 讀 `LLM_ENGINE`：不設、空字串或
+  `stable` 時一切照舊（C2：同樣的編譯指令、訊息、產出與結束碼）；`ext` 時 `SRC_ENGINE` 換成 `SRC_X_ENGINE`、
+  include 加上 `INC_X`，sim 的後端另外加 `SRC_X_KERNELS_SIM`；其他值結束碼 2。`ext` 在編譯前比對 `llm.c` 的取樣程式碼與
+  `sampler/tests/test_sampler_exact.c` 的逐字副本，不同就結束碼 1。可以和 `KUDA_CUDA_IMPL=rust` 一起用。
+- 取樣器：`llm_ext_unit.c` 用函式型巨集 `sample_token(a, b, c)` 把 `llm.c` 裡的定義改名成
+  `llmx_stable_sample_token`、把每個呼叫轉給 `llmx_sample_route`（見 README 4.8）。`llm.c` 不改（C1）。
+  上游改了 `sample_token` 的名稱、參數、回傳型別或呼叫的寫法時，實驗建置在編譯時失敗；改了本體時 `build.sh` 停止、
+  `sampler_exact` 測試失敗。結果逐位元相同，所以實驗版引擎預設就用快速取樣器，`LLM_EXT_SAMPLER=stable` 改回。
+  兩個取樣器的 token 照設計相同，比 token 看不出哪一個在跑，所以 `llmx_sample_route` 依實際執行的那一個計數
+  （`llm_ext_sampler_calls`；`LLM_EXT_CENSUS=1` 時 `llm_free` 印出），`engine_ab` 用它確認路由。以 `-ffast-math` 或
+  `-ffinite-math-only` 編譯時（`__FAST_MATH__`／`__FINITE_MATH_ONLY__`）逐位元相同的前提不成立，一律用穩定版。
+- `LLM_X5090=1` 只是一組預設值：設定檔 `sm120`（`LLM_EXT_PROFILE` 有設時以它為準）與內建轉接函式的取代
+  （`LLM_EXT_SUBST` 有設時以它為準，否則各組看 `LLM_EXT_X_ATTN`、`LLM_EXT_X_MV`、`LLM_EXT_X_ARGMAX`）。
+  只取代穩定版模組也有的核心；永遠不打開 `LLM_EXT_SPEC`（會改變演算法的東西）。不設時實驗版引擎和穩定版跑同樣的核心。
+  「有設」包括空字串，意思是關（每個變數都一樣）。退回穩定版核心只涵蓋 `kuLaunchKernel` 在呼叫當下回報的錯誤。
+- 找到的 `ops_x.cubin` 不檢查版本，只確認核心名稱存在：更新樹之後要重新產生（沒有 ABI 版本標記；要加的話得在
+  `ops_x` 裡放一個帶版本號的標記核心，用 `kuModuleGetFunction` 查，這會動到 manifest、描述表與 ABI 檢查，還沒做）。
+- `ops_x.cubin` 的找法（真顯卡）：`llm_ext_subst_module` 的路徑、`LLM_EXT_XMODULE`、穩定版核心檔所在目錄、
+  `kuda/cubin/<架構>` 對應的 `llm/build/cubin_<架構>`；檔案要讀得到才算找到。模擬建置用內建的描述表，
+  只有設了 `LLM_EXT_XMODULE`（或 `llm_ext_subst_module`）時改讀那個檔。
+- 每次 `llm_load` 印一行 `llm_ext：引擎 ext；…`，寫出設定檔、已登記的取代（載入時換好的，不代表執行過；執行過的看發射統計）、
+  引擎沒有查詢的、拒絕的項目與原因（模組載入失敗時含驅動的錯誤名稱 `kuGetErrorString`）、取樣器。
+- 檢查：`llm/experimental/tests/engine_ab.sh`（`x` 步驟的 `engine_ab` 一列）與 `rust/kuda-cuda/tests/run.sh` [6]。
 
 ---
 
@@ -677,6 +715,9 @@ KL_tail = Σ_{v∈S} p_T(v) log(p_T(v)/p_S(v)) + p_T(tail) log(p_T(tail)/q_tail)
 等號只在兩個 tail 內的條件分佈形狀相同時成立。所以它是全詞彙 KL 的**下界**，**不是**全詞彙 KL 本身。
 和「重新正規化的 top-K KL」相比，它沒有重新正規化的偏差：
 `KL_tail = KL_bin(P_T(S) || P_S(S)) + P_T(S) · KL_renorm`。
+這是數學上的性質，不是品質的結果：負責人自己的隔離主張清單（quarantined claims）的 C6 項記載，在一次比較裡尾桶這一組
+輸給了有偏的 top-k 那一組，而那次比較本身已經標成無效、必須重跑，所以不能宣稱尾桶損失在品質上有任何優勢
+（這裡的 C6 是那份清單的編號，不是規則 C6）。
 
 **對學生 logits 的梯度**：u ∈ S 時 `p_S(u) - p_T(u)`；u ∉ S 時 `p_S(u)(1 - r)`，
 `r = p_T(tail)/q_tail`。對 N 取平均。

@@ -189,7 +189,7 @@ sh llm/experimental/tests/run.sh --keep          # 通過了也保留建置與�
 
 ### 3.3 總表的每一列
 
-在目前的樹上量到（gcc；clang 的數字相同）：
+在目前的樹上量到（gcc，`EWOKOS_SYS` 指向主倉庫的 `system/`，經由總檢查的 `x` 步驟）：
 
 ```sh
 sh llm/experimental/tests/run.sh
@@ -198,7 +198,7 @@ sh llm/experimental/tests/run.sh
 | 項目 | 通過 | 檢查的內容 |
 |---|---|---|
 | `build_sim` | 1 | `build.sh sim --tests`；每個測試程式各自建置，一個失敗不影響其他 |
-| `test_xkernels` | 124 | 每個 `x_*` 核心對 double 參考（fp32 誤差界）；穩定模組與 `ops_x` 共存在同一個 context；描述表合理性。需要 `kuda/cubin/ops.cubin` |
+| `test_xkernels` | 215 | 每個 `x_*` 核心對 double 參考（fp32 誤差界）；穩定模組與 `ops_x` 共存在同一個 context；描述表合理性。需要 `kuda/cubin/ops.cubin` |
 | `test_ref` | 143 | 主機參考實作（double）：折疊恆等式、分塊 CE＝不分塊 CE、KL 的各個恆等式、有限差分梯度 |
 | `test_fold` | 114 | GGUF 折疊工具：位元層級的結果、其餘位元組不變、拒絕與錯誤路徑、冪等 |
 | `test_dev` | 5014 | 裝置路徑（f32）對 FP64 參考：大量形狀組合、錯誤路徑、統計值；`--wrap` 版另外檢查記憶體洩漏、峰值與故障注入 |
@@ -207,11 +207,25 @@ sh llm/experimental/tests/run.sh
 | `llm_x_selftest` | 59 | `llm_x selftest` |
 | `test_ceql` | 85 | `ceql` 模組：CEQL 基底的數值、導數、定義域、神經元前向與反向，以及 `-ffast-math` 等旗標被拒絕（4.6） |
 | `test_formula` | 346 | `formula` 模組：求值器對 double 參考、邊界語意、讀寫、產生的程式碼逐位元相同與組合語言檢查、`fnetc`、Python 橋接 `fnetpy.py`（4.5）。需要 `X_MOD_BIN` 裡的 `fnetc`；Python 橋接的 6 項需要 `X_MOD_SRC` 與 3.8 以上的 `python3` |
+| `test_hook` | 165 | 發射與查找的掛鉤（`engine/llm_hook.inc`）：取代、發射統計、退路（`hook` 模組） |
+| `test_profile` | 42 | 發射設定檔（4.7） |
+| `test_sampler_exact` | 2 | 快速取樣器 `x5090_sample_token` 對穩定版 `sample_token` 逐位元相同（`sampler` 模組；逐字副本的檢查＋隨機案例） |
+| `test_x_attn_e2e` | 12 | `x_attn_split` 經掛鉤接上引擎（`xattn` 模組） |
+| `test_x_mv_e2e` | 17 | `x_q4k_mv`、`x_q6k_mv`、`x_argmax` 經掛鉤接上引擎（`xmv` 模組） |
+| `test_emu` | 145 | SIMT 模擬器本身（`kuda/experimental/emu`）的原語與檢查 |
+| `test_emu_stable` | 44 | 模擬器對穩定版 `q4k_gemvr`、`q6k_gemvr` 的 GPU 本體校準 |
+| `test_x_argmax_emu` | 160 | `x_argmax` 的 GPU 本體在模擬器裡 |
+| `test_x_attn_emu` | 411 | `x_attn_split` 的 GPU 本體在模擬器裡 |
+| `test_x_mv_bulk_emu` | 61 | `x_q4k_mv`／`x_q6k_mv` 的 bulk 環形緩衝版本在模擬器裡 |
+| `test_x_mv_emu` | 98 | `x_q4k_mv`、`x_q6k_mv` 的 GPU 本體在模擬器裡 |
 | `smoke` | 39 | `llm_x` 的用法錯誤、`fold`→`ce --check` 的一致性、`gemma` 拒絕、`bench` 小尺寸。需要 `kuda/cubin/ops.cubin` 與 `mksyn` |
 | `cuda_mock` | 7 | `CUDA_MOCK=1 build.sh cuda` 能編譯連結；假驅動的嚴格模式回報 `named symbol not found`、寬鬆模式跑完不當掉（結果沒有意義） |
+| `engine_ab` | 46 | `llm`／`llm_server` 的穩定版與實驗版引擎（`LLM_ENGINE=ext`）的 A/B（4.8）。需要主倉庫的 `system/`；在第 2 步開始時於背景執行 |
 
-最後兩行是 `合計：12 項，檢查通過 6492、失敗 0` 與 `結果：全部通過`；合併上游 `f79e78c` 之後，總檢查的 `x` 步驟在這台主機上量到 211 秒（gcc，依序跑完整閘門的那一次）；和別的工作一起跑、主機很忙時量過
-491 秒（gcc）與 519 秒（clang）。合併之前約 61 秒。各列的檢查數和合併之前相同。
+最後兩行是 `合計：24 項，檢查通過 7786、失敗 0` 與 `結果：全部通過`（總檢查的 `x` 步驟，gcc 與 clang 相同）。`engine_ab` 在背景跑
+（一次量到 292 秒，和其他列重疊）。它讓 `x` 步驟多花多少時間，在這台主機（4 個 CPU，和別的工作共用）上量不出來：
+緊接著先後各跑一次 `--only x`，沒有 `engine_ab` 的樹 365 秒、有的樹 349 秒（各一次，差別在主機負載的雜訊之內）；
+`engine_ab` 單獨跑約 187 秒。CPU 少、或主機很忙時，它和其他列搶 CPU，步驟會變長。
 `test_ceql` 與 `test_formula` 是兩個實驗模組的測試（依模組名稱排序，排在 `llm_x_selftest` 之後）。
 另外可能出現的列：`test_dev_wrap`（見 3.2）、之後新增的實驗模組的 `test_<名稱>`、沒建好的模組工具
 `tool:<名稱>`（失敗，見 3.2）、有原始碼或工具卻沒有測試的模組 `mod:<名稱> 略過`（見第 6 節），以及模組測試
@@ -229,6 +243,8 @@ sh llm/experimental/tests/run.sh
 結果是 `結果：通過（1 項略過）`。所以要得到
 「全部通過」，主機上要有 3.8 以上的 `python3` 與 numpy、C++ 編譯器、能產生 AArch64 組合語言的 clang、FMA 指令與
 `/dev/full`（見 4.5 與第 7 節）；少了其中一樣，結果是「通過（1 項略過）」，這是預期的，不是失敗。
+這一段的列數與檢查數是在 12 列的舊樹上量的，沒有重量。現在沒有 `python3`（3.8 以上）時 `engine_ab` 也會印一行
+`略過 文字生成與伺服器的比較：…`，所以另外多一列 `engine_ab_skips 略過`；沒有主倉庫的 `system/` 時 `engine_ab` 整列「略過」。
 
 ### 3.4 總檢查的 `x` 步驟
 
@@ -241,14 +257,14 @@ EWOKOS_SYS=<主倉庫>/system CHECK_HOST_OUT=llm/build/check_host sh llm/scripts
 EWOKOS_SYS=<主倉庫>/system CHECK_HOST_OUT=llm/build/check_host sh llm/scripts/check_host.sh --only x,abi
 ```
 
-`x` 那一列在目前的樹上是 `實驗層測試：結果：全部通過（12 項，檢查通過 6492、失敗 0）`（gcc 與 clang 相同）。
+`x` 那一列在目前的樹上是 `實驗層測試：結果：全部通過（24 項，檢查通過 7786、失敗 0）`（gcc 與 clang 相同）。
 總檢查的選項、狀態與結束碼見 [llm/scripts/README.md](../scripts/README.md)。
 
 ---
 
 ## 4. 演算法與實驗模組
 
-4.1–4.4 是 `speed` 的三個訓練用演算法；4.5 與 4.6 是兩個自足的實驗模組（只用 C 標準函式庫，不用引擎與裝置）。
+4.1–4.4 是 `speed` 的三個訓練用演算法；4.5 與 4.6 是兩個自足的實驗模組（只用 C 標準函式庫，不用引擎與裝置）。4.7 是實驗引擎的發射設定檔與推測解碼（只在實驗引擎裡，穩定版引擎不受影響）。
 
 符號：N 個位置、詞彙量 V、隱藏維度 E；H[N×E]、W[V×E] 都是逐列存放（row-major）；
 第 n 個位置的 logits 是 z_n = W · h_n；`chunk`（C）是每一步處理的 W 列數。
@@ -512,6 +528,10 @@ KL_tail = KL_full = 1.2645648698（尾桶只有一個 token，所以兩者相等
 
 **限制。** 老師與學生必須用同一套詞彙；KL_tail 是下界，不是全詞彙 KL；`llm_x` 沒有從真實模型算 KL 的子命令；
 裝置路徑是 f32，限制同 4.2。
+
+**品質：不能宣稱有優勢。** 負責人自己的隔離主張清單（quarantined claims）的 C6 項記載：在一次比較裡，尾桶這一組輸給了
+有偏的 top-k 那一組，而那次比較本身已經標成無效、必須重跑；所以不能宣稱尾桶損失在品質上有任何優勢（這裡的 C6 是那份清單的
+編號，不是規則 C6）。
 
 ### 4.4 裝置測試接受的退而求其次指標
 
@@ -1012,6 +1032,144 @@ f64 導數，批次版含 dX）、累加與 NULL 輸出（f32 反向另外檢查
 clang 在預設與 `-ffp-contract=fast-honor-pragmas` 下遵守，但 clang 的 `-ffp-contract=fast` 會無視它、在有 FMA 的目標上
 合併；沒有巨集能在編譯時偵測，只有 `test_ceql` 的內積順序檢查會失敗（這台主機上照上面的方式單獨建置，旗標是
 `-march=x86-64-v3 -ffp-contract=fast` 時是 83 通過、1 失敗，第 85 項印略過），所以不要那樣編。
+
+### 4.7 發射設定檔與推測解碼（`llm_ext_profile`）
+
+**是什麼。** 實驗引擎（`engine/llm_ext_unit.c`：未修改的穩定版 `llm.c` 加上實驗介面）在 `llm_load` 之後可以改的發射參數與
+核心選擇。改的只有引擎在每次發射時才讀的靜態變數（GEMV 的 warp 上限）與核心指標（設成 NULL＝引擎走它原本的退路）；
+穩定版的 `llm.c` 與穩定版執行檔（`llm`、`llm_server`）不受影響。沒有設定檔時什麼都不改。
+
+**介面**（[include/llm_ext.h](include/llm_ext.h)，以它為準；只有新增，`LLM_EXT_API_VERSION` 仍是 1）：`llm_ext_profile(e, 旗標)`、`llm_ext_profile_get`
+（讀回目前的狀態）、`llm_ext_profile_parse`。每次呼叫先還原載入時的預設，再套用旗標，所以 `LLM_EXT_PROFILE_DEFAULT`
+就是還原；被拒絕的呼叫（回 -1）什麼都不改。設定檔只影響目前載入的引擎：下一次 `llm_load` 從引擎的預設開始。
+
+| 旗標 | 做什麼 | 結果 |
+| --- | --- | --- |
+| `SM120` | GEMV 的 warp 上限（單欄與多欄）改成 2048；裝置有 64 個以上的多處理器時，Q4_K 的 q/k/v 不再用合併 rope 的 `q4k_gemv3r_rope`，改成 `q4k_gemv3r` 之後跑 `rope_qk` | 在引擎 batch==incr 的 1e-5 相對誤差內；不保證逐位元相同 |
+| `ROPE_SPLIT`／`ROPE_FUSED` | 不管多處理器數，強制分開或合併 | 同上 |
+| `NO_FFN_AN` | 不用合併 add＋norm＋gate/up 的 `q4k_ffn_an`、`q4k_ffn_an_2560`（真顯卡上做 A/B 用） | 同上 |
+| `NO_GQA3` | 不用 `attention_decode_gqa3`、`_hd64`，改跑 gqa2（A/B 用） | 同上 |
+| `SPEC` | 推測解碼：`q4k_gemv2`、`q6k_gemv2`、`q4k_gemvc3`、`q6k_gemvc3` 指到封裝排列的 `*r` 核心，打開引擎的草稿閘門（`llm_params.draft`），並允許 `LLM_SPEC_K=2`。需要 `SM120`，也需要 Q4_K 與 Q6_K 都是封裝排列，否則回 -1 | **輸出會變**：多欄核心的捨入和單欄不同，貪婪解碼的 token 只在捨入範圍內和純貪婪一致 |
+
+環境變數（`llm_load` 自己套用，所以連結實驗引擎的每個執行檔都有效）：`LLM_EXT_PROFILE=sm120` 打開 `SM120`；
+同時設 `LLM_EXT_FFN_AN=0`、`LLM_EXT_GQA3=0`、`LLM_EXT_SPEC=1`、`LLM_EXT_ROPE=split|fused` 加上對應的旗標。
+不認得的值印一行說明，什麼都不套用。設定檔會蓋掉 `KUDA_GEMV_WARPS`。不改程式碼也能在真顯卡上打開推測解碼的
+做法是穩定版本來就有的 `LLM_SPEC_FORCE=1`（同樣會改變輸出）。
+
+**測試實際檢查的條件**（`hook/tests/test_profile.c`，照慣例建置；CPU 模擬）：沒有設定檔時讀回引擎預設（512／256、
+合併核心都在）；被拒絕的呼叫什麼都不改；`DEFAULT` 還原全部；設定檔不會留到下一次載入；8B 形狀的測試模型
+（E 3072、一層 Q4_K v、一層 Q6_K v）上，`SM120|ROPE_SPLIT` 對沒有設定檔 64 步貪婪：ids 相同、
+max|Δlogit|／max|logit| ≤ 1e-5，發射統計看得到 rope 真的分開了（少一次 `q4k_gemv3r_rope`、多一次 `rope_qk`、
+分開的 q/k/v 用 288 個 warp）；環境變數與 API 呼叫逐位元相同；`NO_FFN_AN`、`NO_GQA3` 換了核心而且在 1e-5 內；
+`SPEC` 打開閘門、`LLM_SPEC_K=2` 才用三欄驗證核心、`DEFAULT` 關回閘門。模擬器上這幾種設定給出的 logits 與預設
+逐位元相同（相對差 0）、`SPEC` 的貪婪 token 與純貪婪 64/64 一致；這是模擬器 C 對應版本的結果，不代表顯卡：
+真顯卡上 rope 的位元與推測解碼的一致率都待 RTX 5090 實測。
+
+**速度。** 沒有量過。所有效果都待 RTX 5090 實測（用同一個模型、同一個提示，比較 `LLM_EXT_PROFILE` 設與不設）。
+
+**相關：發射掛鉤。** 實驗引擎的核心查詢與發射都經過 `engine/llm_hook.inc`。沒有取代、沒有統計時，發射就是直接
+呼叫 `kuLaunchKernel`。`LLM_EXT_CENSUS=1`（或 `=time`，每次發射前後同步並計時，會改變重疊）讓 `llm_load` 開始記錄、
+`llm_free` 印出每個核心的次數與 grid／block。取代介面（`llm_ext_subst`）讓實驗核心換掉穩定版核心；
+登記的槽位見 [tune/kernels.geom](tune/kernels.geom)，內建的轉接函式（`x_attn_split`、`x_q4k_mv`、`x_q6k_mv`、
+`x_argmax`）用 `LLM_EXT_SUBST`、`LLM_EXT_X_*` 或 `LLM_X5090=1` 打開（4.8）；`hook/tests/test_hook.c` 用測試用的
+假核心檢查這套機制。
+
+### 4.8 `llm` 與 `llm_server` 用實驗版引擎（`LLM_ENGINE=ext`）與 `LLM_X5090`
+
+**是什麼。** 主機建置腳本 `llm/scripts/host/build.sh`（`sim` 與 `cuda`）與 `llm/scripts/build_linux_5090.sh` 多一個選項
+`LLM_ENGINE`：`stable`（預設，和以前完全一樣）或 `ext`。`ext` 時 `llm` 與 `llm_server` 編 `engine/llm_ext_unit.c`
+取代 `llm.c`，加上 `llm/experimental` 的 include 路徑；`sim` 另外編進 `kuda/experimental/ops` 的模擬核心
+（`x_*.cu`、`sim_xkernels.c`）。可以和 `KUDA_CUDA_IMPL=rust` 一起用。其他值是用法錯誤（結束碼 2）。
+
+```sh
+LLM_ENGINE=ext sh llm/scripts/host/build.sh sim                       # → llm/build/host_sim/{llm,llm_server}
+LLM_ENGINE=ext OUT_DIR="$(pwd)/llm/build/linux_5090_ext" sh llm/scripts/build_linux_5090.sh   # 真顯卡（OUT_DIR 從 projects/llm 算起，寫絕對路徑）
+CUDA_MOCK=1 LLM_ENGINE=ext sh llm/scripts/host/build.sh cuda          # 沒有 CUDA Toolkit：只檢查連結
+```
+
+上機的步驟、`ops_x.cubin` 的找法、載入時那一行的樣子、每一部分的變數與結果是否逐位元相同的表，以及在卡上
+做 A/B 的順序，都在 [README_5090.md](../../kuda/backends/cuda_driver_b1/README_5090.md) 的步驟 6。這裡只記機制與測試。
+
+**`LLM_X5090=1`。** 總開關（`engine/llm_hook.inc` 的 `llmx_load_reset` 與 `engine/llm_ext.inc` 的 `ext_env_profile`
+在 `llm_load` 時讀）：沒設 `LLM_EXT_PROFILE` 時套用 `sm120`；沒設 `LLM_EXT_SUBST` 時，對每一組內建的轉接函式
+（`LLM_EXT_X_ATTN`、`LLM_EXT_X_MV`、`LLM_EXT_X_ARGMAX`）沒設那組的變數就打開。只取代穩定版模組也有的核心
+（失敗時有退路）。永遠不打開推測解碼（`LLM_EXT_SPEC`）。不設 `LLM_X5090` 時實驗版引擎跑的核心與設定和穩定版相同。
+每次載入印一行 `llm_ext：引擎 ext；LLM_X5090=…；設定檔 …；已登記的取代 …；引擎沒有查詢 …；拒絕 …；取樣器 …`。
+「已登記的取代」是載入時換好的核心，不代表執行過（引擎載入時查詢所有核心）；真的執行了哪些，看 `LLM_EXT_CENSUS=1`
+的發射統計。各部分的變數設成空字串也算「有設」，意思是關（`LLM_EXT_PROFILE`、`LLM_EXT_SUBST`、`LLM_EXT_X_*` 一樣）。
+
+**精確的快速取樣器接進引擎。** `llm_ext_unit.c` 在 `#include llm.c` 之前定義一個函式型巨集 `sample_token(a, b, c)`，
+把第一個引數的第一個記號接在 `LLMX_SAMPLE_` 後面：定義裡那個記號是 `float`（`float *logits`），展開成
+`llmx_stable_sample_token(float *logits, …)`，也就是穩定版的函式改名後原樣保留；呼叫裡是 `logits`，展開成
+`llmx_sample_route(__COUNTER__, logits, …)`，它呼叫 `x5090_sample_token`（`LLM_EXT_SAMPLER=stable` 時呼叫穩定版）。
+`llm.c` 一個字都沒改。編譯期檢查：至少有一個呼叫被轉走（`__COUNTER__` 的差）；`llmx_stable_sample_token`、`rng_next`、
+`argmax`、`sort_logit_indices`、`rng_state` 的型別和快速取樣器對照的一樣；第一個記號不是 `float`／`logits` 時留下沒定義的
+`LLMX_SAMPLE_<記號>`，編譯失敗。函式本體的改動由 `build.sh`（`LLM_ENGINE=ext` 時比對取樣程式碼和
+`sampler/tests/test_sampler_exact.c` 的逐字副本，不同就停止）與 `sampler_exact` 測試抓到。
+`llmx_sample_route` 依實際執行的取樣器計數（`llm_ext_sampler_calls`，`llm_load` 時歸零）；`LLM_EXT_CENSUS=1` 時
+`llm_free` 在發射統計後印 `llm_ext：取樣器呼叫：x5090 N 次，穩定版 M 次`。兩個取樣器的 token 照設計相同，所以只有
+這個計數看得出哪一個真的在跑。以 `-ffast-math` 或 `-ffinite-math-only` 編譯（`__FAST_MATH__`、`__FINITE_MATH_ONLY__`）時
+逐位元相同的根據（NaN 判斷、帶號的零、加總順序）不成立，`llmx_sample_route` 一律用穩定版，載入那一行寫出原因。
+
+**閘門裡的檢查**：`tests/engine_ab.sh`（總表的 `engine_ab` 一列，在 `tests/run.sh` 第 2 步開始時於背景執行、總表前收回；
+需要主倉庫的 `system/`，沒有時「略過」）。三個建置（穩定版 sim、實驗版 sim 的 `llm` 與 `llm_server`、實驗版真顯卡設定
+連結假驅動）同時跑，接著：
+
+- 實驗版 `llm --selftest` 的「N passed, M failed」和穩定版相同（取自 `llm/scripts/host/selftest_sim.baseline`；不同時再跑一次穩定版來比）；
+- 合成的量化模型（`llm --synth`）上貪婪與五種取樣設定的 `--gen-ids`：實驗版、實驗版加 `LLM_EXT_SAMPLER=stable`、
+  實驗版加 `LLM_X5090=1` 的 token 都和穩定版相同；每一種取樣設定換成 seed + 1 結果都會變（這個模型很尖：溫度 0.7 加
+  top_p 0.9、或溫度 1.2 加 top_k 5 加 top_p 0.8 時只剩一個候選，任何 seed 都得到貪婪的結果，什麼都比不到，所以沒有用這些
+  設定）；取樣器呼叫的計數：預設全部由 x5090 執行、`LLM_EXT_SAMPLER=stable` 全部由穩定版執行（把
+  `llmx_sample_route` 改成一律走穩定版時，其他 45 項照樣通過，只有這一項失敗）；載入那一行的內容；各部分的變數蓋過 `LLM_X5090`；
+- `tests/engine_ab.py` 寫的有分詞器的小模型（位元組詞彙、固定的隨機權重）：`--raw` 取樣五種設定與一次 `--stop`，
+  三種引擎的文字、結束原因、token 數相同，其中有因 EOS 結束的；伺服器（穩定版 `llm -s`、實驗版 `llm_server`、
+  實驗版加 `LLM_X5090=1`）對 13 個請求逐字相同，同一個 seed 連續三次、預設 seed 兩次的結果在同一份裡也相同；
+- 假驅動：`ops_x.cubin` 的三種找法與找不到時的說明；
+- 編譯期：四種改壞的 `llm.c` 副本（改名、多一個參數、呼叫的引數加括號、回傳型別）都讓實驗版引擎編譯失敗。
+
+`LLM_X5090=1` 在模擬器上用了實驗核心（`x_q4k_mv` 等的 C 對應版本），它們的加總順序和穩定版不同：這裡要求這個固定
+合成模型上 token 相同，數值的界限由 `xmv`、`xattn` 的端對端測試把關（1e-5、1e-4 乘 max|logit|）。閘門之外另外手動跑過一次
+`LLM_X5090=1 LLM_SIM_OPS=1 llm --selftest kuda/cubin`（實驗版 sim 建置）：35 個模型都載入了取代的核心，結果也是
+`selftest: 1582 passed, 0 failed`（模擬器，不是顯卡）。
+
+Rust 轉接層的測試（`rust/kuda-cuda/tests/run.sh` [6]）另外把實驗版引擎連結 Rust 版，在 graph 模式跑同一個 `--gen-ids`：
+開著發射統計（掛鉤走慢路徑、看得到每一次發射）時 token 與裝置記憶體雜湊和 C 轉接層的穩定版相同、graph 真的重播；
+加 `LLM_X5090=1` 時 token 相同、graph 真的重播。
+
+**沒有檢查到的。** [6] 那裡沒有 `ops_x` 模組（會執行的假驅動不接受 sm_120 的映像），所以那兩次重播的全是穩定版核心：
+`x_*` 取代在 graph 模式下（掛鉤的暫存區、`x_attn_split`／`x_argmax` 跨重播的引數）沒有任何測試。真顯卡設定的 `x_*`
+轉接函式也從來沒有經過真的驅動模組執行過（只在模擬建置裡、經由內建的描述表執行過）；有分詞器的小模型是 F32，`--raw`
+與伺服器的比較碰不到 `x_q4k_mv`、`x_q6k_mv`。實驗核心「發射失敗時改回穩定版」只涵蓋 `kuLaunchKernel` 在呼叫當下回報的錯誤，
+不涵蓋核心執行中的錯誤，也不涵蓋 `KUDA_RS_MODE=graph` 延後送出的發射。找到的 `ops_x.cubin` 不檢查版本：只確認核心名稱存在，
+更新樹之後要重新產生（README_5090 步驟 6）。
+
+**主機上每個 token 的成本（這台主機上量的，不是顯卡）。** 量法：`LLM_ENGINE=stable` 與 `ext` 各建一份
+`build.sh cuda llm`，`CUDA_INC` 指向 CUDA 13.5 的 `cuda.h`，`CUDA_LINK` 指向
+`rust/kuda-cuda/tests/fake/null_cuda.c` 編成的空驅動（所有呼叫立刻成功，核心什麼都不做；
+`cc -O2 -fPIC -shared -Wl,-soname,libcuda.so.1 null_cuda.c -o <目錄>/libcuda.so.1 -lm`，執行時 `LD_LIBRARY_PATH=<目錄>`）；模型
+`SYN_L=32 SYN_E=512 SYN_KV=8 SYN_HD=64 SYN_FF=1024 SYN_V=128256 SYN_CTX=512 llm --synth m32.gguf`；
+`LLM_PHASE=1 llm --gen-ids m32.gguf 1,2,3,4 128 --cubin kuda/cubin/ops.cubin --ctx 512 <設定> --seed 1`，每個 token 的時間＝
+（`PHASE gen` 的 total − prefill）／128，每種設定跑 5 次取中位數。主機有 4 個 CPU，同時有別的工作在跑。
+空驅動預設不寫讀回的緩衝區，引擎看到的 logits 是主機緩衝區原本的內容（多半是 0，全部相同）；
+`NULL_CUDA_FILL=3` 時 64 KiB 以上的讀回填入固定的一組常態分布亂數（標準差 3），每個 token 都一樣。
+
+| 讀回的 logits | 設定 | 穩定版 | 實驗版 | 實驗版加 `LLM_EXT_SAMPLER=stable` | 實驗版加 `LLM_X5090=1` |
+|---|---|---|---|---|---|
+| 不寫（預設） | 貪婪 | 0.012 ms | 0.012 ms | 0.012 ms | 0.012 ms |
+| 不寫（預設） | `--temp 0.7 --top-p 0.9` | 13.93 ms | 1.99 ms | 14.04 ms | 2.14 ms |
+| 不寫（預設） | `--temp 0.7 --top-k 40` | 12.70 ms | 0.72 ms | 13.17 ms | 0.72 ms |
+| `NULL_CUDA_FILL=3` | 貪婪 | 0.012 ms | 0.012 ms | 0.013 ms | 0.012 ms |
+| `NULL_CUDA_FILL=3` | `--temp 0.7 --top-p 0.9` | 20.82 ms | 2.63 ms | 19.52 ms | 2.72 ms |
+| `NULL_CUDA_FILL=3` | `--temp 0.7 --top-k 40` | 19.98 ms | 1.00 ms | 19.85 ms | 1.00 ms |
+
+（中位數，每個 token。）`PHASE` 的總時間只有 0.1 ms 的解析度，除以 128 之後貪婪那幾格是 ±0.001 ms：0.012 與 0.013
+沒有量得出的差別。貪婪時引擎自己的主機時間（32 層、每個 token 約 251 次發射，prefill 算進去平均 256.5 次，含 C 轉接層與
+空驅動的呼叫）約 0.012 ms，兩個引擎沒有量得出的差別；取樣時主機的時間幾乎都在取樣器。空驅動上沒有核心時間與真的讀回時間；
+真卡上一個 token 的時間待 RTX 5090 實測。`LLM_X5090=1` 這一列在空驅動上找不到 `ops_x.cubin`，只多了設定檔 `sm120`。
+`NULL_CUDA_FILL=3` 時四種執行檔的 16 個取樣 token 相同；不寫讀回時 `LLM_X5090=1` 那一列的 token 和別列不同（每個 id
+都差 20），原因在空驅動：logits 是沒有被寫過的主機記憶體，內容跟著配置的順序變，所以那幾列只能當時間看，不能當正確性的比較。
+之前另一次量測（同一台主機、另一個時段）不寫讀回的那幾格和這張表差不到 10%（例如穩定版 top_p 14.16 ms、實驗版 2.09 ms）；
+那次的另一組用的是沒有提交的空驅動變體，數字不能重現，已經換成上表 `NULL_CUDA_FILL=3` 的那幾列。
 
 ---
 
