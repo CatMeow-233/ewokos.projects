@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Processes — EwokOS</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+  /* web twin of the full-screen top view: same summary lines, reverse
+     header, fixed columns, 2s redraw — the full process list scrolls
+     instead of being height-capped like the console */
+  html, body { height: 100%; }
+  body { display: flex; flex-direction: column; }
+  .taskbar { flex: none; }
+  .desktop { flex: 1; min-height: 0; display: flex; flex-direction: column;
+             width: 100%; max-width: 1060px; }
+  .desktop .window { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .winbody.dash { flex: 1; min-height: 0; overflow: auto; background: #0f1f1d;
+                  padding: 0 16px 12px; color: #d7e6e0;
+                  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+                  font-size: 12.5px; line-height: 1.55;
+                  scrollbar-width: thin; scrollbar-color: #2b5d57 #0f1f1d; }
+  .winbody.dash::-webkit-scrollbar { width: 10px; height: 10px; }
+  .winbody.dash::-webkit-scrollbar-track { background: #0f1f1d; }
+  .winbody.dash::-webkit-scrollbar-thumb { background: #2b5d57; border-radius: 6px;
+                                           border: 2px solid #0f1f1d; }
+  .winbody.dash::-webkit-scrollbar-thumb:hover { background: #3c7a72; }
+
+  .dash .bold { color: #ffffff; font-weight: 700; }
+  .dash .dim { color: #7fa89f; }
+  .prow { white-space: pre; }
+  /* summary + header stay pinned while the process list scrolls under
+     them; the block carries the dash background so rows never show
+     through above the header */
+  .pinned { position: sticky; top: 0; z-index: 2; background: #0f1f1d;
+            padding: 12px 0 6px; }
+  /* summary lines wrap on narrow windows; the column table keeps its
+     fixed geometry and horizontal-scrolls below its 61ch minimum */
+  #sum, #idle { white-space: pre-wrap; word-break: break-all; }
+  /* reverse-video column header, like ESC[7m in the console view */
+  .hdrrev { background: #d7e6e0; color: #0f1f1d; font-weight: 600;
+            white-space: pre; width: max-content; min-width: 100%; }
+  .row:hover { background: #152a28; }
+  .row .proc { color: #eaf5f0; }
+  .row .state { color: #9fd0c6; }
+  .row .core { color: #8fe0b0; }
+  .row .num { font-variant-numeric: tabular-nums; }
+
+  /* fixed column widths mirror the console printf format; together they
+     occupy 61 chars, PROC gets whatever the window width leaves */
+  .c-owner { display: inline-block; width: 9ch; }
+  .c-pid   { display: inline-block; width: 5ch; }
+  .c-fath  { display: inline-block; width: 6ch; }
+  .c-core  { display: inline-block; width: 7ch; }
+  .c-state { display: inline-block; width: 10ch; }
+  .c-time  { display: inline-block; width: 9ch; }
+  .c-heap  { display: inline-block; width: 8ch; }
+  .c-shm   { display: inline-block; width: 7ch; }
+  .c-proc  { display: inline-block; }
+
+  .badge.warn { color: #8a5a1c; border-color: #c98a3d; background: #f7ecd9; }
+
+  /* embedded in the web terminal's live view: the terminal window already
+     carries the chrome (taskbar/titlebar/livebar), so drop this
+     page's own desktop shell and show only the dashboard surface, edge
+     to edge — no window nested inside a window */
+  body.embedded { background: #0f1f1d; }
+  body.embedded .taskbar,
+  body.embedded .titlebar { display: none; }
+  body.embedded .desktop { max-width: none; margin: 0; padding: 0; }
+  body.embedded .window { border: 0; border-radius: 0; box-shadow: none;
+                          background: #0f1f1d; }
+</style>
+</head>
+<body>
+<script>if (window.self !== window.top) document.body.classList.add('embedded');</script>
+
+<div class="desktop">
+
+  <div class="taskbar">
+    <a class="startbtn" href="/">EwokOS</a>
+    <span class="task" id="chip">/bin/top · 2s refresh</span>
+    <span class="menu">Processes</span>
+    <span class="spacer"></span>
+    <span class="badge live" id="state">LIVE · 2s</span>
+    <span class="hint">console layout · served by lighttpd</span>
+  </div>
+
+  <div class="window">
+    <div class="titlebar">
+      <span class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></span>
+      <span class="title">Processes — top</span>
+      <span class="spacer"></span>
+      <span class="meta">/bin/top -j</span>
+    </div>
+
+    <div class="winbody dash" id="dash">
+      <div class="pinned">
+        <div class="prow bold" id="sum"> tasks: —  connecting…</div>
+        <div class="prow" id="idle">cpu idle: —</div>
+        <div class="hdrrev" id="hdr">OWNER    PID  FATH  CORE   STATE     TIME     HEAP    SHM    PROC</div>
+      </div>
+      <div id="rows"></div>
+    </div>
+  </div>
+
+</div>
+
+<script>
+(function () {
+  'use strict';
+  var FEED = '/cgi-bin/top.cgi?j=1';
+  var threads = /[?&]t=1/.test(location.search);
+  var lastData = null, probe = null, timer = null;
+
+  var $ = function (id) { return document.getElementById(id); };
+  var dash = $('dash');
+
+  function esc(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+  function p2(x) { return (x < 10 ? '0' : '') + x; }
+  function hms(sec) {
+    return p2(Math.floor(sec / 3600)) + ':' + p2(Math.floor(sec % 3600 / 60)) +
+           ':' + p2(sec % 60);
+  }
+
+  /* char width probe: the console truncates PROC at cols-60; mirror it
+     from the measured window width.  The whole list renders and the
+     dash scrolls, so no height cap is needed here */
+  function charWidth() {
+    if (!probe) {
+      probe = document.createElement('span');
+      probe.style.cssText = 'position:absolute;top:0;left:0;visibility:hidden;white-space:pre;';
+      probe.textContent = '0000000000';
+      dash.appendChild(probe);
+    }
+    return probe.getBoundingClientRect().width / 10 || 7.5;
+  }
+  function procChars() {
+    var cols = Math.floor((dash.clientWidth - 32) / charWidth());
+    return Math.max(0, cols - 61);
+  }
+
+  function render(d) {
+    lastData = d;
+    var m = d.mem;
+    $('sum').textContent = 'tasks: ' + d.tasks + ', up ' + hms(d.up_sec) +
+      ', memory: total ' + m.total + ' MB, used ' + m.used + ' MB, free ' +
+      m.free + ' MB, shm ' + m.shm + ' MB';
+    var idle = 'cpu idle:';
+    for (var i = 0; i < d.idle.length; i++) idle += '  ' + d.idle[i] + '%';
+    idle += "      ('q' quit, 't' threads)";
+    $('idle').textContent = idle;
+    $('chip').textContent = '/bin/top · 2s refresh' + (threads ? ' · threads' : '');
+
+    var pw = procChars();
+    var html = '';
+    for (var r = 0; r < d.procs.length; r++) {
+      var p = d.procs[r];
+      var load = Math.floor(p.load / 10000);
+      var core = d.cores > 1 ? p.core + ':' + load + '%' : load + '%';
+      var cmd = p.cmd.length > pw ? p.cmd.slice(0, pw) : p.cmd;
+      html += '<div class="prow row">' +
+        '<span class="c-owner">' + esc(p.owner) + '</span>' +
+        '<span class="c-pid num">' + p.pid + '</span>' +
+        '<span class="c-fath num">' + p.father + '</span>' +
+        '<span class="c-core core">' + esc(core) + '</span>' +
+        '<span class="c-state state">' + esc(p.state) + '</span>' +
+        '<span class="c-time num">' + hms(p.sec) + '</span>' +
+        '<span class="c-heap num">' + esc(p.heap) + '</span>' +
+        '<span class="c-shm num">' + esc(p.shm) + '</span>' +
+        '<span class="c-proc proc" title="' + esc(p.cmd) + '">' + esc(cmd) + '</span>' +
+        '</div>';
+    }
+    $('rows').innerHTML = html;
+  }
+
+  function setState(ok) {
+    var el = $('state');
+    el.textContent = ok ? 'LIVE · 2s' : 'RECONNECT…';
+    el.className = ok ? 'badge live' : 'badge warn';
+  }
+
+  function tick() {
+    if (document.hidden) { timer = setTimeout(tick, 2000); return; }
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', FEED + (threads ? '&t=1' : ''), true);
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState !== 4) return;
+      var ok = false;
+      if (xhr.status === 200) {
+        try { render(JSON.parse(xhr.responseText)); ok = true; } catch (e) {}
+      }
+      setState(ok);
+      timer = setTimeout(tick, 2000);   /* console default delay: 2s */
+    };
+    xhr.send();
+  }
+
+  window.addEventListener('keydown', function (ev) {
+    var k = ev.key;
+    if (k === 't' || k === 'T') {
+      ev.preventDefault();
+      threads = !threads;
+      clearTimeout(timer);
+      tick();
+    }
+    else if ((k === 'q' || k === 'Q' || k === 'Escape') &&
+             window.self === window.top) {
+      /* standalone: quit back to the desktop; embedded, the terminal's
+         injected handler takes q/ESC first and closes the live view */
+      ev.preventDefault();
+      location.href = '/';
+    }
+  });
+  window.addEventListener('resize', function () {
+    if (lastData) render(lastData);
+  });
+  tick();
+})();
+</script>
+</body>
+</html>

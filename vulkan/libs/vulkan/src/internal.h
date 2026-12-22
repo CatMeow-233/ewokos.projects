@@ -374,6 +374,9 @@ typedef struct vk_pipeline {
     uint32_t            subpass;
 
     void               *backend_data;   /* GPU-compiled program handle(s)      */
+#ifdef VULKAN_SHADER_JIT
+    void               *cpu_sjit_data;  /* process-local CPU JIT cache         */
+#endif
 } vk_pipeline;
 
 typedef struct vk_pipeline_cache {

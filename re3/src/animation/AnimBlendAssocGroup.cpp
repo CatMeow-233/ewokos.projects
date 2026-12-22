@@ -22,6 +22,10 @@
 #include "AnimBlendAssociation.h"
 #include "AnimBlendAssocGroup.h"
 
+#ifdef RE3_HEAP_DIAG
+extern "C" int ewok_ptr_in_heap(const void *p);
+#endif
+
 CAnimBlendAssocGroup::CAnimBlendAssocGroup(void)
 {
 	assocList = nil;
@@ -66,6 +70,12 @@ CAnimBlendAssocGroup::CopyAnimation(uint32 id)
 	CAnimBlendAssociation *anim = GetAnimation(id);
 	if(anim == nil)
 		return nil;
+#ifdef RE3_HEAP_DIAG
+	if(anim->hierarchy < CAnimManager::GetAnimation(0) || anim->hierarchy >= CAnimManager::GetAnimation(NUMANIMATIONS) || !ewok_ptr_in_heap(anim->nodes)) {
+		printf("RE3DIAG CopyAnimation(id) bad anim=%p hier=%p nodes=%p\n", anim, anim->hierarchy, anim->nodes);
+		return nil;
+	}
+#endif
 	CAnimManager::UncompressAnimation(anim->hierarchy);
 	return new CAnimBlendAssociation(*anim);
 }
@@ -76,6 +86,12 @@ CAnimBlendAssocGroup::CopyAnimation(const char *name)
 	CAnimBlendAssociation *anim = GetAnimation(name);
 	if(anim == nil)
 		return nil;
+#ifdef RE3_HEAP_DIAG
+	if(anim->hierarchy < CAnimManager::GetAnimation(0) || anim->hierarchy >= CAnimManager::GetAnimation(NUMANIMATIONS) || !ewok_ptr_in_heap(anim->nodes)) {
+		printf("RE3DIAG CopyAnimation(name) bad anim=%p hier=%p nodes=%p\n", anim, anim->hierarchy, anim->nodes);
+		return nil;
+	}
+#endif
 	CAnimManager::UncompressAnimation(anim->hierarchy);
 	return new CAnimBlendAssociation(*anim);
 }

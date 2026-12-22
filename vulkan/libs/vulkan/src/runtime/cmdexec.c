@@ -243,8 +243,14 @@ typedef struct {
     int   first_draw;         /* the next draw is the pass's first            */
     int   color_clear;        /* colour attachment[0] loadOp was CLEAR        */
     float clear_color[4];     /* RGBA float clear value                       */
+    int   has_depth;          /* the pass has a depth attachment at all       */
     int   depth_clear;        /* the depth attachment loadOp was CLEAR        */
     float clear_depth;        /* depth clear value                            */
+    /* begin command (render pass or dynamic rendering) whose loadOp==CLEAR was
+     * deferred into the first draw's GPU fill; kept so end-render-pass /
+     * end-rendering can replay it on the host if the pass recorded no draw to
+     * carry the fill (a clear-only pass).  NULL otherwise. */
+    const vk_cmd *deferred_begin;
 } gfx_clear_state;
 
 static void gfx_clear_from_render_pass(const vk_cmd *c, gfx_clear_state *cs)
@@ -254,10 +260,13 @@ static void gfx_clear_from_render_pass(const vk_cmd *c, gfx_clear_state *cs)
 
     cs->first_draw = 1;
     cs->color_clear = 0;
+    cs->has_depth = 0;
     cs->depth_clear = 0;
     cs->clear_depth = 1.0f;
+    cs->deferred_begin = NULL;
     if (!rp)
         return;
+    cs->has_depth = rp->has_depth;
     if (rp->num_color_refs > 0) {
         idx = rp->color_refs[0].attachment;
         if (idx < rp->num_attachments && idx < c->u.begin_rp.num_clears &&
@@ -284,8 +293,11 @@ static void gfx_clear_from_rendering(const vk_cmd *c, gfx_clear_state *cs)
 {
     cs->first_draw = 1;
     cs->color_clear = 0;
+    cs->has_depth = 0;
     cs->depth_clear = 0;
     cs->clear_depth = 1.0f;
+    cs->deferred_begin = NULL;
+    cs->has_depth = c->u.begin_rendering.depth ? 1 : 0;
     if (c->u.begin_rendering.num_color > 0 &&
         c->u.begin_rendering.color_layout[0] == VK_LAYOUT_CLEAR_EWOK) {
         const VkClearValue *cv = &c->u.begin_rendering.color_clear[0];
@@ -304,7 +316,16 @@ static void gfx_clear_from_rendering(const vk_cmd *c, gfx_clear_state *cs)
 
 static int gfx_can_defer_clear(const gfx_clear_state *cs)
 {
-    return cs->color_clear && cs->depth_clear && cs->clear_depth >= 1.0f;
+    if (!cs->color_clear)
+        return 0;
+    /* A colour-only pass (no depth attachment) defers too: the GPU back-end's
+     * first_frame fill reproduces the colour clear on both the fullscreen and
+     * the depth-off geom route, and vk_clear_deferred replays it on the CPU
+     * fallback.  With a depth attachment the fill must reproduce BOTH clears,
+     * so depth must have been CLEARed to 1.0 (the private z canvas fill). */
+    if (!cs->has_depth)
+        return 1;
+    return cs->depth_clear && cs->clear_depth >= 1.0f;
 }
 
 /* Deferring the clear into the first draw is a GPU-backend optimisation only;
@@ -323,14 +344,19 @@ static int gfx_device_is_gpu(const vk_command_buffer *cb)
 void vk_clear_deferred(vk_draw_ctx *dc)
 {
     VkClearValue cv;
-    if (!dc->gfx_first_draw || dc->gfx_color_clear == 0 ||
-        dc->gfx_depth_clear == 0 || dc->gfx_clear_depth < 1.0f)
+    if (!dc->gfx_first_draw || dc->gfx_color_clear == 0)
+        return;
+    /* mirrors gfx_can_defer_clear: a depth attachment is only ever deferred
+     * when its CLEAR to >= 1.0 is reproducible; a colour-only pass has none. */
+    if (dc->depth && (dc->gfx_depth_clear == 0 || dc->gfx_clear_depth < 1.0f))
         return;
     memcpy(cv.color.float32, dc->gfx_clear_color, sizeof(cv.color.float32));
     clear_view(dc->color[0], &cv, 0);
-    memset(&cv, 0, sizeof(cv));
-    cv.depthStencil.depth = dc->gfx_clear_depth;
-    clear_view(dc->depth, &cv, 1);
+    if (dc->depth) {
+        memset(&cv, 0, sizeof(cv));
+        cv.depthStencil.depth = dc->gfx_clear_depth;
+        clear_view(dc->depth, &cv, 1);
+    }
 }
 
 /* ---- memory transfer ops ------------------------------------------------- */
@@ -520,7 +546,6 @@ static void exec_draw(vk_command_buffer *cb, const vk_cmd *c, gfx_clear_state *c
     dc.gfx_clear_color[3] = cs->clear_color[3];
     dc.gfx_depth_clear = cs->depth_clear;
     dc.gfx_clear_depth = cs->clear_depth;
-    cs->first_draw = 0;   /* only the pass's first draw may GPU-clear */
 
     if (c->op == VK_CMD_DRAW_INDEXED && c->u.draw.ib) {
         vk_buffer *ib = c->u.draw.ib;
@@ -539,10 +564,15 @@ static void exec_draw(vk_command_buffer *cb, const vk_cmd *c, gfx_clear_state *c
             else          v = ((const uint32_t *)base)[k];
             idx[k] = v + voff;
         }
+        /* consume the first-draw flag only when the draw really executes: an
+         * aborted draw (missing index data / OOM) must leave the deferred
+         * clear for a later draw or the end-of-pass host replay. */
+        cs->first_draw = 0;   /* only the pass's first draw may GPU-clear */
         be->draw(cb, &dc, cnt, 0, c->u.draw.instanceCount, c->u.draw.firstInstance,
                  idx, c->u.draw.ib_type);
         free(idx);
     } else {
+        cs->first_draw = 0;
         be->draw(cb, &dc, c->u.draw.vertexCount, c->u.draw.firstVertex,
                  c->u.draw.instanceCount, c->u.draw.firstInstance,
                  NULL, c->u.draw.ib_type);
@@ -606,15 +636,43 @@ VkResult vk_execute_command_buffer(vk_command_buffer *cb)
         case VK_CMD_BLIT_IMAGE:        exec_blit_image(c); break;
         case VK_CMD_CLEAR_COLOR_IMAGE: exec_clear_color_image(c); break;
         case VK_CMD_CLEAR_DEPTH_STENCIL_IMAGE: exec_clear_depth_image(c); break;
-        case VK_CMD_BEGIN_RENDER_PASS:
+        case VK_CMD_BEGIN_RENDER_PASS: {
+            int defer;
             gfx_clear_from_render_pass(c, &cs);
-            exec_begin_render_pass(c, gfx_device_is_gpu(cb) &&
-                gfx_can_defer_clear(&cs));
+            defer = gfx_device_is_gpu(cb) && gfx_can_defer_clear(&cs);
+            exec_begin_render_pass(c, defer);
+            /* a deferred clear rides the first draw's GPU fill; remember it so
+             * end-render-pass can replay it if the pass records no draw. */
+            cs.deferred_begin = defer ? c : NULL;
             break;
-        case VK_CMD_BEGIN_RENDERING:
+        }
+        case VK_CMD_END_RENDER_PASS:
+            /* A loadOp==CLEAR deferred into the first draw's GPU fill is lost
+             * when the pass records no draw (e.g. an empty ImGui overlay once
+             * the HUD is hidden): the host clear was skipped at begin and no
+             * draw carried the fill, so stale pixels would survive in the
+             * target.  Replay the clear on the host so a clear-only pass still
+             * clears its framebuffer. */
+            if (cs.deferred_begin && cs.first_draw)
+                exec_begin_render_pass(cs.deferred_begin, 0);
+            cs.deferred_begin = NULL;
+            cs.first_draw = 0;
+            break;
+        case VK_CMD_BEGIN_RENDERING: {
+            int defer;
             gfx_clear_from_rendering(c, &cs);
-            exec_begin_rendering(c, gfx_device_is_gpu(cb) &&
-                gfx_can_defer_clear(&cs));
+            defer = gfx_device_is_gpu(cb) && gfx_can_defer_clear(&cs);
+            exec_begin_rendering(c, defer);
+            /* same handoff as BEGIN_RENDER_PASS: a clear-only dynamic
+             * rendering pass must replay its clear at END_RENDERING. */
+            cs.deferred_begin = defer ? c : NULL;
+            break;
+        }
+        case VK_CMD_END_RENDERING:
+            if (cs.deferred_begin && cs.first_draw)
+                exec_begin_rendering(cs.deferred_begin, 0);
+            cs.deferred_begin = NULL;
+            cs.first_draw = 0;
             break;
         case VK_CMD_WRITE_TIMESTAMP:   exec_write_timestamp(c); break;
         case VK_CMD_SET_EVENT:

@@ -621,6 +621,17 @@ intrinsic("ballot_find_lsb", src_comp=[4], dest_comp=1, bit_sizes=[32], flags=[C
 intrinsic("ballot_find_msb", src_comp=[4], dest_comp=1, bit_sizes=[32], flags=[CAN_REORDER, CAN_ELIMINATE])
 
 # Shuffle operations from SPIR-V.
+# GA10B warp-level integer tensor-core MMA (m16n8k64 u4/s4): 4 A regs,
+# 2 B regs, 1 C seed; result is a 4-component integer vector.
+intrinsic("imma", src_comp=[1, 1, 1, 1, 1, 1, 1], dest_comp=4, bit_sizes=[32], flags=SUBGROUP_FLAGS)
+intrinsic("imma8", src_comp=[1, 1, 1, 1, 1, 1, 1, 1], dest_comp=4, bit_sizes=[32], flags=SUBGROUP_FLAGS)
+intrinsic("prmt", src_comp=[1, 1, 1], dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
+intrinsic("expf", src_comp=[1], dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
+intrinsic("ffma", src_comp=[1, 1, 1], dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
+# GA10B SM cycle counter (S2R CLOCK_LO).  Reads a changing counter, so it must
+# not be eliminated, reordered or CSE'd.
+intrinsic("clock", src_comp=[], dest_comp=1, bit_sizes=[32])
+
 intrinsic("shuffle", src_comp=[0, 1], dest_comp=0, bit_sizes=src0, flags=SUBGROUP_FLAGS)
 intrinsic("shuffle_xor", src_comp=[0, 1], dest_comp=0, bit_sizes=src0, flags=SUBGROUP_FLAGS)
 intrinsic("shuffle_up", src_comp=[0, 1], dest_comp=0, bit_sizes=src0, flags=SUBGROUP_FLAGS)

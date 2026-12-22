@@ -103,6 +103,7 @@ typedef struct {
 	uint64_t data_offset;
 	uint64_t file_size;
 	FILE *fp;
+	void *str_arena;
 } gguf_context;
 
 /* Parses header + metadata + tensor directory; tensor payloads stay on disk
@@ -120,15 +121,38 @@ uint64_t gguf_n_elements(const gguf_tensor_info *ti);
 uint64_t gguf_tensor_nbytes(const gguf_tensor_info *ti);
 int gguf_tensor_read(const gguf_context *ctx, const gguf_tensor_info *ti,
 		     uint64_t off, void *buf, uint64_t n);
+/* measured model-file disk traffic; callers that read the FILE* directly
+ * (expert prefetch) add their own via gguf_read_account */
+unsigned long long gguf_read_bytes(void);
+unsigned long long gguf_read_ns(void);
+void gguf_read_account(unsigned long long bytes, unsigned long long ns);
 
 const char *ggml_type_name(uint32_t type);
 uint32_t ggml_type_size(uint32_t type);  /* bytes per block */
 uint32_t ggml_block_size(uint32_t type); /* elements per block */
 
 /* Dequantizes n elements (multiple of the block size) to float.
- * Supported: F32/F16/BF16/Q4_0/Q8_0/Q4_K/Q5_K/Q6_K.  Returns 0 or -1. */
+ * Supported: F32/F16/BF16/Q4_0/Q8_0/Q4_K/Q5_K/Q6_K and the i-quants
+ * IQ4_NL/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ1_S/IQ1_M/IQ4_XS.
+ * Returns 0 or -1. */
 int ggml_dequantize(uint32_t type, const void *src, float *dst, uint64_t n);
 float ggml_f16_to_f32(uint16_t h);
+/* IQ2_S codebook for upload to the device (iq2s_gemv kernel): 1024 uint64
+ * grid entries as little-endian int8 bytes, 8192 bytes.  Same storage the
+ * host dequantizer reads, so device and host dequant see identical grids. */
+const uint8_t *ggml_iq2s_grid(void);
+/* Codebooks for the rest of the i-quant GEMV family, same byte-cast rule:
+ * iq2xxs 256 uint64 (2048 B), iq2xs 512 uint64 (4096 B), iq3xxs 256 uint32
+ * (1024 B), iq3s 512 uint32 (2048 B), iq1s 2048 uint64 (16384 B, shared by
+ * IQ1_S and IQ1_M), ksigns_iq2xs 128 sign-mask bytes, kvalues_iq4nl 16
+ * int8 codebook bytes (IQ4_XS / IQ4_NL). */
+const uint8_t *ggml_iq2xxs_grid(void);
+const uint8_t *ggml_iq2xs_grid(void);
+const uint8_t *ggml_iq3xxs_grid(void);
+const uint8_t *ggml_iq3s_grid(void);
+const uint8_t *ggml_iq1s_grid(void);
+const uint8_t *ggml_ksigns_iq2xs(void);
+const uint8_t *ggml_kvalues_iq4nl(void);
 /* quantize n floats (n % 256 == 0) to Q4_K blocks; returns bytes written */
 size_t ggml_quantize_q4_K(const float *src, uint8_t *dst, int64_t n);
 

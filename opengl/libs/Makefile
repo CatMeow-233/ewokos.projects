@@ -12,8 +12,8 @@
 #
 # imgui moved out of this tree to projects/imgui: it now builds two archives
 # (libimgui_gles.a on the GLES2 backend, libimgui_vk.a on the Vulkan backend)
-# and is ordered from projects/Makefile after opengl (GLES2 headers) and
-# vulkan (vulkan headers).
+# from the checked-in Khronos source headers.  Nothing here depends on it; the
+# apps that link it live in projects/3dapps.
 DIRS = gles glcommon demos
 # clean still sweeps every dir so stale objects never linger.
 # gles clean cascades into portablegl + pglcompiler.

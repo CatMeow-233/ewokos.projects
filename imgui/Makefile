@@ -16,10 +16,12 @@ BUILD_DIR = $(EWOKOS_SYS_DIR)/build_$(ARCH)/$(HW)
 # trees (../opengl/libs/gles/include, ../vulkan/include), NOT from the staged
 # $(BUILD_DIR)/include copies.  This keeps the project graph cycle-free: imgui
 # needs no upstream project to be BUILT (only their checked-in headers), so it
-# carries no prerequisites, while its consumers (projects/opengl/apps and
-# projects/blender, which link libimgui_gles.a) are ordered AFTER imgui in
-# projects/Makefile.  Gating each variant on its source header's presence means
-# a tree missing one Khronos subtree builds the other variant instead of dying.
+# carries no prerequisites, while its consumers (projects/3dapps/opengl and
+# projects/3dapps/vulkan, which link libimgui_gles.a / libimgui_vk.a) are
+# ordered AFTER imgui in projects/Makefile (3dapps: opengl vulkan imgui).
+# opengl and vulkan themselves never depend on imgui.  Gating each variant on
+# its source header's presence means a tree missing one Khronos subtree builds
+# the other variant instead of dying.
 
 # Prepend this library's parent AND its own dir so both include forms resolve
 # to this library's OWN source headers, never a previously staged copy under

@@ -1,0 +1,6 @@
+# host/build artifacts
+__pycache__/
+*.pyc
+tests/*.bin
+libs/torch/aarch64/
+libs/torch/host/

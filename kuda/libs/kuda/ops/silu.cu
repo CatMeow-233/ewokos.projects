@@ -19,12 +19,14 @@ __global__ void silu(float *x, int n)
     if (i >= n)
         return;
     float v = x[i];
-    x[i] = v / (1.0f + expf(-v));
+    float d = 1.0f + expf(-v);
+    x[i] = d == INFINITY ? v * 0.0f : v / d;
 }
 #else
 __device__ __forceinline__ float silu1(float v)
 {
-    return v / (1.0f + expf(-v));
+    float d = 1.0f + expf(-v);
+    return d == INFINITY ? v * 0.0f : v / d;
 }
 
 __global__ void silu(float *x, int n)

@@ -15,10 +15,12 @@ TOK_LIB = $(BUILD_DIR)/lib/libllmtok.a
 GGUF_LIB = $(BUILD_DIR)/lib/libllmgguf.a
 
 ifeq ($(HW),orin.nano)
-GPU_LIBS = -lga10br -lbsp
+GPU_LIBS = -lkudabsp -lga10br -lbsp
+KUDA_BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
 endif
 ifeq ($(HW),8gen3)
 GPU_LIBS = -lkudabsp -lg2dclient -u kuda_backend_bsp -u kuda_sim_module_ops
+KUDA_BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
 endif
 
 all: $(TASK)
@@ -31,8 +33,13 @@ ifeq ($(HW),8gen3)
 $(KUDA_LIB):
 	$(MAKE) -C $(EWOKOS_ROOT_DIR)/machines/qcom/8gen3/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
 endif
+ifeq ($(HW),orin.nano)
+.PHONY: $(KUDA_LIB) $(KUDA_BSP_LIB)
+$(KUDA_LIB) $(KUDA_BSP_LIB):
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/nvidia/orin.nano/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
+endif
 
-$(TASK): $(TASK_OBJS) $(KUDA_LIB) llm_libs $(SDK_DIR)/lib/libewoksys.a
+$(TASK): $(TASK_OBJS) $(KUDA_LIB) $(KUDA_BSP_LIB) llm_libs $(SDK_DIR)/lib/libewoksys.a
 	mkdir -p $(TASK_DIR)
 	$(LD) -Ttext=100 $(TASK_OBJS) -u kuda_backend_bsp -u kuda_sim_module_ops --start-group $(GPU_LIBS) $(KUDA_LIB) $(LLM_LIB) $(TOK_LIB) $(GGUF_LIB) --end-group -o $(TASK_DIR)/$(TASK) $(LDFLAGS) -lsocket -ltinyjson -lopenlibm $(EWOK_LIBC)
 

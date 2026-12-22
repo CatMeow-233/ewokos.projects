@@ -1,0 +1,170 @@
+/* EwokOS web desktop — shared stylesheet for index.html and the listing
+ * CGI pages (sysinfo/top/svcinfo). Classic-GUI chrome, self-contained.
+ * Layout is plain block flow + grid so it degrades to a readable single
+ * column in litehtml/xBrowser, which has no grid algorithm. */
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  color: #26251f;
+  background-color: #2b5d57;
+  background-image: radial-gradient(rgba(255,255,255,0.055) 1px, transparent 1px);
+  background-size: 22px 22px;
+  min-height: 100%;
+}
+a { color: #2f6ba3; text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+/* ---- badges (shared by the top taskbar) ---- */
+.badge {
+  font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 9px;
+  border: 1px solid #9a978c; color: #6b685c; background: #f4f2e9;
+}
+.badge.tls, .badge.live { color: #1c6b3c; border-color: #2e9e5b; background: #e2f4e8; }
+
+/* ---- desktop ---- */
+.desktop { max-width: 860px; margin: 0 auto; padding: 13px 18px 18px; }
+.desktop.wide { max-width: 1060px; }
+
+/* ---- window chrome ---- */
+.window {
+  background: #f4f2e9;
+  border: 1px solid #14312d;
+  border-radius: 9px;
+  box-shadow: 0 14px 34px rgba(0,0,0,0.38), 0 1px 0 rgba(255,255,255,0.55) inset;
+  overflow: hidden;
+}
+.titlebar {
+  background: linear-gradient(#fbfaf5, #d9d6c8);
+  border-bottom: 1px solid #b3b0a2;
+  padding: 8px 12px;
+  display: flex; align-items: center; gap: 8px;
+}
+.titlebar .dots { display: flex; gap: 6px; }
+.titlebar .dot { width: 11px; height: 11px; border-radius: 50%; border: 1px solid rgba(0,0,0,0.22); }
+.dot.r { background: #ff5f57; } .dot.y { background: #febc2e; } .dot.g { background: #28c840; }
+.titlebar .title { font-size: 13px; font-weight: 700; color: #3c3a33; margin-left: 4px; }
+.titlebar .spacer { flex: 1; }
+.titlebar .meta { font-size: 11px; color: #7a776b; }
+.winbody { padding: 18px 20px 20px; overflow-x: auto; }
+
+/* ---- terminal window body (listing CGI pages) ---- */
+.winbody.term { background: #0f1f1d; padding: 14px 16px; }
+pre.listing {
+  margin: 0; color: #d7e6e0;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12px; line-height: 1.45;
+  white-space: pre; overflow-x: auto;
+}
+
+/* ---- server-status page (mod_status) ---- */
+.winbody h2 { margin: 18px 0 8px; font-size: 15px; color: #1d3b37; }
+.winbody hr { border: 0; border-top: 1px solid #ddd9cb; margin: 16px 0; }
+table.status { border-collapse: collapse; width: 100%; font-size: 13px; margin: 0 0 4px; }
+table.status td, table.status th {
+  padding: 6px 10px; border-top: 1px solid #ddd9cb;
+  text-align: left; white-space: nowrap;
+}
+table.status tr:first-child td, table.status tr:first-child th { border-top: 0; }
+table.status td.int {
+  text-align: right; font-variant-numeric: tabular-nums;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+table.status td.string {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12.5px;
+}
+table.status th.status { background: #2b5d57; color: #fff; font-weight: 700; border-top: 0; }
+table.status th[colspan] { background: #e7e4d8; color: #55524a; font-weight: 700; letter-spacing: 0.3px; }
+a.sortheader { color: #fff; display: block; }
+a.sortheader:hover { text-decoration: none; color: #cfe3dd; }
+span.sortarrow { color: #9fc4bb; }
+pre.scoreboard {
+  background: #0f1f1d; color: #d7e6e0; border-radius: 7px;
+  padding: 12px 14px; margin: 10px 0; overflow-x: auto;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12px; line-height: 1.5;
+}
+pre.scoreboard b { color: #fff; }
+pre.scoreboard table { border-collapse: collapse; margin-top: 8px; }
+pre.scoreboard td { padding: 1px 8px 1px 0; border: 0; color: #cfe3dd; font-size: 12px; }
+
+/* ---- welcome window (index) ---- */
+.statusline { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
+.statusline .lamp {
+  width: 12px; height: 12px; border-radius: 50%;
+  background: #2e9e5b; border: 1px solid #1c6b3c;
+  box-shadow: 0 0 8px rgba(46,158,91,0.8);
+}
+.statusline h1 { margin: 0; font-size: 21px; letter-spacing: 0.2px; }
+.tagline { margin: 2px 0 16px; color: #6b685c; font-size: 13px; }
+table.specs { border-collapse: collapse; width: 100%; font-size: 13px; }
+table.specs td { padding: 6px 10px; border-top: 1px solid #ddd9cb; vertical-align: top; }
+table.specs tr:first-child td { border-top: 0; }
+table.specs td.k { width: 130px; color: #7a776b; font-weight: 600; white-space: nowrap; }
+table.specs td.v { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12.5px; }
+
+/* ---- launcher tiles (index) ---- */
+.launchhead {
+  margin: 24px 2px 10px; color: #d8e6e2; font-size: 12px; font-weight: 700;
+  letter-spacing: 1.4px; text-transform: uppercase;
+  text-shadow: 0 1px 2px rgba(0,0,0,0.45);
+}
+.tiles { display: grid; grid-template-columns: repeat(5, 1fr); gap: 14px; }
+.tile {
+  display: block; background: #f4f2e9; color: #26251f;
+  border: 1px solid #14312d; border-radius: 9px;
+  box-shadow: 0 8px 20px rgba(0,0,0,0.32), 0 1px 0 rgba(255,255,255,0.55) inset;
+  padding: 14px 12px 12px; text-align: center;
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+.tile:hover {
+  text-decoration: none; transform: translateY(-3px);
+  box-shadow: 0 16px 30px rgba(0,0,0,0.45), 0 0 0 2px #7fb2a9;
+}
+.tile:focus-visible { outline: 3px solid #febc2e; outline-offset: 2px; }
+.tile .icon {
+  width: 52px; height: 52px; margin: 0 auto 10px; border-radius: 12px;
+  display: flex; align-items: center; justify-content: center;
+  border: 1px solid rgba(0,0,0,0.25);
+  box-shadow: 0 2px 5px rgba(0,0,0,0.22), 0 1px 0 rgba(255,255,255,0.5) inset;
+  color: #fff;
+}
+.tile .icon svg { width: 28px; height: 28px; }
+.icon.i-sys  { background: linear-gradient(#4d8fc4, #2f6ba3); }
+.icon.i-top  { background: linear-gradient(#43a06b, #2a7d4f); }
+.icon.i-svc  { background: linear-gradient(#c98a3d, #a56a24); }
+.icon.i-stat { background: linear-gradient(#8a6fc0, #6a51a0); }
+.icon.i-term { background: linear-gradient(#3aa6a0, #1f7a75); }
+.tile .name { font-weight: 700; font-size: 14px; }
+.tile .desc { font-size: 11.5px; color: #7a776b; margin-top: 3px; line-height: 1.35; }
+
+/* ---- taskbar (single top navigation bar on every page) ---- */
+.taskbar {
+  margin: 0 0 11px;
+  background: #eceade; border: 1px solid #8f8c7e; border-radius: 8px;
+  box-shadow: 0 1px 0 rgba(255,255,255,0.6) inset, 0 6px 16px rgba(0,0,0,0.3);
+  padding: 6px 10px; display: flex; align-items: center; gap: 10px; font-size: 12.5px;
+}
+.startbtn {
+  font-weight: 700; color: #1d3b37; background: linear-gradient(#fbfaf5, #dedbcd);
+  border: 1px solid #9a978c; border-radius: 6px; padding: 3px 12px;
+}
+a.startbtn:hover { text-decoration: none; box-shadow: 0 0 0 2px #7fb2a9; }
+.task {
+  background: #f4f2e9; border: 1px solid #b3b0a2; border-radius: 6px;
+  padding: 3px 10px; color: #3c3a33;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 11.5px;
+}
+.taskbar .spacer { flex: 1; }
+.taskbar .menu { color: #55524a; }
+.taskbar .clock { font-variant-numeric: tabular-nums; color: #3c3a33; font-weight: 600; }
+.taskbar .logout { font-weight: 600; color: #2f6ba3; cursor: pointer; }
+.taskbar .hint { color: #7a776b; }
+
+@media (max-width: 720px) {
+  .tiles { grid-template-columns: repeat(2, 1fr); }
+  .taskbar .menu, .taskbar .hint { display: none; }
+}
+@media (max-width: 420px) {
+  .tiles { grid-template-columns: 1fr; }
+}

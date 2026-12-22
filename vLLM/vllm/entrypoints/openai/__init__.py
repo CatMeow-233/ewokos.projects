@@ -1,0 +1,1 @@
+"""OpenAI-compatible REST entrypoint (see api_server.main)."""

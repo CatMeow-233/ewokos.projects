@@ -336,6 +336,8 @@ cl_int clEnqueueFillImage(cl_command_queue command_queue, cl_mem image, const vo
     struct _cl_mem *m = (struct _cl_mem *)image;
     cl_int r = q_begin(q, n, wl);
     size_t og[3], rg[3], z, y;
+    unsigned char pixel[4 * sizeof(cl_uint)];
+    unsigned char *base;
     if (r != CL_SUCCESS) return r;
     if (!is_image(m)) return CL_INVALID_MEM_OBJECT;
     if (!fill_color || !origin || !region) return CL_INVALID_VALUE;
@@ -343,13 +345,15 @@ cl_int clEnqueueFillImage(cl_command_queue command_queue, cl_mem image, const vo
     memcpy(rg, region, sizeof(rg));
     if (rg[1] == 0) rg[1] = 1;
     if (rg[2] == 0) rg[2] = 1;
+    cl_image_encode_pixel(&m->format, fill_color, pixel);
+    base = (unsigned char *)cl_mem_device_ptr(m);
     for (z = 0; z < rg[2]; z++)
         for (y = 0; y < rg[1]; y++) {
-            unsigned char *row = (unsigned char *)cl_mem_device_ptr(m) +
+            unsigned char *row = base +
                 (og[2] + z) * m->slice_pitch + (og[1] + y) * m->row_pitch + og[0] * m->elem_size;
             size_t x;
             for (x = 0; x < rg[0]; x++)
-                memcpy(row + x * m->elem_size, fill_color, m->elem_size);
+                memcpy(row + x * m->elem_size, pixel, m->elem_size);
         }
     q_finish(q, CL_COMMAND_FILL_IMAGE, event);
     return CL_SUCCESS;

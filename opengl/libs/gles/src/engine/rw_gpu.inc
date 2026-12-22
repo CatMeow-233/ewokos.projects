@@ -12,6 +12,13 @@ typedef struct { int shm; uint32_t *px; uint32_t cap; } rw_canvas;
 static rw_canvas rw_fb, rw_z, rw_attr, rw_chunk, rw_unif;
 #define RW_GPU_ATTR_CLASS_COUNT 4u
 static rw_canvas rw_attr_pool[RW_GPU_ATTR_CLASS_COUNT];
+/* Async submit pipeline data (opt-in /apps/re3pipe); functions defined below. */
+#define RW_PIPE_SLOTS 6
+static int rw_pipe_on = -1;
+static rw_canvas rw_pipe_attr[RW_PIPE_SLOTS], rw_pipe_unif[RW_PIPE_SLOTS];
+static int rw_pipe_cur;
+static int rw_pipe_inflight[RW_PIPE_SLOTS];
+static int rw_pipe_error;
 static glFramebuffer rw_saved_fb, rw_saved_z;
 static int rw_adopted, rw_program = -1, rw_blocked, rw_terminal;
 static struct pglc_program rw_rs, rw_xs;
@@ -249,6 +256,9 @@ static int rw_ensure(rw_canvas *c, uint32_t bytes)
  * attach caches remain valid. Small batches avoid cleaning the 1.6 MB maximum
  * staging segment, while the maximum class preserves the overflow/replay
  * safety bound. */
+static int rw_pipe_active(void);
+static int rw_pipe_start(void);
+static void rw_pipe_wait_slot(int slot);
 static int rw_attr_select(size_t bytes)
 {
     unsigned i;
@@ -257,6 +267,17 @@ static int rw_attr_select(size_t bytes)
      * when clipping emitted fewer vertices than the original reservation. */
     if (rw_tri_count)
         return rw_attr.px != NULL && bytes <= rw_attr.cap;
+    if (rw_pipe_active()) {
+        /* Async: collect into the current ring slot, waiting until the submit
+         * thread has landed whatever previously used it. */
+        if (!rw_pipe_start()) return 0;
+        rw_pipe_wait_slot(rw_pipe_cur);
+        if (bytes == 0) bytes = 1;
+        if (bytes > RW_GPU_ATTR_BYTES) return 0;
+        if (!rw_ensure(&rw_pipe_attr[rw_pipe_cur], (uint32_t)bytes)) return 0;
+        rw_attr = rw_pipe_attr[rw_pipe_cur];
+        return 1;
+    }
     if (bytes == 0) bytes = 1;
     for (i = 0; i < RW_GPU_ATTR_CLASS_COUNT; ++i) {
         if (bytes <= rw_attr_class_bytes[i]) {
@@ -276,6 +297,18 @@ static int rw_attr_grow(size_t count)
     size_t bytes=count*20u*4u;
     if(count>RW_GPU_MAX_VERTS) return 0;
     if(bytes<=rw_attr.cap) return 1;
+    if (rw_pipe_active()) {
+        /* Grow the current ring slot in place, preserving the live prefix.
+         * This slot is being collected (not in flight), so it is safe. */
+        rw_canvas *slot=&rw_pipe_attr[rw_pipe_cur];
+        int shm=0; uint32_t *px=NULL;
+        if (g2d_shm_alloc((uint32_t)bytes,&shm,&px)!=0 || !px || shm<=0) return 0;
+        if (rw_attr.px) memcpy(px,rw_attr.px,rw_tri_count*20u*4u);
+        if (slot->px) g2d_shm_free(slot->px);
+        slot->shm=shm; slot->px=px; slot->cap=(uint32_t)bytes;
+        rw_attr=*slot;
+        return 1;
+    }
     for(unsigned i=0;i<RW_GPU_ATTR_CLASS_COUNT;i++) {
         if(bytes<=rw_attr_class_bytes[i]) {
             rw_canvas *next=&rw_attr_pool[i];
@@ -292,12 +325,160 @@ static int rw_attr_grow(size_t count)
     }
     return 0;
 }
+/* ---- Async submit pipeline (opt-in: /apps/re3pipe) -------------------------
+ * The render thread collects batch N+1 while a submit thread lands batch N
+ * through the UNCHANGED synchronous g2d_pgl_draw, in FIFO order (painter's
+ * order preserved).  attr/unif staging is ring-buffered so collection never
+ * overwrites a buffer the submit thread is still sending.  Every present,
+ * readback, clear, program switch and CPU-path draw goes through
+ * gles_engine_gpu_flush(), which drains the ring first, so the framebuffer is
+ * complete before anything reads it.  Default off: the sync path is untouched. */
+#include <pthread.h>
+static pthread_mutex_t rw_pipe_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t rw_pipe_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t rw_pipe_thread;
+static int rw_pipe_started, rw_pipe_stop;
+typedef struct { g2d_pgl_req_t req; int slot; } rw_pipe_entry;
+static rw_pipe_entry rw_pipe_q[RW_PIPE_SLOTS];
+static unsigned rw_pipe_qhead, rw_pipe_qtail, rw_pipe_qn;
+static int rw_pipe_active(void)
+{
+    if (rw_pipe_on < 0)
+        rw_pipe_on = access("/apps/re3pipe", 0) == 0;
+    return rw_pipe_on;
+}
+/* Ensure the uniform canvas for the current batch. In async mode the uniform
+ * blob lives in the ring slot so a queued submit keeps its own copy while the
+ * render thread patches the next slot. */
+static int rw_unif_ensure(uint32_t bytes)
+{
+    if (rw_pipe_active()) {
+        if (!rw_ensure(&rw_pipe_unif[rw_pipe_cur], bytes)) return 0;
+        rw_unif = rw_pipe_unif[rw_pipe_cur];
+        return 1;
+    }
+    return rw_ensure(&rw_unif, bytes);
+}
+static void *rw_pipe_worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        rw_pipe_entry e;
+        pthread_mutex_lock(&rw_pipe_lock);
+        while (!rw_pipe_qn && !rw_pipe_stop)
+            pthread_cond_wait(&rw_pipe_cond, &rw_pipe_lock);
+        if (!rw_pipe_qn && rw_pipe_stop) {
+            pthread_mutex_unlock(&rw_pipe_lock);
+            break;
+        }
+        e = rw_pipe_q[rw_pipe_qhead];
+        rw_pipe_qhead = (rw_pipe_qhead + 1) % RW_PIPE_SLOTS;
+        --rw_pipe_qn;
+        pthread_mutex_unlock(&rw_pipe_lock);
+        /* Synchronous dispatch outside the lock: the render thread keeps
+         * collecting into other ring slots while the GPU lands this batch. */
+        int rc = g2d_pgl_draw(&e.req);
+        pthread_mutex_lock(&rw_pipe_lock);
+        rw_pipe_inflight[e.slot] = 0;
+        if (rc != G2D_OK && !rw_pipe_error) rw_pipe_error = rc;
+        pthread_cond_broadcast(&rw_pipe_cond);
+        pthread_mutex_unlock(&rw_pipe_lock);
+    }
+    return NULL;
+}
+static int rw_pipe_start(void)
+{
+    if (rw_pipe_started) return 1;
+    rw_pipe_stop = 0;
+    if (pthread_create(&rw_pipe_thread, NULL, rw_pipe_worker, NULL) != 0)
+        return 0;
+    rw_pipe_started = 1;
+    return 1;
+}
+/* Queue one built request; the ring slot stays in flight until the worker
+ * lands it.  Blocks only when all slots are queued (backpressure). */
+static int rw_pipe_submit(const g2d_pgl_req_t *req, int slot)
+{
+    pthread_mutex_lock(&rw_pipe_lock);
+    while (rw_pipe_qn == RW_PIPE_SLOTS)
+        pthread_cond_wait(&rw_pipe_cond, &rw_pipe_lock);
+    rw_pipe_q[rw_pipe_qtail].req = *req;
+    rw_pipe_q[rw_pipe_qtail].slot = slot;
+    rw_pipe_qtail = (rw_pipe_qtail + 1) % RW_PIPE_SLOTS;
+    ++rw_pipe_qn;
+    rw_pipe_inflight[slot] = 1;
+    pthread_cond_broadcast(&rw_pipe_cond);
+    pthread_mutex_unlock(&rw_pipe_lock);
+    return G2D_OK;
+}
+static void rw_pipe_wait_slot(int slot)
+{
+    pthread_mutex_lock(&rw_pipe_lock);
+    while (rw_pipe_inflight[slot])
+        pthread_cond_wait(&rw_pipe_cond, &rw_pipe_lock);
+    pthread_mutex_unlock(&rw_pipe_lock);
+}
+/* Drain every queued submit and surface a deferred dispatch error on the
+ * render thread, mirroring the synchronous flush failure handling. */
+static void rw_gpu_finish(void)
+{
+    if (!rw_pipe_active() || !rw_pipe_started) return;
+    pthread_mutex_lock(&rw_pipe_lock);
+    for (;;) {
+        int busy = rw_pipe_qn != 0;
+        for (int i = 0; i < RW_PIPE_SLOTS && !busy; i++)
+            busy = rw_pipe_inflight[i];
+        if (!busy) break;
+        pthread_cond_wait(&rw_pipe_cond, &rw_pipe_lock);
+    }
+    int err = rw_pipe_error; rw_pipe_error = 0;
+    pthread_mutex_unlock(&rw_pipe_lock);
+    if (err != G2D_OK) {
+        printf("PGL RW GPU deferred draw declined/failed %d\n", err);
+        rw_blocked = 1;
+        rw_terminal = err == G2D_ERR_TIMEOUT || err == G2D_ERR_MMU_FAULT;
+        g2d_quiesce_on_fault(err);
+        rw_gpu_detach();
+        rw_tri_count = 0;
+        rw_chunk_boxes_clear();
+    }
+}
+static void rw_pipe_stop_thread(void)
+{
+    if (!rw_pipe_started) return;
+    rw_gpu_finish();
+    pthread_mutex_lock(&rw_pipe_lock);
+    rw_pipe_stop = 1;
+    pthread_cond_broadcast(&rw_pipe_cond);
+    pthread_mutex_unlock(&rw_pipe_lock);
+    pthread_join(rw_pipe_thread, NULL);
+    rw_pipe_started = 0;
+    for (int i = 0; i < RW_PIPE_SLOTS; i++) {
+        if (rw_pipe_attr[i].px) { g2d_shm_free(rw_pipe_attr[i].px); memset(&rw_pipe_attr[i],0,sizeof(rw_canvas)); }
+        if (rw_pipe_unif[i].px) { g2d_shm_free(rw_pipe_unif[i].px); memset(&rw_pipe_unif[i],0,sizeof(rw_canvas)); }
+        rw_pipe_inflight[i] = 0;
+    }
+    rw_pipe_qhead = rw_pipe_qtail = rw_pipe_qn = 0;
+    rw_pipe_cur = 0;
+}
 static void rw_gpu_detach(void)
 {
     if(!rw_adopted) return;
     if(!rw_terminal) {
-        memcpy(rw_saved_fb.buf,rw_fb.px,(size_t)g_w*g_h*4);
-        memcpy(rw_saved_z.buf,rw_z.px,(size_t)g_w*g_h*4);
+        /* The saved CPU back buffer was captured at adopt time with its own
+         * w/h. If g_w/g_h grew since (resize raced the adopt), copying
+         * g_w*g_h*4 bytes into it overruns the heap block and corrupts
+         * neighbouring allocations (observed: anim association pointers
+         * overwritten with framebuffer pixels). Clamp to the saved buffer's
+         * real capacity and report the mismatch. */
+        size_t gpu_bytes=(size_t)g_w*g_h*4;
+        size_t fb_cap=(size_t)rw_saved_fb.w*rw_saved_fb.h*4;
+        size_t z_cap=(size_t)rw_saved_z.w*rw_saved_z.h*4;
+        if(gpu_bytes>fb_cap||gpu_bytes>z_cap)
+            printf("RW GPU detach clamp gpu=%zu fb_cap=%zu z_cap=%zu (w=%d h=%d saved=%dx%d)\n",
+                   gpu_bytes,fb_cap,z_cap,g_w,g_h,rw_saved_fb.w,rw_saved_fb.h);
+        memcpy(rw_saved_fb.buf,rw_fb.px,gpu_bytes<fb_cap?gpu_bytes:fb_cap);
+        memcpy(rw_saved_z.buf,rw_z.px,gpu_bytes<z_cap?gpu_bytes:z_cap);
     }
     g_ctx.back_buffer=rw_saved_fb; g_ctx.zbuf=rw_saved_z;
     g_ctx.stencil_buf=rw_saved_z;
@@ -311,6 +492,7 @@ static void rw_gpu_poll_controls(void)
     if(rw_program<0 || rw_blocked) return;
     rw_dump_enabled=access("/apps/rwdump",F_OK)==0;
     if(access("/apps/rwdetach",F_OK)==0 || access("/apps/rwoff",F_OK)==0) {
+        rw_gpu_finish();
         rw_gpu_detach();
         rw_blocked=1;
         printf("PGL RW GPU detached by request\n");
@@ -319,6 +501,15 @@ static void rw_gpu_poll_controls(void)
 static void rw_gpu_fini(void)
 {
     rw_gpu_flush();
+    rw_gpu_finish();
+    rw_pipe_stop_thread();
+    /* In async mode rw_attr/rw_unif alias ring slots already freed by
+     * stop_thread; clear them so the free loop below does not double-free.
+     * In sync mode they are real canvases and must keep their px for freeing. */
+    if (rw_pipe_started) {
+        memset(&rw_attr,0,sizeof(rw_attr));
+        memset(&rw_unif,0,sizeof(rw_unif));
+    }
     rw_gpu_detach();
     rw_canvas *canvases[]={&rw_fb,&rw_z,&rw_chunk,&rw_unif};
     for(unsigned i=0;i<4;i++) if(canvases[i]->px) {
@@ -419,7 +610,15 @@ static int rw_gpu_target(void)
     if(g_ctx.user_alloced_backbuf) return 0;
     if(!rw_ensure(&rw_fb,bytes)||!rw_ensure(&rw_z,bytes)) return 0;
     rw_saved_fb=g_ctx.back_buffer; rw_saved_z=g_ctx.zbuf;
-    memcpy(rw_fb.px,rw_saved_fb.buf,bytes); memcpy(rw_z.px,rw_saved_z.buf,bytes);
+    /* Bound the adopt copy by the saved CPU buffers' real capacity, mirroring
+     * the detach clamp: if g_w/g_h grew past the saved size, copying `bytes`
+     * would over-read the heap back buffer and feed garbage pixels to the GPU. */
+    {
+        size_t fb_cap=(size_t)rw_saved_fb.w*rw_saved_fb.h*4;
+        size_t z_cap=(size_t)rw_saved_z.w*rw_saved_z.h*4;
+        memcpy(rw_fb.px,rw_saved_fb.buf,bytes<fb_cap?bytes:fb_cap);
+        memcpy(rw_z.px,rw_saved_z.buf,bytes<z_cap?bytes:z_cap);
+    }
     pglSetBackBuffer(rw_fb.px,g_w,g_h,GL_TRUE);
     g_ctx.zbuf.buf=(u8*)rw_z.px;
     g_ctx.zbuf.lastrow=(u8*)rw_z.px+(g_h-1)*g_w*4;
@@ -656,13 +855,19 @@ static int rw_collect(const glVertex *a,const glVertex *b,const glVertex *c,void
     for(int i=0;i<3;i++) {
         const glVertex *v=vertices[i];
         float *out=(float*)rw_attr.px+rw_tri_count++*20;
-        float iw=siw[i];
-        out[0]=sx[i];out[1]=sy[i];
+        /* Assemble the record in cached stack memory and copy it to the
+         * NOCACHE DMA canvas in one burst.  Scattered scalar stores to
+         * uncached shm each cost a separate bus transaction; this is the
+         * write-side analogue of the cached-source bounding-box fix.  The
+         * bytes written are identical: 12 words for the simple kernel, 20 for
+         * matfx (the simple kernel never reads the tail). */
+        float rec[20];
+        rec[0]=sx[i];rec[1]=sy[i];
         /* rw_project_clip has already mapped NDC z to the window depth range
          * shared with portablegl's CPU rasterizer. */
-        out[2]=sz[i];
-        out[3]=iw;
-        if(out[0] < 0.0f && !rw_collect_dumped && rw_dump_enabled) {
+        rec[2]=sz[i];
+        rec[3]=siw[i];
+        if(rec[0] < 0.0f && !rw_collect_dumped && rw_dump_enabled) {
             /* post-clip vertices are always inside: x<0 means garbage fields.
              * Dump raw vertex state for host-side analysis. */
             rw_collect_dumped=1;
@@ -678,22 +883,25 @@ static int rw_collect(const glVertex *a,const glVertex *b,const glVertex *c,void
                 fwrite(&e->rw_color,sizeof(int),1,f);
                 fwrite(&e->rw_fog,sizeof(int),1,f);
                 fclose(f);
-                printf("PGL RW GPU dumped garbage vertices x=%g y=%g\n",out[0],out[1]);
+                printf("PGL RW GPU dumped garbage vertices x=%g y=%g\n",rec[0],rec[1]);
             }
         }
-        memcpy(out+4,v->vs_out+e->rw_uv*4,8);
-        memcpy(out+6,v->vs_out+e->rw_color*4,16);
-        out[10]=v->vs_out[e->rw_fog*4];out[11]=0;
-        if (fabsf(out[10]-1.0f)>1.0e-5f)
+        memcpy(rec+4,v->vs_out+e->rw_uv*4,8);
+        memcpy(rec+6,v->vs_out+e->rw_color*4,16);
+        rec[10]=v->vs_out[e->rw_fog*4];rec[11]=0;
+        if (fabsf(rec[10]-1.0f)>1.0e-5f)
             rw_batch_fog_enabled=1;
+        int nwords=12;
         if(e->rw_simple==2) {
-            memcpy(out+12,v->vs_out+e->rw_uv1*4,8);
-            memcpy(out+14,v->vs_out+e->rw_envcolor*4,16);
+            memcpy(rec+12,v->vs_out+e->rw_uv1*4,8);
+            memcpy(rec+14,v->vs_out+e->rw_envcolor*4,16);
             /* The matfx kernel consumes slots 12..17; keep the two padding
              * words deterministic without clearing the whole eight-word tail
-             * for every vertex.  The simple kernel never reads this tail. */
-            out[18]=out[19]=0.0f;
+             * for every vertex. */
+            rec[18]=rec[19]=0.0f;
+            nwords=20;
         }
+        memcpy(out,rec,(size_t)nwords*4);
     }
     rw_chunk_box_update(first, sx, sy);
     return 1;
@@ -710,6 +918,7 @@ static int rw_replay_cpu(GLenum mode, int first, int count, GLenum type,
     rw_tri_count = previous;
     rw_chunk_boxes_rebuild(previous);
     if (!rw_gpu_flush()) return 0;
+    rw_gpu_finish();   /* land deferred GPU batches before this CPU draw */
     if (type) pgl_DrawElements(mode, count, type, indices);
     else pgl_DrawArrays(mode, first, count);
     return 1;
@@ -752,6 +961,10 @@ static int rw_gpu_flush(void)
         rw_chunk_boxes_clear();
         return 0;
     }
+    /* A multi-chunk batch submits synchronously from this thread; drain any
+     * deferred submits first so GPU painter order is preserved. */
+    if (rw_pipe_active() && rw_tri_count > RW_GPU_DISPATCH_VERTS)
+        rw_gpu_finish();
     for(size_t start=0;start<rw_tri_count;start+=RW_GPU_DISPATCH_VERTS) {
         uint32_t n=(uint32_t)(rw_tri_count-start);
         if(n>RW_GPU_DISPATCH_VERTS) n=RW_GPU_DISPATCH_VERTS;
@@ -837,7 +1050,11 @@ static int rw_gpu_flush(void)
             rw_batch.ts1[2]?G2D_PGL_CTEX_FILTER_LINEAR:G2D_PGL_CTEX_FILTER_NEAREST);
         ++g_prof_submits;
         unsigned long long submit_start=profile_enabled()?profile_us():0;
-        int rc=g2d_pgl_draw(&req);
+        int rc;
+        if (rw_pipe_active() && rw_tri_count <= RW_GPU_DISPATCH_VERTS)
+            rc = rw_pipe_submit(&req, rw_pipe_cur);  /* defer; collect ahead */
+        else
+            rc = g2d_pgl_draw(&req);
         if(submit_start) g_prof_submit_us+=profile_us()-submit_start;
         if(rc!=G2D_OK) {
             printf("PGL RW GPU draw declined/failed %d\n",rc);rw_blocked=1;
@@ -850,6 +1067,7 @@ static int rw_gpu_flush(void)
         }
     }
     rw_tri_count=0;rw_chunk_boxes_clear();rw_verified=1;
+    if (rw_pipe_active()) rw_pipe_cur=(rw_pipe_cur+1)%RW_PIPE_SLOTS;
     { static long rw_done=0; ++rw_done;
       const char *trace=getenv("PGL_RW_TRACE");
       if((trace && atoi(trace)) && (rw_done <= 20 || rw_done % 100 == 0))
@@ -945,7 +1163,7 @@ static int rw_gpu_draw_inner(GLenum mode,int first,int count,GLenum type,const v
     split=rw_direct_mode ? 0u : rw_xs.stage[PGLC_STAGE_COMPUTE].uniform_blob_dwords;
     nwords=split+rw_rs.stage[PGLC_STAGE_COMPUTE].uniform_blob_dwords;
     if(!tex||!tex1||!rw_attr_select((rw_tri_count+ntri*3u)*20u*4u) ||
-       !rw_ensure(&rw_unif,nwords*4)||!rw_gpu_target()) return 0;
+       !rw_unif_ensure(nwords*4)||!rw_gpu_target()) return 0;
     rw_batch=key;rw_batch_texture=tex;rw_batch_texture1=tex1;
     if (!rw_tri_count) {
         rw_chunk_boxes_clear();

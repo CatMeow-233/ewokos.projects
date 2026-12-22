@@ -1,5 +1,9 @@
 *.o
+.hw-current
 *.swp
+__pycache__/
+*.pyc
+vLLM/tests/host_build/
 .DS_*
 .vscode/settings.json
 .vscode/configurationCache.log
@@ -18,6 +22,7 @@ apps/macemu/src/uae_cpu/cpustbl_nf.cpp
 apps/macemu/src/uae_cpu/cpustbl.cpp
 apps/macemu/src/uae_cpu/cputbl.h
 
+**/.tmp
 *.log
 *.d
 .build
@@ -112,8 +117,8 @@ macemu/src/uae_cpu/cpustbl_nf.cpp
 macemu/src/uae_cpu/cpustbl.cpp
 macemu/src/uae_cpu/cputbl.h
 imgui/aarch64/.headers_staged
-vulkan/apps/vkmatrix/tests/host_render
-vulkan/apps/vkmatrix/.host
+3dapps/vulkan/vkmatrix/tests/host_render
+3dapps/vulkan/vkmatrix/.host
 git/build*
 git/upstream/command-list.h
 git/upstream/config-list.h

@@ -8,31 +8,33 @@ LIB       = $(BUILD_DIR)/lib/.gles_priv/libpglcompiler_fe.a
 
 .PHONY: all clean
 
-ifneq ($(PGL_G3D),yes)
+# Build gate: the GPU route (PGL_G3D, machine GPU compiler backend supplies
+# port/) or the CPU shader-JIT route (PGL_SHADER_JIT, exported by
+# gles/Makefile on aarch64/x86 CPU targets; the port/ shims then come from
+# shaderjit/, shared by the NEON and x86 SSE2 backends, which drive this same
+# frontend).  Everywhere else the frontend is a no-op and portablegl keeps
+# its CPU rasterizer.
+ifeq ($(PGL_G3D),yes)
+ifeq ($(PGL_G3D_COMPILER_DIR),)
+$(error pglcompiler: PGL_G3D=yes but PGL_G3D_COMPILER_DIR is empty - the platform must export it from machines/<hw>/system/make.inc, pointing at the machine's GPU compiler backend dir (holding port/mesa_config.h))
+endif
+PORT_DIR = $(PGL_G3D_COMPILER_DIR)/port
+else ifeq ($(PGL_SHADER_JIT),yes)
+# relative to this Makefile's dir (pglcompiler/); shaderjit/ is a sibling
+PORT_DIR = ../shaderjit/port
+else
+PGLC_SKIP = yes
+endif
 
-# libpglcompiler_fe.a is the shared on-device mesa GLSL->NIR compiler FRONTEND
-# used by portablegl's GPU 3D backend. It is built only when the target exports
-# the PGL_G3D capability (a GPU compute/3D pipeline with a compiler backend
-# under PGL_G3D_COMPILER_DIR); everywhere else it is a no-op so portablegl
-# keeps its CPU/NEON rasterizer and links no GPU compiler.
+ifeq ($(PGLC_SKIP),yes)
+
 all:
-	@echo "pglcompiler: skipped (PGL_G3D=$(PGL_G3D) != yes; no GPU compiler)"
+	@echo "pglcompiler: skipped (PGL_G3D=$(PGL_G3D) PGL_SHADER_JIT=$(PGL_SHADER_JIT); no compiler route)"
 
 clean:
 	@true
 
 else
-
-# The machine's GPU compiler backend dir supplies the EwokOS build config
-# (port/mesa_config.h and the port/assert.h, port/syslog.h shims) that the
-# vendored mesa sources are compiled against, and implements pglcompiler.h on
-# top of this frontend (pglcompiler_frontend.h).  It is exported as
-# PGL_G3D_COMPILER_DIR by the owning machine's system/make.inc, so this shared
-# Makefile never names a board.
-ifeq ($(PGL_G3D_COMPILER_DIR),)
-$(error pglcompiler: PGL_G3D_COMPILER_DIR is empty - the platform must export it from machines/<hw>/system/make.inc, pointing at the machine's GPU compiler backend dir (holding port/mesa_config.h))
-endif
-PORT_DIR = $(PGL_G3D_COMPILER_DIR)/port
 
 # Objects are keyed by $(HW), not just $(ARCH): every machine's port/ headers
 # (mesa_config.h) and SDK include staging differ, so a shared $(ARCH)/ tree
@@ -84,6 +86,25 @@ PGLC_FORCEINC = -include $(PORT_DIR)/mesa_config.h
 CFLAGS   := $(PGLC_INC) $(PGLC_FORCEINC) $(CFLAGS) -w -DNDEBUG -std=gnu11
 CXXFLAGS := $(PGLC_INC) $(PGLC_FORCEINC) $(CXXFLAGS) -w -DNDEBUG -std=gnu++17
 
+# x86 make.rule builds -ffreestanding (implies -fno-builtin), so mesa's alloca()
+# (nir_vla.h -> c99_alloca.h -> stdlib.h, no alloca decl in the SDK) stays a real
+# library call and the link fails; aarch64 has no -ffreestanding so GCC expands
+# it inline. Force the builtin explicitly, scoped to this archive only.
+ifeq ($(ARCH),x86)
+CFLAGS   += -Dalloca=__builtin_alloca
+CXXFLAGS += -Dalloca=__builtin_alloca
+# The x86_64-elf toolchain emits NATIVE initial-exec TLS (%fs segment), but
+# EwokOS x86 has no FS-base/TLS carry (the kernel only saves a TLS base on
+# aarch64/riscv), so any %fs access faults with #GP. Demote mesa's TLS vars
+# (u_call_once.c, u_debug.c, os_misc.c, ...) to ordinary static storage:
+# process-shared, exactly the libgcc-emutls semantics documented in
+# libewoksys/src/tls/emutls.c for arches without a kernel-carried TLS base.
+# The frontend is single-threaded per process, so this is semantically safe.
+# c11/threads.h guards its thread_local macro with #ifndef, so these win.
+CFLAGS   += -Dthread_local= -D_Thread_local= -D__thread=
+CXXFLAGS += -Dthread_local= -D_Thread_local= -D__thread=
+endif
+
 # === sources ================================================================
 S = mesa/src
 
@@ -117,9 +138,18 @@ UTIL_CXX =
 # u_format_tests.c is a standalone test harness with its own main().
 FORMAT_C = $(filter-out $(S)/util/format/u_format_tests.c, $(wildcard $(S)/util/format/*.c))
 
-# blake3: portable + NEON dispatch only (no x86 avx2/avx512/sse2/sse41).
+# blake3: portable + dispatch always; the NEON kernel only on aarch64 (it
+# includes <arm_neon.h> unconditionally). On x86 the dispatcher references the
+# SSE2/SSE41/AVX2/AVX512 kernels unless they are compiled out, so force the
+# portable path with BLAKE3_NO_* (same flags the host oracle builds with).
 BLAKE3_C = $(S)/util/blake3/blake3.c $(S)/util/blake3/blake3_dispatch.c \
-	$(S)/util/blake3/blake3_portable.c $(S)/util/blake3/blake3_neon.c
+	$(S)/util/blake3/blake3_portable.c
+ifeq ($(ARCH),aarch64)
+BLAKE3_C += $(S)/util/blake3/blake3_neon.c
+endif
+ifeq ($(ARCH),x86)
+CFLAGS += -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512
+endif
 
 # compiler top level. builtin_types.c is the GENERATED builtin-name table; the
 # real glsl/builtin_types.cpp defines the type instances (different symbols, so
@@ -212,7 +242,64 @@ SRCS_CXX = $(UTIL_CXX) $(GLSL_CXX) $(ENTRY_CXX)
 # Objects mirror the source tree under $(OBJDIR)/.
 OBJS = $(SRCS_C:%.c=$(OBJDIR)/%.o) $(SRCS_CXX:%.cpp=$(OBJDIR)/%.o)
 
-all: $(LIB)
+# Client contract headers installed into the SDK (see the install rule below).
+# Defined BEFORE `all:` so the prerequisite list expands non-empty.
+INSTALLED_HDRS = $(BUILD_DIR)/include/pglcompiler.h \
+        $(BUILD_DIR)/include/geom_raster_cs.h
+
+all: $(LIB) $(INSTALLED_HDRS)
+
+# === pre-generated parser/lexer guard =======================================
+# mesa's bison/flex outputs ship in-tree (glcpp-parse.c/.h, glcpp-lex.c,
+# glsl_parser.cpp/.h, glsl_lexer.cpp). macOS /usr/bin/yacc is an xcrun shim
+# that fails without full Xcode ("tool 'bison' requires Xcode"), and checkout
+# mtimes can leave a .y newer than its shipped .c, firing make's built-in
+# yacc rule. Prefer a real bison/flex (Homebrew keg paths first) when one
+# works; otherwise keep the shipped files and settle their timestamps so the
+# build neither fails nor retries regeneration on every invocation. These
+# explicit rules also override the built-in %.h: %.y rule that -MMD deps hit.
+# NOTE: kept AFTER `all:` - the first target in the file becomes make's
+# default goal, and a guard rule placed earlier would steal it.
+BISON_BIN := $(firstword $(shell for b in /opt/homebrew/opt/bison/bin/bison /usr/local/opt/bison/bin/bison; do test -x $$b && echo $$b && break; done; yacc --version >/dev/null 2>&1 && echo yacc))
+FLEX_BIN := $(firstword $(shell for f in /opt/homebrew/opt/flex/bin/flex /usr/local/opt/flex/bin/flex; do test -x $$f && echo $$f && break; done; flex --version >/dev/null 2>&1 && echo flex))
+
+define regen_parser
+	@if [ -n "$(BISON_BIN)" ]; then \
+		$(BISON_BIN) -p $(4) -d -o $(1) $(2); \
+	elif [ -f $(1) ]; then \
+		echo "note: keeping pre-generated $(1) (no working bison)"; \
+		touch $(1) $(3); \
+	else \
+		echo "error: $(1) missing and no working bison (brew install bison)"; exit 1; \
+	fi
+endef
+
+define regen_lexer
+	@if [ -n "$(FLEX_BIN)" ]; then \
+		$(FLEX_BIN) -o $(1) $(2); \
+	elif [ -f $(1) ]; then \
+		echo "note: keeping pre-generated $(1) (no working flex)"; \
+		touch $(1); \
+	else \
+		echo "error: $(1) missing and no working flex (brew install flex)"; exit 1; \
+	fi
+endef
+
+# The -p prefixes are part of the contract: glcpp.c declares
+# glcpp_parser_debug and the glsl parser maps yydebug to _mesa_glsl_debug,
+# so regenerating WITHOUT them silently renames the debug symbols.
+$(S)/compiler/glsl/glcpp/glcpp-parse.c: $(S)/compiler/glsl/glcpp/glcpp-parse.y
+	$(call regen_parser,$@,$<,$(@:.c=.h),glcpp_parser)
+$(S)/compiler/glsl/glcpp/glcpp-parse.h: $(S)/compiler/glsl/glcpp/glcpp-parse.y
+	$(call regen_parser,$(@:.h=.c),$<,$@,glcpp_parser)
+$(S)/compiler/glsl/glcpp/glcpp-lex.c: $(S)/compiler/glsl/glcpp/glcpp-lex.l
+	$(call regen_lexer,$@,$<)
+$(S)/compiler/glsl/glsl_parser.cpp: $(S)/compiler/glsl/glsl_parser.yy
+	$(call regen_parser,$@,$<,$(S)/compiler/glsl/glsl_parser.h,_mesa_glsl_)
+$(S)/compiler/glsl/glsl_parser.h: $(S)/compiler/glsl/glsl_parser.yy
+	$(call regen_parser,$(S)/compiler/glsl/glsl_parser.cpp,$<,$@,_mesa_glsl_)
+$(S)/compiler/glsl/glsl_lexer.cpp: $(S)/compiler/glsl/glsl_lexer.ll
+	$(call regen_lexer,$@,$<)
 
 $(OBJDIR)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -224,12 +311,17 @@ $(OBJDIR)/%.o: %.cpp
 
 # Only the client contract header and the GLSL kernel text are installed; the
 # frontend-internal header stays private to the backend build (which reaches
-# it through PGLC_FE_DIR).
+# it through PGLC_FE_DIR). The install is a REAL target, not a side effect of
+# the archive rule: when $(LIB) is already up to date the recipe never runs,
+# so a missing/stale SDK header (fresh SDK staging, header-only change) would
+# never be reinstalled and downstream portablegl fails on <pglcompiler.h>.
 $(LIB): $(OBJS)
 	@mkdir -p $(dir $(LIB))
 	$(AR) rcs $(LIB) $(OBJS)
-	@mkdir -p $(BUILD_DIR)/include
-	cp include/pglcompiler.h include/geom_raster_cs.h $(BUILD_DIR)/include/
+
+$(BUILD_DIR)/include/%.h: include/%.h
+	@mkdir -p $(dir $@)
+	cp $< $@
 
 clean:
 	rm -rf $(ALL_ARCH_DIRS)

@@ -8,6 +8,7 @@ OBJDIR = $(ARCH)/$(HW)
 
 CFLAGS += -I../../include
 
+# Wildcard picks up dequant.c, gguf.c, quant.c and iquant.c (i-quant deqs).
 SRCS = $(wildcard src/*.c)
 OBJS = $(patsubst %.c,$(OBJDIR)/%.o,$(SRCS))
 

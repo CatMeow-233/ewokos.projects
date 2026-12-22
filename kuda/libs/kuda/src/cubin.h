@@ -18,11 +18,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define KUBIN_MAX_KERNELS 64
+#define KUBIN_MAX_KERNELS 128
 #define KUBIN_MAX_PARAMS  32
 #define KUBIN_MAX_EXITS   32
 #define KUBIN_NAME_MAX    128
 #define KUBIN_NUM_CBANKS  8
+#define KUBIN_MAX_RELOCS  64
 
 #define KUBIN_OK            0
 #define KUBIN_ERR_IMAGE     (-1)  /* malformed ELF / inconsistent metadata */
@@ -62,6 +63,20 @@ struct cubin_kernel {
     uint16_t nexit;
 };
 
+/* One decoded relocation entry against a loaded section (.rel / .rela).
+ * The supported pattern is a full 64-bit device address (R_CUDA_64, the
+ * sm_8x type 2) patched into the module-wide bank-4 address table, resolving
+ * to a module-scope device object in .nv.global.init / .nv.global. */
+struct cubin_reloc {
+    uint32_t sym_index;     /* ELF symbol whose device address is patched */
+    uint32_t type;          /* r_info type (2 = R_CUDA_64) */
+    uint32_t offset;        /* byte offset within the target constant bank */
+    uint32_t global_offset; /* symbol offset within the uploaded global blob */
+    uint64_t addend;        /* SHT_REL implicit addend (bytes already in place) */
+    int bank;               /* module-wide constant bank index, -1 = other */
+    int supported;          /* this loader implements this entry's pattern */
+};
+
 struct cubin_image {
     const uint8_t *data;      /* caller-owned buffer, must outlive the image */
     size_t size;
@@ -75,11 +90,24 @@ struct cubin_image {
     uint32_t global_init_size;
     uint32_t global_bss_size;     /* .nv.global (zero-initialized globals) */
     uint32_t nrelocs;             /* relocation entries against loaded sections */
+    uint32_t nreloc_entries;      /* decoded entries stored in relocs[] */
+    struct cubin_reloc relocs[KUBIN_MAX_RELOCS];
 };
 
 /* 1 if the image needs load-time work beyond code/constant upload (device
  * globals or relocations); a loader without that support must refuse it. */
 int cubin_needs_relocation(const struct cubin_image *img);
+
+/* 1 if every load-time need of the image is a pattern this loader implements
+ * (bank-4 R_CUDA_64 relocations of module-scope device objects, plus the
+ * .nv.global storage upload).  A loader may accept needs_relocation images
+ * only when this holds; everything else must still be refused. */
+int cubin_reloc_supported(const struct cubin_image *img);
+
+/* Bytes of device storage the module-scope globals need: .nv.global.init
+ * contents followed by .nv.global zeroed, the BSS part 16-byte aligned.
+ * Reloc global_offset values are relative to this one blob. */
+uint32_t cubin_global_size(const struct cubin_image *img);
 
 /* Parse a cubin.  img->data/size are set by the caller; on success the kernel
  * text pointers reference that buffer. */

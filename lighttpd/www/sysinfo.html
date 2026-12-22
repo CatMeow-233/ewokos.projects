@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Info — EwokOS</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+  /* web twin of the curses sysinfo dashboard: same layout, 1s redraw */
+  html, body { height: 100%; }
+  body { display: flex; flex-direction: column; }
+  .taskbar { flex: none; }
+  .desktop { flex: 1; min-height: 0; display: flex; flex-direction: column;
+             width: 100%; max-width: 1060px; }
+  .desktop .window { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .winbody.dash { flex: 1; min-height: 0; overflow: auto; background: #0f1f1d;
+                  padding: 12px 16px; color: #d7e6e0;
+                  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+                  font-size: 12.5px; line-height: 1.55;
+                  scrollbar-width: thin; scrollbar-color: #2b5d57 #0f1f1d; }
+  .winbody.dash::-webkit-scrollbar { width: 10px; height: 10px; }
+  .winbody.dash::-webkit-scrollbar-track { background: #0f1f1d; }
+  .winbody.dash::-webkit-scrollbar-thumb { background: #2b5d57; border-radius: 6px;
+                                           border: 2px solid #0f1f1d; }
+  .winbody.dash::-webkit-scrollbar-thumb:hover { background: #3c7a72; }
+
+  .dash .bold { color: #ffffff; font-weight: 700; }
+  .dash .dim { color: #7fa89f; }
+  .dash .title { white-space: pre-wrap; word-break: break-all; }
+  .dash .hdr { text-decoration: underline; text-underline-offset: 3px; }
+
+  /* MEMORY | CPU CORES panels with the console's vertical divider */
+  .panels { display: flex; margin-top: 2px; }
+  .panel { flex: 1; min-width: 0; }
+  .panel.mem { border-right: 1px solid #3c5a54; padding-right: 12px; }
+  .panel.cpu { padding-left: 13px; }
+  .prow { white-space: pre; }
+  .brow { padding-left: 1ch; }   /* console draws the bar at x=1 */
+  .lbl { display: inline-block; width: 14ch; color: #9fd0c6; }
+  .panel.cpu .lbl { width: 7ch; }
+  .panel.cpu .bar { margin-left: 1ch; }
+  .val { color: #eaf5f0; font-variant-numeric: tabular-nums; }
+  .bar { color: #6b8f87; letter-spacing: 0; }
+  .bar .fill { color: #eaf5f0; }
+  .cpupct { display: inline-block; width: 5ch; text-align: right; }
+
+  /* PHYSICAL MAP rule (tee where the panel divider lands) */
+  .rule { position: relative; border-top: 1px solid #3c5a54; margin: 8px 0 4px; }
+  .rule::before { content: ""; position: absolute; left: 50%; top: -5px;
+                  width: 1px; height: 5px; background: #3c5a54; }
+  .map .lbl { width: 11ch; }
+  .map .prow { white-space: pre-wrap; word-break: break-all; }
+
+  .foot { margin-top: 10px; color: #9fd0c6; white-space: pre-wrap; }
+  .help { margin-top: 4px; background: #d7e6e0; color: #0f1f1d;
+          padding: 1px 6px; display: inline-block; font-weight: 600; }
+  .badge.warn { color: #8a5a1c; border-color: #c98a3d; background: #f7ecd9; }
+
+  /* embedded in the web terminal's live view: the terminal window already
+     carries the chrome (taskbar/titlebar/livebar), so drop this
+     page's own desktop shell and show only the dashboard surface, edge
+     to edge — no window nested inside a window */
+  body.embedded { background: #0f1f1d; }
+  body.embedded .taskbar,
+  body.embedded .titlebar { display: none; }
+  body.embedded .desktop { max-width: none; margin: 0; padding: 0; }
+  body.embedded .window { border: 0; border-radius: 0; box-shadow: none;
+                          background: #0f1f1d; }
+
+  @media (max-width: 720px) {
+    .panels { flex-direction: column; }
+    .panel.mem { border-right: 0; padding-right: 0;
+                 border-bottom: 1px solid #3c5a54; padding-bottom: 6px; }
+    .panel.cpu { padding-left: 0; padding-top: 6px; }
+    .rule::before { display: none; }
+  }
+</style>
+</head>
+<body>
+<script>if (window.self !== window.top) document.body.classList.add('embedded');</script>
+
+<div class="desktop">
+
+  <div class="taskbar">
+    <a class="startbtn" href="/">EwokOS</a>
+    <span class="task">/bin/sysinfo · 1s refresh</span>
+    <span class="menu">System Info</span>
+    <span class="spacer"></span>
+    <span class="badge live" id="state">LIVE · 1s</span>
+    <span class="hint">console layout · served by lighttpd</span>
+  </div>
+
+  <div class="window">
+    <div class="titlebar">
+      <span class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></span>
+      <span class="title">System Info — sysinfo</span>
+      <span class="spacer"></span>
+      <span class="meta">/bin/sysinfo -j</span>
+    </div>
+
+    <div class="winbody dash" id="dash">
+      <div class="title bold" id="title"> sysinfo  connecting…</div>
+
+      <div class="panels">
+        <div class="panel mem">
+          <div class="prow hdr"> MEMORY</div>
+          <div class="prow bold"><span class="lbl"> used</span><span class="val" id="mem-used">—</span></div>
+          <div class="prow brow"><span class="bar" id="mem-bar"></span></div>
+          <div class="prow"><span class="lbl"> kernel</span><span class="val" id="mem-core">—</span></div>
+          <div class="prow"><span class="lbl"> heap</span><span class="val" id="mem-heap">—</span></div>
+          <div class="prow"><span class="lbl">   kmalloc</span><span class="val" id="mem-kmalloc">—</span></div>
+          <div class="prow"><span class="lbl">   dma</span><span class="val" id="mem-dma">—</span></div>
+          <div class="prow"><span class="lbl">   shm</span><span class="val" id="mem-shm">—</span></div>
+          <div class="prow"><span class="lbl"> free</span><span class="val" id="mem-free">—</span></div>
+        </div>
+        <div class="panel cpu">
+          <div class="prow hdr"> CPU CORES</div>
+          <div id="cores"></div>
+          <div class="prow dim" id="avg"></div>
+        </div>
+      </div>
+
+      <div class="rule"></div>
+      <div class="map">
+        <div class="prow bold"> PHYSICAL MAP</div>
+        <div class="prow"><span class="lbl"> kernel</span><span class="val" id="map-core">—</span></div>
+        <div class="prow"><span class="lbl"> allocable</span><span class="val" id="map-alloc">—</span></div>
+        <div class="prow"><span class="lbl"> dma_base</span><span class="val" id="map-dma">—</span></div>
+        <div class="prow"><span class="lbl"> mmio_base</span><span class="val" id="map-mmio">—</span></div>
+        <div class="prow" id="row-firmware" hidden><span class="lbl"> fw-owned</span><span class="val" id="map-firmware"></span></div>
+        <div class="prow" id="row-reserved" hidden><span class="lbl"> reserved</span><span class="val" id="map-reserved"></span></div>
+      </div>
+
+      <div class="foot" id="foot"> phy —  usable —  managed —  (1s refresh)</div>
+      <div><span class="help"> web twin of console sysinfo · 1s refresh · -j feed </span></div>
+    </div>
+  </div>
+
+</div>
+
+<script>
+(function () {
+  'use strict';
+  var FEED = '/cgi-bin/sysinfo.cgi?j=1';
+  var lastData = null, probe = null;
+  var prevSvc = null, svcRate = 0;
+  var timer = null;
+
+  var $ = function (id) { return document.getElementById(id); };
+  var dash = $('dash');
+
+  /* the console draws the memory bar colw-3 chars wide, colw being half
+     the terminal width, so the bar stretches with the window; mirror
+     that by measuring the panel in char widths, not a fixed 32 */
+  function charWidth() {
+    if (!probe) {
+      probe = document.createElement('span');
+      probe.style.cssText = 'position:absolute;visibility:hidden;white-space:pre;';
+      probe.textContent = '0000000000';
+      dash.appendChild(probe);
+    }
+    return probe.getBoundingClientRect().width / 10 || 7.5;
+  }
+  function memBarWidth() {
+    var panel = document.querySelector('.panel.mem');
+    var pad = parseFloat(getComputedStyle(panel).paddingRight) || 0;
+    var cols = Math.floor((panel.clientWidth - pad) / charWidth());
+    return Math.max(8, cols - 3);
+  }
+
+  /* same descriptions as the curses view */
+  function memDesc(n) {
+    if (n >= 1073741824) return Math.floor(n / 1073741824) + '.' + Math.floor((n % 1073741824) * 10 / 1073741824) + 'G';
+    if (n >= 1048576) return Math.floor(n / 1048576) + '.' + Math.floor((n % 1048576) * 10 / 1048576) + 'M';
+    if (n >= 1024) return Math.floor(n / 1024) + 'K';
+    return n + 'B';
+  }
+  function cntDesc(v) {
+    if (v >= 1000000000) return Math.floor(v / 1000000000) + '.' + Math.floor(v % 1000000000 / 100000000) + 'G';
+    if (v >= 1000000) return Math.floor(v / 1000000) + '.' + Math.floor(v % 1000000 / 100000) + 'M';
+    if (v >= 1000) return Math.floor(v / 1000) + '.' + Math.floor(v % 1000 / 100) + 'K';
+    return '' + v;
+  }
+  function upDesc(us) {
+    var sec = Math.floor(us / 1000000);
+    var h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+    var p2 = function (x) { return (x < 10 ? '0' : '') + x; };
+    if (h > 0) return h + 'h' + p2(m);
+    if (m > 0) return m + 'm' + p2(s);
+    return s + 's';
+  }
+  function pct(used, total) { return total > 0 ? Math.floor(used * 100 / total) : 0; }
+
+  /* [████....] solid-block fill + gray dots, like draw_bar() */
+  function barHtml(width, p) {
+    if (p > 100) p = 100;
+    var fill = Math.floor(width * p / 100);
+    var f = '', d = '';
+    for (var i = 0; i < fill; i++) f += '█';
+    for (var j = fill; j < width; j++) d += '.';
+    return '[<span class="fill">' + f + '</span>' + d + ']';
+  }
+  function addr(h) { return '0x' + h; }
+
+  function render(d) {
+    lastData = d;
+    var m = d.mem, mp = d.map;
+    var mpct = pct(m.used, m.managed);
+
+    if (prevSvc !== null) {
+      var delta = d.svc_total - prevSvc;
+      if (delta < 0) delta += 4294967296;   /* counter roll */
+      svcRate = delta;
+    }
+    prevSvc = d.svc_total;
+
+    $('title').textContent = ' sysinfo  ' + d.machine + '  ' + d.arch + '-' + d.page_k +
+      'k  ' + d.cores + ' cores  up ' + upDesc(d.uptime_us) +
+      '  svc ' + cntDesc(d.svc_total) + ' (+' + cntDesc(svcRate) + '/s)';
+
+    $('mem-used').textContent = memDesc(m.used) + '/' + memDesc(m.managed) + ' (' + mpct + '%)';
+    $('mem-bar').innerHTML = barHtml(memBarWidth(), mpct);
+    $('mem-core').textContent = memDesc(m.core);
+    $('mem-heap').textContent = memDesc(m.heap_used) + '/' + memDesc(m.heap_total);
+    $('mem-kmalloc').textContent = memDesc(m.kmalloc_used) + '/' + memDesc(m.kmalloc_cap);
+    $('mem-dma').textContent = memDesc(m.dma_used) + '/' + memDesc(m.dma_size) +
+      ' (' + pct(m.dma_used, m.dma_size) + '%)';
+    $('mem-shm').textContent = memDesc(m.shm);
+    $('mem-free').textContent = memDesc(m.free);
+
+    /* per-core busy bars, 10 chars wide like the console */
+    var html = '', sum = 0;
+    for (var i = 0; i < d.core_busy.length; i++) {
+      var b = d.core_busy[i];
+      sum += b;
+      html += '<div class="prow"><span class="lbl"> core' + i + '</span>' +
+        '<span class="bar">' + barHtml(10, b) + '</span>' +
+        '<span class="cpupct val">' + b + '%</span></div>';
+    }
+    $('cores').innerHTML = html;
+    $('avg').textContent = d.core_busy.length > 0 ?
+      ' avg busy ' + Math.floor(sum / d.core_busy.length) + '%' : '';
+
+    $('map-core').textContent = addr(mp.core_base) + ' ~ ' + addr(mp.alloc_base) +
+      ' (' + memDesc(m.core) + ')';
+    $('map-alloc').textContent = addr(mp.alloc_base) + ' ~ ' + addr(mp.alloc_top) +
+      ' (free ' + memDesc(m.free_alloc) + '/' + memDesc(m.heap_total) + ')';
+    $('map-dma').textContent = 'phy ' + addr(mp.dma_phy) + ' V ' + addr(mp.dma_v);
+    $('map-mmio').textContent = 'phy ' + addr(mp.mmio_phy) + ' V ' + addr(mp.mmio_v);
+    /* firmware-owned holes are not OS memory: described in the map,
+       never listed in the used/free breakdown (mirrors the console) */
+    $('row-firmware').hidden = !(m.firmware > 0);
+    if (m.firmware > 0) {
+      var holes = m.firmware > m.gap ? m.firmware - m.gap : 0;
+      $('map-firmware').textContent = memDesc(m.firmware) + ' (hand-off ' +
+        memDesc(m.gap) + ' + fw holes ' + memDesc(holes) + '; not OS memory)';
+    }
+    $('row-reserved').hidden = !(m.reserved > 0);
+    if (m.reserved > 0)
+      $('map-reserved').textContent = addr(mp.alloc_top) + ' ~ ' + addr(mp.reserved_end) +
+        ' (' + memDesc(m.reserved) + ')';
+    /* hand-off gap detail already folded into the fw-owned row above */
+
+    $('foot').textContent = ' phy ' + memDesc(m.phy_total) + '  usable ' + memDesc(m.usable) +
+      '  managed ' + memDesc(m.managed) + '  (1s refresh)';
+  }
+
+  function setState(ok) {
+    var el = $('state');
+    el.textContent = ok ? 'LIVE · 1s' : 'RECONNECT…';
+    el.className = ok ? 'badge live' : 'badge warn';
+  }
+
+  function tick() {
+    if (document.hidden) { timer = setTimeout(tick, 1000); return; }
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', FEED, true);
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState !== 4) return;
+      var ok = false;
+      if (xhr.status === 200) {
+        try { render(JSON.parse(xhr.responseText)); ok = true; } catch (e) {}
+      }
+      setState(ok);
+      timer = setTimeout(tick, 1000);
+    };
+    xhr.send();
+  }
+  window.addEventListener('resize', function () {
+    if (lastData) render(lastData);
+  });
+  tick();
+})();
+</script>
+</body>
+</html>

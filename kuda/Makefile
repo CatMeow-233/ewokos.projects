@@ -1,7 +1,8 @@
 ifeq ($(HW),8gen3)
 DIRS = libs
 else
-DIRS = libs bin
+# bin/ (sample commands) is optional: build it only when it is present
+DIRS = libs $(wildcard bin)
 endif
 
 all: $(DIRS)

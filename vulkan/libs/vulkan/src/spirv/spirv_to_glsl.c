@@ -65,6 +65,8 @@ typedef struct {
     char    **name;      /* id -> malloc'd GLSL read-name / lvalue (NULL lazy) */
     uint8_t  *is_ptr;    /* id -> 1 when name[] is a pointer lvalue            */
     uint8_t  *flat_var;  /* id -> 1 when it is a flattened UBO/push block      */
+    uint8_t  *phi_dead;  /* OpPhi result id -> 1 when never referenced (DCE)   */
+    uint8_t  *var_dead;  /* function OpVariable id -> 1 when never read (DCE)  */
 
     /* Struct VALUE types (a Shadertoy raymarcher's Grid / March records).  Their
      * GLSL declarations are accumulated in a side buffer and spliced in at the
@@ -93,6 +95,7 @@ typedef struct {
 
     /* ---- kernel-generation state (GM_XFORM / GM_RASTER only) ---- */
     int        mode;
+    int        cpu;
     int        in_func;                    /* emitting a called helper body    */
     kern_iface kin[SPIRV_MAX_LOCATIONS];  int nkin;   /* inputs / varyings    */
     kern_iface kout[SPIRV_MAX_LOCATIONS]; int nkout;  /* VS outputs (varyings)*/
@@ -101,6 +104,7 @@ typedef struct {
     uint32_t   pos_block_member;           /* member index of gl_Position in that block */
     int        has_vertexid;               /* VS reads gl_VertexID            */
     int        has_fragcoord;              /* FS reads gl_FragCoord           */
+    uint32_t   fragcoord_id;               /* its OpVariable id (fullscreen) */
     int        has_frontfacing;            /* FS reads gl_FrontFacing         */
     int        has_color;                  /* FS wrote a vec4 colour output   */
     int        nsampler;
@@ -545,12 +549,15 @@ static char *build_access_chain(gctx *c, const char *base_name, uint32_t cur_tid
             snprintf(piece, sizeof piece, "[%s]", idname(c, idx[i]));
             cur_tid = t->elem;
         } else if (t->op == OpTypeVector) {
-            uint32_t k;
-            if (di < 0 || c->m->insns[di].op != OpConstant)
-                { decl(c, "non-constant vector index"); return NULL; }
-            k = c->m->insns[di].w[3];
-            if (k > 3) { decl(c, "vector index out of range"); return NULL; }
-            snprintf(piece, sizeof piece, ".%c", swz[k]);
+            /* a constant index is a swizzle; a dynamic one (`v[axis] = x`) is
+             * GLSL's own vector subscript, exactly like the array/matrix case */
+            if (di >= 0 && c->m->insns[di].op == OpConstant) {
+                uint32_t k = c->m->insns[di].w[3];
+                if (k > 3) { decl(c, "vector index out of range"); return NULL; }
+                snprintf(piece, sizeof piece, ".%c", swz[k]);
+            } else {
+                snprintf(piece, sizeof piece, "[%s]", idname(c, idx[i]));
+            }
             cur_tid = t->elem;
         } else if (t->op == OpTypeMatrix) {
             snprintf(piece, sizeof piece, "[%s]", idname(c, idx[i]));
@@ -633,6 +640,11 @@ static int map_builtin_name(gctx *c, uint32_t builtin, int is_output,
     }
 }
 
+static int flatten_block(gctx *c, uint32_t id, uint32_t struct_tid,
+                         int set, int binding, int is_push);
+static int declare_pervertex_block(gctx *c, uint32_t id, uint32_t struct_tid);
+static int iface_float_comps(gctx *c, uint32_t tid, uint32_t *comps);
+
 /* Declare one module-scope OpVariable (resource / interface).  Returns 0 ok. */
 static int declare_global_var(gctx *c, const spirv_insn *in)
 {
@@ -668,9 +680,67 @@ static int declare_global_var(gctx *c, const spirv_insn *in)
             c->is_ptr[id] = 1;
             return 0;
         }
+        if (c->cpu && is_out && loc < 0 && bt && bt->op == OpTypeStruct &&
+            c->ep->exec_model == SPIRV_EXEC_VERTEX) {
+            if (declare_pervertex_block(c, id, pointee) != 0) return -1;
+            gf(c, "vkPerVertex_t vkPerVertex;\n");
+            return 0;
+        }
+        if (c->cpu && bt && bt->op == OpTypeStruct) {
+            /* Struct interface block (e.g. ImGui's `{vec4 Color; vec2 UV;}`):
+             * flatten to one harness variable per member, exactly the
+             * consecutive-location mapping spirv_interp.c fill_input /
+             * copyback_outputs uses.  Member access chains resolve through the
+             * same c->flat registry as flattened UBO/push members. */
+            uint32_t mj, nmemb = bt->nmembers;
+            int l = loc;
+            if (l < 0)
+                l = spirv_deco_int(c->m, pointee, 0, DecoLocation, -1);
+            if (l < 0) return decl(c, "interface block without a location");
+            if (nmemb == 0 || nmemb > SPIRV_MAX_LOCATIONS)
+                return decl(c, "interface block member count unsupported");
+            for (mj = 0; mj < nmemb; mj++) {
+                uint32_t mt = struct_member_type(c, pointee, mj);
+                uint32_t mc = 0;
+                spirv_glsl_flat *fl;
+                if (iface_float_comps(c, mt, &mc) != 0) return -1;
+                if (type_name_raw(c, mt, tn, sizeof tn) != 0) return -1;
+                if (spirv_deco_find(c->m, pointee, mj, DecoFlat))
+                    return decl(c, "flat interface requires provoking-vertex interpolation");
+                if (c->nflat >= SPIRV_MAX_FLAT)
+                    return decl(c, "too many interface members");
+                snprintf(nm, sizeof nm, "%s%d",
+                    c->ep->exec_model == SPIRV_EXEC_VERTEX && !is_out ? "attr" :
+                    c->ep->exec_model == SPIRV_EXEC_FRAGMENT && is_out ? "color" : "vary", l);
+                gf(c, "layout(location = %d) %s %s %s;\n", l, is_out ? "out" : "in", tn, nm);
+                fl = &c->flat[c->nflat++];
+                memset(fl, 0, sizeof(*fl));
+                snprintf(fl->name, sizeof fl->name, "%s", nm);
+                fl->var = id; fl->member = mj; fl->comps = mc;
+                if (is_out) {
+                    if (c->info->num_outputs < SPIRV_MAX_LOCATIONS)
+                        c->info->out_locations[c->info->num_outputs++] = (uint32_t)l;
+                } else {
+                    if (c->info->num_inputs < SPIRV_MAX_LOCATIONS)
+                        c->info->in_locations[c->info->num_inputs++] = (uint32_t)l;
+                }
+                l++;
+            }
+            set_name(c, id, "");   /* sentinel: only an access-chain base */
+            if (c->flat_var) c->flat_var[id] = 1;
+            c->is_ptr[id] = 1;
+            return 0;
+        }
         if (loc < 0) return decl(c, "interface variable without a location");
         if (type_name_raw(c, pointee, tn, sizeof tn) != 0) return -1;
-        snprintf(nm, sizeof nm, "v%u", id);
+        if (c->cpu)
+            snprintf(nm, sizeof nm, "%s%d",
+                c->ep->exec_model == SPIRV_EXEC_VERTEX && !is_out ? "attr" :
+                c->ep->exec_model == SPIRV_EXEC_FRAGMENT && is_out ? "color" : "vary", loc);
+        else
+            snprintf(nm, sizeof nm, "v%u", id);
+        if (c->cpu && spirv_deco_find(c->m, id, 0xffffffffu, DecoFlat))
+            return decl(c, "flat interface requires provoking-vertex interpolation");
         gf(c, "layout(location = %d) %s %s %s;\n", loc, is_out ? "out" : "in", tn, nm);
         set_name(c, id, nm);
         c->is_ptr[id] = 1;
@@ -725,8 +795,14 @@ static int declare_global_var(gctx *c, const spirv_insn *in)
         c->is_ptr[id] = 1;
         return 0;
     }
-    case SC_Uniform:      return decl(c, "uniform buffer (UBO) unsupported on GPU path");
-    case SC_PushConstant: return decl(c, "push constants unsupported on GPU path");
+    case SC_Uniform:
+    case SC_PushConstant:
+        if (c->cpu) {
+            if (storage == SC_Uniform && binding < 0)
+                return decl(c, "uniform buffer without binding");
+            return flatten_block(c, id, pointee, set, binding, storage == SC_PushConstant);
+        }
+        return decl(c, "UBO/push constants unsupported on raw GPU path");
     case SC_Workgroup:    return decl(c, "workgroup shared memory unsupported");
     case SC_Private:
         /* module-scope private: emit as a main-local below (rare). */
@@ -815,6 +891,22 @@ static const char *binop_str(uint32_t op)
     case OpSGreaterThan: case OpUGreaterThan: case OpFOrdGreaterThan: case OpFUnordGreaterThan: return ">";
     case OpSLessThanEqual: case OpULessThanEqual: case OpFOrdLessThanEqual: case OpFUnordLessThanEqual: return "<=";
     case OpSGreaterThanEqual: case OpUGreaterThanEqual: case OpFOrdGreaterThanEqual: case OpFUnordGreaterThanEqual: return ">=";
+    default: return NULL;
+    }
+}
+
+/* A comparison whose RESULT is a bool vector is component-wise in SPIR-V; the
+ * GLSL operators reduce to one bool (or do not exist on vectors), so those map
+ * onto the relational built-ins instead. */
+static const char *vec_cmp_str(uint32_t op)
+{
+    switch (op) {
+    case OpIEqual: case OpFOrdEqual: case OpFUnordEqual: return "equal";
+    case OpINotEqual: case OpFOrdNotEqual: case OpFUnordNotEqual: return "notEqual";
+    case OpSLessThan: case OpULessThan: case OpFOrdLessThan: case OpFUnordLessThan: return "lessThan";
+    case OpSGreaterThan: case OpUGreaterThan: case OpFOrdGreaterThan: case OpFUnordGreaterThan: return "greaterThan";
+    case OpSLessThanEqual: case OpULessThanEqual: case OpFOrdLessThanEqual: case OpFUnordLessThanEqual: return "lessThanEqual";
+    case OpSGreaterThanEqual: case OpUGreaterThanEqual: case OpFOrdGreaterThanEqual: case OpFUnordGreaterThanEqual: return "greaterThanEqual";
     default: return NULL;
     }
 }
@@ -962,6 +1054,129 @@ static int build_member_path(gctx *c, uint32_t cur_tid, const uint32_t *idx,
     return 0;
 }
 
+/* ---- pointer parameters: `in` vs `inout` ----------------------------------
+ * glslang declares EVERY non-entry function parameter as a Function-storage
+ * OpTypePointer, so a by-value GLSL parameter such as `map(vec3 p, Grid g)`
+ * arrives as a pointer.  Emitting all of them `inout` -- the only qualifier the
+ * first implementation used -- is correct but ruinous on the GPU: GLSL then
+ * copies the argument in AND back out on every call, and the call site has to
+ * materialise a fresh lvalue for a value that is never written back.  In a
+ * raymarcher, where map() runs once per march step, that marshalling is a
+ * per-pixel tax; on vktuner 87 of 97 call-site arguments were read-only.
+ *
+ * `in` is safe exactly when the callee never writes through the pointer, so
+ * this analysis only has to be COMPLETE about writes.  A Function-storage
+ * pointer is written by OpStore / OpCopyMemory / an atomic, or by being
+ * forwarded to another OpFunctionCall, directly or through a pointer derived by
+ * OpAccessChain / OpInBoundsAccessChain / OpCopyObject / OpPhi / OpSelect /
+ * OpBitcast.  Every other instruction can only read it. */
+static int func_param_written(gctx *c, spirv_func *f, uint32_t pid)
+{
+    spirv_module *m = c->m;
+    uint8_t *der;
+    uint32_t pc;
+    int written = 0;
+
+    if (!f || f->first_block == 0xffffffffu) return 1;
+    if (pid == 0u || pid >= m->bound) return 1;
+    der = (uint8_t *)calloc(m->bound, 1);
+    if (!der) return 1;                 /* cannot prove anything: stay inout */
+    der[pid] = 1;
+
+    for (pc = f->start; pc <= f->end && pc < m->ninsns && !written; pc++) {
+        const spirv_insn *in = &m->insns[pc];
+        const uint32_t *w = in->w;
+        uint32_t k, n = in->wc;
+
+        switch (in->op) {
+        case OpAccessChain: case OpInBoundsAccessChain:
+        case OpCopyObject: case OpBitcast:
+            if (n > 3u && w[3] < m->bound && der[w[3]] && w[2] < m->bound)
+                der[w[2]] = 1;
+            break;
+        case OpPhi: case OpSelect:
+            for (k = 3; k < n; k++)
+                if (w[k] < m->bound && der[w[k]]) {
+                    if (w[2] < m->bound) der[w[2]] = 1;
+                    break;
+                }
+            break;
+        case OpStore: case OpCopyMemory:
+            if (n > 1u && w[1] < m->bound && der[w[1]]) written = 1;
+            break;
+        case OpFunctionCall:
+            for (k = 4; k < n; k++)
+                if (w[k] < m->bound && der[w[k]]) { written = 1; break; }
+            break;
+        default:
+            /* Atomics (227..242) write through their pointer operand.  Their
+             * scope and semantics words are literals that may collide with an
+             * id, so scan every word and err towards `inout`. */
+            if (in->op >= 227u && in->op <= 242u)
+                for (k = 1; k < n; k++)
+                    if (w[k] < m->bound && der[w[k]]) { written = 1; break; }
+            break;
+        }
+    }
+    free(der);
+    return written;
+}
+
+#define FP_MAX 32u
+
+/* The callee's OpFunctionParameter result ids and type ids, in declaration
+ * order (they sit between OpFunction and the first OpLabel). */
+static uint32_t func_params(gctx *c, spirv_func *f, uint32_t *ids, uint32_t *tys)
+{
+    uint32_t pc, n = 0;
+    for (pc = f->start + 1; pc < f->first_block && n < FP_MAX; pc++) {
+        const spirv_insn *in = &c->m->insns[pc];
+        if (in->op != OpFunctionParameter) continue;
+        ids[n] = in->w[2];
+        tys[n] = in->w[1];
+        n++;
+    }
+    return n;
+}
+
+/* A read-only (`in`) pointer parameter needs no lvalue, so the call site can
+ * pass the value that was stored into the argument variable and let that
+ * variable's store die.  Only a single-assignment source qualifies: an
+ * OpVariable / OpPhi / OpUndef / OpFunctionParameter id is declared and then
+ * reassigned in GLSL, so reading one at the call could observe a later value
+ * than the one that was stored.  The store must also be in the SAME basic block
+ * as the call, otherwise SPIR-V block order says nothing about which of the two
+ * runs last. */
+static uint32_t call_arg_value(gctx *c, uint32_t argid, uint32_t call_index)
+{
+    spirv_module *m = c->m;
+    uint32_t pc;
+
+    if (argid == 0u || argid >= m->bound || !c->f) return 0;
+    if (call_index <= c->f->start) return 0;
+
+    for (pc = call_index; pc-- > c->f->start; ) {
+        const spirv_insn *in = &m->insns[pc];
+        uint32_t v;
+        int32_t d;
+
+        if (in->op == OpLabel) return 0;      /* left the block: order unknown */
+        if (in->op != OpStore || in->wc < 3u || in->w[1] != argid) continue;
+
+        v = in->w[2];
+        if (v == 0u || v >= m->bound) return 0;
+        d = m->def_at ? m->def_at[v] : -1;
+        if (d < 0) return 0;
+        switch (m->insns[d].op) {
+        case OpVariable: case OpPhi: case OpUndef: case OpFunctionParameter:
+            return 0;
+        default:
+            return v;
+        }
+    }
+    return 0;
+}
+
 static int emit_stmt(gctx *c, const spirv_insn *in, int ind)
 {
     const uint32_t *w = in->w;
@@ -978,7 +1193,9 @@ static int emit_stmt(gctx *c, const spirv_insn *in, int ind)
 
     case OpVariable: {
         uint32_t storage = (in->wc >= 4) ? w[3] : 0;
-        spirv_type *pt = spirv_type_find(c->m, w[1]);
+        spirv_type *pt;
+        if (c->var_dead && w[2] < c->m->bound && c->var_dead[w[2]]) return 0;
+        pt = spirv_type_find(c->m, w[1]);
         uint32_t pointee = pt ? pt->elem : 0;
         spirv_type *pdt = spirv_type_find(c->m, pointee);
         char nm[32];
@@ -1060,7 +1277,9 @@ static int emit_stmt(gctx *c, const spirv_insn *in, int ind)
     }
 
     case OpStore: {
-        spirv_type *pt = spirv_type_find(c->m, id_type(c, w[1]));
+        spirv_type *pt;
+        if (c->var_dead && w[1] < c->m->bound && c->var_dead[w[1]]) return 0;
+        pt = spirv_type_find(c->m, id_type(c, w[1]));
         spirv_type *pdt = pt ? spirv_type_find(c->m, pt->elem) : NULL;
         if (pdt && pdt->op == OpTypeArray)
             return emit_array_store(c, w[1], w[2], ind);
@@ -1116,6 +1335,10 @@ static int emit_stmt(gctx *c, const spirv_insn *in, int ind)
     case OpLogicalNot:
         if (assign_start(c, in, ind) != 0) return -1;
         gf(c, "(!%s);\n", idname(c, w[3]));
+        return 0;
+    case OpAny: case OpAll:
+        if (assign_start(c, in, ind) != 0) return -1;
+        gf(c, "%s(%s);\n", in->op == OpAny ? "any" : "all", idname(c, w[3]));
         return 0;
 
     case OpDot:
@@ -1224,11 +1447,15 @@ static int emit_stmt(gctx *c, const spirv_insn *in, int ind)
         return emit_extinst(c, in, ind);
 
     case OpFunctionCall: {
-        /* w[3] = callee id, w[4..] = arguments.  Pointer arguments pass the
-         * caller's lvalue (the callee signature made them `inout`); a void
-         * return is a bare statement (its result id is never used). */
+        /* w[3] = callee id, w[4..] = arguments.  A pointer argument whose callee
+         * parameter is read-only passes the stored VALUE (no lvalue, hence no
+         * copy-in/copy-out); anything else passes the caller's lvalue so a
+         * write-back lands in the caller's variable.  A void return is a bare
+         * statement (its result id is never used). */
         spirv_func *cf = spirv_func_find(c->m, w[3]);
         spirv_type *rt = spirv_type_find(c->m, w[1]);
+        uint32_t pid[FP_MAX], pty[FP_MAX];
+        uint32_t np;
         uint32_t k;
         if (!cf || cf->first_block == 0xffffffffu)
             return decl(c, "call to an unknown function");
@@ -1237,9 +1464,22 @@ static int emit_stmt(gctx *c, const spirv_insn *in, int ind)
         } else {
             if (assign_start(c, in, ind) != 0) return -1;
         }
+        np = func_params(c, cf, pid, pty);
         gf(c, "f%u(", w[3]);
-        for (k = 4; k < in->wc; k++)
-            gf(c, "%s%s", (k > 4) ? ", " : "", idname(c, w[k]));
+        for (k = 4; k < in->wc; k++) {
+            uint32_t a = w[k];
+            const char *nm = idname(c, a);
+            uint32_t j = k - 4;
+            if (j < np && a < c->m->bound) {
+                spirv_type *pt = spirv_type_find(c->m, pty[j]);
+                if (pt && pt->op == OpTypePointer && pt->storage == SC_Function &&
+                    !func_param_written(c, cf, pid[j])) {
+                    uint32_t v = call_arg_value(c, a, in->index);
+                    if (v) nm = idname(c, v);
+                }
+            }
+            gf(c, "%s%s", (k > 4) ? ", " : "", nm);
+        }
         gf(c, ");\n");
         return 0;
     }
@@ -1247,9 +1487,12 @@ static int emit_stmt(gctx *c, const spirv_insn *in, int ind)
     default: {
         const char *bo = binop_str(in->op);
         if (bo) {
+            spirv_type *rt = spirv_type_find(c->m, w[1]);
+            const char *vc = (rt && rt->op == OpTypeVector) ? vec_cmp_str(in->op) : NULL;
             if (in->wc < 5) return decl(c, "bad binary op");
             if (assign_start(c, in, ind) != 0) return -1;
-            gf(c, "(%s %s %s);\n", idname(c, w[3]), bo, idname(c, w[4]));
+            if (vc) gf(c, "%s(%s, %s);\n", vc, idname(c, w[3]), idname(c, w[4]));
+            else gf(c, "(%s %s %s);\n", idname(c, w[3]), bo, idname(c, w[4]));
             return 0;
         }
         if (is_mul_op(in->op)) {
@@ -1331,6 +1574,7 @@ static void emit_phi_copies(gctx *c, uint32_t to, uint32_t from, int ind)
             if (phi_prelude_op(in->op)) continue;
             break;
         }
+        if (c->phi_dead && in->w[2] < c->m->bound && c->phi_dead[in->w[2]]) continue;
         for (k = 3; k + 1 < in->wc; k += 2) {
             if (in->w[k + 1] == from) {
                 indent(c, ind);
@@ -1354,6 +1598,7 @@ static int phi_uses_edge(gctx *c, uint32_t to, uint32_t from)
             if (phi_prelude_op(in->op)) continue;
             break;
         }
+        if (c->phi_dead && in->w[2] < c->m->bound && c->phi_dead[in->w[2]]) continue;
         for (k = 3; k + 1 < in->wc; k += 2)
             if (in->w[k + 1] == from) return 1;
     }
@@ -1365,6 +1610,119 @@ static int is_barrier(gctx *c, uint32_t label)
     int i;
     for (i = 0; i < c->nbar; i++) if (c->barriers[i] == label) return 1;
     return 0;
+}
+
+/* Conservative dead-phi elimination.  The SSA lowering declares every OpPhi
+ * result as a function-scope mutable local and emits a copy along each incoming
+ * edge.  glslang leaves some phi results entirely unused (a raymarcher's rp/rd/
+ * grid merge copies, e.g.); ir3's NIR DCE does NOT remove these dead loop-carried
+ * stores, so each survives as a register write every iteration and bloats the
+ * kernel versus the structured GLSL the GL path feeds the same compiler.  A phi
+ * whose result id is referenced nowhere but its own definition is dead: drop its
+ * declaration and edge copies (ir3 then DCEs the upstream copies that fed it).
+ * Counting every operand word only over-counts uses, so a live phi is never
+ * dropped.  NULL phi_dead (plain spirv_to_glsl path) leaves emission unchanged. */
+static void mark_dead_phis(gctx *c)
+{
+    spirv_module *m = c->m;
+    uint32_t bound = m->bound ? m->bound : 1;
+    uint8_t  *is_phi = (uint8_t *)calloc(bound, 1);
+    uint32_t *cnt = (uint32_t *)calloc(bound, sizeof(uint32_t));
+    uint32_t i, p;
+    if (!c->phi_dead || !is_phi || !cnt) { free(is_phi); free(cnt); return; }
+    for (i = 0; i < m->ninsns; i++) {
+        const spirv_insn *in = &m->insns[i];
+        if (in->op == OpPhi && in->wc >= 3 && in->w[2] < bound)
+            is_phi[in->w[2]] = 1;
+    }
+    for (i = 0; i < m->ninsns; i++) {
+        const spirv_insn *in = &m->insns[i];
+        for (p = 1; p < in->wc; p++) {
+            uint32_t id = in->w[p];
+            if (id < bound && is_phi[id]) cnt[id]++;
+        }
+    }
+    for (i = 0; i < m->ninsns; i++) {
+        const spirv_insn *in = &m->insns[i];
+        if (in->op == OpPhi && in->wc >= 3 && in->w[2] < bound)
+            c->phi_dead[in->w[2]] = (cnt[in->w[2]] <= 1u) ? 1u : 0u;
+    }
+    free(is_phi);
+    free(cnt);
+}
+
+/* Dead function-storage variable elimination.  glslang lowers a shader's mutable
+ * locals (a raymarcher's rp/rd/grid/isect) to OpVariable + OpLoad/OpStore rather
+ * than SSA phis.  The transpiler's read-only call-argument forwarding
+ * (call_arg_value) passes the stored VALUE to a callee instead of the variable
+ * lvalue, so a variable whose only uses are such forwarded call args is never
+ * read in the emitted GLSL -- yet its declaration and every OpStore survive as
+ * dead register writes each loop iteration, which ir3's NIR DCE does not remove.
+ * Drop the declaration and the direct stores; ir3 then DCEs the loads that fed
+ * them.  A variable is kept alive if ANY instruction reads it: an OpLoad / access
+ * chain / copy / image op, or a call arg that is NOT forwarded (inout param, or
+ * call_arg_value finds no same-block store).  Debug names live in the module
+ * preamble, outside the per-function scan, so they never count as a use. */
+static int var_ref_is_read(gctx *c, const spirv_insn *u, uint32_t vid)
+{
+    uint32_t k;
+    switch (u->op) {
+    case OpVariable: case OpStore: case OpNop: case OpLine:
+    case OpLabel: case OpLoopMerge: case OpSelectionMerge:
+    case OpBranch: case OpBranchConditional: case OpSwitch:
+    case OpFunction: case OpFunctionEnd: case OpFunctionParameter:
+        return 0;   /* declaration / write / control flow: not a value read */
+    case OpFunctionCall: {
+        spirv_func *cf = spirv_func_find(c->m, u->w[3]);
+        uint32_t pid[FP_MAX], pty[FP_MAX], np, j;
+        if (!cf || cf->first_block == 0xffffffffu) return 1;
+        np = func_params(c, cf, pid, pty);
+        for (k = 4; k < u->wc; k++) {
+            if (u->w[k] != vid) continue;
+            j = k - 4;
+            if (j < np) {
+                spirv_type *pt = spirv_type_find(c->m, pty[j]);
+                if (pt && pt->op == OpTypePointer && pt->storage == SC_Function &&
+                    !func_param_written(c, cf, pid[j])) {
+                    if (!call_arg_value(c, vid, u->index)) return 1; /* lvalue */
+                    continue;   /* forwarded: the variable itself is not read */
+                }
+            }
+            return 1;
+        }
+        return 0;
+    }
+    default:
+        for (k = 1; k < u->wc; k++)
+            if (u->w[k] == vid) return 1;
+        return 0;
+    }
+}
+
+static void mark_dead_vars(gctx *c)
+{
+    spirv_module *m = c->m;
+    spirv_func *save_f = c->f;
+    uint32_t fi, pc, pc2;
+    if (!c->var_dead) return;
+    for (fi = 0; fi < m->nfuncs; fi++) {
+        spirv_func *f = &m->funcs[fi];
+        if (f->first_block == 0xffffffffu) continue;
+        c->f = f;
+        for (pc = f->start; pc <= f->end && pc < m->ninsns; pc++) {
+            const spirv_insn *in = &m->insns[pc];
+            uint32_t vid;
+            int read = 0;
+            if (in->op != OpVariable || in->wc < 4 || in->w[3] != SC_Function)
+                continue;
+            vid = in->w[2];
+            if (vid >= m->bound) continue;
+            for (pc2 = f->start; pc2 <= f->end && pc2 < m->ninsns && !read; pc2++)
+                read = var_ref_is_read(c, &m->insns[pc2], vid);
+            if (!read) c->var_dead[vid] = 1;
+        }
+    }
+    c->f = save_f;
 }
 
 static void emit_region(gctx *c, uint32_t label, uint32_t follow, int ind);
@@ -1589,6 +1947,7 @@ static void declare_phis(gctx *c, int ind)
         spirv_insn *in = &c->m->insns[pc];
         char tn[32];
         if (in->op != OpPhi) continue;
+        if (c->phi_dead && in->w[2] < c->m->bound && c->phi_dead[in->w[2]]) continue;
         if (type_name(c, in->w[1], tn, sizeof tn) != 0) return;
         indent(c, ind); gf(c, "%s v%u;\n", tn, in->w[2]);
     }
@@ -1642,7 +2001,10 @@ static int emit_functions(gctx *c)
                     if (pin->op != OpFunctionParameter) continue;
                     is_ptr = func_param_is_ptr(c, pin->w[1], &pe);
                     if (type_name(c, pe, pt, sizeof pt) != 0) return -1;
-                    gf(c, "%s%s%s v%u", sep, is_ptr ? "inout " : "", pt, pin->w[2]);
+                    gf(c, "%s%s%s v%u", sep,
+                       is_ptr ? (func_param_written(c, f, pin->w[2]) ? "inout " : "in ")
+                              : "",
+                       pt, pin->w[2]);
                     sep = ", ";
                 }
                 gf(c, ");\n");
@@ -1661,7 +2023,10 @@ static int emit_functions(gctx *c)
                 if (type_name(c, pe, pt, sizeof pt) != 0) return -1;
                 snprintf(pn, sizeof pn, "v%u", pin->w[2]);
                 set_name(c, pin->w[2], pn);
-                gf(c, "%s%s%s %s", sep, is_ptr ? "inout " : "", pt, pn);
+                gf(c, "%s%s%s %s", sep,
+                   is_ptr ? (func_param_written(c, f, pin->w[2]) ? "inout " : "in ")
+                          : "",
+                   pt, pn);
                 sep = ", ";
             }
             gf(c, ") {\n");
@@ -1680,8 +2045,8 @@ static int emit_functions(gctx *c)
 }
 
 /* ---- top level ----------------------------------------------------------- */
-char *spirv_to_glsl(spirv_module *m, const spirv_entry *e,
-                    spirv_glsl_info *info, char *err, size_t errsz)
+static char *spirv_to_glsl_impl(spirv_module *m, const spirv_entry *e,
+                    spirv_glsl_info *info, char *err, size_t errsz, int cpu)
 {
     gctx c;
     spirv_func *f;
@@ -1695,6 +2060,7 @@ char *spirv_to_glsl(spirv_module *m, const spirv_entry *e,
     c.m = m;
     c.ep = (const spirv_ep *)e;
     c.info = info;
+    c.cpu = cpu;
     info->exec_model = e->exec_model;
 
     f = spirv_func_find(m, c.ep->id);
@@ -1710,7 +2076,10 @@ char *spirv_to_glsl(spirv_module *m, const spirv_entry *e,
     c.name = (char **)calloc(m->bound ? m->bound : 1, sizeof(char *));
     c.is_ptr = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
     c.sdecl = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
-    if (!c.name || !c.is_ptr || !c.sdecl) { decl(&c, "out of memory"); goto done; }
+    if (cpu) c.flat_var = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
+    if (!c.name || !c.is_ptr || !c.sdecl || (cpu && !c.flat_var)) {
+        decl(&c, "out of memory"); goto done;
+    }
 
     /* ---- header ---- */
     gf(&c, "#version 310 es\n");
@@ -1735,12 +2104,20 @@ char *spirv_to_glsl(spirv_module *m, const spirv_entry *e,
     if (c.declined) goto done;
     gf(&c, "\n");
 
+    /* CPU stages share the same helper-function lowering as geometry kernels. */
+    if (cpu && emit_functions(&c) != 0) goto done;
+
     /* ---- main ---- */
-    gf(&c, "void main() {\n");
+    gf(&c, cpu && c.pos_block ? "void cpu_main() {\n" : "void main() {\n");
     declare_phis(&c, 1);
     first_label = m->insns[f->first_block].w[1];
     emit_region(&c, first_label, 0, 1);
     gf(&c, "}\n");
+    if (cpu && c.pos_block)
+        gf(&c, "void main() { cpu_main(); gl_Position = vkPerVertex.m%u; }\n",
+           c.pos_block_member);
+    info->num_flat = c.nflat;
+    memcpy(info->flat, c.flat, (size_t)c.nflat * sizeof(c.flat[0]));
 
 done:
     if (c.declined) {
@@ -1757,9 +2134,22 @@ done:
         free(c.name);
     }
     free(c.is_ptr);
+    free(c.flat_var);
     free(c.sbuf);
     free(c.sdecl);
     return out;
+}
+
+char *spirv_to_glsl(spirv_module *m, const spirv_entry *e,
+                    spirv_glsl_info *info, char *err, size_t errsz)
+{
+    return spirv_to_glsl_impl(m, e, info, err, errsz, 0);
+}
+
+char *spirv_to_glsl_cpu(spirv_module *m, const spirv_entry *e,
+                        spirv_glsl_info *info, char *err, size_t errsz)
+{
+    return spirv_to_glsl_impl(m, e, info, err, errsz, 1);
 }
 
 /* ==========================================================================
@@ -1834,6 +2224,11 @@ static int flatten_block(gctx *c, uint32_t id, uint32_t struct_tid,
                 return decl(c, "bad UBO/push matrix member");
             rows = colv->comps;
             stride = (uint32_t)spirv_deco_int(c->m, mt, 0xffffffffu, DecoMatrixStride, 0);
+            if (c->cpu) {
+                if (spirv_deco_find(c->m, struct_tid, k, DecoRowMajor))
+                    return decl(c, "row-major UBO/push matrix unsupported");
+                stride = (uint32_t)spirv_deco_int(c->m, struct_tid, k, DecoMatrixStride, 0);
+            }
             if (!stride) stride = rows * 4u;
             if (stride != rows * 4u)
                 return decl(c, "non-contiguous UBO/push matrix member");
@@ -1932,7 +2327,7 @@ static int declare_pervertex_block(gctx *c, uint32_t id, uint32_t struct_tid)
     uint32_t mj;
     int pos_member = -1;
 
-    if (c->mode != GM_XFORM)
+    if (c->mode != GM_XFORM && !(c->cpu && c->ep->exec_model == SPIRV_EXEC_VERTEX))
         return decl(c, "gl_PerVertex block on a non-vertex kernel");
     if (!st || st->nmembers == 0 || st->nmembers > KIFACE_MAX_MEMBERS)
         return decl(c, "bad gl_PerVertex block");
@@ -2016,7 +2411,8 @@ static int declare_global_var_kernel(gctx *c, const spirv_insn *in)
                 return decl(c, "unsupported vertex built-in");
             } else { /* GM_RASTER */
                 if (!is_out && builtin == BiFragCoord) {
-                    c->has_fragcoord = 1; set_name(c, id, "vkFragCoord");
+                    c->has_fragcoord = 1; c->fragcoord_id = id;
+                    set_name(c, id, "vkFragCoord");
                     c->is_ptr[id] = 1; return 0;
                 }
                 if (!is_out && builtin == BiFrontFacing) {
@@ -2117,7 +2513,11 @@ static int kern_init(gctx *c, spirv_module *m, const spirv_entry *e, int mode,
     c->is_ptr = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
     c->flat_var = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
     c->sdecl = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
-    if (!c->name || !c->is_ptr || !c->flat_var || !c->sdecl) { decl(c, "out of memory"); return -1; }
+    c->phi_dead = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
+    c->var_dead = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
+    if (!c->name || !c->is_ptr || !c->flat_var || !c->sdecl || !c->phi_dead || !c->var_dead) { decl(c, "out of memory"); return -1; }
+    mark_dead_phis(c);
+    mark_dead_vars(c);
     return 0;
 }
 
@@ -2130,6 +2530,8 @@ static void kern_free(gctx *c)
     }
     free(c->is_ptr);
     free(c->flat_var);
+    free(c->phi_dead);
+    free(c->var_dead);
     free(c->sbuf);
     free(c->sdecl);
 }
@@ -2759,5 +3161,378 @@ int spirv_to_geom_kernels(spirv_module *vmod, const spirv_entry *vs,
         out->xform = NULL;
         return -1;
     }
+    return 0;
+}
+
+/* ---- fullscreen (pixel-parallel compute) route ----------------------------
+ * The portablegl twin of a shadertoy-style full-screen pass.  See
+ * spirv_to_glsl.h for the contract; the two halves are
+ *   fs_scan_gate()        - is the FS output a pure function of gl_FragCoord.xy?
+ *   gen_fullscreen_kernel() - emit the one-invocation-per-pixel kernel. */
+
+/* taint[] values: 1 = a whole gl_FragCoord vec4 value (or a copy of one),
+ * FS_COMP_PTR = a pointer to a validated gl_FragCoord.x/.y component.  A
+ * component pointer may only be consumed by an OpLoad; anything else (a second
+ * access chain, a store through it) is outside the subset and declines. */
+#define FS_COMP_PTR 2u
+
+/* Is `id` a plain OpConstant integer whose value is <= maxv?  Proves that an
+ * OpAccessChain into gl_FragCoord selects .x or .y and nothing else.  A
+ * spec constant, an OpConstantNull or a dynamic index all fail here. */
+static int fs_const_index(gctx *c, uint32_t id, uint32_t maxv)
+{
+    spirv_module *m = c->m;
+    spirv_const *k;
+
+    if (id == 0u || id >= m->bound)
+        return 0;
+    if (m->def_at && m->def_at[id] >= 0 &&
+        m->insns[m->def_at[id]].op != OpConstant)
+        return 0;
+    k = spirv_const_find(m, id);
+    if (!k || k->is_null)
+        return 0;
+    return k->u[0] <= maxv;
+}
+
+/* Is `id` the FragCoord variable itself or a value derived from it by a
+ * whole-value copy? */
+static int fs_tainted(gctx *c, const uint8_t *taint, uint32_t id)
+{
+    if (id == c->fragcoord_id) return 1;
+    return id < c->m->bound && taint[id];
+}
+
+/* Latch a decline that NAMES the offending instruction.  A bare "escapes the
+ * xy-only subset" is unguessable; the opcode number plus the operand word
+ * identifies the construct immediately. */
+static int fs_why(gctx *c, const spirv_insn *in, uint32_t k)
+{
+    char buf[192];
+    snprintf(buf, sizeof(buf),
+             "gl_FragCoord-derived value consumed by opcode %u operand %u "
+             "(module insn %u, %u words)",
+             in->op, k, in->index, in->wc);
+    decl(c, buf);
+    return 1;
+}
+
+/* Does `in` consume a FragCoord-derived value in a way the fullscreen kernel
+ * cannot reproduce?  Only operand words are inspected; the LITERAL slots of the
+ * opcodes that carry them are skipped so a small literal (a storage class, a
+ * control mask, an ExtInst number) can never be mistaken for a tainted id --
+ * a false positive there would only ever cost a needless decline. */
+static int fs_bad_use(gctx *c, const uint8_t *taint, const spirv_insn *in)
+{
+    const uint32_t *w = in->w;
+    uint32_t from = 1, to = in->wc, skip = 0;
+    uint32_t k;
+
+    switch (in->op) {
+    /* --- cannot consume a FragCoord-derived value at all --- */
+    case OpKill: case OpTerminateInvocation: case OpReturn:
+    case OpUnreachable: case OpNop: case OpFunctionEnd:
+        return 0;
+
+    /* --- has a result type/id: operands start at w[3] --- */
+    case OpCompositeExtract:    /* w[3] composite, w[4..] literal indices     */
+    case OpCompositeInsert:     /* w[3] object, w[4] composite, w[5..] literals */
+    case OpVectorShuffle:       /* w[3]/w[4] vectors, w[5..] literal selectors */
+    case OpLoad:                /* w[3] pointer, w[4] optional literal mask    */
+    case OpArrayLength:         /* w[3] base, w[4] literal member index        */
+        from = 3;
+        break;
+    case OpExtInst:             /* w[3] set, w[4] literal ext opcode, w[5..] ids */
+        from = 3; skip = 4;
+        break;
+    case OpImageSampleImplicitLod: case OpImageSampleExplicitLod:
+    case OpImageRead:           /* w[3] image, w[4] coord, w[5] literal mask */
+        from = 3; skip = 5;
+        break;
+    case OpVariable:            /* w[1] type, w[2] result, w[3] literal storage */
+    case OpFunction:            /* w[1] type, w[2] result, w[3] literal control */
+        from = 1; skip = 3;
+        break;
+
+    /* --- no result type/id --- */
+    case OpStore:               /* w[1] pointer, w[2] object, w[3] literal mask */
+        from = 1; skip = 3;
+        break;
+    case OpImageWrite:          /* NO result: w[1] image, w[2] coord, w[3] texel,
+                                 * w[4] literal image-operands mask, w[5..] ids */
+        from = 1; skip = 4;
+        break;
+    case OpBranchConditional:   /* w[1] cond, w[2]/w[3] labels, w[4..] weights */
+        from = 1; to = 4;
+        break;
+    case OpSelectionMerge:      /* w[1] merge block, w[2] literal control mask */
+        from = 1; to = 2;
+        break;
+    case OpLoopMerge:           /* w[1] merge, w[2] continue, w[3] literal mask */
+        from = 1; to = 3;
+        break;
+    case OpSwitch:              /* w[1] selector, w[2] default, (literal,label) pairs */
+        from = 1; to = 3;
+        break;
+    default:
+        break;                  /* scan every operand word */
+    }
+
+    for (k = from; k < to && k < in->wc; k++) {
+        if (k == skip)
+            continue;
+        if (fs_tainted(c, taint, w[k]))
+            return fs_why(c, in, k);
+    }
+    /* OpSwitch targets sit at EVEN indices from 4 (literal, label pairs). */
+    if (in->op == OpSwitch)
+        for (k = 4; k < in->wc; k += 2)
+            if (fs_tainted(c, taint, w[k]))
+                return fs_why(c, in, k);
+    return 0;
+}
+
+/* Structural half of the fullscreen gate.  Runs after kern_scan_globals, so
+ * c->fragcoord_id is known and the interface has been classified.  Returns 0
+ * when the FS output is a pure function of gl_FragCoord.xy plus uniforms and
+ * sampled textures, -1 (with c->err set) otherwise. */
+static int fs_scan_gate(gctx *c)
+{
+    spirv_module *m = c->m;
+    uint8_t *taint;
+    uint32_t i, k, first_func;
+    int bad = 0;
+
+    if (!c->has_color)     { decl(c, "fragment shader writes no vec4 colour output"); return -1; }
+    if (!c->has_fragcoord) { decl(c, "fragment shader does not read gl_FragCoord"); return -1; }
+    if (c->has_frontfacing){ decl(c, "fragment shader reads gl_FrontFacing"); return -1; }
+    if (c->nkin != 0)      { decl(c, "fragment shader has input varyings"); return -1; }
+
+    taint = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
+    if (!taint) { decl(c, "out of memory"); return -1; }
+
+    /* Declarations before the first function cannot reference a value defined
+     * inside one, so the scan starts at OpFunction. */
+    first_func = m->nfuncs ? m->funcs[0].start : m->ninsns;
+    for (i = first_func; i < m->ninsns && !bad; i++) {
+        const spirv_insn *in = &m->insns[i];
+        const uint32_t *w = in->w;
+        switch (in->op) {
+        case OpKill: case OpTerminateInvocation:
+            bad = 1; decl(c, "fragment shader discards (fullscreen kernel cannot)");
+            break;
+        case OpLoad:
+            if (w[3] == c->fragcoord_id) {
+                if (w[2] < m->bound) taint[w[2]] = 1;   /* whole vec4 value */
+                break;
+            }
+            if (w[3] < m->bound && taint[w[3]] == FS_COMP_PTR) {
+                /* loading through a validated gl_FragCoord.x/.y component
+                 * pointer yields a plain float, already inside the subset, so
+                 * the result is deliberately left untainted. */
+                break;
+            }
+            if (fs_bad_use(c, taint, in)) bad = 1;
+            break;
+        case OpAccessChain: case OpInBoundsAccessChain:
+            if (w[3] != c->fragcoord_id) {
+                /* a chain rooted anywhere else -- including one rooted at a
+                 * FragCoord component pointer -- is an ordinary consumer */
+                if (fs_bad_use(c, taint, in)) bad = 1;
+                break;
+            }
+            /* glslang reads gl_FragCoord.x / .y through a COMPONENT POINTER
+             * (OpAccessChain + OpLoad of a float) rather than OpLoad-of-vec4 +
+             * OpCompositeExtract, so this is the NORMAL shape and must be
+             * allowed -- but only for a single CONSTANT index selecting .x or
+             * .y.  The result is marked FS_COMP_PTR so that only an OpLoad may
+             * consume it. */
+            if (in->wc != 5u || !fs_const_index(c, w[4], 1u)) {
+                bad = 1;
+                decl(c, "gl_FragCoord component beyond .xy is read");
+            } else if (w[2] < m->bound) {
+                taint[w[2]] = FS_COMP_PTR;
+            }
+            break;
+        case OpCopyObject:
+            if (w[3] == c->fragcoord_id) {
+                if (w[2] < m->bound) taint[w[2]] = 1;
+            } else if (w[3] < m->bound && taint[w[3]] && w[2] < m->bound) {
+                /* carry the CLASS (whole vec4 value vs component pointer), not
+                 * just "tainted", so a copied component pointer stays loadable */
+                taint[w[2]] = taint[w[3]];
+            }
+            break;
+        case OpCompositeExtract:
+            if (!fs_tainted(c, taint, w[3])) break;
+            /* exactly one literal index, and it must select .x or .y */
+            if (in->wc != 5u || w[4] > 1u) {
+                bad = 1; decl(c, "gl_FragCoord component beyond .xy is read");
+            }
+            break;
+        case OpVectorShuffle: {
+            spirv_type *t3 = spirv_type_find(m, id_type(c, w[3]));
+            spirv_type *t4 = spirv_type_find(m, id_type(c, w[4]));
+            uint32_t n0 = t3 ? t3->comps : 0, n1 = t4 ? t4->comps : 0;
+            int h3 = fs_tainted(c, taint, w[3]) ? 1 : 0;
+            int h4 = fs_tainted(c, taint, w[4]) ? 1 : 0;
+            if (!h3 && !h4) break;
+            if (!n0 || !n1) { bad = 1; decl(c, "shuffle of a non-vector"); break; }
+            for (k = 5; k < in->wc && !bad; k++) {
+                uint32_t s = w[k];
+                if (s < n0) { if (h3 && s > 1u) bad = 1; }
+                else        { if (h4 && (s - n0) > 1u) bad = 1; }
+            }
+            if (bad) decl(c, "gl_FragCoord component beyond .xy is read");
+            break;
+        }
+        default:
+            if (fs_bad_use(c, taint, in)) bad = 1;
+            break;
+        }
+    }
+    free(taint);
+    if (bad && !c->declined) decl(c, "gl_FragCoord escapes the xy-only subset");
+    return bad ? -1 : 0;
+}
+
+/* Emit the one-invocation-per-pixel kernel for a fragment entry the gate above
+ * accepted.  Mirrors gen_raster_kernel's harness, minus every per-triangle
+ * concern (no vout / depth SSBO, no edge tests, no barycentrics). */
+static char *gen_fullscreen_kernel(spirv_module *m, const spirv_entry *e,
+                                   spirv_geom_layout *Lout,
+                                   char *err, size_t errsz)
+{
+    gctx c;
+    spirv_glsl_info scratch;
+    uint32_t first_label;
+    char *out = NULL;
+    int j;
+
+    if (err && errsz) err[0] = '\0';
+    memset(&scratch, 0, sizeof(scratch));
+    if (kern_init(&c, m, e, GM_RASTER, &scratch) != 0) {
+        if (err && errsz) snprintf(err, errsz, "fragment entry not found");
+        return NULL;
+    }
+
+    gf(&c, "#version 310 es\n");
+    /* SSBO block 0 = the framebuffer; the daemon binds nothing else for a
+     * fullscreen (is_geom == 0) program and declines a second UAV. */
+    gf(&c, "// pglc_tex_base:1\n");
+    gf(&c, "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\n\n");
+    gf(&c, STRUCT_MARK);
+    /* 32x8 is portablegl's fullscreen compute shape (pglcompiler_frontend.cpp
+     * s_cs_local_x/y) and the one the Adreno daemon's grid derivation
+     * (ceil(fb_w/local_x) x ceil(fb_h/local_y)) is proven with on this silicon. */
+    gf(&c, "layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;\n\n");
+
+    if (kern_scan_globals(&c) != 0) goto done;
+    if (fs_scan_gate(&c) != 0) goto done;
+    if (emit_functions(&c) != 0) goto done;
+
+    Lout->num_samplers = c.nsampler;
+    for (j = 0; j < c.nsampler; j++) {
+        Lout->sampler_set[j] = c.sampler_set[j];
+        Lout->sampler_binding[j] = c.sampler_binding[j];
+    }
+    Lout->fs_present = 1;
+    Lout->fs_route   = 1;
+    Lout->num_flat   = c.nflat;
+    memcpy(Lout->flat, c.flat, sizeof(c.flat[0]) * (size_t)c.nflat);
+
+    gf(&c, "layout(std430, binding = 0) buffer PglCsFb { uint fb[]; };\n\n");
+    gf(&c, "uniform vec2 uViewportWH;\n");
+    gf(&c, "uniform int  uFbStride;\n");
+    gf(&c, "uniform int  uFbSwizzle;\n\n");
+
+    /* the user FS body: FragCoord in, colour out.  The gate guarantees there are
+     * no varyings and no gl_FrontFacing to inject. */
+    gf(&c, "void vk_fs(in vec4 vkFragCoord, out vec4 vkColor, out bool vkKilled) {\n");
+    gf(&c, "    vkColor = vec4(0.0);\n");
+    gf(&c, "    vkKilled = false;\n");
+    declare_phis(&c, 1);
+    first_label = m->insns[c.f->first_block].w[1];
+    emit_region(&c, first_label, 0, 1);
+    if (c.declined) goto done;
+    gf(&c, "}\n\n");
+
+    /* main(): one invocation per framebuffer pixel.  Vulkan's gl_FragCoord is
+     * top-down framebuffer space at +0.5 pixel centres, exactly what the raster
+     * kernel injects (vec4(float(px) + 0.5, float(py) + 0.5, z, iw)); .z / .w
+     * are constants because fs_scan_gate proved the FS never reads them.  The
+     * fb word packing is byte-for-byte the raster kernel's. */
+    gf(&c, "void main() {\n");
+    gf(&c, "    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n");
+    gf(&c, "    if (gid.x >= int(uViewportWH.x) || gid.y >= int(uViewportWH.y)) return;\n");
+    gf(&c, "    vec4 vkFragCoord = vec4(float(gid.x) + 0.5, float(gid.y) + 0.5, 0.0, 1.0);\n");
+    gf(&c, "    vec4 vkColor;\n");
+    gf(&c, "    bool vkKilled;\n");
+    gf(&c, "    vk_fs(vkFragCoord, vkColor, vkKilled);\n");
+    gf(&c, "    if (vkKilled) return;\n");
+    gf(&c, "    int idx = gid.y * uFbStride + gid.x;\n");
+    gf(&c, "    vec4 cc = clamp(vkColor, 0.0, 1.0);\n");
+    gf(&c, "    uint r8 = uint(cc.r * 255.0 + 0.5);\n");
+    gf(&c, "    uint g8 = uint(cc.g * 255.0 + 0.5);\n");
+    gf(&c, "    uint b8 = uint(cc.b * 255.0 + 0.5);\n");
+    gf(&c, "    uint a8 = uint(cc.a * 255.0 + 0.5);\n");
+    gf(&c, "    if (uFbSwizzle == 0) fb[idx] = (a8 << 24) | (b8 << 16) | (g8 << 8) | r8;\n");
+    gf(&c, "    else                 fb[idx] = (a8 << 24) | (r8 << 16) | (g8 << 8) | b8;\n");
+    gf(&c, "}\n");
+
+done:
+    if (c.declined) {
+        if (err && errsz) snprintf(err, errsz, "%s", c.err[0] ? c.err : "declined");
+        free(c.buf);
+        out = NULL;
+    } else {
+        out = splice_structs(&c);
+        if (!out) free(c.buf);
+    }
+    kern_free(&c);
+    return out;
+}
+
+int spirv_fullscreen_gate(spirv_module *fmod, const spirv_entry *fs,
+                          char *err, size_t errsz)
+{
+    gctx c;
+    spirv_glsl_info scratch;
+    int rc = -1;
+
+    if (err && errsz) err[0] = '\0';
+    if (!fmod || !fs) {
+        if (err && errsz) snprintf(err, errsz, "missing fragment entry");
+        return -1;
+    }
+    memset(&scratch, 0, sizeof(scratch));
+    if (kern_init(&c, fmod, fs, GM_RASTER, &scratch) != 0) {
+        if (err && errsz) snprintf(err, errsz, "fragment entry not found");
+        return -1;
+    }
+    if (kern_scan_globals(&c) == 0 && fs_scan_gate(&c) == 0)
+        rc = 0;
+    else if (err && errsz)
+        snprintf(err, errsz, "%s", c.err[0] ? c.err : "declined");
+    free(c.buf);
+    kern_free(&c);
+    return rc;
+}
+
+int spirv_to_fullscreen_kernel(spirv_module *fmod, const spirv_entry *fs,
+                               spirv_geom_layout *Lout, char **out_src,
+                               char *err, size_t errsz)
+{
+    char *src;
+
+    if (out_src) *out_src = NULL;
+    if (!Lout || !out_src) return -1;
+    memset(Lout, 0, sizeof(*Lout));
+    src = gen_fullscreen_kernel(fmod, fs, Lout, err, errsz);
+    if (!src) {
+        memset(Lout, 0, sizeof(*Lout));
+        return -1;
+    }
+    *out_src = src;
     return 0;
 }

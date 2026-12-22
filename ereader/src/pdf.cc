@@ -1721,14 +1721,96 @@ static vector<uint32_t> cffCharset(const vector<uint8_t>& d, uint32_t off,
 	return g2c;
 }
 
-/* Subset CID fonts (Identity-H) usually ship WITHOUT a usable cmap: glyphs
-   are addressed by CID == glyph id, and post 3.0 subsets carry no names for
-   freetype to synthesize one from. fontd draws by Unicode, so synthesize a
-   format-12 cmap: ToUnicode unicodes -> gid, plus a plane-15 PUA range
-   (0xF0000+gid) so CIDs with no ToUnicode entry still render by glyph id.
-   Returns empty when the font already has a cmap or nothing to map. */
+/* does the sfnt cmap carry a subtable freetype can select as Unicode?
+   (platform 0 any encoding, or platform 3 encoding 1/10). Quartz-exported
+   PDFs embed subsets whose only subtable is MacRoman (1,0): freetype
+   registers it as APPLE_ROMAN but never auto-selects it, leaving
+   face->charmap NULL so FT_Get_Char_Index returns 0 for every character. */
+static bool unicodeCmapPresent(const vector<uint8_t>& ttf) {
+	if(ttf.size() < 12) return false;
+	int num = (ttf[4] << 8) | ttf[5];
+	if(num <= 0 || 12 + 16*num > (int)ttf.size()) return false;
+	for(int i = 0; i < num; i++) {
+		size_t e = 12 + 16*i;
+		if(memcmp(&ttf[e], "cmap", 4) != 0) continue;
+		uint32_t off = ((uint32_t)ttf[e+8]<<24)|((uint32_t)ttf[e+9]<<16)|
+				((uint32_t)ttf[e+10]<<8)|ttf[e+11];
+		if(off + 4 > ttf.size()) return false;
+		int n = (ttf[off+2] << 8) | ttf[off+3];
+		for(int k = 0; k < n; k++) {
+			size_t r = off + 4 + 8*k;
+			if(r + 4 > ttf.size()) break;
+			int pid = (ttf[r] << 8) | ttf[r+1];
+			int eid = (ttf[r+2] << 8) | ttf[r+3];
+			if(pid == 0 || (pid == 3 && (eid == 1 || eid == 10)))
+				return true;
+		}
+		return false;
+	}
+	return false;
+}
+
+/* simple-font built-in encoding: read the MacRoman cmap (1,0) as a
+   code -> gid table (format 0 byte array or format 6 trimmed range).
+   Returns 512 big-endian bytes, or empty when no such subtable exists
+   (synthesizeCmap then falls back to identity gid == code). */
+static vector<uint8_t> simpleFontC2G(const vector<uint8_t>& ttf) {
+	vector<uint8_t> c2g;
+	if(ttf.size() < 12) return c2g;
+	int num = (ttf[4] << 8) | ttf[5];
+	if(num <= 0 || 12 + 16*num > (int)ttf.size()) return c2g;
+	for(int i = 0; i < num; i++) {
+		size_t e = 12 + 16*i;
+		if(memcmp(&ttf[e], "cmap", 4) != 0) continue;
+		uint32_t off = ((uint32_t)ttf[e+8]<<24)|((uint32_t)ttf[e+9]<<16)|
+				((uint32_t)ttf[e+10]<<8)|ttf[e+11];
+		if(off + 4 > ttf.size()) return c2g;
+		int n = (ttf[off+2] << 8) | ttf[off+3];
+		for(int k = 0; k < n; k++) {
+			size_t r = off + 4 + 8*k;
+			if(r + 8 > ttf.size()) break;
+			int pid = (ttf[r] << 8) | ttf[r+1];
+			int eid = (ttf[r+2] << 8) | ttf[r+3];
+			if(pid != 1 || eid != 0) continue;
+			uint32_t so = off + (((uint32_t)ttf[r+4]<<24)|((uint32_t)ttf[r+5]<<16)|
+					((uint32_t)ttf[r+6]<<8)|ttf[r+7]);
+			if(so + 6 > ttf.size()) break;
+			int fmt = (ttf[so] << 8) | ttf[so+1];
+			c2g.assign(512, 0);
+			if(fmt == 0) {
+				if(so + 262 > ttf.size()) { c2g.clear(); break; }
+				for(int c = 0; c < 256; c++) c2g[c*2+1] = ttf[so+6+c];
+			}
+			else if(fmt == 6) {
+				int first = (ttf[so+6] << 8) | ttf[so+7];
+				int cnt = (ttf[so+8] << 8) | ttf[so+9];
+				if(so + 10 + 2*cnt > ttf.size()) { c2g.clear(); break; }
+				for(int j = 0; j < cnt && first + j < 256; j++) {
+					int c = first + j;
+					c2g[c*2] = ttf[so+10+2*j];
+					c2g[c*2+1] = ttf[so+11+2*j];
+				}
+			}
+			else c2g.clear();
+			return c2g;
+		}
+		return c2g;
+	}
+	return c2g;
+}
+
+/* Subset fonts usually ship WITHOUT a usable Unicode cmap: CID fonts
+   (Identity-H) address glyphs by CID == glyph id, and simple-font subsets
+   from Quartz carry only a MacRoman subtable freetype won't auto-select.
+   post 3.0 subsets have no names for freetype to synthesize from either.
+   fontd draws by Unicode, so synthesize a format-12 cmap: ToUnicode
+   unicodes -> gid, plus a plane-15 PUA range so codes with no ToUnicode
+   entry still render by glyph id (0xF0000+CID for CID fonts,
+   0xF0000+code for simple fonts). Returns empty when a usable Unicode
+   cmap already exists or nothing can be mapped. */
 static vector<uint8_t> synthesizeCmap(const vector<uint8_t>& ttf,
-		const map<uint32_t,uint32_t>& toUni, const vector<uint8_t>& c2g) {
+		const map<uint32_t,uint32_t>& toUni, const vector<uint8_t>& c2g,
+		bool simple = false) {
 	vector<uint8_t> out;
 	if(ttf.size() < 12) return out;
 	/* bare CFF (FontFile3 without sfnt wrapper): glyph count comes from the
@@ -1744,10 +1826,9 @@ static vector<uint8_t> synthesizeCmap(const vector<uint8_t>& ttf,
 	else {
 		num = (ttf[4] << 8) | ttf[5];
 		if(num <= 0 || 12 + 16*num > (int)ttf.size()) return out;
+		if(unicodeCmapPresent(ttf)) return out; /* usable Unicode cmap: trust it */
 		for(int i = 0; i < num; i++) {
 			size_t e = 12 + 16*i;
-			if(ttf[e]=='c' && ttf[e+1]=='m' && ttf[e+2]=='a' && ttf[e+3]=='p')
-				return out; /* real cmap present: trust it */
 			if(ttf[e]=='m' && ttf[e+1]=='a' && ttf[e+2]=='x' && ttf[e+3]=='p') {
 				uint32_t mo = ((uint32_t)ttf[e+8]<<24)|((uint32_t)ttf[e+9]<<16)|
 						((uint32_t)ttf[e+10]<<8)|ttf[e+11];
@@ -1784,6 +1865,17 @@ static vector<uint8_t> synthesizeCmap(const vector<uint8_t>& ttf,
 				it != cid2gid.end(); ++it)
 			ent.push_back(pair<uint32_t,uint32_t>(0xF0000u + it->first, it->second));
 	}
+	/* simple font: PUA keyed by byte code through the built-in encoding,
+	   so codes without a ToUnicode entry still reach their glyph */
+	if(simple && numGlyphs > 0) {
+		for(int code = 0; code < 256; code++) {
+			uint32_t gid = (uint32_t)code;
+			if(!c2g.empty())
+				gid = ((uint32_t)c2g[code*2] << 8) | c2g[code*2+1];
+			if(gid >= numGlyphs) continue;
+			ent.push_back(pair<uint32_t,uint32_t>(0xF0000u + code, gid));
+		}
+	}
 	if(ent.empty() && numGlyphs == 0) return out;
 	sort(ent.begin(), ent.end());
 	size_t w = 0;
@@ -1804,7 +1896,7 @@ static vector<uint8_t> synthesizeCmap(const vector<uint8_t>& ttf,
 			gr.push_back(g);
 		}
 	}
-	if(!bareCff && numGlyphs > 0 && numGlyphs <= 0xFFFF) {
+	if(!bareCff && !simple && numGlyphs > 0 && numGlyphs <= 0xFFFF) {
 		Grp g; g.u0 = 0xF0000; g.u1 = 0xF0000 + numGlyphs - 1; g.g0 = 0;
 		gr.push_back(g);
 	}
@@ -1898,7 +1990,8 @@ static vector<uint8_t> synthesizeCmap(const vector<uint8_t>& ttf,
 		return out;
 	}
 
-	/* rebuild sfnt: sorted directory with one extra entry, tables rebased */
+	/* rebuild sfnt: sorted directory with the synthesized cmap replacing
+	   any existing one (it had no usable Unicode subtable), tables rebased */
 	struct Ent { char tag[4]; uint32_t off, len; };
 	vector<Ent> dirs;
 	for(int i = 0; i < num; i++) {
@@ -1910,6 +2003,7 @@ static vector<uint8_t> synthesizeCmap(const vector<uint8_t>& ttf,
 		en.len = ((uint32_t)ttf[e+12]<<24)|((uint32_t)ttf[e+13]<<16)|
 				((uint32_t)ttf[e+14]<<8)|ttf[e+15];
 		if(en.off + en.len > ttf.size()) return out;
+		if(memcmp(en.tag, "cmap", 4) == 0) continue;
 		dirs.push_back(en);
 	}
 	Ent ce; memcpy(ce.tag, "cmap", 4); ce.len = cmapLen;
@@ -2075,13 +2169,6 @@ static PdfFont* loadFont(PdfDoc* doc, FontCache* fc, const Obj& ref, long key) {
 				else break;
 			}
 		}
-		const Obj* tu = fd.get("ToUnicode");
-		if(tu != NULL) {
-			Obj tus = doc->resolve(*tu);
-			vector<uint8_t> cm;
-			if(doc->decode(tus, cm))
-				parseToUnicode(string((const char*)cm.data(), cm.size()), f);
-		}
 		const Obj* c2gm = cid.get("CIDToGIDMap");
 		if(c2gm != NULL) {
 			Obj c2go = doc->resolve(*c2gm);
@@ -2140,12 +2227,34 @@ static PdfFont* loadFont(PdfDoc* doc, FontCache* fc, const Obj& ref, long key) {
 		}
 	}
 
+	/* ToUnicode applies to simple fonts too (Quartz subsets map arbitrary
+	   byte codes to Unicode only through it) */
+	const Obj* tu = fd.get("ToUnicode");
+	if(tu != NULL) {
+		Obj tus = doc->resolve(*tu);
+		vector<uint8_t> cm;
+		if(doc->decode(tus, cm))
+			parseToUnicode(string((const char*)cm.data(), cm.size()), f);
+	}
+
 	if(embedded != NULL) {
 		Obj es = doc->resolve(*embedded);
 		vector<uint8_t> prog;
 		if(doc->decode(es, prog)) {
 			if(f->twoByte) {
 				vector<uint8_t> patched = synthesizeCmap(prog, f->toUni, c2g);
+				if(!patched.empty()) {
+					prog.swap(patched);
+					f->pua = true;
+				}
+			}
+			else if(prog.size() >= 12 &&
+					((prog[0]==0 && prog[1]==1 && prog[2]==0 && prog[3]==0) ||
+					 memcmp(prog.data(), "true", 4) == 0)) {
+				/* simple TrueType subset: patch only when freetype would
+				   find no Unicode charmap to select */
+				vector<uint8_t> sc2g = simpleFontC2G(prog);
+				vector<uint8_t> patched = synthesizeCmap(prog, f->toUni, sc2g, true);
 				if(!patched.empty()) {
 					prog.swap(patched);
 					f->pua = true;
@@ -2580,11 +2689,20 @@ struct Render {
 				if(f->hw[code]) w0 = f->w[code];
 				else if(f->courier) w0 = 600;
 				else if(f->stdW && code >= 32 && code <= 126) w0 = f->stdW[code-32];
-				map<int,uint32_t>::iterator eit = f->enc.find((int)code);
-				if(eit != f->enc.end()) uni = eit->second;
-				else if(code >= 0x80 && code <= 0xFF)
-					uni = f->macRoman ? MACROMAN_HI[code-0x80] : WINANSI_HI[code-0x80];
-				else if(code < 32) uni = 0;
+				if(f->pua) {
+					/* synthesized cmap: ToUnicode uni, else plane-15 PUA
+					   keyed by code (every code has a PUA entry) */
+					map<uint32_t,uint32_t>::iterator uit = f->toUni.find(code);
+					uni = (uit != f->toUni.end() && uit->second != 0) ?
+							uit->second : 0xF0000u + code;
+				}
+				else {
+					map<int,uint32_t>::iterator eit = f->enc.find((int)code);
+					if(eit != f->enc.end()) uni = eit->second;
+					else if(code >= 0x80 && code <= 0xFF)
+						uni = f->macRoman ? MACROMAN_HI[code-0x80] : WINANSI_HI[code-0x80];
+					else if(code < 32) uni = 0;
+				}
 			}
 			double tx = (w0 * 0.001 * t.fs + t.tc + ((code == 32 && !f->twoByte) ? t.tw : 0)) * th;
 			if(t.tr != 3 && uni >= 32 && !hide) {

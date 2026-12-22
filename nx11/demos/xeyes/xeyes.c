@@ -12,9 +12,10 @@
  * PreSelect, which flushes and presents the previous frame.  NX11 has no
  * portable X timer and select() on ConnectionNumber() does not work because it
  * is a single-process (NONETWORK) server whose display fd is not a real socket.
- * Because each NX11 app owns a private root, the pupils track the pointer in
- * this window's coordinate space, which reproduces xeyes for a pointer anywhere
- * in or around the window.
+ * XQueryPointer answers with the true desktop pointer position (the bridge
+ * queries the xserver for it), so - exactly like the classic xeyes - the pupils
+ * follow the pointer anywhere on the screen, not just inside this window; the
+ * window-relative coordinates it returns may be negative or past the edges.
  *
  * Controls:  move the mouse - the eyes follow.  Q/Esc quits, the window manager
  *            close box quits, and the window is freely resizable.

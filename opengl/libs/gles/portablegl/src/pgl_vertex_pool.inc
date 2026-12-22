@@ -209,6 +209,17 @@ static int pgl_parallel_vertices(glVertex_Attrib *attr,int *enabled,int n_enable
     if(map) for(int i=0;i<count;i++) {
         glVertex *src=&pgl_vcache_vertices[map[i]],*dst=&c->glverts.a[i];
         float *out=c->vs_output.output_buf+(size_t)i*c->vs_output.size;
+        /* Guard: the scatter expands unique cached vertices back to the full
+         * draw count. If glverts was not reserved to count, or the fixed
+         * output_buf (max_vertices*GL_MAX_VERTEX_OUTPUT_COMPONENTS) is smaller
+         * than count*vs_output.size, this writes past the heap block and
+         * corrupts neighbouring allocations. Report and clamp instead. */
+        if((size_t)i>=c->glverts.capacity ||
+           (size_t)(i+1)*c->vs_output.size>(size_t)get_max_vertices()*GL_MAX_VERTEX_OUTPUT_COMPONENTS) {
+            printf("PGL_VPOOL OVERFLOW i=%d count=%d cap=%zu size=%d maxv=%d\n",
+                   i,count,c->glverts.capacity,c->vs_output.size,get_max_vertices());
+            break;
+        }
         memcpy(out,src->vs_out,(size_t)c->vs_output.size*sizeof(float));
         dst->vs_out=out;dst->clip_space=src->clip_space;dst->clip_code=src->clip_code;
         dst->screen_space=src->screen_space;

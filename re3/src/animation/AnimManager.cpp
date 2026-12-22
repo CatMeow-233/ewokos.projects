@@ -11,6 +11,10 @@
 #include "AnimBlendAssocGroup.h"
 #include "AnimManager.h"
 
+#ifdef RE3_HEAP_DIAG
+extern "C" int ewok_ptr_in_heap(const void *p);
+#endif
+
 CAnimBlock CAnimManager::ms_aAnimBlocks[NUMANIMBLOCKS];
 CAnimBlendHierarchy CAnimManager::ms_aAnimations[NUMANIMATIONS];
 int32 CAnimManager::ms_numAnimBlocks;
@@ -605,6 +609,16 @@ CAnimManager::Shutdown(void)
 void
 CAnimManager::UncompressAnimation(CAnimBlendHierarchy *hier)
 {
+#ifdef RE3_HEAP_DIAG
+	// hierarchies live in the static ms_aAnimations array (NOT the heap), so
+	// only reject NULL or wild (>4GB) pointers here; the shadow sweep catches
+	// subtle hierarchy corruption.
+	if(hier < CAnimManager::GetAnimation(0) || hier >= CAnimManager::GetAnimation(NUMANIMATIONS)) {
+		printf("RE3DIAG UncompressAnimation wild hier=%p\n", hier);
+		fflush(stdout);
+		return;
+	}
+#endif
 	if(!hier->compressed){
 		if(hier->linkPtr){
 			hier->linkPtr->Remove();

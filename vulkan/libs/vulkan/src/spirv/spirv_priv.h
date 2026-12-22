@@ -47,7 +47,7 @@ enum {
     OpVectorTimesScalar = 142, OpMatrixTimesScalar = 143,
     OpVectorTimesMatrix = 144, OpMatrixTimesVector = 145, OpMatrixTimesMatrix = 146,
     OpOuterProduct = 147, OpDot = 148,
-    OpAll = 154, OpAny = 155,
+    OpAny = 154, OpAll = 155,
     OpLogicalEqual = 164, OpLogicalNotEqual = 165, OpLogicalOr = 166,
     OpLogicalAnd = 167, OpLogicalNot = 168, OpSelect = 169,
     OpIEqual = 170, OpINotEqual = 171, OpUGreaterThan = 172, OpSGreaterThan = 173,

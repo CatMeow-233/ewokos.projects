@@ -18,22 +18,20 @@
 
 __device__ static inline float qk_h2f(uint16_t h)
 {
+#ifdef KUDA_SIM
+    /* the sim shim has no cuda_fp16, so it keeps the reference bit arithmetic */
     uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
     uint32_t exp = (h >> 10) & 0x1fu;
     uint32_t mant = h & 0x3ffu;
     uint32_t x;
     if (exp == 0) {
-        if (mant == 0) {
-            x = sign;
-        } else {
-            exp = 127 - 15 + 1;
-            while (!(mant & 0x400u)) {
-                mant <<= 1;
-                exp--;
-            }
-            mant &= 0x3ffu;
-            x = sign | (exp << 23) | (mant << 13);
+        exp = 127 - 15 + 1;
+        while (mant != 0 && !(mant & 0x400u)) {
+            mant <<= 1;
+            exp--;
         }
+        uint32_t sub = sign | (exp << 23) | ((mant & 0x3ffu) << 13);
+        x = mant == 0 ? sign : sub;
     } else if (exp == 0x1f) {
         x = sign | 0x7f800000u | (mant << 13);
     } else {
@@ -42,11 +40,29 @@ __device__ static inline float qk_h2f(uint16_t h)
     union { uint32_t u; float f; } cvt;
     cvt.u = x;
     return cvt.f;
+#else
+    /* every device compiler here lowers __half2float to one hardware
+     * conversion (nvcc HADD2.F32, kudacc HADD2.F32 via nir_intrinsic_h2f) */
+    return qk_h2f_hw(h);
+#endif
 }
 
 __device__ static inline uint16_t qk_rd16(const uint8_t *p)
 {
+#ifdef KUDACC_PORTABLE
+    return *(const uint16_t *)p;
+#else
     return (uint16_t)(p[0] | (p[1] << 8));
+#endif
+}
+
+__device__ static inline float qk_packed_h2f(uint16_t h)
+{
+#ifdef KUDA_SIM
+    return qk_h2f(h);
+#else
+    return qk_h2f_hw(h);
+#endif
 }
 
 /* 6-bit packed scale/min of Q4_K sub-block j (0..7) from the 12 scale bytes */

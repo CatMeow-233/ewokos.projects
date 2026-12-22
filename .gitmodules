@@ -1,3 +1,15 @@
 [submodule "browser/libs/ewebview"]
 	path = browser/libs/ewebview
 	url = http://github.com/misazhu/ewebview
+[submodule "lighttpd/upstream"]
+	path = lighttpd/upstream
+	url = https://github.com/lighttpd/lighttpd1.4.git
+[submodule "Python/3.12/upstream"]
+	path = Python/3.12/upstream
+	url = https://github.com/python/cpython.git
+[submodule "bash/upstream"]
+	path = bash/upstream
+	url = https://git.savannah.gnu.org/git/bash.git
+[submodule "git/upstream"]
+	path = git/upstream
+	url = https://github.com/git/git.git

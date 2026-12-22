@@ -200,6 +200,9 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyPipeline(
         for (i = 0; i < p->num_stages; i++)
             shader_module_release(p->stages[i].module);
     }
+#ifdef VULKAN_SHADER_JIT
+    { extern void cpu_sjit_free(vk_pipeline *p); cpu_sjit_free(p); }
+#endif
     if (dev && dev->backend && dev->backend->pipeline_free)
         dev->backend->pipeline_free(p);
     vk_obj_free(p);

@@ -2842,6 +2842,24 @@ typedef struct Shader_Builtins
 typedef void (*vert_func)(float* vs_output, vec4* vertex_attribs, Shader_Builtins* builtins, void* uniforms);
 typedef void (*frag_func)(float* fs_input, Shader_Builtins* builtins, void* uniforms);
 
+// Batched fragment-span shader hook (CPU shader-JIT bridge).  When set on a
+// program, draw_triangle_fill shades covered pixels in batches of up to 4
+// through this callback INSTEAD of the per-pixel frag_func: coverage, depth/
+// stencil pre-pass and the final pixel write stay on the proven scalar path,
+// only the shader evaluation is batched.  The callback receives n valid lanes
+// (fs_in[l] = the interpolated varyings, fragcoord[l] = x,y,z,1/w), the
+// triangle's front-facing flag, and writes fragcolor/fragdepth per lane plus
+// an alive bitmask (bit l set = lane l survived discard; killed lanes' outputs
+// are ignored).  Depth ordering is unchanged: lanes are committed in raster
+// order after the batch returns.  NULL keeps the per-pixel frag_func.
+typedef void (*span_frag_func)(void* user, int n,
+                               const float* const fs_in[4],
+                               const float fragcoord[4][4],
+                               int front_facing,
+                               float fragcolor[4][4],
+                               float fragdepth[4],
+                               unsigned* alive);
+
 typedef void (*GLDEBUGPROC)(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const GLchar* message, const void* userParam);
 
 typedef struct glProgram
@@ -2855,6 +2873,9 @@ typedef struct glProgram
 	GLboolean fragdepth_or_discard;
 
 	GLboolean deleted;
+
+	span_frag_func span_shader;
+	void* span_user;
 
 } glProgram;
 
@@ -3544,6 +3565,10 @@ PGLDEF void pgl_UseProgram(GLuint program);
 // functions glUniform*() and glProgramUniform*()
 PGLDEF void pglSetUniform(void* uniform);
 PGLDEF void pglSetProgramUniform(GLuint program, void* uniform);
+
+// Install the batched fragment-span shader hook on a program (see
+// span_frag_func).  NULL clears it, restoring the per-pixel frag_func.
+PGLDEF void pglSetProgramSpanShader(GLuint program, span_frag_func fn, void* user);
 
 
 

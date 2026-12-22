@@ -36,9 +36,9 @@ const Palette& palette(int theme) {
 
 const char* themeName(int theme) {
 	switch(theme) {
-	case THEME_SEPIA: return "护眼";
-	case THEME_NIGHT: return "夜间";
-	default: return "纸张";
+	case THEME_SEPIA: return "Sepia";
+	case THEME_NIGHT: return "Night";
+	default: return "Paper";
 	}
 }
 

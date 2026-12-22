@@ -1,0 +1,4 @@
+# Build outputs: host freeze tool chain and target objects/binary.
+# upstream/ is a submodule (python/cpython, branch 3.12), not ignored.
+/host/
+/aarch64/

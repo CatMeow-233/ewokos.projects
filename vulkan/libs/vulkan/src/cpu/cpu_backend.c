@@ -98,6 +98,50 @@ int cpu_fill_bindings(const vk_draw_ctx *dc, spirv_resources *res)
     return 0;
 }
 
+/* ---- per-draw session ------------------------------------------------------ */
+
+void cpu_sess_init(const vk_draw_ctx *dc, cpu_draw_sess *s)
+{
+    const vk_pipeline *p = dc->pipeline;
+    uint32_t i;
+    memset(s, 0, sizeof(*s));
+    s->dc = dc;
+    s->res_ok = (cpu_fill_bindings(dc, &s->res) == 0);
+
+    /* Vertex-attribute fetch plan: binding/stride/base lookups hoisted out of
+     * the per-vertex loop (they are constant for the whole draw). */
+    if (p) {
+        s->num_attrs = p->num_vtx_attrs;
+        if (s->num_attrs > VK_MAX_VERTEX_ATTRIBUTES)
+            s->num_attrs = VK_MAX_VERTEX_ATTRIBUTES;
+        for (i = 0; i < s->num_attrs; i++) {
+            const vk_vertex_attr *a = &p->vtx_attrs[i];
+            cpu_attr_plan *pl = &s->attr[i];
+            uint32_t b;
+            pl->location = a->location;
+            pl->format = a->format;
+            pl->offset = a->offset;
+            pl->stride = 0;
+            pl->base = NULL;
+            if (a->binding >= VK_MAX_VERTEX_BINDINGS || !dc->vb[a->binding])
+                continue;
+            for (b = 0; b < p->num_vtx_bindings; b++)
+                if (p->vtx_bindings[b].binding == a->binding) {
+                    pl->stride = p->vtx_bindings[b].stride;
+                    break;
+                }
+            pl->base = (const uint8_t *)vk_buffer_ptr(dc->vb[a->binding]);
+            if (pl->base)
+                pl->base += dc->vb_off[a->binding];
+        }
+    }
+
+#ifdef VULKAN_SHADER_JIT
+    if (p && s->res_ok)
+        cpu_sjit_draw_begin((vk_pipeline *)p, s);
+#endif
+}
+
 /* ---- shader stage lookup ------------------------------------------------- */
 
 /* Find the spirv entry point for a pipeline stage.  Prefers an exact name
@@ -161,6 +205,9 @@ VkResult cpu_dispatch(vk_command_buffer *cb, vk_draw_ctx *dc,
     if (cpu_fill_bindings(dc, &res) != 0)
         return VK_SUCCESS;   /* unresolvable bindings: benign no-op dispatch   */
 
+#ifdef VULKAN_SHADER_JIT
+    if (cpu_sjit_dispatch(p, &res, gx, gy, gz)) return VK_SUCCESS;
+#endif
     lsx = e->local_size[0] ? e->local_size[0] : 1;
     lsy = e->local_size[1] ? e->local_size[1] : 1;
     lsz = e->local_size[2] ? e->local_size[2] : 1;

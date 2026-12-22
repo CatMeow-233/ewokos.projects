@@ -1,4 +1,12 @@
 %{
+/* Keep the parser/lexer symbols private to the glcpp library.  Lives in the
+ * .y prologue so bison regeneration preserves it. */
+#define yyparse         glcpp_parser_parse
+#define yylex           glcpp_parser_lex
+#define yyerror         glcpp_parser_error
+#define yydebug         glcpp_parser_debug
+#define yynerrs         glcpp_parser_nerrs
+
 /*
  * Copyright © 2010 Intel Corporation
  *

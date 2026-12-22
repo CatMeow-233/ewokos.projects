@@ -4042,6 +4042,24 @@ void
 GrQueryPointer(GR_WINDOW_ID *mwin, GR_COORD *x, GR_COORD *y, GR_BUTTON *bmask)
 {
 	SERVER_LOCK();
+#if EWOKOS
+	/* the event stream only covers this app's own xwin windows, so the
+	   event-tracked position goes stale once the pointer leaves them.
+	   A query must still answer with the true desktop position (this is
+	   what the classic xeyes poll loop relies on): sync from the xserver
+	   and refresh the mouse window so the reported child and the
+	   enter/leave state match reality.  Focus is deliberately left alone -
+	   a query must not move it.  The button mask stays event-tracked:
+	   presses outside this app's windows are not ours to report. */
+	{
+		int px, py;
+		if (nx11x_query_pointer(&px, &py)) {
+			cursorx = px;
+			cursory = py;
+			GsCheckMouseWindow();
+		}
+	}
+#endif
 	*mwin = mousewp->id;
 	*x = cursorx;
 	*y = cursory;

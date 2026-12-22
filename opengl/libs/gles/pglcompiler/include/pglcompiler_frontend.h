@@ -64,6 +64,19 @@ bool pglc_fe_compile_compute(const char *cs_src,
                              struct pglc_fe_shaders **out,
                              char *log, size_t logsz);
 
+/* Same, but the caller selects the GLSL profile (version + ES flag) and
+ * overrides the SSBO resource limits after the context's default init.  The
+ * desktop branch defaults to 4 bindings / 4096-byte blocks, below what the
+ * compute targets declare, so a desktop profile must override them explicitly.
+ * max_ssbo / max_ssbo_block of 0 keep the profile defaults. */
+bool pglc_fe_compile_compute_profile(const char *cs_src,
+                                     const struct nir_shader_compiler_options *opts,
+                                     unsigned version, bool is_es,
+                                     unsigned max_ssbo,
+                                     unsigned max_ssbo_block,
+                                     struct pglc_fe_shaders **out,
+                                     char *log, size_t logsz);
+
 /* Linked NIR of one stage (PGLC_STAGE_VERTEX / FRAGMENT / COMPUTE; COORD
  * aliases VERTEX).  NULL when the program has no such stage. */
 nir_shader *pglc_fe_nir(const struct pglc_fe_shaders *sh, enum pglc_stage_id stage);

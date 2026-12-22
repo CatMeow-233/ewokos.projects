@@ -47,6 +47,13 @@ void	nx11x_win_props(void *wp);
 int		nx11x_pump(void);
 void	nx11x_select(int timeout);
 
+/* srvfunc.c <-> bridge: the true desktop pointer position, in logical
+   (virtual screen) coordinates.  The event stream only covers this app's
+   own xwin windows, so GrQueryPointer syncs from here to keep answering
+   with the global position once the pointer has left them.  Returns 0
+   when the xserver cannot be reached. */
+int		nx11x_query_pointer(int *x, int *y);
+
 /* bridge <-> mou_ewokos.c: raw EwokOS mouse event queue */
 void	nx11x_mouse_push(int x, int y, int button, int state);
 int		nx11x_mouse_pop(int *x, int *y, int *button, int *state);

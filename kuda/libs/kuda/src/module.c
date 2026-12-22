@@ -9,6 +9,8 @@
  * packing path is identical.
  */
 #include "internal.h"
+#include "fatbin.h"
+#include "kfatbin.h"
 #include <kuda_sim.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +25,21 @@ static void module_link(CUmodule mod, CUcontext ctx)
 {
     mod->next = ctx->mods;
     ctx->mods = mod;
+}
+
+/* Arch for container entry selection: the backend's declared image_arch, or
+ * the device's compute capability (the sim backend declares none). */
+static int module_image_arch(CUcontext ctx)
+{
+    if (ctx->be->image_arch)
+        return ctx->be->image_arch;
+    int major = 0, minor = 0;
+    if (ctx->be->device_attr(ctx->dev,
+            KU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, &major) != KUDA_SUCCESS ||
+        ctx->be->device_attr(ctx->dev,
+            KU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, &minor) != KUDA_SUCCESS)
+        return 0;
+    return major * 10 + minor;
 }
 
 void kuda_module_destroy(CUmodule mod)
@@ -109,6 +126,46 @@ static CUresult module_load_data(CUmodule *module, const void *image,
     if (magic == KUDA_SIM_MODULE_MAGIC)
         return module_load_sim(module, ctx, (const struct kuda_sim_module *)image);
 
+    /* kfatbin: pick the entry for this backend's arch, then load the extracted
+     * payload through the normal binary-image path. */
+    if (kfatbin_probe(image, size_hint < 12 ? size_hint : 12)) {
+        size_t total = kfatbin_image_size(image);
+        if (total == 0 || (size_hint != (size_t)-1 && total > size_hint))
+            return KUDA_ERROR_INVALID_IMAGE;
+        const uint8_t *payload;
+        size_t payload_size;
+        int arch = module_image_arch(ctx);
+        int rc = arch ?
+            kfatbin_select(image, total, arch,
+                           &payload, &payload_size) : KFATBIN_ERR_NO_BINARY;
+        if (rc == KFATBIN_ERR_IMAGE)
+            return KUDA_ERROR_INVALID_IMAGE;
+        if (rc != KFATBIN_OK)
+            return KUDA_ERROR_NO_BINARY_FOR_GPU;
+        image = payload;
+        size_hint = payload_size;
+    }
+
+    /* NVIDIA fatbin (nvcc -fatbin): extract the cubin entry for this
+     * backend's arch, then load it through the normal binary-image path. */
+    if (fatbin_probe(image, size_hint < 16 ? size_hint : 16)) {
+        size_t total = fatbin_image_size(image);
+        if (total == 0 || (size_hint != (size_t)-1 && total > size_hint))
+            return KUDA_ERROR_INVALID_IMAGE;
+        const uint8_t *payload;
+        size_t payload_size;
+        int arch = module_image_arch(ctx);
+        int rc = arch ?
+            fatbin_select(image, total, arch,
+                          &payload, &payload_size) : FATBIN_ERR_NO_BINARY;
+        if (rc == FATBIN_ERR_IMAGE)
+            return KUDA_ERROR_INVALID_IMAGE;
+        if (rc != FATBIN_OK)
+            return KUDA_ERROR_NO_BINARY_FOR_GPU;
+        image = payload;
+        size_hint = payload_size;
+    }
+
     CUmodule mod = (CUmodule)calloc(1, sizeof(*mod));
     if (!mod)
         return KUDA_ERROR_OUT_OF_MEMORY;
@@ -137,6 +194,9 @@ CUresult kuModuleLoad(CUmodule *module, const char *fname)
         return r;
     if (!module || !fname)
         return KUDA_ERROR_INVALID_VALUE;
+    /* EwokOS vfs opens "" successfully; an empty path is never a module. */
+    if (fname[0] == '\0')
+        return KUDA_ERROR_FILE_NOT_FOUND;
     FILE *f = fopen(fname, "rb");
     if (!f)
         return KUDA_ERROR_FILE_NOT_FOUND;

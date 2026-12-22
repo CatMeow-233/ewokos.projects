@@ -1,0 +1,24 @@
+/*
+ * kudacc freestanding stub <float.h> (device float properties).
+ */
+#ifndef _KUDACC_FLOAT_H
+#define _KUDACC_FLOAT_H
+
+#define FLT_RADIX       2
+#define FLT_MANT_DIG    24
+#define FLT_DIG         6
+#define FLT_MIN_EXP     (-125)
+#define FLT_MAX_EXP     128
+#define FLT_MIN_10_EXP  (-37)
+#define FLT_MAX_10_EXP  38
+#define FLT_MIN         1.1754943508222875e-38f
+#define FLT_MAX         3.4028234663852886e+38f
+#define FLT_EPSILON     1.1920928955078125e-07f
+
+#define DBL_MANT_DIG    53
+#define DBL_DIG         15
+#define DBL_MIN         2.2250738585072014e-308
+#define DBL_MAX         1.7976931348623157e+308
+#define DBL_EPSILON     2.2204460492503131e-16
+
+#endif /* _KUDACC_FLOAT_H */

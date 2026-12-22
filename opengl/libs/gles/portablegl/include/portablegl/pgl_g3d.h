@@ -68,7 +68,7 @@ extern "C" {
    the triangle count, so splitting one mesh across many small dispatches makes
    the GPU path slower than the CPU rasterizer.  Callers drawing a mesh larger
    than this must split it into contiguous sub-ranges themselves. */
-#define PGL_G3D_MAX_VERTS 32768u
+#define PGL_G3D_MAX_VERTS 131072u
 
 /* Depth-function codes, value-identical to the g2dclient G2D_PGL_DEPTH_*
    protocol set.  NONE disables the depth test; all eight GL compare functions

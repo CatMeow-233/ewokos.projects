@@ -16,6 +16,9 @@ static int event_ok(CUevent ev, CUcontext ctx)
 
 void kuda_stream_destroy(CUstream s)
 {
+    /* A capturing stream dies with its capture graph (NVIDIA invalidates
+     * the whole capture, including streams forked into it). */
+    kuda_capture_stream_destroy(s);
     CUstream *pp = &s->ctx->streams;
     while (*pp && *pp != s)
         pp = &(*pp)->next;
@@ -70,6 +73,19 @@ CUresult kuStreamDestroy_v2(CUstream hStream)
     return KUDA_SUCCESS;
 }
 
+/* A capturing stream has no submitted work to observe, and an invalidated
+ * one refuses every operation until destroyed (NVIDIA). */
+static CUresult stream_capture_guard(CUstream s)
+{
+    if (!s)
+        return KUDA_SUCCESS;
+    if (s->capture_id == 1)
+        return KUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+    if (s->capture_graph)
+        return KUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
+    return KUDA_SUCCESS;
+}
+
 CUresult kuStreamSynchronize(CUstream hStream)
 {
     CUcontext ctx;
@@ -78,6 +94,9 @@ CUresult kuStreamSynchronize(CUstream hStream)
         return r;
     if (hStream && !stream_ok(hStream, ctx))
         return KUDA_ERROR_INVALID_HANDLE;
+    r = stream_capture_guard(hStream);
+    if (r)
+        return r;
     return ctx->be->stream_sync(ctx, hStream);
 }
 
@@ -89,6 +108,9 @@ CUresult kuStreamQuery(CUstream hStream)
         return r;
     if (hStream && !stream_ok(hStream, ctx))
         return KUDA_ERROR_INVALID_HANDLE;
+    r = stream_capture_guard(hStream);
+    if (r)
+        return r;
     return ctx->be->stream_query(ctx, hStream);
 }
 
@@ -102,6 +124,23 @@ CUresult kuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags)
         return KUDA_ERROR_INVALID_VALUE;
     if (!event_ok(hEvent, ctx) || (hStream && !stream_ok(hStream, ctx)))
         return KUDA_ERROR_INVALID_HANDLE;
+    if (hStream && hStream->capture_id == 1)
+        return KUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+    if (kuda_stream_capturing(hStream))
+        return kuda_capture_wait_event(ctx, hStream, hEvent);
+    if (hEvent->capture_node) {
+        /* Fork: waiting on an event recorded inside a capture pulls this
+         * stream into the same capture graph (NVIDIA semantics; no
+         * kuStreamBeginCapture needed on the joining stream).  The legacy
+         * default stream cannot capture. */
+        if (!hStream)
+            return KUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
+        CUgraph g = hEvent->capture_node->graph;
+        hStream->capture_graph = g;
+        hStream->capture_tail = NULL;
+        hStream->capture_id = g->capture_id;
+        return kuda_capture_wait_event(ctx, hStream, hEvent);
+    }
     return ctx->be->stream_wait_event(ctx, hStream, hEvent, Flags);
 }
 
@@ -115,6 +154,8 @@ CUresult kuEventCreate(CUevent *phEvent, unsigned int Flags)
         return KUDA_ERROR_INVALID_VALUE;
     if (Flags & ~(KU_EVENT_BLOCKING_SYNC | KU_EVENT_DISABLE_TIMING |
                   KU_EVENT_INTERPROCESS))
+        return KUDA_ERROR_INVALID_VALUE;
+    if ((Flags & KU_EVENT_INTERPROCESS) && !(Flags & KU_EVENT_DISABLE_TIMING))
         return KUDA_ERROR_INVALID_VALUE;
     CUevent ev = (CUevent)calloc(1, sizeof(*ev));
     if (!ev)
@@ -148,6 +189,15 @@ CUresult kuEventRecord(CUevent hEvent, CUstream hStream)
         return r;
     if (!event_ok(hEvent, ctx) || (hStream && !stream_ok(hStream, ctx)))
         return KUDA_ERROR_INVALID_HANDLE;
+    if (hStream && hStream->capture_id == 1)
+        return KUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+    if (kuda_stream_capturing(hStream)) {
+        /* Record the stream's capture point instead of touching the
+         * backend; a waiting stream joins the graph through it. */
+        kuda_capture_event_record(hStream, hEvent);
+        return KUDA_SUCCESS;
+    }
+    hEvent->capture_node = NULL; /* a normal record leaves no capture point */
     return ctx->be->event_record(hEvent, hStream);
 }
 

@@ -1,13 +1,14 @@
 
-DIRS = libs bin apps
+# The GUI demo apps live in projects/3dapps/vulkan: this project is libs + /bin
+# commands only and carries no Dear ImGui dependency.
+DIRS = libs bin
 
 all: $(DIRS)
 
-# the /bin + /apps commands link libvulkan.a and include <vulkan/vulkan.h>, both
-# staged into the shared build_$(ARCH)/$(HW) tree by libs; order bin and apps
-# after libs (same idiom as projects/opencl/Makefile).
+# the /bin commands link libvulkan.a and include <vulkan/vulkan.h>, both
+# staged into the shared build_$(ARCH)/$(HW) tree by libs; order bin after
+# libs (same idiom as projects/opencl/Makefile).
 bin: libs
-apps: libs
 
 $(DIRS):
 	@$(MAKE) -C $@

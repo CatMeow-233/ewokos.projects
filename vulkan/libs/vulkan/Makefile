@@ -57,10 +57,35 @@ else
 GPU_MERGE_LIBS =
 endif
 
+# CPU shader JIT shares the GLSL frontend and the ISA backend with GLES
+# (neoncompiler/ on aarch64, x86compiler/ SSE2 on x86; contract in shaderjit/).
+# GPU hardware and 32-bit targets retain their existing build gates.
+ifneq ($(filter aarch64 x86,$(ARCH)),)
+ifneq ($(PGL_G3D),yes)
+CFLAGS := -DVULKAN_SHADER_JIT -I../../../opengl/libs/gles/shaderjit/include \
+          -I../../../opengl/libs/gles/pglcompiler/include $(CFLAGS)
+ifeq ($(ARCH),aarch64)
+SHADER_JIT_DIR = neoncompiler
+PGC_JIT_A = $(PRIV_GLES)/libpglcompiler_neon.a
+else
+SHADER_JIT_DIR = x86compiler
+PGC_JIT_A = $(PRIV_GLES)/libpglcompiler_x86.a
+endif
+GPU_MERGE_LIBS += $(PGC_FE_A) $(PGC_JIT_A)
+.PHONY: jit_force
+jit_force:
+$(PGC_FE_A): jit_force
+	$(MAKE) -C ../../../opengl/libs/gles/pglcompiler PGL_SHADER_JIT=yes LIB=$@
+$(PGC_JIT_A): jit_force $(PGC_FE_A)
+	$(MAKE) -C ../../../opengl/libs/gles/$(SHADER_JIT_DIR) PGL_SHADER_JIT=yes LIB=$@
+endif
+endif
+
 OBJS = $(patsubst %.c,$(OBJDIR)/%.o,$(SRCS))
 
 VULKAN = $(BUILD_DIR)/lib/libvulkan.a
 
+.DEFAULT_GOAL := all
 all: $(VULKAN) install_headers
 
 # Order-only on install_headers: the SDK include dir precedes -I../../include
@@ -71,8 +96,8 @@ $(OBJDIR)/%.o: %.c | install_headers
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-ifeq ($(VULKAN_GPU),yes)
-# GPU target: merge our objects + the private vkclient + mesa compiler archives
+ifneq ($(strip $(GPU_MERGE_LIBS)),)
+# Compiled target: merge our objects + the private vkclient + mesa compiler archives
 # into one libvulkan.a with an ar MRI script (the same idiom libs/opencl uses for
 # libOpenCL.a).  Uses $(AR) (the cross ar) exclusively - never mix host/cross ar.
 $(VULKAN): $(OBJS) $(GPU_MERGE_LIBS)

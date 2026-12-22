@@ -68,6 +68,36 @@ int kuda_event_live(CUevent ev)
     return 0;
 }
 
+int kuda_graph_live(CUgraph g)
+{
+    for (CUcontext c = kuda_ctx_list; c; c = c->next)
+        for (CUgraph t = c->graphs; t; t = t->next)
+            if (t == g)
+                return 1;
+    return 0;
+}
+
+int kuda_graph_exec_live(CUgraphExec e)
+{
+    for (CUcontext c = kuda_ctx_list; c; c = c->next)
+        for (CUgraphExec t = c->execs; t; t = t->next)
+            if (t == e)
+                return 1;
+    return 0;
+}
+
+int kuda_graph_node_live(CUgraphNode n)
+{
+    if (!n)
+        return 0;
+    for (CUcontext c = kuda_ctx_list; c; c = c->next)
+        for (CUgraph g = c->graphs; g; g = g->next)
+            for (size_t i = 0; i < g->nnodes; i++)
+                if (g->nodes[i] == n)
+                    return 1;
+    return 0;
+}
+
 CUresult kuda_check_ctx(CUcontext ctx)
 {
     return kuda_ctx_live(ctx) ? KUDA_SUCCESS : KUDA_ERROR_INVALID_CONTEXT;
@@ -227,7 +257,13 @@ CUresult kuCtxDestroy_v2(CUcontext ctx)
     if (kuda_ctx_current == ctx)
         kuda_ctx_current = NULL;
     /* Everything the context owns goes with it, so no module/stream/event
-     * handle is left pointing at a freed context. */
+     * handle is left pointing at a freed context.  Execs and graphs go
+     * first: graph destroy detaches capturing streams, and exec destroy
+     * releases BSP state while the backend is still alive. */
+    while (ctx->execs)
+        kuda_graph_exec_destroy(ctx->execs);
+    while (ctx->graphs)
+        kuda_graph_destroy(ctx->graphs);
     while (ctx->events)
         kuda_event_destroy(ctx->events);
     while (ctx->streams)
@@ -312,6 +348,9 @@ static const struct err_entry err_table[] = {
     { KUDA_ERROR_CONTEXT_IS_DESTROYED, "KUDA_ERROR_CONTEXT_IS_DESTROYED", "context is destroyed" },
     { KUDA_ERROR_LAUNCH_FAILED, "KUDA_ERROR_LAUNCH_FAILED", "unspecified launch failure" },
     { KUDA_ERROR_NOT_SUPPORTED, "KUDA_ERROR_NOT_SUPPORTED", "operation not supported" },
+    { KUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED, "KUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED", "operation not permitted during stream capture" },
+    { KUDA_ERROR_STREAM_CAPTURE_INVALIDATED, "KUDA_ERROR_STREAM_CAPTURE_INVALIDATED", "stream capture was invalidated" },
+    { KUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE, "KUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE", "graph exec update failed" },
     { KUDA_ERROR_UNKNOWN, "KUDA_ERROR_UNKNOWN", "unknown error" },
 };
 

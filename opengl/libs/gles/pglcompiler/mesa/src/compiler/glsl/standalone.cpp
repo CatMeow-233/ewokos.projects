@@ -75,7 +75,7 @@ initialize_context(struct gl_context *ctx, gl_api api)
    ctx->Const.MaxComputeWorkGroupSize[1] = 1024;
    ctx->Const.MaxComputeWorkGroupSize[2] = 64;
    ctx->Const.MaxComputeWorkGroupInvocations = 1024;
-   ctx->Const.MaxComputeSharedMemorySize = 32768;
+   ctx->Const.MaxComputeSharedMemorySize = 49152;  /* sm_87 static shared cap */
    ctx->Const.MaxComputeVariableGroupSize[0] = 512;
    ctx->Const.MaxComputeVariableGroupSize[1] = 512;
    ctx->Const.MaxComputeVariableGroupSize[2] = 64;

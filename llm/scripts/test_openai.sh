@@ -1,7 +1,12 @@
 #!/bin/sh
 # End-to-end OpenAI protocol tests against the host llm_server (CPU sim).
 # Usage: scripts/test_openai.sh [model.gguf]   (default Llama-3.2-1B)
+#        scripts/test_openai.sh --stop-fixture /path/to/built/llm_server
 set -e
+if [ "${1:-}" = "--stop-fixture" ]; then
+    exec python3 "$(dirname "$0")/../tests/host/test_openai_stop.py" \
+        "${2:?pass the path to a freshly built host llm_server}"
+fi
 cd "$(dirname "$0")/.."
 MODEL=${1:-/Users/tony/work/models/llama-3.2-1b-instruct/Llama-3.2-1B-Instruct-Q4_K_M.gguf}
 KUDA=$(dirname "$(pwd)")/kuda

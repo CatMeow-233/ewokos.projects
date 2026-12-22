@@ -93,7 +93,14 @@ typedef struct spirv_glsl_info {
     int      num_inputs, num_outputs;
     uint32_t in_locations[SPIRV_MAX_LOCATIONS];
     uint32_t out_locations[SPIRV_MAX_LOCATIONS];
+    int num_flat;
+    spirv_glsl_flat flat[SPIRV_MAX_FLAT];
 } spirv_glsl_info;
+
+/* CPU JIT variant: flatten UBO/push members and use location-stable interface
+ * names across independently translated vertex/fragment modules. */
+char *spirv_to_glsl_cpu(spirv_module *m, const spirv_entry *e,
+                       spirv_glsl_info *info, char *err, size_t errsz);
 
 /* Transpile entry point `e` of `m` to GLSL ES 3.10.  On success returns a
  * malloc()ed NUL-terminated source string the caller frees and fills *info; on
@@ -183,6 +190,12 @@ typedef struct spirv_geom_layout {
      * once; the backend writes it into each stage's reflected blob region). */
     int      num_flat;
     spirv_glsl_flat flat[SPIRV_MAX_FLAT];
+    /* 1 => this layout describes a FULLSCREEN (pixel-parallel compute, geom_kind
+     * 0) kernel rather than the two-pass geometry pair: only num_samplers /
+     * sampler_* / num_flat / flat / fs_present are meaningful.  Declared last so
+     * adding it changes sizeof(spirv_geom_layout) and invalidates every persisted
+     * cache record built by an older back-end. */
+    int      fs_route;
 } spirv_geom_layout;
 
 typedef struct spirv_geom_kernels {
@@ -194,6 +207,46 @@ typedef struct spirv_geom_kernels {
 int spirv_to_geom_kernels(spirv_module *vmod, const spirv_entry *vs,
                           spirv_module *fmod, const spirv_entry *fs,
                           spirv_geom_kernels *out, char *err, size_t errsz);
+
+/* ---- fullscreen (pixel-parallel compute, geom_kind 0) route ----------------
+ * The portablegl twin of a shadertoy-style full-screen pass: when a fragment
+ * entry's output depends on NOTHING but gl_FragCoord.xy plus its uniforms and
+ * sampled textures, the whole effect collapses to one compute kernel with one
+ * invocation per framebuffer pixel, and the daemon dispatches it over the
+ * framebuffer instead of running a per-triangle rasterizer.  That is the route
+ * the OpenGL tuner takes on Adreno, and the reason it beats the Vulkan two-pass
+ * rasterizer by 4-5x on the same shader.
+ *
+ * spirv_fullscreen_gate() answers the STRUCTURAL half of that question without
+ * emitting anything: 0 = eligible, -1 = not eligible with a short reason in err.
+ * It requires a fragment entry that
+ *   - writes exactly one vec4 colour output,
+ *   - declares NO input varyings and does NOT read gl_FrontFacing,
+ *   - reads gl_FragCoord, and reads ONLY its .x / .y components: every use of
+ *     the loaded FragCoord value must be an OpCompositeExtract / OpVectorShuffle
+ *     limited to components 0..1 (or an OpCopyObject chain), because the kernel
+ *     has no per-triangle z / 1/w to supply for .z / .w,
+ *   - contains no OpKill (a discarded pixel would keep the canvas contents,
+ *     which the daemon's first-frame path does not seed from the attachment).
+ * Everything else (samplers, flattened UBO / push members) is reported through
+ * the layout exactly like the geom route.
+ *
+ * That is necessary but NOT sufficient: the draw must also rasterise the whole
+ * render target (verified by the back-end against the real vertex data) and use
+ * no depth test, no blend and no culling.  The back-end owns those checks.
+ *
+ * spirv_to_fullscreen_kernel() generates the kernel source.  It re-runs the gate
+ * first, so a caller may simply try it and fall back on -1.  On success *out_src
+ * is a malloc()ed GLSL ES 3.10 source the caller frees, and *Lout carries the
+ * sampler list + flattened members with fs_route set.  The kernel declares
+ * exactly ONE SSBO (binding 0, the framebuffer), local_size 32x8x1, and the
+ * uniforms uViewportWH / uFbStride / uFbSwizzle. */
+int spirv_fullscreen_gate(spirv_module *fmod, const spirv_entry *fs,
+                          char *err, size_t errsz);
+
+int spirv_to_fullscreen_kernel(spirv_module *fmod, const spirv_entry *fs,
+                               spirv_geom_layout *Lout, char **out_src,
+                               char *err, size_t errsz);
 
 #ifdef __cplusplus
 }

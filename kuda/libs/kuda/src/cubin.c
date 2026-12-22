@@ -29,6 +29,14 @@
 #define SHT_KUDA_INFO   0x70000000u
 #define SHF_EXECINSTR   0x4
 #define STT_FUNC        2
+#define STT_OBJECT      1
+
+/* sm_8x ELF relocation type: full 64-bit device address (cuobjdump prints
+ * it as R_CUDA_64; readelf calls type 2 "unrecognized"). */
+#define R_CUDA_64       2
+
+/* Cap on module-scope device storage (.nv.global.init + .nv.global). */
+#define KUBIN_GLOBAL_MAX 0x1000000u
 
 static uint16_t rd16(const uint8_t *p)
 {
@@ -411,6 +419,7 @@ int cubin_parse(struct cubin_image *img, const void *data, size_t size)
         return KUBIN_ERR_IMAGE;
 
     /* Pass 2: metadata sections. */
+    unsigned ginit_sh = 0, gbss_sh = 0; /* section indices of the globals */
     for (unsigned i = 0; i < e.shnum; i++) {
         const uint8_t *s = sec_hdr(&e, i);
         uint32_t type = rd32(s + 4);
@@ -458,12 +467,16 @@ int cubin_parse(struct cubin_image *img, const void *data, size_t size)
                 b->size = sz;
             }
         } else if (type == SHT_PROGBITS && strcmp(name, ".nv.global.init") == 0) {
+            if (sz > KUBIN_GLOBAL_MAX)
+                return KUBIN_ERR_UNSUPPORTED;
             img->global_init = p;
             img->global_init_size = sz;
+            ginit_sh = i;
         } else if (type == SHT_NOBITS && strcmp(name, ".nv.global") == 0) {
-            if (sz > UINT32_MAX)
-                return KUBIN_ERR_IMAGE;
+            if (sz > KUBIN_GLOBAL_MAX)
+                return KUBIN_ERR_UNSUPPORTED;
             img->global_bss_size = sz;
+            gbss_sh = i;
         } else if (type == SHT_REL || type == SHT_RELA) {
             /* Relocations against debug sections never reach the device. */
             uint32_t target = rd32(s + 44);
@@ -475,6 +488,61 @@ int cubin_parse(struct cubin_image *img, const void *data, size_t size)
                 return KUBIN_ERR_IMAGE;
             if (strncmp(tname, ".debug", 6) != 0)
                 img->nrelocs += (uint32_t)(sz / entsize);
+        }
+    }
+    /* Pass 3: decode the relocation entries counted in pass 2.  Only the
+     * bank-4 address-table pattern is resolved: an R_CUDA_64 entry patching
+     * the device address of a module-scope object (.nv.global.init /
+     * .nv.global symbol) into the module-wide .nv.constant4.  Every other
+     * entry stays unsupported so the loader keeps refusing it. */
+    for (unsigned i = 0; i < e.shnum; i++) {
+        const uint8_t *s = sec_hdr(&e, i);
+        uint32_t type = rd32(s + 4);
+        if (type != SHT_REL && type != SHT_RELA)
+            continue;
+        uint32_t target = rd32(s + 44);
+        uint64_t entsize = rd64(s + 56);
+        if (target >= e.shnum || entsize == 0)
+            return KUBIN_ERR_IMAGE;
+        const char *tname = sec_name(&e, target);
+        if (!tname || strncmp(tname, ".debug", 6) == 0)
+            continue;
+        int bank = strcmp(tname, ".nv.constant4") == 0 ? 4 : -1;
+        const uint8_t *p = e.data + rd64(s + 24);
+        uint64_t n = rd64(s + 32) / entsize;
+        for (uint64_t j = 0; j < n && img->nreloc_entries < KUBIN_MAX_RELOCS;
+             j++) {
+            struct cubin_reloc *r = &img->relocs[img->nreloc_entries++];
+            r->bank = bank;
+            if (type != SHT_REL || entsize != 16 || bank != 4)
+                continue; /* only SHT_REL into module bank 4 is implemented */
+            uint64_t off = rd64(p + j * 16);
+            uint64_t info = rd64(p + j * 16 + 8);
+            r->sym_index = (uint32_t)(info >> 32);
+            r->type = (uint32_t)info;
+            if (r->type != R_CUDA_64 || (off & 7) ||
+                off + 8 > img->cbank[4].size || img->cbank[4].data == NULL)
+                continue;
+            r->offset = (uint32_t)off;
+            if (r->sym_index >= e.symtab_size / 24)
+                continue;
+            const uint8_t *sym = e.symtab + (uint64_t)r->sym_index * 24;
+            uint16_t shndx = rd16(sym + 6);
+            if ((sym[4] & 0xf) != STT_OBJECT ||
+                (shndx != ginit_sh && shndx != gbss_sh) || shndx == 0)
+                continue;
+            uint64_t svalue = rd64(sym + 8), ssize = rd64(sym + 16);
+            uint32_t secsz = shndx == ginit_sh ? img->global_init_size
+                                               : img->global_bss_size;
+            /* SHT_REL: the addend is the 8 bytes already in the slot. */
+            r->addend = rd64(img->cbank[4].data + r->offset);
+            if (svalue > secsz || r->addend > secsz - svalue ||
+                ssize > secsz - svalue - r->addend)
+                continue;
+            r->global_offset = (uint32_t)svalue;
+            if (shndx == gbss_sh)
+                r->global_offset += (img->global_init_size + 15u) & ~15u;
+            r->supported = 1;
         }
     }
     for (int i = 0; i < img->nkernels; i++) {
@@ -513,6 +581,26 @@ size_t cubin_image_size(const void *data, size_t probe_size)
 int cubin_needs_relocation(const struct cubin_image *img)
 {
     return img->nrelocs || img->global_init_size || img->global_bss_size;
+}
+
+int cubin_reloc_supported(const struct cubin_image *img)
+{
+    if (!cubin_needs_relocation(img))
+        return 1;
+    /* Entries beyond the decode cap were counted but never resolved. */
+    if (img->nrelocs != img->nreloc_entries)
+        return 0;
+    for (uint32_t i = 0; i < img->nreloc_entries; i++)
+        if (!img->relocs[i].supported)
+            return 0;
+    return 1;
+}
+
+uint32_t cubin_global_size(const struct cubin_image *img)
+{
+    /* .nv.global.init contents first, .nv.global (zeroed) 16-byte aligned
+     * after them; reloc global_offset values use the same layout. */
+    return ((img->global_init_size + 15u) & ~15u) + img->global_bss_size;
 }
 
 const struct cubin_kernel *cubin_find_kernel(const struct cubin_image *img,

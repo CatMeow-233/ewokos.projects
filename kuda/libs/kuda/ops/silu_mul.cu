@@ -19,7 +19,8 @@ __global__ void silu_mul(const float *g, const float *u, float *h, int n)
     if (i >= n)
         return;
     float v = g[i];
-    h[i] = v / (1.0f + expf(-v)) * u[i];
+    float d = 1.0f + expf(-v);
+    h[i] = (d == INFINITY ? v * 0.0f : v / d) * u[i];
 }
 
 #ifdef __cplusplus

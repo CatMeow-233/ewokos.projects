@@ -1,0 +1,1 @@
+"""Serving entrypoints for the vLLM subset (OpenAI-compatible HTTP)."""

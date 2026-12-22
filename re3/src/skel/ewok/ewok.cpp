@@ -839,7 +839,7 @@ void psPostRWinit(void)
 		 * present handshake for this client so every swap is consumed before the
 		 * next frame is rendered. */
 		if (win->xinfo != NULL)
-			win->xinfo->fps_async = false;
+			win->xinfo->fps_async = access("/apps/re3async", 0) == 0;
 		xwin_set_visible(win, true);
 		xwin_top(win);
 
@@ -954,12 +954,13 @@ int main(int argc, char *argv[])
 	/* Render at the original logical size and scale only during presentation;
 	 * this avoids allocating a full display-sized GPU target for GUI launches. */
 	setenv("RE3_NATIVE_RENDER_SIZE", "640x480", 1);
-	g_renderBenchmark = getenv("RE3_RENDER_BENCHMARK") != NULL;
+	g_renderBenchmark = getenv("RE3_RENDER_BENCHMARK") != NULL ||
+		access("/apps/re3bench", 0) == 0;
 	/* RW emits many small native vertex draws. Waking seven threads for
 	 * each one costs more than evaluating them on the render thread on QCOM8GEN3.
 	 * Keep the indexed vertex cache; an explicit setting still selects 1..8. */
 	if (!getenv("PGL_VERTEX_THREADS"))
-		setenv("PGL_VERTEX_THREADS", "1", 0);
+		setenv("PGL_VERTEX_THREADS", access("/apps/re3vt8", 0) == 0 ? "8" : "1", 0);
 	// Explicit CPU reference mode; normal launches retain GPU rasterization.
 	if (getenv("RE3_FORCE_CPU"))
 		glForceCpuEWOK();   // RE3_FORCE_CPU=1 pins the CPU interpreter

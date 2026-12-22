@@ -7,6 +7,7 @@
 #include "kuda_sim_shim.h"
 #endif
 #include <stdint.h>
+#include <math.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -19,13 +20,15 @@ __global__ void gelu(float *x, int n)
     if (i >= n)
         return;
     float v = x[i];
-    float inner = 0.7978845608f * (v + 0.044715f * v * v * v);
+    float t = (0.044715f * v) * v;
+    float inner = 0.7978845608f * fmaf(v, t, v);
     x[i] = 0.5f * v * (1.0f + tanhf(inner));
 }
 #else
 __device__ __forceinline__ float gelu1(float v)
 {
-    float inner = 0.7978845608f * (v + 0.044715f * v * v * v);
+    float t = (0.044715f * v) * v;
+    float inner = 0.7978845608f * fmaf(v, t, v);
     return 0.5f * v * (1.0f + tanhf(inner));
 }
 

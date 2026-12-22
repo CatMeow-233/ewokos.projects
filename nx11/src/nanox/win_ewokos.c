@@ -862,6 +862,43 @@ nx11x_update(MWCOORD x, MWCOORD y, MWCOORD width, MWCOORD height)
 /*----------------------------------------------------------------------------*/
 
 /*
+ * The true desktop pointer position, for GrQueryPointer.  xserverd routes
+ * mouse events only to the window under the pointer, so the position the
+ * event stream tracks freezes when the pointer leaves this app's windows -
+ * but a pointer query (the classic xeyes poll loop) must still answer with
+ * the global position.  One X_DCNTL_GET_POINTER round trip, converted back
+ * to logical pixels like every other input coordinate.
+ */
+int
+nx11x_query_pointer(int *x, int *y)
+{
+	proto_t out;
+	int px, py;
+
+	if (!_ready || _xserv_pid < 0)
+		return 0;
+
+	PF->init(&out);
+	if (dev_cntl_by_pid(_xserv_pid, X_DCNTL_GET_POINTER, NULL, &out) != 0) {
+		PF->clear(&out);
+		return 0;
+	}
+	/* validity marker first: an old xserverd does not know this cmd and
+	   answers with an empty proto (read back as 0) - keep the event-tracked
+	   position then, never report a bogus (0,0) */
+	if (proto_read_int(&out) != 1) {
+		PF->clear(&out);
+		return 0;
+	}
+	px = proto_read_int(&out);
+	py = proto_read_int(&out);
+	PF->clear(&out);
+	*x = nx11x_in2l(px);
+	*y = nx11x_in2l(py);
+	return 1;
+}
+
+/*
  * libx keeps x_get_event() private, so the pull is repeated here: one non
  * blocking X_DCNTL_GET_EVT round trip to the xserver.  Blocking is done
  * separately in nx11x_wait() on the per-process event node.

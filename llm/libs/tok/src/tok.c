@@ -1,13 +1,13 @@
 /*
  * tok.c - unified GGUF tokenizer for the generic llm engine.
  *
- * gpt2 family (byte-level BPE): Llama-3 / Qwen2 / Qwen3.  The pre-tokenizer
- * is a hand scanner equivalent to the tokenizer.json regex (leftmost-first
- * alternation):
+ * gpt2 family (byte-level BPE): Llama-3 / Qwen2 / Qwen3 / Qwen3.5.
+ * The pre-tokenizer scans tokenizer.json regex alternatives leftmost first:
  *   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|
  *   ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
  * tokenizer.ggml.pre == "llama3" groups digits in runs of up to three;
  * qwen2/gpt-2 style pre-tokenizers emit one digit per chunk.
+ * "qwen35" also includes \p{M} in letter runs and excludes it from punctuation.
  *
  * llama family (SentencePiece unigram vocab): Mistral / Gemma / Phi-3 /
  * Llama-2.  Spaces are escaped to U+2581 and a leading marker is prepended;
@@ -19,12 +19,14 @@
  * newline runs use a direct token when available.  Unmatched UTF-8 bytes use
  * <0xXX> tokens rather than GPT-2's byte-to-Unicode encoding.
  *
- * \p{L}/\p{N} use unicodedata-exact generated range tables.
+ * \p{L}/\p{M}/\p{N} use generated Unicode category ranges.
  */
 #include <tok.h>
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <stdio.h>
+#include <time.h>
 #include "unicode_tables.h"
 
 /* ---------------- hash tables (open addressing) ---------------- */
@@ -35,6 +37,13 @@ typedef struct {
 	uint32_t cap;   /* power of two */
 	uint32_t mask;
 } strtab;
+
+static double tok_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
+}
 
 static uint32_t str_hash(const char *s)
 {
@@ -127,8 +136,15 @@ static int pairtab_get(const pairtab *t, uint64_t key, uint32_t *val)
 
 /* ---------------- tokenizer state ---------------- */
 
+enum pretoken_mode {
+	PRE_DEFAULT,       /* qwen2-style */
+	PRE_LLAMA3,
+	PRE_QWEN35,
+};
+
 struct tok {
-	char **tokens;      /* id -> string */
+	char **tokens;      /* id -> string (borrowed from gguf when owns_tokens=0) */
+	int owns_tokens;
 	uint8_t *ttype;     /* ggml token type */
 	int n_vocab;
 	strtab vocab;       /* string -> id */
@@ -138,8 +154,11 @@ struct tok {
 	strtab symbols;     /* interned BPE symbols */
 	char **symstr;
 	uint32_t n_sym, cap_sym;
+	char **symblk;
+	uint32_t n_symblk, cap_symblk;
+	size_t symblk_used, symblk_cap;
 	pairtab merges;
-	int digits3;        /* llama3 pre-tokenizer digit grouping */
+	enum pretoken_mode pre;
 	/* SPM */
 	int spm_maxlen;     /* longest normal piece, bytes */
 	int32_t byte_ids[256];
@@ -179,8 +198,33 @@ static uint32_t sym_intern(tok *b, const char *s)
 		slot = strtab_slot(&b->symbols, s, &found);
 	}
 	uint32_t id = b->n_sym++;
-	b->symstr[id] = strdup(s);
-	b->symbols.keys[slot] = b->symstr[id];
+	size_t sl = strlen(s) + 1;
+	if (b->n_symblk == 0 || b->symblk_used + sl > b->symblk_cap) {
+		size_t bc = 256 * 1024;
+		if (sl > bc)
+			bc = sl;
+		char *blk = malloc(bc);
+		if (!blk)
+			return UINT32_MAX;
+		if (b->n_symblk == b->cap_symblk) {
+			uint32_t nc = b->cap_symblk ? b->cap_symblk * 2 : 8;
+			char **nb = realloc(b->symblk, nc * sizeof(char *));
+			if (!nb) {
+				free(blk);
+				return UINT32_MAX;
+			}
+			b->symblk = nb;
+			b->cap_symblk = nc;
+		}
+		b->symblk[b->n_symblk++] = blk;
+		b->symblk_cap = bc;
+		b->symblk_used = 0;
+	}
+	char *dst = b->symblk[b->n_symblk - 1] + b->symblk_used;
+	memcpy(dst, s, sl);
+	b->symblk_used += sl;
+	b->symstr[id] = dst;
+	b->symbols.keys[slot] = dst;
 	b->symbols.vals[slot] = id;
 	return id;
 }
@@ -282,16 +326,22 @@ static int in_ranges(uint32_t cp, const uint32_t r[][2], int n)
 	return 0;
 }
 
-static int is_letter(uint32_t cp)
+static int is_word_char(uint32_t cp, enum pretoken_mode pre)
 {
 	return in_ranges(cp, uni_letter_ranges,
-			 (int)(sizeof(uni_letter_ranges) / sizeof(uni_letter_ranges[0])));
+			 (int)(sizeof(uni_letter_ranges) / sizeof(uni_letter_ranges[0]))) ||
+	       (pre == PRE_QWEN35 &&
+		in_ranges(cp, uni_qwen35_word_extra,
+			  (int)(sizeof(uni_qwen35_word_extra) / sizeof(uni_qwen35_word_extra[0]))));
 }
 
-static int is_number(uint32_t cp)
+static int is_number(uint32_t cp, enum pretoken_mode pre)
 {
 	return in_ranges(cp, uni_number_ranges,
-			 (int)(sizeof(uni_number_ranges) / sizeof(uni_number_ranges[0])));
+			 (int)(sizeof(uni_number_ranges) / sizeof(uni_number_ranges[0]))) ||
+	       (pre == PRE_QWEN35 &&
+		in_ranges(cp, uni_qwen35_number_extra,
+			  (int)(sizeof(uni_qwen35_number_extra) / sizeof(uni_qwen35_number_extra[0]))));
 }
 
 static int is_space(uint32_t cp)
@@ -338,13 +388,13 @@ tok *tok_load(const gguf_context *g)
 	for (int i = 0; i < 256; i++)
 		b->byte_ids[i] = -1;
 	b->n_vocab = (int)kt->v.arr.count;
-	b->tokens = calloc((size_t)b->n_vocab, sizeof(char *));
-	b->ttype = calloc((size_t)b->n_vocab, 1);
 	char **toks = (char **)kt->v.arr.data;
-	for (int i = 0; i < b->n_vocab; i++) {
-		b->tokens[i] = strdup(toks[i]);
+	double tt0 = tok_ms(), tt1 = 0, tt2 = 0;
+	b->tokens = toks;
+	b->owns_tokens = 0;
+	b->ttype = calloc((size_t)b->n_vocab, 1);
+	for (int i = 0; i < b->n_vocab; i++)
 		b->ttype[i] = 1;
-	}
 	if (ky && ky->type == GGUF_TYPE_ARRAY && ky->v.arr.count == (uint64_t)b->n_vocab) {
 		const int32_t *ty = (const int32_t *)ky->v.arr.data;
 		for (int i = 0; i < b->n_vocab; i++)
@@ -362,22 +412,38 @@ tok *tok_load(const gguf_context *g)
 			b->vocab.vals[slot] = (uint32_t)i;
 		}
 	}
+	tt1 = tok_ms();
 	if (!is_spm) {
 		if (!is_gemma4) {
 			const char *pre = gguf_str(g, "tokenizer.ggml.pre");
-			if (pre)
-				b->digits3 = strcmp(pre, "llama3") == 0 ||
-					     strcmp(pre, "llama-bpe") == 0;
-			else {
+			if (pre) {
+				if (strcmp(pre, "qwen35") == 0)
+					b->pre = PRE_QWEN35;
+				else if (strcmp(pre, "llama3") == 0 || strcmp(pre, "llama-bpe") == 0)
+					b->pre = PRE_LLAMA3;
+			} else {
 				const char *arch = gguf_str(g, "general.architecture");
-				b->digits3 = arch && strcmp(arch, "llama") == 0;
+				if (arch && strcmp(arch, "llama") == 0)
+					b->pre = PRE_LLAMA3;
 			}
 		}
 		uint32_t mcap = 4096;
 		while (mcap < km->v.arr.count * 2)
 			mcap *= 2;
 		pairtab_init(&b->merges, mcap);
-		strtab_init(&b->symbols, 4096);
+		uint32_t expect_sym = (uint32_t)b->n_vocab;
+		if (expect_sym < 4096)
+			expect_sym = 4096;
+		b->symstr = malloc((size_t)expect_sym * sizeof(char *));
+		if (!b->symstr) {
+			tok_free(b);
+			return NULL;
+		}
+		b->cap_sym = expect_sym;
+		uint32_t sc = 4096;
+		while ((uint64_t)sc < (uint64_t)expect_sym * 2)
+			sc *= 2;
+		strtab_init(&b->symbols, sc);
 		char **merges = (char **)km->v.arr.data;
 		for (uint64_t i = 0; i < km->v.arr.count; i++) {
 			char *sp = strchr(merges[i], ' ');
@@ -387,14 +453,6 @@ tok *tok_load(const gguf_context *g)
 			uint32_t a = sym_intern(b, merges[i]);
 			uint32_t bb = sym_intern(b, sp + 1);
 			*sp = ' ';
-			size_t la = strlen(merges[i]), lb = strlen(sp + 1);
-			char *joined = malloc(la + lb + 1);
-			if (joined) {
-				memcpy(joined, merges[i], la);
-				memcpy(joined + la, sp + 1, lb + 1);
-				sym_intern(b, joined);
-				free(joined);
-			}
 			pairtab_put(&b->merges, ((uint64_t)a << 32) | bb, (uint32_t)i);
 		}
 	} else {
@@ -419,6 +477,7 @@ tok *tok_load(const gguf_context *g)
 		if (b->ttype[i] == 3 || b->ttype[i] == 4)
 			b->specials[b->n_specials++] = i;
 	}
+	tt2 = tok_ms();
 	uint64_t v;
 	if (kv_u64(g, "tokenizer.ggml.bos_token_id", &v))
 		b->bos_id = (int32_t)v;
@@ -427,6 +486,11 @@ tok *tok_load(const gguf_context *g)
 	const gguf_kv *kb = gguf_kv_find(g, "tokenizer.ggml.add_bos_token");
 	if (kb && kb->type == GGUF_TYPE_BOOL)
 		b->add_bos = kb->v.boolean != 0;
+	if (getenv("LLM_PHASE"))
+		fprintf(stderr, "PHASE tok_counts vocab=%d merges=%llu sym=%u specials=%d prep=%.0f build=%.0f tail=%.0f\n",
+			b->n_vocab,
+			(unsigned long long)(km ? km->v.arr.count : 0),
+			b->n_sym, b->n_specials, tt1 - tt0, tt2 - tt1, tok_ms() - tt2);
 	return b;
 }
 
@@ -434,15 +498,18 @@ void tok_free(tok *b)
 {
 	if (!b)
 		return;
-	for (int i = 0; i < b->n_vocab; i++)
-		free(b->tokens[i]);
-	free(b->tokens);
+	if (b->owns_tokens) {
+		for (int i = 0; i < b->n_vocab; i++)
+			free(b->tokens[i]);
+		free(b->tokens);
+	}
 	free(b->ttype);
 	free(b->specials);
 	strtab_free(&b->vocab);
 	strtab_free(&b->symbols);
-	for (uint32_t i = 0; i < b->n_sym; i++)
-		free(b->symstr[i]);
+	for (uint32_t i = 0; i < b->n_symblk; i++)
+		free(b->symblk[i]);
+	free(b->symblk);
 	free(b->symstr);
 	pairtab_free(&b->merges);
 	free(b);
@@ -476,7 +543,7 @@ static int lower_ascii(uint32_t c)
 }
 
 /* one pre-token chunk [i, *end); returns 0 at end of input */
-static int pretoken_next(const char *s, int len, int i, int *end, int digits3)
+static int pretoken_next(const char *s, int len, int i, int *end, enum pretoken_mode pre)
 {
 	if (i >= len)
 		return 0;
@@ -501,24 +568,26 @@ static int pretoken_next(const char *s, int len, int i, int *end, int digits3)
 		}
 	}
 
-	/* alt 2: [^\r\n\p{L}\p{N}]?\p{L}+ */
+	/* alt 2: [^\r\n\p{L}\p{N}]?\p{L}+ (qwen35: [\p{L}\p{M}]+ body).
+	 * A leading Mark can match the optional prefix in qwen35. Starting
+	 * the run at that Mark consumes the same span, even for a lone Mark. */
 	{
 		int p = i;
 		uint32_t c0 = cp;
 		int j0 = j;
-		if (c0 != '\r' && c0 != '\n' && !is_letter(c0) && !is_number(c0)) {
+		if (c0 != '\r' && c0 != '\n' && !is_word_char(c0, pre) && !is_number(c0, pre)) {
 			p = j;
 			if (p < len)
 				c0 = utf8_get(s, len, &j0);
 			else
 				c0 = 0;
 		}
-		if (p < len && is_letter(c0)) {
+		if (p < len && is_word_char(c0, pre)) {
 			int k = j0;
 			while (k < len) {
 				int k2 = k;
 				uint32_t c = utf8_get(s, len, &k2);
-				if (!is_letter(c))
+				if (!is_word_char(c, pre))
 					break;
 				k = k2;
 			}
@@ -528,12 +597,12 @@ static int pretoken_next(const char *s, int len, int i, int *end, int digits3)
 	}
 
 	/* alt 3: \p{N}{1,3} (llama3) or \p{N} (qwen2/gpt-2) */
-	if (is_number(cp)) {
-		int k = j, cnt = 1, lim = digits3 ? 3 : 1;
+	if (is_number(cp, pre)) {
+		int k = j, cnt = 1, lim = pre == PRE_LLAMA3 ? 3 : 1;
 		while (cnt < lim && k < len) {
 			int k2 = k;
 			uint32_t c = utf8_get(s, len, &k2);
-			if (!is_number(c))
+			if (!is_number(c, pre))
 				break;
 			k = k2;
 			cnt++;
@@ -542,7 +611,7 @@ static int pretoken_next(const char *s, int len, int i, int *end, int digits3)
 		return 1;
 	}
 
-	/* alt 4: ' '?[^\s\p{L}\p{N}]+[\r\n]* */
+	/* alt 4: ' '?[^\s\p{L}\p{N}]+[\r\n]* (qwen35 also excludes \p{M}) */
 	{
 		int p = i;
 		uint32_t c0 = cp;
@@ -554,12 +623,13 @@ static int pretoken_next(const char *s, int len, int i, int *end, int digits3)
 			else
 				c0 = 0;
 		}
-		if (p < len && c0 && !is_space(c0) && !is_letter(c0) && !is_number(c0)) {
+		if (p < len && c0 && !is_space(c0) &&
+		    !is_word_char(c0, pre) && !is_number(c0, pre)) {
 			int k = j0;
 			while (k < len) {
 				int k2 = k;
 				uint32_t c = utf8_get(s, len, &k2);
-				if (is_space(c) || is_letter(c) || is_number(c))
+				if (is_space(c) || is_word_char(c, pre) || is_number(c, pre))
 					break;
 				k = k2;
 			}
@@ -849,7 +919,7 @@ static int encode_segment(tok *b, const char *text, int len,
 	int p = 0;
 	while (p < len) {
 		int e;
-		if (!pretoken_next(text, len, p, &e, b->digits3) || e <= p)
+		if (!pretoken_next(text, len, p, &e, b->pre) || e <= p)
 			return -1;
 		if (bpe_chunk(b, text + p, e - p, ids, max, n))
 			return -1;

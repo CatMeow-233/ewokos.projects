@@ -676,7 +676,7 @@ void ReaderWidget::drawSlot(graph_t* g, font_t* font, const Palette& p,
 	}
 	else {
 		if(font != NULL) {
-			const char* msg = (_lastCount < 0) ? "排版中…" : "渲染中…";
+			const char* msg = (_lastCount < 0) ? "Typesetting…" : "Rendering…";
 			int fs = X::hidpiSize(12);
 			graph_draw_text_font_align(g, x, y, w, h,
 					msg, font, fs, p.faint, FONT_ALIGN_CENTER);
@@ -736,12 +736,12 @@ void ReaderWidget::drawBars(graph_t* g, XTheme* theme, const grect_t& r,
 	graph_fill_rect(g, r.x, r.y + topH - 1, r.w, 1, p.line);
 	int by = r.y + (topH - X::hidpiSize(26))/2;
 	int bh = X::hidpiSize(26);
-	grect_t back = pill(g, font, "‹ 书架", bs, r.x + X::hidpiSize(14), by, bh,
+	grect_t back = pill(g, font, "‹ Shelf", bs, r.x + X::hidpiSize(14), by, bh,
 			p.bg, p.barInk, p.line);
 	_backBtn = back; _backBtn.x -= r.x; _backBtn.y -= r.y;
 
 	int rightX = r.x + r.w - X::hidpiSize(14);
-	string tl = fmt("主题·%s", themeName(_store->settings.theme));
+	string tl = fmt("Theme · %s", themeName(_store->settings.theme));
 	int tw = pillW(font, tl.c_str(), bs);
 	grect_t th = pill(g, font, tl.c_str(), bs, rightX - tw, by, bh,
 			p.bg, p.barInk, p.line);
@@ -763,7 +763,7 @@ void ReaderWidget::drawBars(graph_t* g, XTheme* theme, const grect_t& r,
 	}
 	/* landscape only: spread <-> single full-width scrolling page */
 	if(_landscape) {
-		string ll = fmt("布局·%s", _two ? "双页" : "单页");
+		string ll = fmt("Layout · %s", _two ? "Spread" : "Single");
 		int lwid = pillW(font, ll.c_str(), bs);
 		grect_t lb = pill(g, font, ll.c_str(), bs,
 				leftmost - X::hidpiSize(8) - lwid, by, bh,
@@ -794,19 +794,19 @@ void ReaderWidget::drawBars(graph_t* g, XTheme* theme, const grect_t& r,
 			int last = 2*_spread;
 			if(last > count - 1) last = count - 1;
 			if(_spread <= 0)
-				left = fmt("第 1 页 / 共 %d 页", count);
+				left = fmt("Page 1 of %d", count);
 			else
-				left = fmt("第 %d–%d 页 / 共 %d 页",
+				left = fmt("Pages %d–%d of %d",
 						firstPage(_spread) + 1, last + 1, count);
 		}
 		else {
-			left = fmt("第 %d 页 / 共 %d 页",
+			left = fmt("Page %d of %d",
 					(_scroll ? scrollPage() : _spread) + 1, count);
 		}
 		right = fmt("%d%%", curPercent(count));
 	}
 	else {
-		left = fmt("第 %d 页 · 排版中…", firstPage(_spread) + 1);
+		left = fmt("Page %d · typesetting…", firstPage(_spread) + 1);
 		right = "…";
 	}
 	uint32_t lw = 0, lh = 0, rw = 0, rh = 0;
@@ -856,7 +856,7 @@ void ReaderWidget::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 	font_t* font = theme->getFont();
 
 	if(!_pre->bookReady() && _newEpoch == 0) {
-		const char* msg = "正在打开书籍…";
+		const char* msg = "Opening book…";
 		int fs = X::hidpiSize(15);
 		graph_draw_text_font_align(g, r.x, r.y, r.w, r.h,
 				msg, font, fs, p.faint, FONT_ALIGN_CENTER);
@@ -865,8 +865,8 @@ void ReaderWidget::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 		return;
 	}
 	if(_lastCount == 0) {
-		const char* m1 = "无法打开这本书";
-		const char* m2 = "文件已损坏，或是不支持的格式";
+		const char* m1 = "Can't open this book";
+		const char* m2 = "The file is damaged or in an unsupported format";
 		int f1 = X::hidpiSize(17), f2 = X::hidpiSize(12);
 		uint32_t w1 = 0, h1 = 0, w2 = 0, h2 = 0;
 		font_text_size(m1, font, f1, &w1, &h1);

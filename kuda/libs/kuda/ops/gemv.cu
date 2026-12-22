@@ -28,6 +28,28 @@ __global__ void gemv(const float *W, const float *x, const float *bias,
     y[i] = acc;
 }
 #else
+#if defined(KUDACC_PORTABLE) && !defined(KUDACC_RV) && !defined(KUDACC_QC)
+/* V3D / portable: no warp shuffle on the CSD CL route, so one thread per
+ * row dots the whole row serially.  Grid-stride over rows: any 1D launch
+ * covers every row and the launcher may collapse the dispatch grid.
+ * QC (Adreno) is excluded: it has warp shuffle + float4, so it takes the
+ * warp-per-row coalesced body below (the scalar form here strands 31/32
+ * lanes under the launcher's warp-per-row grid). */
+// v3d_grid_stride
+__global__ void gemv(const float *W, const float *x, const float *bias,
+                     float *y, int N, int K)
+{
+    int stride = gridDim.x * blockDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N; i += stride) {
+        const float *w = W + (size_t)i * K;
+        float acc = bias ? bias[i] : 0.0f;
+        for (int k = 0; k < K; k++)
+            acc += w[k] * x[k];
+        y[i] = acc;
+    }
+}
+#else
+// v3d_grid_stride
 __global__ void gemv(const float *W, const float *x, const float *bias,
                      float *y, int N, int K)
 {
@@ -56,7 +78,8 @@ __global__ void gemv(const float *W, const float *x, const float *bias,
             y[i] = acc + (bias ? bias[i] : 0.0f);
     }
 }
-#endif
+#endif /* KUDACC_PORTABLE */
+#endif /* KUDA_SIM */
 
 #ifdef __cplusplus
 }

@@ -280,6 +280,31 @@ init_context(struct gl_context *ctx, unsigned glsl_version, bool is_es,
    ctx->Extensions.ARB_ES3_compatibility = true;
    ctx->Extensions.ARB_ES3_1_compatibility = true;
    ctx->Extensions.ARB_ES3_2_compatibility = true;
+   /* Accept ES 1.00-style constructs (attribute/varying/gl_FragColor/texture2D)
+    * inside ES 3.00 shaders.  The CPU NEON JIT feeds the interpreter's ES 1.00
+    * source re-tagged "#version 300 es" (to gain uint/bitwise ops); mesa's
+    * compat-shader path lowers those constructs to ES3 in/out/output/texture.
+    * This only RELAXES reserved-word validation, so ES 1.00 GPU graphics pairs
+    * and ES 3.10 compute shaders compile exactly as before. */
+   ctx->Const.ForceCompatShaders = true;
+   /* Adreno 6xx runs f16 ALU at twice the f32 rate; the GEMV inner loops
+    * are ALU-bound once several x columns share one weight read. */
+   ctx->Extensions.AMD_gpu_shader_half_float = true;
+   /* GA10B has native FP64 (DADD/DMUL/DFMA/DSETP).  Accept `double` so a target
+    * that declares fp64 can carry it end to end; targets without it keep
+    * narrowing in codegen and never emit the type. */
+   ctx->Extensions.ARB_gpu_shader_fp64 = true;
+   /* Hardware subgroup shuffle for the compute route: kudacc lowers CUDA
+    * warp shuffles to GL_KHR_shader_subgroup_shuffle (the nv backend emits
+    * SHFL, ir3 lowers subgroup ops).  Enable the feature/stage bits the
+    * extension availability predicate checks. */
+   ctx->Extensions.KHR_shader_subgroup = true;
+   ctx->Const.ShaderSubgroupSupportedStages |= GL_COMPUTE_SHADER_BIT;
+   ctx->Const.ShaderSubgroupSupportedFeatures |=
+      GL_SUBGROUP_FEATURE_BASIC_BIT_KHR | GL_SUBGROUP_FEATURE_VOTE_BIT_KHR |
+      GL_SUBGROUP_FEATURE_BALLOT_BIT_KHR | GL_SUBGROUP_FEATURE_SHUFFLE_BIT_KHR |
+      GL_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT_KHR |
+      GL_SUBGROUP_FEATURE_ARITHMETIC_BIT_KHR;
    /* initialize_context_to_defaults() advertises ARB_tessellation_shader, and
     * gl_nir_linker's prelink_lowering() asserts that a backend whose nir
     * options set compact_arrays (ir3 does; V3D does not) also lowers tess
@@ -294,7 +319,7 @@ init_context(struct gl_context *ctx, unsigned glsl_version, bool is_es,
    ctx->Const.MaxComputeWorkGroupSize[1] = 1024;
    ctx->Const.MaxComputeWorkGroupSize[2] = 64;
    ctx->Const.MaxComputeWorkGroupInvocations = 1024;
-   ctx->Const.MaxComputeSharedMemorySize = 32768;
+   ctx->Const.MaxComputeSharedMemorySize = 49152;  /* sm_87 static shared cap */
 
    /* Compute-stage program limits + SSBO limits (compute route, GLSL ES 3.10).
     * The linker rejects a compute shader whose resource counts exceed these
@@ -865,10 +890,12 @@ pglc_fe_fragment_to_compute_source(const char *frag_src)
 }
 
 extern "C" bool
-pglc_fe_compile_compute(const char *cs_src,
-                        const struct nir_shader_compiler_options *opts,
-                        struct pglc_fe_shaders **out,
-                        char *log, size_t logsz)
+pglc_fe_compile_compute_profile(const char *cs_src,
+                                const struct nir_shader_compiler_options *opts,
+                                unsigned version, bool is_es,
+                                unsigned max_ssbo, unsigned max_ssbo_block,
+                                struct pglc_fe_shaders **out,
+                                char *log, size_t logsz)
 {
    if (out)
       *out = NULL;
@@ -881,11 +908,22 @@ pglc_fe_compile_compute(const char *cs_src,
       return false;
    }
 
-   /* Compute requires GLSL ES 3.10 (glsl_parser_extras: is_version(430, 310)). */
-   struct pglc_fe_shaders *sh = shaders_create(310, true, opts, log, logsz);
+   /* The source #version must match this profile: glsl_parser_extras checks
+    * is_version() against the context, so a mismatch is a compile error. */
+   struct pglc_fe_shaders *sh = shaders_create(version, is_es, opts, log, logsz);
    if (!sh)
       return false;
    struct gl_context *ctx = sh->ctx;
+   /* Override after default init: the desktop branch resets these to 4/4096.
+    * The link-time check uses the PER-STAGE MaxShaderStorageBlocks, not the
+    * global binding count, so both must be raised together. */
+   if (max_ssbo) {
+      ctx->Const.MaxShaderStorageBufferBindings = max_ssbo;
+      ctx->Const.MaxCombinedShaderStorageBlocks = max_ssbo;
+      ctx->Const.Program[MESA_SHADER_COMPUTE].MaxShaderStorageBlocks = max_ssbo;
+   }
+   if (max_ssbo_block)
+      ctx->Const.MaxShaderStorageBlockSize = max_ssbo_block;
    struct gl_shader_program *prog = sh->prog;
 
    struct gl_shader *cs =
@@ -925,4 +963,14 @@ pglc_fe_compile_compute(const char *cs_src,
 fail:
    pglc_fe_shaders_free(sh);
    return false;
+}
+
+extern "C" bool
+pglc_fe_compile_compute(const char *cs_src,
+                        const struct nir_shader_compiler_options *opts,
+                        struct pglc_fe_shaders **out,
+                        char *log, size_t logsz)
+{
+   return pglc_fe_compile_compute_profile(cs_src, opts, 310, true, 0, 0,
+                                          out, log, logsz);
 }

@@ -6,6 +6,10 @@
 #include "AnimBlendAssociation.h"
 #include "RpAnimBlend.h"
 
+#ifdef RE3_HEAP_DIAG
+extern "C" int ewok_ptr_in_heap(const void *p);
+#endif
+
 CAnimBlendClumpData *gpAnimBlendClump;
 
 // PS2 names without "NonSkinned"
@@ -39,7 +43,11 @@ FrameUpdateCallBackNonSkinned(AnimBlendFrameData *frame, void *arg)
 
 	if(updateData->foobar)
 		for(node = updateData->nodes; *node; node++)
+#ifdef RE3_HEAP_DIAG
+			if((*node)->sequence && ewok_ptr_in_heap((*node)->association) && (*node)->association->IsPartial())
+#else
 			if((*node)->sequence && (*node)->association->IsPartial())
+#endif
 				totalBlendAmount += (*node)->association->blendAmount;
 
 	for(node = updateData->nodes; *node; node++){
@@ -90,7 +98,11 @@ FrameUpdateCallBackWithVelocityExtractionNonSkinned(AnimBlendFrameData *frame, v
 
 	if(updateData->foobar)
 		for(node = updateData->nodes; *node; node++)
+#ifdef RE3_HEAP_DIAG
+			if((*node)->sequence && ewok_ptr_in_heap((*node)->association) && (*node)->association->IsPartial())
+#else
 			if((*node)->sequence && (*node)->association->IsPartial())
+#endif
 				totalBlendAmount += (*node)->association->blendAmount;
 
 	for(node = updateData->nodes; *node; node++)
@@ -176,7 +188,11 @@ FrameUpdateCallBackWith3dVelocityExtractionNonSkinned(AnimBlendFrameData *frame,
 
 	if(updateData->foobar)
 		for(node = updateData->nodes; *node; node++)
+#ifdef RE3_HEAP_DIAG
+			if((*node)->sequence && ewok_ptr_in_heap((*node)->association) && (*node)->association->IsPartial())
+#else
 			if((*node)->sequence && (*node)->association->IsPartial())
+#endif
 				totalBlendAmount += (*node)->association->blendAmount;
 
 	for(node = updateData->nodes; *node; node++)
@@ -251,7 +267,11 @@ FrameUpdateCallBackSkinned(AnimBlendFrameData *frame, void *arg)
 
 	if(updateData->foobar)
 		for(node = updateData->nodes; *node; node++)
+#ifdef RE3_HEAP_DIAG
+			if((*node)->sequence && ewok_ptr_in_heap((*node)->association) && (*node)->association->IsPartial())
+#else
 			if((*node)->sequence && (*node)->association->IsPartial())
+#endif
 				totalBlendAmount += (*node)->association->blendAmount;
 
 	for(node = updateData->nodes; *node; node++){
@@ -303,7 +323,11 @@ FrameUpdateCallBackWithVelocityExtractionSkinned(AnimBlendFrameData *frame, void
 
 	if(updateData->foobar)
 		for(node = updateData->nodes; *node; node++)
+#ifdef RE3_HEAP_DIAG
+			if((*node)->sequence && ewok_ptr_in_heap((*node)->association) && (*node)->association->IsPartial())
+#else
 			if((*node)->sequence && (*node)->association->IsPartial())
+#endif
 				totalBlendAmount += (*node)->association->blendAmount;
 
 	for(node = updateData->nodes; *node; node++)
@@ -389,7 +413,11 @@ FrameUpdateCallBackWith3dVelocityExtractionSkinned(AnimBlendFrameData *frame, vo
 
 	if(updateData->foobar)
 		for(node = updateData->nodes; *node; node++)
+#ifdef RE3_HEAP_DIAG
+			if((*node)->sequence && ewok_ptr_in_heap((*node)->association) && (*node)->association->IsPartial())
+#else
 			if((*node)->sequence && (*node)->association->IsPartial())
+#endif
 				totalBlendAmount += (*node)->association->blendAmount;
 
 	for(node = updateData->nodes; *node; node++)

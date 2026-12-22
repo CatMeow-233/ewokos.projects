@@ -12,7 +12,7 @@ BUILD_DIR = $(EWOKOS_SYS_DIR)/build_$(ARCH)/$(HW)
 # build_$(ARCH)/$(HW) layout so the cpu/gpu objects never collide.
 OBJDIR = $(ARCH)/$(HW)
 
-CFLAGS += -Iinclude -I $(TARGET_DIR)/include
+CFLAGS += -Iinclude
 
 LIB_PORTABLEGL_OBJS = $(OBJDIR)/src/portablegl.o
 
@@ -25,6 +25,13 @@ LIB_PORTABLEGL_OBJS = $(OBJDIR)/src/portablegl.o
 # CPU/NEON rasterizer with no GPU code compiled in.
 ifeq ($(PGL_G3D),yes)
 CFLAGS += -DPGL_G3D
+# pgl_g3d_shader.c includes <pglcompiler.h> (the client contract header).
+# Reach it in the SOURCE tree, mirroring gles/Makefile's -Iportablegl/include
+# convention: relying on the SDK install alone breaks whenever the frontend
+# archive is up to date but the SDK staging is fresh. (The old
+# -I $(TARGET_DIR)/include referenced a variable no make.inc defines, which
+# expanded to a dangling -I /include.)
+CFLAGS += -I../pglcompiler/include
 LIB_PORTABLEGL_OBJS += $(OBJDIR)/src/pgl_g3d.o $(OBJDIR)/src/pgl_g3d_shader.o
 endif
 

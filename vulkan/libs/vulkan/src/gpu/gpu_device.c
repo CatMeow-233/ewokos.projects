@@ -81,6 +81,7 @@ typedef struct gpu_pipeline {
      * [xform | raster] split at xf_dwords.  glayout carries the attribute/varying
      * stream layout and the FS sampler (set,binding) list the draw resolves. */
     int                 gfx;          /* 1: prepared as a graphics pipeline    */
+    int                 gfx_tried;    /* 1: gpu_build_geom already ran         */
     spirv_geom_layout   glayout;
     uint32_t            xf_dwords;    /* xform (cs2) uniform region = split     */
     uint32_t            rs_dwords;    /* raster (cs) uniform region             */
@@ -88,6 +89,31 @@ typedef struct gpu_pipeline {
     uint32_t            nxf_bindings;
     struct pglc_uniform_binding *rs_bindings;   /* raster uniform reflection    */
     uint32_t            nrs_bindings;
+
+    /* ---- fullscreen (pixel-parallel compute, geom_kind 0) ----
+     * The portablegl twin of a shadertoy-style pass: when the FS output is a pure
+     * function of gl_FragCoord.xy (spirv_fullscreen_gate) AND the draw provably
+     * rasterises every pixel of the render target, the whole draw collapses to
+     * ONE compute kernel with one invocation per pixel.  Built independently of
+     * the geom pair so a pipeline may try the fullscreen route first and still
+     * fall back to the two-pass rasterizer when it declines. */
+    int                 fs_tried;     /* 1: gpu_build_fs already ran            */
+    int                 fs_ok;        /* 1: fs_handle is a live daemon program  */
+    int32_t             fs_handle;
+    uint32_t            fs_dwords;    /* the single kernel's uniform region     */
+    struct pglc_uniform_binding *fs_bindings;
+    uint32_t            nfs_bindings;
+    spirv_geom_layout   fslayout;     /* sampler list + flattened members       */
+
+    int                 gate_checked; /* spirv_fullscreen_gate verdict latched  */
+    int                 gate_usable;
+
+    /* Coverage verdict, cached on a hash of everything the vertex positions
+     * depend on (see gfx_fs_cov_key).  cov_valid == 0 means "not computed yet
+     * for this key" and forces a recompute; a key change invalidates it. */
+    int                 cov_valid;
+    int                 cov_ok;
+    uint64_t            cov_key;
 } gpu_pipeline;
 
 /* ---- device probe -------------------------------------------------------- */
@@ -152,6 +178,25 @@ static int gpu_find_ssbo(const vk_draw_ctx *dc, uint32_t set, uint32_t binding,
 
 /* ---- lazy per-pipeline prepare ------------------------------------------- */
 
+/* Allocate (once) the per-pipeline GPU state hung off pipeline->backend_data.
+ * Both the compute prepare and the two graphics prepares share one object, so a
+ * pipeline that tries the fullscreen route and then falls back to the two-pass
+ * rasterizer keeps BOTH compiled programs instead of one clobbering the other. */
+static gpu_pipeline *gpu_pipeline_get(vk_pipeline *p)
+{
+    gpu_pipeline *gp;
+
+    if (p->backend_data)
+        return (gpu_pipeline *)p->backend_data;
+    gp = (gpu_pipeline *)calloc(1, sizeof(*gp));
+    if (!gp)
+        return NULL;
+    gp->handle    = -1;
+    gp->fs_handle = -1;
+    p->backend_data = gp;
+    return gp;
+}
+
 /* Transpile + compile + serialize + upload the pipeline's compute entry once.
  * Any decline sets cpu_fallback and STILL returns a valid gpu_pipeline, so the
  * dispatch transparently replays on the CPU back-end. */
@@ -170,14 +215,11 @@ static gpu_pipeline *gpu_prepare(vk_pipeline *p)
     void *blob;
     int32_t handle;
 
-    if (p->backend_data)
-        return (gpu_pipeline *)p->backend_data;
-
-    gp = (gpu_pipeline *)calloc(1, sizeof(*gp));
+    gp = gpu_pipeline_get(p);
     if (!gp)
         return NULL;
-    gp->handle = -1;
-    p->backend_data = gp;
+    if (gp->prepared)
+        return gp;   /* compute prepare already ran (or declined) for this pipeline */
 
 #define GPU_DECLINE() do { gp->cpu_fallback = 1; gp->prepared = 1; return gp; } while (0)
 
@@ -518,13 +560,37 @@ static void gfx_decode_attr(VkFormat f, const uint8_t *p, float *out)
 
 /* ---- lazy per-pipeline graphics prepare ---------------------------------- */
 
-/* Generate + compile + serialize + upload the pipeline's two-pass geom kernels
- * once (the graphics twin of gpu_prepare).  Any decline sets cpu_fallback and
- * STILL returns a valid gpu_pipeline, so gpu_draw transparently replays on the
- * CPU rasterizer. */
-static gpu_pipeline *gpu_prepare_gfx(vk_pipeline *p)
+/* Locate the pipeline's VS / FS entries exactly like cpu_draw does.  Either may
+ * come back NULL (a pipeline with no fragment stage is legal). */
+static void gfx_find_stages(const vk_pipeline *p, const spirv_module **vmod,
+                            const spirv_entry **ve, const spirv_module **fmod,
+                            const spirv_entry **fe)
 {
-    gpu_pipeline *gp;
+    uint32_t i;
+    *vmod = NULL; *ve = NULL; *fmod = NULL; *fe = NULL;
+    for (i = 0; i < p->num_stages; i++) {
+        if (!p->stages[i].module || !p->stages[i].module->module)
+            continue;
+        if (p->stages[i].stage == VK_SHADER_STAGE_VERTEX_BIT) {
+            *vmod = p->stages[i].module->module;
+            *ve = spirv_find_entry(*vmod,
+                    p->stages[i].entry[0] ? p->stages[i].entry : NULL,
+                    SPIRV_EXEC_VERTEX);
+        } else if (p->stages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
+            *fmod = p->stages[i].module->module;
+            *fe = spirv_find_entry(*fmod,
+                    p->stages[i].entry[0] ? p->stages[i].entry : NULL,
+                    SPIRV_EXEC_FRAGMENT);
+        }
+    }
+}
+
+/* Generate + compile + serialize + upload the pipeline's two-pass geom kernels
+ * once (the graphics twin of gpu_prepare).  Runs at most once per pipeline; a
+ * decline simply leaves gp->gfx clear so gpu_draw replays on the CPU rasterizer
+ * (or, if the fullscreen route succeeded, uses that instead). */
+static void gpu_build_geom(vk_pipeline *p, gpu_pipeline *gp)
+{
     const spirv_module *vmod = NULL, *fmod = NULL;
     const spirv_entry *ve = NULL, *fe = NULL;
     spirv_geom_kernels kern;
@@ -533,21 +599,19 @@ static gpu_pipeline *gpu_prepare_gfx(vk_pipeline *p)
     struct pglc_stage *sx, *sr;
     vk_gpu_cache_rec *rec;
     char err[256];
-    uint32_t i, blobsz, gpu_ver;
+    uint32_t blobsz, gpu_ver;
     uint64_t key;
     void *blob = NULL;
     int32_t handle;
 
-    if (p->backend_data)
-        return (gpu_pipeline *)p->backend_data;
+    if (gp->gfx_tried)
+        return;
+    gp->gfx_tried = 1;
 
-    gp = (gpu_pipeline *)calloc(1, sizeof(*gp));
-    if (!gp)
-        return NULL;
-    gp->handle = -1;
-    p->backend_data = gp;
-
-#define GFX_DECLINE() do { gp->cpu_fallback = 1; gp->prepared = 1; return gp; } while (0)
+/* GFX_DECLINE() only bails out: EVERY call site releases the temporaries with
+ * GFX_CLEANUP() first, so this macro must NOT free anything itself (doing so
+ * double-freed kern/res/blob on every decline path). */
+#define GFX_DECLINE() do { return; } while (0)
 #define GFX_CLEANUP() do { \
         free(kern.xform); free(kern.raster); \
         pglc_program_free(&res_x); pglc_program_free(&res_r); \
@@ -558,26 +622,10 @@ static gpu_pipeline *gpu_prepare_gfx(vk_pipeline *p)
     memset(&res_x, 0, sizeof(res_x));
     memset(&res_r, 0, sizeof(res_r));
 
-    /* locate the VS/FS entries exactly like cpu_draw does */
-    for (i = 0; i < p->num_stages; i++) {
-        if (p->stages[i].stage == VK_SHADER_STAGE_VERTEX_BIT) {
-            if (p->stages[i].module && p->stages[i].module->module) {
-                vmod = p->stages[i].module->module;
-                ve = spirv_find_entry(vmod,
-                        p->stages[i].entry[0] ? p->stages[i].entry : NULL,
-                        SPIRV_EXEC_VERTEX);
-            }
-        } else if (p->stages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
-            if (p->stages[i].module && p->stages[i].module->module) {
-                fmod = p->stages[i].module->module;
-                fe = spirv_find_entry(fmod,
-                        p->stages[i].entry[0] ? p->stages[i].entry : NULL,
-                        SPIRV_EXEC_FRAGMENT);
-            }
-        }
-    }
+    gfx_find_stages(p, &vmod, &ve, &fmod, &fe);
     if (!vmod || !ve) {
         fprintf(stderr, "vulkan-gpu: gfx prepare decline: no usable vertex stage\n");
+        GFX_CLEANUP();
         GFX_DECLINE();   /* no vertex shader: nothing to offload */
     }
 
@@ -586,6 +634,7 @@ static gpu_pipeline *gpu_prepare_gfx(vk_pipeline *p)
                               &kern, err, sizeof(err)) != 0) {
         fprintf(stderr, "vulkan-gpu: geom kernel generation DECLINED: %.200s\n",
                 err[0] ? err : "(no reason)");
+        GFX_CLEANUP();   /* a failed generation may still leave a partial kern */
         GFX_DECLINE();
     }
 
@@ -614,10 +663,9 @@ static gpu_pipeline *gpu_prepare_gfx(vk_pipeline *p)
             gp->nrs_bindings = rec->b_nbindings;
             vk_gpu_cache_rec_free(rec);
             GFX_CLEANUP();   /* res_x/res_r are still zeroed, blob still NULL */
-            gp->gfx      = 1;
-            gp->handle   = handle;
-            gp->prepared = 1;
-            return gp;
+            gp->gfx    = 1;
+            gp->handle = handle;
+            return;
         }
         fprintf(stderr, "vulkan-gpu: cached gfx blob UPLOAD failed (handle=%d): recompiling\n",
                 (int)handle);
@@ -699,13 +747,469 @@ static gpu_pipeline *gpu_prepare_gfx(vk_pipeline *p)
     if (handle < 0)
         GFX_DECLINE();
 
-    gp->gfx      = 1;
-    gp->handle   = handle;
-    gp->prepared = 1;
-    return gp;
+    gp->gfx    = 1;
+    gp->handle = handle;
+    return;
 
 #undef GFX_CLEANUP
 #undef GFX_DECLINE
+}
+
+/* Generate + compile + serialize + upload the pipeline's FULLSCREEN kernel (the
+ * pixel-parallel compute route, geom_kind 0).  Runs at most once per pipeline.
+ * A decline leaves gp->fs_ok clear and gpu_draw falls back to the two-pass
+ * rasterizer (or the CPU), so this can only ever add speed. */
+static void gpu_build_fs(vk_pipeline *p, gpu_pipeline *gp)
+{
+    const spirv_module *vmod = NULL, *fmod = NULL;
+    const spirv_entry *ve = NULL, *fe = NULL;
+    struct pglc_program res;
+    struct pglc_blob_opts opts;
+    struct pglc_stage *cs;
+    vk_gpu_cache_rec *rec;
+    char *glsl = NULL, err[256];
+    uint32_t blobsz, gpu_ver;
+    uint64_t key;
+    void *blob = NULL;
+    int32_t handle;
+
+    if (gp->fs_tried)
+        return;
+    gp->fs_tried = 1;
+
+    gfx_find_stages(p, &vmod, &ve, &fmod, &fe);
+    if (!fmod || !fe) {
+        fprintf(stderr, "vulkan-gpu: fs prepare decline: no usable fragment stage\n");
+        return;
+    }
+
+    /* 1. generate the one-invocation-per-pixel kernel (re-runs the structural
+     *    gate, so a caller may simply try this and fall back on decline). */
+    if (spirv_to_fullscreen_kernel((spirv_module *)fmod, fe, &gp->fslayout,
+                                   &glsl, err, sizeof(err)) != 0 || !glsl) {
+        fprintf(stderr, "vulkan-gpu: fullscreen kernel DECLINED: %.200s\n",
+                err[0] ? err : "(no reason)");
+        return;
+    }
+
+    /* 1b. disk cache.  Single-source key (the geom pair's key covers two texts,
+     *     so the two records can never collide) and the record's glayout carries
+     *     fs_route, which the loader's struct-size check also guards. */
+    gpu_ver = vkclient_gpu_version();
+    key = vk_gpu_cache_key(glsl, NULL);
+    rec = vk_gpu_cache_load(gpu_ver, VK_GPU_CACHE_GFX, key);
+    if (rec) {
+        handle = vk_gfx_program_upload(rec->blob, rec->blob_size);
+        if (handle >= 0) {
+            gp->fslayout     = rec->glayout;
+            gp->fs_dwords    = rec->b_dwords;
+            gp->fs_bindings  = rec->b_bindings;   /* stolen from the record */
+            rec->b_bindings  = NULL;
+            gp->nfs_bindings = rec->b_nbindings;
+            vk_gpu_cache_rec_free(rec);
+            free(glsl);
+            gp->fs_handle = handle;
+            gp->fs_ok     = 1;
+            return;
+        }
+        fprintf(stderr, "vulkan-gpu: cached fullscreen blob UPLOAD failed (handle=%d): recompiling\n",
+                (int)handle);
+        vk_gpu_cache_rec_free(rec);
+    }
+
+    /* 2. compile with the on-device mesa backend. */
+    memset(&res, 0, sizeof(res));
+    if (!pglc_compile_compute_raw(glsl, &res) || !res.success ||
+        res.stage[PGLC_STAGE_COMPUTE].code_words == 0) {
+        fprintf(stderr, "vulkan-gpu: FULLSCREEN kernel pglc compile FAILED: %.400s\n",
+                res.log[0] ? res.log : "(no log)");
+        fprintf(stderr, "---- generated GLSL ----\n%s---- end GLSL ----\n", glsl);
+        free(glsl);
+        pglc_program_free(&res);
+        return;
+    }
+    free(glsl);
+
+    cs = &res.stage[PGLC_STAGE_COMPUTE];
+    gp->fs_dwords = cs->uniform_blob_dwords;
+    if (gfx_copy_bindings(&gp->fs_bindings, &gp->nfs_bindings, cs) != 0) {
+        pglc_program_free(&res);
+        return;
+    }
+
+    /* 3. serialize as a PLAIN compute program: geom_kind 0, no xform stage and
+     *    both stream strides zero.  adreno_3d.c's program_load_locked requires
+     *    exactly that triple for is_geom == 0, and its draw_locked then ignores
+     *    the geometry request entirely and derives the grid from the framebuffer
+     *    size and this kernel's local_size. */
+    memset(&opts, 0, sizeof(opts));
+    opts.geom_kind   = 0;
+    opts.geom_tpw    = 0;
+    opts.vout_stride = 0;
+    opts.attr_stride = 0;
+    blobsz = pglc_program_serialize(&res, NULL, &opts, NULL, 0);
+    if (blobsz == 0) {
+        pglc_program_free(&res);
+        return;
+    }
+    blob = malloc(blobsz);
+    if (!blob) {
+        pglc_program_free(&res);
+        return;
+    }
+    if (pglc_program_serialize(&res, NULL, &opts, blob, blobsz) == 0) {
+        free(blob);
+        pglc_program_free(&res);
+        return;
+    }
+
+    handle = vk_gfx_program_upload(blob, blobsz);
+    /* Persist only a blob the daemon accepted (see gpu_prepare). */
+    if (handle >= 0)
+        vk_gpu_cache_store_gfx(gpu_ver, key, &gp->fslayout,
+                               0u, NULL, 0u,
+                               gp->fs_dwords, gp->fs_bindings, gp->nfs_bindings,
+                               blob, blobsz);
+    free(blob);
+    pglc_program_free(&res);
+
+    if (handle < 0) {
+        fprintf(stderr, "vulkan-gpu: fullscreen UPLOAD failed (handle=%d blobsz=%u)\n",
+                (int)handle, blobsz);
+        return;
+    }
+    gp->fs_handle = handle;
+    gp->fs_ok     = 1;
+}
+
+/* ---- fullscreen eligibility ---------------------------------------------- */
+
+/* Latch (once per pipeline) whether the fragment entry passes
+ * spirv_fullscreen_gate(): its output is a pure function of gl_FragCoord.xy plus
+ * uniforms and sampled textures, with no varyings, no gl_FrontFacing and no
+ * discard.  Necessary but NOT sufficient - the draw must also cover the whole
+ * render target (gfx_fs_coverage) and use no depth / blend / culling. */
+static int gfx_fs_gate(vk_pipeline *p, gpu_pipeline *gp)
+{
+    const spirv_module *vmod = NULL, *fmod = NULL;
+    const spirv_entry *ve = NULL, *fe = NULL;
+    char err[192];
+
+    if (gp->gate_checked)
+        return gp->gate_usable;
+    gp->gate_checked = 1;
+    gp->gate_usable  = 0;
+    gfx_find_stages(p, &vmod, &ve, &fmod, &fe);
+    if (!fmod || !fe)
+        return 0;
+    if (spirv_fullscreen_gate((spirv_module *)fmod, fe, err, sizeof(err)) != 0) {
+        fprintf(stderr, "vulkan-gpu: fullscreen gate DECLINED: %.200s\n",
+                err[0] ? err : "(no reason)");
+        return 0;
+    }
+    gp->gate_usable = 1;
+    return 1;
+}
+
+/* ---- fullscreen coverage verification ------------------------------------
+ * Prove that this draw's triangles rasterise EVERY pixel of the render target,
+ * so replacing the per-triangle rasterizer with one invocation per pixel cannot
+ * change the image.  The predicate is cpu_raster.c's own: raster_triangle's
+ * float edge() at pixel centres (px+0.5, py+0.5), boundary-inclusive, area == 0
+ * skipped, bbox clamped to floor(min)/ceil(max).  The caller has already proven
+ * the clip rect covers the whole target and that depth / blend / culling are
+ * off, so cpu_raster's covered set is exactly {pixels passing edge()} and it is
+ * a subset of [0,rt_w) x [0,rt_h).
+ *
+ * Overlapping coverage is harmless: the FS output depends only on
+ * gl_FragCoord.xy, so any triangle covering a pixel writes the same value.
+ *
+ * Returns 1 = full coverage, 0 = not provable (caller must use the geom route).
+ */
+static float gfx_fs_edge(float ax, float ay, float bx, float by, float cx, float cy)
+{
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+}
+
+static int gfx_fs_coverage(vk_pipeline *p, vk_draw_ctx *dc, const VkViewport *vp,
+                           uint32_t nverts, uint32_t firstVertex,
+                           uint32_t firstInstance,
+                           const uint32_t *index_data,
+                           uint32_t rt_w, uint32_t rt_h)
+{
+    uint8_t *cov = NULL;
+    float   *scr = NULL;
+    size_t   nbits, nbytes;
+    uint32_t i, k;
+    int      ok = 0;
+
+    nbits  = (size_t)rt_w * rt_h;
+    nbytes = (nbits + 7u) / 8u;
+    if (nbits == 0 || nbytes > (4u << 20))
+        return 0;   /* absurd target: do not attempt the proof */
+
+    cov = (uint8_t *)calloc(1, nbytes);
+    scr = (float *)malloc((size_t)nverts * 2u * sizeof(float));
+    if (!cov || !scr)
+        goto out;
+
+    /* 1. screen positions, from the REAL vertex shader (the fullscreen kernel
+     *    never runs it, so this is the only thing tying the route to this draw's
+     *    actual geometry).  A vertex the interpreter declines kills the proof. */
+    for (i = 0; i < nverts; i++) {
+        uint32_t vi = index_data ? index_data[i] : (firstVertex + i);
+        if (cpu_vertex_screen(p, dc, vp, vi, firstInstance,
+                              &scr[i * 2u], &scr[i * 2u + 1u]) != 0)
+            goto out;
+    }
+
+    /* 2. mark every pixel cpu_raster would fill. */
+    for (i = 0; i + 2u < nverts; i += 3u) {
+        const float *s0 = &scr[i * 2u], *s1 = &scr[i * 2u + 2u], *s2 = &scr[i * 2u + 4u];
+        float area = gfx_fs_edge(s0[0], s0[1], s1[0], s1[1], s2[0], s2[1]);
+        float minx, miny, maxx, maxy;
+        int x0i, y0i, x1i, y1i, px, py;
+        if (area == 0.0f)
+            continue;   /* cpu_raster skips degenerate triangles */
+        minx = s0[0]; if (s1[0] < minx) minx = s1[0]; if (s2[0] < minx) minx = s2[0];
+        maxx = s0[0]; if (s1[0] > maxx) maxx = s1[0]; if (s2[0] > maxx) maxx = s2[0];
+        miny = s0[1]; if (s1[1] < miny) miny = s1[1]; if (s2[1] < miny) miny = s2[1];
+        maxy = s0[1]; if (s1[1] > maxy) maxy = s1[1]; if (s2[1] > maxy) maxy = s2[1];
+        x0i = (int)floorf(minx); y0i = (int)floorf(miny);
+        x1i = (int)ceilf(maxx);  y1i = (int)ceilf(maxy);
+        if (x0i < 0) x0i = 0;
+        if (y0i < 0) y0i = 0;
+        if (x1i > (int)rt_w) x1i = (int)rt_w;
+        if (y1i > (int)rt_h) y1i = (int)rt_h;
+        for (py = y0i; py < y1i; py++) {
+            for (px = x0i; px < x1i; px++) {
+                float cx = (float)px + 0.5f, cy = (float)py + 0.5f;
+                float w0 = gfx_fs_edge(s1[0], s1[1], s2[0], s2[1], cx, cy);
+                float w1 = gfx_fs_edge(s2[0], s2[1], s0[0], s0[1], cx, cy);
+                float w2 = gfx_fs_edge(s0[0], s0[1], s1[0], s1[1], cx, cy);
+                size_t bit = (size_t)py * rt_w + (size_t)px;
+                if (area > 0.0f) { if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue; }
+                else             { if (w0 > 0.0f || w1 > 0.0f || w2 > 0.0f) continue; }
+                cov[bit >> 3] |= (uint8_t)(1u << (bit & 7u));
+            }
+        }
+    }
+
+    /* 3. every pixel must be marked. */
+    ok = 1;
+    for (k = 0; k < nbits; k++)
+        if (!(cov[k >> 3] & (1u << (k & 7u)))) { ok = 0; break; }
+
+out:
+    free(cov);
+    free(scr);
+    return ok;
+}
+
+/* FNV-1a over a byte range, chained into h. */
+static uint64_t gfx_fs_hash(uint64_t h, const void *p, size_t n)
+{
+    const uint8_t *b = (const uint8_t *)p;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        h ^= b[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+/* Hash everything the vertex positions of this draw depend on, so a cached
+ * coverage verdict can never outlive the geometry it was computed for.  That is
+ * the vertex-attribute bytes actually addressed, the index array, the push
+ * constants and every UBO the vertex stage references (a UBO-driven MVP would
+ * otherwise defeat a vertex-byte-only hash), plus the viewport / scissor / target
+ * geometry.  Returns 0 when the input is too large to hash per draw, which
+ * disables the fullscreen route for this draw rather than risking a stale
+ * verdict. */
+static uint64_t gfx_fs_cov_key(vk_pipeline *p, vk_draw_ctx *dc,
+                               const VkViewport *vp, uint32_t nverts,
+                               uint32_t firstVertex, uint32_t firstInstance,
+                               const uint32_t *index_data,
+                               uint32_t rt_w, uint32_t rt_h)
+{
+    const spirv_module *vmod = NULL, *fmod = NULL;
+    const spirv_entry *ve = NULL, *fe = NULL;
+    spirv_binding_desc bd[SPIRV_MAX_BINDINGS];
+    uint64_t h = 1469598103934665603ull;
+    size_t   budget = 8u << 20;
+    uint32_t i, maxidx = 0, nb;
+    int      nbnd;
+
+    gfx_find_stages(p, &vmod, &ve, &fmod, &fe);
+    if (!vmod || !ve)
+        return 0;
+
+    h = gfx_fs_hash(h, &nverts, sizeof(nverts));
+    h = gfx_fs_hash(h, &firstVertex, sizeof(firstVertex));
+    h = gfx_fs_hash(h, &firstInstance, sizeof(firstInstance));
+    h = gfx_fs_hash(h, &rt_w, sizeof(rt_w));
+    h = gfx_fs_hash(h, &rt_h, sizeof(rt_h));
+    h = gfx_fs_hash(h, vp, sizeof(*vp));
+    h = gfx_fs_hash(h, &dc->has_sc, sizeof(dc->has_sc));
+    if (dc->has_sc)
+        h = gfx_fs_hash(h, &dc->sc, sizeof(dc->sc));
+
+    if (index_data) {
+        size_t n = (size_t)nverts * sizeof(uint32_t);
+        if (n > budget) return 0;
+        budget -= n;
+        h = gfx_fs_hash(h, index_data, n);
+        for (i = 0; i < nverts; i++)
+            if (index_data[i] > maxidx) maxidx = index_data[i];
+    } else {
+        maxidx = firstVertex + nverts - 1u;
+    }
+
+    for (i = 0; i < p->num_vtx_attrs; i++) {
+        const vk_vertex_attr *a = &p->vtx_attrs[i];
+        const uint8_t *base;
+        uint32_t bb, stride = 0;
+        size_t span;
+        if (a->binding >= VK_MAX_VERTEX_BINDINGS || !dc->vb[a->binding])
+            continue;
+        for (bb = 0; bb < p->num_vtx_bindings; bb++)
+            if (p->vtx_bindings[bb].binding == a->binding) {
+                stride = p->vtx_bindings[bb].stride;
+                break;
+            }
+        base = (const uint8_t *)vk_buffer_ptr(dc->vb[a->binding]);
+        if (!base)
+            continue;
+        base += dc->vb_off[a->binding] + a->offset;
+        /* hash the whole addressed span, gaps included: it is bounded by the
+         * vertex count and keeps the key independent of the format's width. */
+        span = (size_t)(maxidx + 1u) * stride;
+        if (span > budget) return 0;
+        budget -= span;
+        h = gfx_fs_hash(h, &stride, sizeof(stride));
+        h = gfx_fs_hash(h, &a->offset, sizeof(a->offset));
+        h = gfx_fs_hash(h, &a->format, sizeof(a->format));
+        h = gfx_fs_hash(h, base, span);
+    }
+
+    if (dc->push && dc->push_size) {
+        if (dc->push_size > budget) return 0;
+        budget -= dc->push_size;
+        h = gfx_fs_hash(h, dc->push, dc->push_size);
+    }
+
+    nbnd = spirv_entry_bindings(vmod, ve, bd, (int)(sizeof(bd) / sizeof(bd[0])));
+    for (i = 0; i < (uint32_t)nbnd; i++) {
+        void *uh = NULL;
+        size_t usz = 0;
+        if (bd[i].kind != SPIRV_RES_UNIFORM_BUFFER)
+            continue;
+        if (gpu_find_ubo(dc, bd[i].set, bd[i].binding, &uh, &usz) != 0 || !uh)
+            return 0;   /* referenced but unresolvable: never cache a verdict */
+        if (usz > budget) return 0;
+        budget -= usz;
+        h = gfx_fs_hash(h, &bd[i].set, sizeof(bd[i].set));
+        h = gfx_fs_hash(h, &bd[i].binding, sizeof(bd[i].binding));
+        h = gfx_fs_hash(h, uh, usz);
+    }
+    nb = (uint32_t)nbnd;
+    h = gfx_fs_hash(h, &nb, sizeof(nb));
+    return h ? h : 1u;   /* 0 is reserved for "unhashable" */
+}
+
+/* Resolve the FS combined-image samplers of layout L into TMU texture slots.
+ * Shared by the geom and fullscreen routes.  Returns 0 on success, -1 when a
+ * unit the kernel samples cannot be bound (the caller declines rather than let
+ * the daemon read an unbound TMU). */
+static int gfx_resolve_tex(const vk_draw_ctx *dc, const spirv_geom_layout *L,
+                           vk_gfx_tex *tex, uint32_t *ntex)
+{
+    uint32_t j;
+
+    memset(tex, 0, sizeof(vk_gfx_tex) * VKCLIENT_MAX_TEX);
+    *ntex = 0;
+    /* The daemon binds tex[i] to the kernel's a6xx texture_index i, and ir3
+     * numbers texture_index DENSELY in sampler declaration order (num_samp ==
+     * the count, so the first sampler is always index 0 regardless of its
+     * Vulkan descriptor binding).  The tex[] staging slot must therefore be the
+     * dense sampler index j, NOT the raw Vulkan binding: a font sampler declared
+     * at binding 1 still samples texture_index 0, and staging it at tex[1] would
+     * leave tex[0] empty -- vkclient binds a contiguous run from unit 0, so it
+     * would bind nothing and the daemon declines the draw (num_tex=0).  The
+     * Vulkan (set,binding) is used only to LOOK UP the descriptor below. */
+    for (j = 0; j < (uint32_t)L->num_samplers; j++) {
+        uint32_t bset = L->sampler_set[j];
+        uint32_t bbind = L->sampler_binding[j];
+        vk_image_view *iv = NULL;
+        vk_sampler *smp = NULL;
+        vk_image *tim;
+        void *th;
+        uint32_t tbpp, tpitch;
+        if (j >= VKCLIENT_MAX_TEX)
+            return -1;
+        /* the FS samples this unit, so it MUST be bound: decline rather than let
+         * the kernel read an unbound TMU (the daemon declines that too). */
+        if (gpu_find_sampler(dc, bset, bbind, &iv, &smp) != 0 || !iv || !iv->image)
+            return -1;
+        tim = iv->image;
+        if (tim->format != VK_FORMAT_R8G8B8A8_UNORM &&
+            tim->format != VK_FORMAT_R8G8B8A8_SRGB)
+            return -1;   /* only tightly packed RGBA8 tiles into the TMU layout */
+        th = vk_image_ptr(tim);
+        tbpp = tim->bpp ? tim->bpp : vk_format_bpp(tim->format);
+        tpitch = tim->row_pitch ? tim->row_pitch : tbpp * tim->extent.width;
+        if (!th || tbpp != 4u || tpitch != tim->extent.width * 4u ||
+            tim->extent.width == 0 || tim->extent.height == 0)
+            return -1;
+        tex[j].host   = th;
+        tex[j].w      = tim->extent.width;
+        tex[j].h      = tim->extent.height;
+        tex[j].linear = (smp && (smp->mag == VK_FILTER_LINEAR ||
+                                 smp->min_f == VK_FILTER_LINEAR)) ? 1 : 0;
+        /* Content generation of the image backing: vkclient keys its tiled-texture
+         * cache on it, so an unchanged sampled image is not reconverted per draw.
+         * th is non-NULL here, which implies tim->mem is non-NULL. */
+        tex[j].version = tim->mem ? tim->mem->content_version : 0u;
+        if (j + 1u > *ntex)
+            *ntex = j + 1u;
+    }
+    return 0;
+}
+
+/* Fill the per-draw uniform blob from a flattened UBO / push-constant member
+ * list.  `bs`/`n`/`base` select which stage region the member is written into;
+ * a name the linker dead-stripped from that stage is simply absent.  Returns 0
+ * on success, -1 when a REFLECTED member's source cannot be resolved (the
+ * caller declines rather than feed the kernel garbage). */
+static int gfx_pack_flat(const vk_draw_ctx *dc, const spirv_geom_layout *L,
+                         const struct pglc_uniform_binding *bs, uint32_t n,
+                         uint32_t base, uint32_t *unif)
+{
+    uint32_t j;
+    for (j = 0; j < (uint32_t)L->num_flat; j++) {
+        const spirv_glsl_flat *fl = &L->flat[j];
+        const uint8_t *src = NULL;
+        uint32_t vals[16];
+        if (fl->comps > 16u)
+            return -1;
+        if (!gfx_reflected(bs, n, fl->name))
+            continue;   /* dead-stripped from this stage: no value required */
+        if (fl->is_push) {
+            if (dc->push && fl->offset + fl->comps * 4u <= dc->push_size)
+                src = dc->push + fl->offset;
+        } else {
+            void *uh = NULL;
+            size_t usz = 0;
+            if (gpu_find_ubo(dc, fl->set, fl->binding, &uh, &usz) == 0 &&
+                fl->offset + fl->comps * 4u <= usz)
+                src = (const uint8_t *)uh + fl->offset;
+        }
+        if (!src)
+            return -1;   /* reflected but unresolvable: the CPU replay is correct */
+        memcpy(vals, src, (size_t)fl->comps * 4u);
+        gfx_pack(bs, n, base, unif, fl->name, vals, fl->comps);
+    }
+    return 0;
 }
 
 /* ---- backend: compute dispatch ------------------------------------------- */
@@ -831,7 +1335,7 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
                         firstInstance, index_data, index_type); } while (0)
 
     if (!p)
-        return VK_ERROR_INITIALIZATION_FAILED;
+        GFX_CPU();   /* cpu_draw replays a deferred pass clear before erroring */
 
     /* ---- static eligibility gate (pipeline + draw state) ---- */
     if (p->bind_point != VK_PIPELINE_BIND_POINT_GRAPHICS)  GFX_CPU();
@@ -904,22 +1408,13 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
     nverts = ntris * 3u;
     if (nverts > VKCLIENT_MAX_VERTS) GFX_CPU();
 
-    /* ---- lazily generate + compile + upload the two kernels ---- */
-    gp = gpu_prepare_gfx(p);
-    if (!gp || !gp->gfx || gp->cpu_fallback || gp->handle < 0)
-        GFX_CPU();
-
-    /* an indexed draw re-bases vertices to 0..n-1 in the staged stream, so a VS
-     * that reads gl_VertexID would see the wrong index; decline it (the CPU path
-     * resolves index_data faithfully). */
-    if (index_data && gp->glayout.uses_vertex_id)
-        GFX_CPU();
-
     /* ---- viewport + scissor -> the kernel's integer clip rect ----
      * The kernel clamps its bbox to the render target and (when enabled) to
      * uScissor, but NOT to a viewport sub-rect, so uScissor carries the
      * intersection of the viewport and the user scissor to reproduce the CPU's
-     * clamp.  A full-target rect disables the kernel scissor (fast path). */
+     * clamp.  A full-target rect disables the kernel scissor (fast path).
+     * Computed before either prepare because the fullscreen route's coverage
+     * proof depends on it. */
     vp = dc->has_vp ? dc->vp
                     : (VkViewport){ 0.0f, 0.0f, (float)rt_w, (float)rt_h, 0.0f, 1.0f };
     lox = vp.x;               loy = vp.y;
@@ -938,12 +1433,127 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
     cx1 = (int)ceilf(hix);  if (cx1 > (int)rt_w) cx1 = (int)rt_w;
     cy1 = (int)ceilf(hiy);  if (cy1 > (int)rt_h) cy1 = (int)rt_h;
     if (cx1 <= cx0 || cy1 <= cy0)
-        return VK_SUCCESS;   /* empty clip rect: the CPU also draws nothing */
+        GFX_CPU();   /* empty clip: CPU draws nothing too, but its replay of a
+                      * deferred pass clear (vk_clear_deferred) must still run */
     if (cx0 <= 0 && cy0 <= 0 && cx1 >= (int)rt_w && cy1 >= (int)rt_h) {
         scx = scy = scw = sch = 0;   /* covers the target: disable kernel scissor */
     } else {
         scx = cx0; scy = cy0; scw = cx1 - cx0; sch = cy1 - cy0;
     }
+
+    gp = gpu_pipeline_get(p);
+    if (!gp)
+        GFX_CPU();
+
+    /* ---- fullscreen (pixel-parallel compute, geom_kind 0) route ----------
+     * The portablegl twin of pgl_g3d_shader.c's fullscreen branch: when the FS
+     * output is a pure function of gl_FragCoord.xy (gfx_fs_gate) AND this draw
+     * provably rasterises every pixel of the render target with no depth test,
+     * no blend and no culling (gfx_fs_coverage), the whole draw collapses to ONE
+     * compute kernel with one invocation per pixel.  That is the route the
+     * OpenGL tuner takes on Adreno, and it removes both the fixed per-triangle
+     * raster tax and the ~5.5x body penalty of the cooperative
+     * one-workgroup-per-triangle shape the textured FS otherwise forces.
+     *
+     * Any decline (gate, coverage, compile, upload, texture, uniform, daemon)
+     * simply falls through to the two-pass rasterizer below, so this can only
+     * ever add speed, never change pixels. */
+    if (depth_on == 0 && blend_mode == 0u &&
+        p->cull_mode == VK_CULL_MODE_NONE &&
+        scx == 0 && scy == 0 && scw == 0 && sch == 0 &&
+        gfx_fs_gate(p, gp)) {
+        uint64_t ckey = gfx_fs_cov_key(p, dc, &vp, nverts, firstVertex,
+                                       firstInstance, index_data, rt_w, rt_h);
+        int cov = 0;
+        if (ckey != 0) {
+            if (gp->cov_valid && gp->cov_key == ckey) {
+                cov = gp->cov_ok;
+            } else {
+                cov = gfx_fs_coverage(p, dc, &vp, nverts, firstVertex,
+                                      firstInstance, index_data, rt_w, rt_h);
+                gp->cov_valid = 1;
+                gp->cov_key   = ckey;
+                gp->cov_ok    = cov;
+                if (!cov)
+                    fprintf(stderr, "vulkan-gpu: fullscreen coverage NOT proven "
+                                    "(nverts=%u target=%ux%u): using the geom route\n",
+                            nverts, rt_w, rt_h);
+            }
+        }
+        if (cov) {
+            gpu_build_fs(p, gp);
+            if (gp->fs_ok && gfx_resolve_tex(dc, &gp->fslayout, tex, &ntex) == 0) {
+                uint32_t fs_unif_n = gp->fs_dwords;
+                uint32_t *fs_unif = NULL;
+                int pack_ok = 1;
+                if (fs_unif_n > 0u) {
+                    uint32_t v4[4];
+                    fs_unif = (uint32_t *)calloc(fs_unif_n, sizeof(uint32_t));
+                    if (!fs_unif) {
+                        pack_ok = 0;
+                    } else {
+                        /* uViewportWH is the CANVAS extent, not the logical one:
+                         * the daemon derives its grid from the padded canvas width
+                         * and the kernel guards on these bounds, so the padding
+                         * columns are written too and nothing outside is. */
+                        v4[0] = gfx_f2u((float)canvas_w);
+                        v4[1] = gfx_f2u((float)rt_h);
+                        gfx_pack(gp->fs_bindings, gp->nfs_bindings, 0, fs_unif,
+                                 "uViewportWH", v4, 2);
+                        v4[0] = canvas_w;
+                        gfx_pack(gp->fs_bindings, gp->nfs_bindings, 0, fs_unif,
+                                 "uFbStride", v4, 1);
+                        v4[0] = fbswz;
+                        gfx_pack(gp->fs_bindings, gp->nfs_bindings, 0, fs_unif,
+                                 "uFbSwizzle", v4, 1);
+                        if (gfx_pack_flat(dc, &gp->fslayout, gp->fs_bindings,
+                                          gp->nfs_bindings, 0, fs_unif) != 0)
+                            pack_ok = 0;
+                    }
+                }
+                if (pack_ok) {
+                    /* The daemon ignores the geometry request entirely for
+                     * is_geom == 0 (only nverts / pos.w == nverts are validated
+                     * upstream), so a 1-float dummy stream carries the real vertex
+                     * count and nothing else. */
+                    float *fs_attr = (float *)vk_gfx_attr_stage(nverts, 1u);
+                    if (fs_attr) {
+                        /* first_frame = 1: skip the host->canvas staging.  Safe
+                         * because the gate proved there is no discard and the
+                         * kernel writes every canvas pixel, so no stale canvas
+                         * content can survive. */
+                        rc = vk_gfx_draw(gp->fs_handle, fb_host, rt_w, rt_h, fb_stride,
+                                         (cim->mem && cim->mem->gfx_shm > 0) ? cim->mem->gfx_shm : 0,
+                                         fs_attr, nverts, 1u,
+                                         fs_unif, fs_unif_n,
+                                         1 /*first_frame*/, 0u, 1.0f,
+                                         ntex ? tex : NULL, ntex);
+                        free(fs_unif);
+                        if (rc == VKCLIENT_OK)
+                            return VK_SUCCESS;
+                        fprintf(stderr, "vulkan-gpu: fullscreen draw rc=%d (handle=%d "
+                                        "nverts=%u unif=%u tex=%u): replaying on the CPU\n",
+                                (int)rc, (int)gp->fs_handle, nverts, fs_unif_n, ntex);
+                        return cpu_draw(cb, dc, vertexCount, firstVertex,
+                                        instanceCount, firstInstance,
+                                        index_data, index_type);
+                    }
+                }
+                free(fs_unif);
+            }
+        }
+    }
+
+    /* ---- lazily generate + compile + upload the two geom kernels ---- */
+    gpu_build_geom(p, gp);
+    if (!gp->gfx || gp->handle < 0)
+        GFX_CPU();
+
+    /* an indexed draw re-bases vertices to 0..n-1 in the staged stream, so a VS
+     * that reads gl_VertexID would see the wrong index; decline it (the CPU path
+     * resolves index_data faithfully). */
+    if (index_data && gp->glayout.uses_vertex_id)
+        GFX_CPU();
 
     /* ---- clear / first_frame decision ---- */
     if (depth_on) {
@@ -966,6 +1576,23 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
                              ((uint32_t)g8 << 8)  |  (uint32_t)r8)
                           : (((uint32_t)a8 << 24) | ((uint32_t)r8 << 16) |
                              ((uint32_t)g8 << 8)  |  (uint32_t)b8);
+    } else if (dc->gfx_first_draw && dc->gfx_color_clear) {
+        /* Depth-off first draw of a colour-CLEAR pass: the executor defers the
+         * host clear of a colour-only pass into this fill (gfx_can_defer_clear),
+         * so the daemon GPU-clears the canvas to the pass's clear colour rather
+         * than staging host pixels that were never written.  When the host clear
+         * DID run (a depth attachment kept the pass non-deferrable), re-clearing
+         * to the identical value changes no pixel.  The private z canvas fill is
+         * irrelevant here: the kernel runs with uDepthFunc off. */
+        uint8_t r8 = gfx_u8(dc->gfx_clear_color[0]);
+        uint8_t g8 = gfx_u8(dc->gfx_clear_color[1]);
+        uint8_t b8 = gfx_u8(dc->gfx_clear_color[2]);
+        uint8_t a8 = gfx_u8(dc->gfx_clear_color[3]);
+        first_frame = 1;
+        clear_rgba = bgra ? (((uint32_t)a8 << 24) | ((uint32_t)b8 << 16) |
+                             ((uint32_t)g8 << 8)  | (uint32_t)r8)
+                          : (((uint32_t)a8 << 24) | ((uint32_t)r8 << 16) |
+                             ((uint32_t)g8 << 8)  | (uint32_t)b8);
     }
 
     /* ---- gather directly into the persistent GPU attribute canvas ----
@@ -1087,52 +1714,12 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
         }
     }
     /* ---- resolve the FS combined-image samplers into TMU textures ----
-     * The daemon binds tex[i] to the kernel's a6xx texture_index i, and ir3
-     * numbers texture_index DENSELY in sampler declaration order (num_samp ==
-     * the count, so the first sampler is always index 0 regardless of its
-     * Vulkan descriptor binding).  The tex[] staging slot must therefore be the
-     * dense sampler index j, NOT the raw Vulkan binding: a font sampler declared
-     * at binding 1 still samples texture_index 0, and staging it at tex[1] would
-     * leave tex[0] empty -- vkclient binds a contiguous run from unit 0, so it
-     * would bind nothing and the daemon declines the draw (num_tex=0).  The
-     * Vulkan (set,binding) is used only to LOOK UP the descriptor below. */
-    memset(tex, 0, sizeof(tex));
-    for (j = 0; j < (uint32_t)gp->glayout.num_samplers; j++) {
-        uint32_t bset = gp->glayout.sampler_set[j];
-        uint32_t bbind = gp->glayout.sampler_binding[j];
-        vk_image_view *iv = NULL;
-        vk_sampler *smp = NULL;
-        vk_image *tim;
-        void *th;
-        uint32_t tbpp, tpitch;
-        if (j >= VKCLIENT_MAX_TEX)
-            GFX_CPU();
-        /* the FS samples this unit, so it MUST be bound: decline rather than let
-         * the kernel read an unbound TMU (the daemon declines that too). */
-        if (gpu_find_sampler(dc, bset, bbind, &iv, &smp) != 0 || !iv || !iv->image)
-            GFX_CPU();
-        tim = iv->image;
-        if (tim->format != VK_FORMAT_R8G8B8A8_UNORM &&
-            tim->format != VK_FORMAT_R8G8B8A8_SRGB)
-            GFX_CPU();   /* only tightly packed RGBA8 tiles into the TMU layout */
-        th = vk_image_ptr(tim);
-        tbpp = tim->bpp ? tim->bpp : vk_format_bpp(tim->format);
-        tpitch = tim->row_pitch ? tim->row_pitch : tbpp * tim->extent.width;
-        if (!th || tbpp != 4u || tpitch != tim->extent.width * 4u ||
-            tim->extent.width == 0 || tim->extent.height == 0)
-            GFX_CPU();
-        tex[j].host   = th;
-        tex[j].w      = tim->extent.width;
-        tex[j].h      = tim->extent.height;
-        tex[j].linear = (smp && (smp->mag == VK_FILTER_LINEAR ||
-                                 smp->min_f == VK_FILTER_LINEAR)) ? 1 : 0;
-        /* Content generation of the image backing: vkclient keys its tiled-texture
-         * cache on it, so an unchanged sampled image is not reconverted per draw.
-         * th is non-NULL here, which implies tim->mem is non-NULL. */
-        tex[j].version = tim->mem ? tim->mem->content_version : 0u;
-        if (j + 1u > ntex)
-            ntex = j + 1u;
-    }
+     * Shared with the fullscreen route (gfx_resolve_tex): the staging slot is the
+     * DENSE a6xx texture_index, and a unit the kernel samples but the draw left
+     * unbound declines to the CPU rather than letting the daemon read an
+     * unbound TMU. */
+    if (gfx_resolve_tex(dc, &gp->glayout, tex, &ntex) != 0)
+        GFX_CPU();
 
     /* ---- pack the per-draw uniform blob [xform | raster] ---- */
     num_unif = gp->xf_dwords + gp->rs_dwords;
@@ -1178,35 +1765,16 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
         gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uFbSwizzle", v4, 1);
         /* user UBO / push-constant members (flattened by the transpiler): read
          * each from its bound host buffer / the push snapshot and write it into
-         * BOTH stage regions by name (a name only one stage reflects lands there;
-         * the other region's gfx_pack is a no-op).  A member dead-stripped from
-         * both stages needs no value; a reflected one whose source is missing
-         * declines to the CPU rather than feeding the kernel garbage. */
-        for (j = 0; j < (uint32_t)gp->glayout.num_flat; j++) {
-            const spirv_glsl_flat *fl = &gp->glayout.flat[j];
-            const uint8_t *src = NULL;
-            uint32_t vals[16];
-            if (fl->comps > 16u)
-                GFX_CPU();
-            if (!gfx_reflected(gp->xf_bindings, gp->nxf_bindings, fl->name) &&
-                !gfx_reflected(gp->rs_bindings, gp->nrs_bindings, fl->name))
-                continue;   /* dead-stripped everywhere: no value required */
-            if (fl->is_push) {
-                if (dc->push && fl->offset + fl->comps * 4u <= dc->push_size)
-                    src = dc->push + fl->offset;
-            } else {
-                void *uh = NULL;
-                size_t usz = 0;
-                if (gpu_find_ubo(dc, fl->set, fl->binding, &uh, &usz) == 0 &&
-                    fl->offset + fl->comps * 4u <= usz)
-                    src = (const uint8_t *)uh + fl->offset;
-            }
-            if (!src)
-                GFX_CPU();   /* reflected but unresolvable: the CPU replay is correct */
-            memcpy(vals, src, (size_t)fl->comps * 4u);
-            gfx_pack(gp->xf_bindings, gp->nxf_bindings, 0, unif, fl->name, vals, fl->comps);
-            gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, fl->name, vals, fl->comps);
-        }
+         * the stage region that reflects it (a name only one stage reflects lands
+         * there and the other call skips it).  A member dead-stripped from both
+         * stages needs no value; a reflected one whose source is missing declines
+         * to the CPU rather than feeding the kernel garbage. */
+        if (gfx_pack_flat(dc, &gp->glayout, gp->xf_bindings, gp->nxf_bindings,
+                          0, unif) != 0)
+            GFX_CPU();
+        if (gfx_pack_flat(dc, &gp->glayout, gp->rs_bindings, gp->nrs_bindings,
+                          rb, unif) != 0)
+            GFX_CPU();
     }
 
     /* ---- dispatch the two passes over the g2dd PGL verbs ---- */
@@ -1239,9 +1807,12 @@ static void gpu_pipeline_free(vk_pipeline *p)
     if (gp) {
         if (gp->handle >= 0)
             vk_program_free(gp->handle);
+        if (gp->fs_handle >= 0)
+            vk_program_free(gp->fs_handle);
         free(gp->bindings);
         free(gp->xf_bindings);
         free(gp->rs_bindings);
+        free(gp->fs_bindings);
         free(gp);
     }
     p->backend_data = NULL;
@@ -1249,12 +1820,12 @@ static void gpu_pipeline_free(vk_pipeline *p)
 
 /* ---- backend: did this pipeline really run on the GPU? ------------------- */
 
-/* gpu_prepare()/gpu_prepare_gfx() run lazily on a pipeline's first launch, so
- * this answers 0 until then; afterwards it reports whether the transpiler
- * accepted the pipeline (cpu_fallback clear) or declined it to the CPU
- * interpreter.  vkGetPipelineGpuActiveEWOK() exposes it to apps, which need a
- * truthful renderer label: VkPhysicalDeviceProperties::deviceType only says a
- * GPU back-end exists, not that this pipeline's shaders were accepted. */
+/* gpu_prepare()/gpu_build_geom()/gpu_build_fs() run lazily on a pipeline's first
+ * launch, so this answers 0 until then; afterwards it reports whether the
+ * transpiler accepted the pipeline or declined it to the CPU interpreter.
+ * vkGetPipelineGpuActiveEWOK() exposes it to apps, which need a truthful
+ * renderer label: VkPhysicalDeviceProperties::deviceType only says a GPU
+ * back-end exists, not that this pipeline's shaders were accepted. */
 static int gpu_pipeline_hw_active(vk_pipeline *p)
 {
     gpu_pipeline *gp;
@@ -1262,7 +1833,21 @@ static int gpu_pipeline_hw_active(vk_pipeline *p)
     if (!p)
         return 0;
     gp = (gpu_pipeline *)p->backend_data;
-    return gp && gp->prepared && !gp->cpu_fallback;
+    if (!gp)
+        return 0;
+    /* Compute: gpu_prepare ran and did not decline.  Graphics: either lazily
+     * built program reached the daemon -- the two-pass geom pair or the
+     * fullscreen compute kernel.  The two graphics builders deliberately do NOT
+     * set `prepared` (that flag belongs to the compute prepare, whose decline
+     * latches cpu_fallback), so they must be reported here or a GPU-rendered
+     * graphics pipeline would answer 0. */
+    if (gp->prepared && !gp->cpu_fallback)
+        return 1;
+    if (gp->gfx && gp->handle >= 0)
+        return 1;
+    if (gp->fs_ok && gp->fs_handle >= 0)
+        return 1;
+    return 0;
 }
 
 /* ---- the vtable ---------------------------------------------------------- */

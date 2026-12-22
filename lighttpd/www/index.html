@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EwokOS — Web Console</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<div class="desktop">
+
+  <div class="taskbar">
+    <span class="startbtn">EwokOS</span>
+    <span class="task">lighttpd — /www</span>
+    <span class="menu">Web Console</span>
+    <span class="menu">Apps</span>
+    <span class="spacer"></span>
+    <span class="badge" id="proto">HTTP</span>
+    <span class="clock" id="clock">--:--:--</span>
+    <span class="hint">served by lighttpd · TLS by wolfSSL</span>
+  </div>
+
+  <div class="window">
+    <div class="titlebar">
+      <span class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></span>
+      <span class="title">Welcome — lighttpd on EwokOS</span>
+      <span class="spacer"></span>
+      <span class="meta">/www/index.html</span>
+    </div>
+    <div class="winbody">
+      <div class="statusline"><span class="lamp"></span><h1>It works!</h1></div>
+      <p class="tagline">The web server is up and serving this desktop. Launch a tool below.</p>
+      <table class="specs">
+        <tr><td class="k">Web server</td><td class="v">lighttpd/1.4.85 (static build)</td></tr>
+        <tr><td class="k">TLS</td><td class="v">wolfSSL — HTTPS on :443</td></tr>
+        <tr><td class="k">Event loop</td><td class="v">select(2) backend</td></tr>
+        <tr><td class="k">Platform</td><td class="v">EwokOS microkernel · aarch64/virt</td></tr>
+        <tr><td class="k">Document root</td><td class="v">/www</td></tr>
+      </table>
+    </div>
+  </div>
+
+  <div class="launchhead">Applications</div>
+  <div class="tiles">
+    <a class="tile" href="/cgi-bin/sysinfo.cgi">
+      <span class="icon i-sys">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M8 21h8M12 17v4"/><path d="M6 11h3l1.5-3 2.5 6 1.5-3h3.5"/></svg>
+      </span>
+      <span class="name">System Info</span>
+      <span class="desc">CPU · memory · uptime<br>console layout · 1s refresh</span>
+    </a>
+    <a class="tile" href="/cgi-bin/top.cgi">
+      <span class="icon i-top">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13"/><path d="M3.5 6h.01M3.5 12h.01M3.5 18h.01"/></svg>
+      </span>
+      <span class="name">Processes</span>
+      <span class="desc">Load-sorted process view<br>console layout · 2s refresh</span>
+    </a>
+    <a class="tile" href="/cgi-bin/svcinfo.cgi">
+      <span class="icon i-svc">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/></svg>
+      </span>
+      <span class="name">Syscall Counters</span>
+      <span class="desc">Kernel service stats<br>console layout · 1s refresh</span>
+    </a>
+    <a class="tile" href="/server-status">
+      <span class="icon i-stat">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21a9 9 0 1 1 9-9"/><path d="M12 12l4.5-4.5"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/></svg>
+      </span>
+      <span class="name">Server Status</span>
+      <span class="desc">mod_status requests<br>and traffic</span>
+    </a>
+    <a class="tile" href="/term.html">
+      <span class="icon i-term">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M6.5 9l3 3-3 3M12.5 15h5"/></svg>
+      </span>
+      <span class="name">Terminal</span>
+      <span class="desc">Browser console<br>login · live shell</span>
+    </a>
+  </div>
+
+</div>
+
+<script>
+  /* Live clock + protocol badge (host browsers). Static fallbacks above
+   * keep the page intact where JS does not run (e.g. xBrowser). */
+  (function () {
+    var clock = document.getElementById('clock');
+    var proto = document.getElementById('proto');
+    if (proto && location.protocol === 'https:') {
+      proto.textContent = 'HTTPS · TLS';
+      proto.className = 'badge tls';
+    }
+    function pad(n) { return n < 10 ? '0' + n : '' + n; }
+    function tick() {
+      var d = new Date();
+      if (clock) clock.textContent = pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+    }
+    tick();
+    setInterval(tick, 1000);
+  })();
+</script>
+</body>
+</html>

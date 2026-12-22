@@ -3,6 +3,14 @@
  */
 #include "internal.h"
 
+/* M0 graphs have no memcpy/memset nodes, so an open capture anywhere in the
+ * context makes these operations unrepresentable (NVIDIA refuses likewise). */
+static CUresult mem_capture_guard(CUcontext ctx)
+{
+    return kuda_ctx_capturing(ctx) ? KUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED
+                                   : KUDA_SUCCESS;
+}
+
 CUresult kuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize)
 {
     CUcontext ctx;
@@ -44,6 +52,9 @@ CUresult kuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, size_t Byte
         return r;
     if (!dstDevice || !srcHost)
         return KUDA_ERROR_INVALID_VALUE;
+    r = mem_capture_guard(ctx);
+    if (r)
+        return r;
     return ctx->be->memcpy_h2d(ctx, dstDevice, srcHost, ByteCount);
 }
 
@@ -55,6 +66,9 @@ CUresult kuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice, size_t ByteCount)
         return r;
     if (!dstHost || !srcDevice)
         return KUDA_ERROR_INVALID_VALUE;
+    r = mem_capture_guard(ctx);
+    if (r)
+        return r;
     return ctx->be->memcpy_d2h(ctx, dstHost, srcDevice, ByteCount);
 }
 
@@ -66,6 +80,9 @@ CUresult kuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t By
         return r;
     if (!dstDevice || !srcDevice)
         return KUDA_ERROR_INVALID_VALUE;
+    r = mem_capture_guard(ctx);
+    if (r)
+        return r;
     return ctx->be->memcpy_d2d(ctx, dstDevice, srcDevice, ByteCount);
 }
 
@@ -77,6 +94,9 @@ CUresult kuMemsetD8_v2(CUdeviceptr dstDevice, unsigned char uc, size_t N)
         return r;
     if (!dstDevice)
         return KUDA_ERROR_INVALID_VALUE;
+    r = mem_capture_guard(ctx);
+    if (r)
+        return r;
     return ctx->be->memset_d8(ctx, dstDevice, uc, N);
 }
 
@@ -88,5 +108,8 @@ CUresult kuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui, size_t N)
         return r;
     if (!dstDevice)
         return KUDA_ERROR_INVALID_VALUE;
+    r = mem_capture_guard(ctx);
+    if (r)
+        return r;
     return ctx->be->memset_d32(ctx, dstDevice, ui, N);
 }
