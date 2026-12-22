@@ -11,8 +11,11 @@
 #                   之後使用，並在提交說明裡寫明；這次沒有中止時會拒絕
 #   --keep-env      不清掉引擎會讀的 LLM_* 環境變數（見下面）；結果會註明，不能和 --update 合用
 #   --image <路徑>  自我測試用的核心檔：目錄（預設 projects/kuda/cubin）、ops.cubin 或 ops.fatbin
-#   --image-strict  嚴格模式：核心檔裡沒有的核心就是沒有（不補齊；也會清掉繼承來的
-#                   KUDA_SIM_FILL_TWINS）。預設是補齊模式，見下面的說明
+#                   （預設的描述表模式不讀它，見下面的說明）
+#   --image-fill    補齊模式：讀核心檔，核心檔缺少、但有 C 對應版本的核心補上（見下面的說明）
+#   --image-strict  嚴格模式：讀核心檔，核心檔裡沒有的核心就是沒有（不補齊；也會清掉繼承來的
+#                   KUDA_SIM_FILL_TWINS）
+#                   兩者都不加是描述表模式（預設）；--image-fill 與 --image-strict 只能選一個
 #   --tree <目錄>   拿另一份 projects 檢出（例如同一個上游 commit 的乾淨上游樹）來建置與
 #                   執行，用這裡的主機腳本與模擬接合層，和這裡的基準比對；用來分辨新的
 #                   失敗項目是上游在這台主機上的差異，還是 fork 的退步（不能和 --update 合用）
@@ -56,13 +59,25 @@
 #   它們會改變自我測試實際執行的內容。執行前會掃描受測那份樹的 llm/libs 與 llm/bin 原始碼
 #   裡的 getenv("LLM_...")，清掉其中有設定的變數，並用一行「注意」列出來；--keep-env 保留它們。
 #
-# 補齊模式（預設）：執行 llm 時設 KUDA_SIM_FILL_TWINS=1。上游提交的預建核心檔
-# （kuda/cubin/ops.cubin，sm_87）常常比 ops/sim_kernels.c 的 C 對應版本舊，缺少最新的
-# 核心；主機的模擬接合層（kuda/backends/sim_host/sim_image_host.c）在這個模式下會把
-# 核心檔缺少、但有 C 對應版本的核心補進模組的核心表（上限 64 個，KUDA_MAX_KERNELS），
-# 參數版面和核心本身對描述表模組的做法相同。腳本會列出核心檔缺少的核心。
-# 只有主機接合層有補齊模式：設了 HOST_SIM_IMAGE=bsp（targets.sh 改用機器 BSP 的 image.c）時沒有作用（會提示）。
-# 基準檔會記錄產生它的模式。
+# 三種模式（基準檔會記錄產生它的模式）：
+# 描述表模式 ops（預設）：執行 llm 時設 LLM_SIM_OPS=1。引擎不讀核心檔，改載入
+#   ops/sim_kernels.c 的 C 描述表（kuda_sim_module_ops），也就是上游
+#   llm/scripts/run_sim_selftest.sh 在 LLM_SIM_OPS=1 時的做法。模擬器只執行得了有 C 對應
+#   版本的核心；上游提交的預建核心檔（kuda/cubin/ops.cubin，sm_87）可能缺少最新的核心，
+#   也可能含有沒有 C 對應版本的核心（引擎找得到它、啟動時模擬器卻找不到，自我測試就中止）。
+#   描述表模式兩種情況都不會發生，引擎看到的核心就是模擬器跑得動的核心。上游的自我測試
+#   有幾項只在 LLM_SIM_OPS 設定時才檢查。
+# 補齊模式 fill（--image-fill）：讀核心檔，執行 llm 時設 KUDA_SIM_FILL_TWINS=1。主機的模擬
+#   接合層（kuda/backends/sim_host/sim_image_host.c）在這個模式下會把核心檔缺少、但有 C
+#   對應版本的核心補進模組的核心表（上限 KUDA_MAX_KERNELS，上游 kuda/libs/kuda/src/internal.h），
+#   參數版面和核心本身對描述表模組的做法相同。腳本會列出核心檔缺少的核心。
+#   另外設 KUDA_SIM_DROP_UNTWINNED=1：核心檔裡有、但沒有 C 對應版本的核心（模擬器跑不動，
+#   留著的話第一次發射就會讓自我測試中止）從模組拿掉，引擎改走缺少這個核心時的退路；
+#   腳本會列出這些核心，它們在這個模式下沒有被檢查到。
+#   模擬自我測試裡只有這個模式讓引擎對著上游提交的核心檔查核心名稱與參數版面。
+#   只有主機接合層有補齊模式：設了 HOST_SIM_IMAGE=bsp（targets.sh 改用機器 BSP 的 image.c）
+#   時沒有作用（會提示）。
+# 嚴格模式 strict（--image-strict）：讀核心檔，不補齊。
 #
 # 基準檔格式（--update 產生；# 開頭是註解）：
 #   passed <N>                通過項數
@@ -76,8 +91,8 @@
 #
 # 環境變數：CC（預設 cc）、HOST_OPT（預設 -O2）、CFLAGS_EXTRA、EWOKOS_SYS、
 #           OUT_DIR（建置與執行的目錄，預設 projects/llm/build/selftest_sim）、
-#           KUDA_SIM_FILL_TWINS（由這支腳本設定：補齊模式 1，--image-strict 時清掉）、
-#           LLM_*（執行 llm 前清掉，見上面；--keep-env 保留）。
+#           KUDA_SIM_FILL_TWINS、KUDA_SIM_DROP_UNTWINNED（由這支腳本設定：補齊模式 1，其他模式清掉）、
+#           LLM_*（執行 llm 前清掉，見上面；--keep-env 保留；描述表模式另外設 LLM_SIM_OPS=1）。
 # 自我測試會在目前目錄寫暫存的 GGUF，所以一律在 $OUT_DIR/run 裡執行，不會寫進程式碼庫。
 
 set -u
@@ -173,7 +188,7 @@ EOF_LOG
         SFAIL=$((SFAIL + 1)); echo "  失敗  --update 在基準開頭記錄模式與補上的核心"; sed 's/^/        /' "$W/out" "$W/b2" 2>/dev/null
     fi
     mutate full '/^== famB/ { print "kuda sim: KUDA_SIM_FILL_TWINS=1: not filled (kernel table full or invalid twin descriptor): k_late"; print "llm: famB needs kernel k_late, absent from ops.cubin"; print "load failed: llm_selftest_famB.gguf"; exit } { print }'
-    run 1 "核心表已滿、補不上而載入失敗：說明原因" "$W/full.log" "64 格"
+    run 1 "核心表已滿、補不上而載入失敗：說明原因" "$W/full.log" "格（KUDA_MAX_KERNELS"
     mutate absent '/^== famB/ { print "llm: famB needs kernel k_gone, absent from ops.cubin"; print "load failed: llm_selftest_famB.gguf"; exit } { print }'
     run 1 "缺少沒有 C 對應版本的核心而載入失敗" "$W/absent.log" "k_gone"
     OUT_DIR="$W/o" sh "$HOST_DIR/selftest_sim.sh" --tree "$W" --update > "$W/out" 2>&1
@@ -246,6 +261,8 @@ EOF_LOG
     check "--accept-abort 不和 --update 一起用（結束碼 2）" eval '[ "$rc" = 2 ]'
     st --update --keep-env --baseline "$W/bc" --log "$W/base.log"
     check "--keep-env 不能和 --update 一起用（結束碼 2）" eval '[ "$rc" = 2 ]'
+    st --image-fill --image-strict --baseline "$W/baseline" --log "$W/base.log"
+    check "--image-fill 與 --image-strict 只能選一個（結束碼 2）" eval '[ "$rc" = 2 ]'
     st --keep-env --baseline "$W/baseline" --log "$W/base.log"
     check "--keep-env 的比對結果會註明" eval '[ "$rc" = 0 ] && grep -q "^結果：通過（沒有退步；--keep-env" "$W/out"'
     printf 'abort a\nabort b\n' >> "$W/bc"
@@ -264,7 +281,7 @@ IMAGE=$HOST_KUDA/cubin
 IMAGE_SET=0
 BASELINE=$HOST_DIR/selftest_sim.baseline
 LOG=
-FILL=1
+SIMMODE=
 TREE=
 ACCEPT_ABORT=0
 KEEP_ENV=0
@@ -273,7 +290,14 @@ while [ $# -gt 0 ]; do
         --update) UPDATE=1 ;;
         --accept-abort) ACCEPT_ABORT=1 ;;
         --keep-env) KEEP_ENV=1 ;;
-        --image-strict) FILL=0 ;;
+        --image-fill|--image-strict)
+            _m=${1#--image-}
+            if [ -n "$SIMMODE" ] && [ "$SIMMODE" != "$_m" ]; then
+                echo "selftest_sim：--image-fill 與 --image-strict 只能選一個" >&2
+                exit 2
+            fi
+            SIMMODE=$_m
+            ;;
         --image|--baseline|--log|--tree)
             if [ $# -lt 2 ] || [ -z "$2" ]; then
                 echo "selftest_sim：$1 後面要接一個路徑" >&2
@@ -300,6 +324,16 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+SIMMODE=${SIMMODE:-ops}
+case $SIMMODE in
+    fill) MODE_ARG=" --image-fill" ;;
+    strict) MODE_ARG=" --image-strict" ;;
+    *) MODE_ARG= ;;
+esac
+# Kernel table size of the module (upstream internal.h), for the messages.
+KMAX=$(sed -n 's/^#define[ \t]*KUDA_MAX_KERNELS[ \t]*\([0-9][0-9]*\).*/\1/p' \
+    "$HOST_KUDA/libs/kuda/src/internal.h" 2>/dev/null | head -n 1)
+KMAX=${KMAX:-?}
 if [ "$ACCEPT_ABORT" = 1 ] && [ "$UPDATE" = 0 ]; then
     echo "selftest_sim：--accept-abort 只能和 --update 一起用（sh $HOST_DIR/selftest_sim.sh --update --accept-abort）" >&2
     exit 2
@@ -342,7 +376,8 @@ if [ -n "$TREE" ]; then
     done
     cp "$HOST_KUDA/backends/sim_host/sim_image_host.c" "$TW/kuda/backends/sim_host/" || exit 2
     set -- --baseline "$BASELINE"
-    [ "$FILL" = 1 ] || set -- "$@" --image-strict
+    # shellcheck disable=SC2086
+    [ -z "$MODE_ARG" ] || set -- "$@" $MODE_ARG
     [ "$KEEP_ENV" = 0 ] || set -- "$@" --keep-env
     [ "$IMAGE_SET" = 0 ] || set -- "$@" --image "$(cd "$(dirname "$IMAGE")" && pwd)/$(basename "$IMAGE")"
     SELFTEST_SIM_TREE_RUN=1 OUT_DIR=$OUT_DIR/tree_out EWOKOS_SYS=$HOST_SYS \
@@ -354,12 +389,20 @@ fi
 
 # The fill mode lives in the host glue only; targets.sh links the machine BSP
 # parser instead only when HOST_SIM_IMAGE=bsp asks for it (HOST_SIM_IMAGE_KIND).
+# The descriptor mode does not parse an image at all (LLM_SIM_OPS=1 makes the
+# engine load kuda_sim_module_ops), so the parser does not matter there.
 GLUE=0
 [ "${HOST_SIM_IMAGE_KIND:-}" = glue ] && GLUE=1
-if [ "$FILL" = 1 ] && [ "$GLUE" = 1 ]; then
+FILL=0
+if [ "$SIMMODE" = ops ]; then
+    MODE=ops
+    MODE_NOTE="ops（描述表模式：LLM_SIM_OPS=1，引擎載入 ops/sim_kernels.c 的 C 對應版本，不讀核心檔）"
+elif [ "$SIMMODE" = fill ] && [ "$GLUE" = 1 ]; then
+    FILL=1
     MODE=fill
-    MODE_NOTE="fill（補齊模式：KUDA_SIM_FILL_TWINS=1）"
-elif [ "$FILL" = 1 ]; then
+    MODE_NOTE="fill（補齊模式：KUDA_SIM_FILL_TWINS=1、KUDA_SIM_DROP_UNTWINNED=1）"
+elif [ "$SIMMODE" = fill ]; then
+    FILL=1
     MODE=strict
     MODE_NOTE="strict（HOST_SIM_IMAGE=bsp：用的是機器 BSP 的 image.c，沒有補齊模式）"
 else
@@ -398,11 +441,15 @@ else
         echo "        補齊模式只存在於主機接合層 kuda/backends/sim_host/sim_image_host.c，所以這次等於嚴格模式"
         echo "        （不設 HOST_SIM_IMAGE 就用主機接合層）。"
     fi
-    if [ "$FILL" = 1 ]; then
+    # Fill mode also leaves out the image kernels without a C twin
+    # (KUDA_SIM_DROP_UNTWINNED, sim_image_host.c): the sim cannot run them,
+    # so kept in the module their first launch would stop the selftest.
+    if [ "$FILL" = 1 ] && [ "$GLUE" = 1 ]; then
         KUDA_SIM_FILL_TWINS=1
-        export KUDA_SIM_FILL_TWINS
+        KUDA_SIM_DROP_UNTWINNED=1
+        export KUDA_SIM_FILL_TWINS KUDA_SIM_DROP_UNTWINNED
     else
-        unset KUDA_SIM_FILL_TWINS
+        unset KUDA_SIM_FILL_TWINS KUDA_SIM_DROP_UNTWINNED
     fi
     # LLM_* knobs the engine and the CLI of the tree under test read: derived
     # from their sources (getenv("LLM_...")), never from a fixed list.
@@ -425,6 +472,17 @@ else
     elif [ -n "$ENV_SET" ]; then
         echo "  注意  已清掉這些會改變自我測試內容的環境變數（引擎或命令列程式會讀）：$ENV_SET（要保留請加 --keep-env）"
     fi
+    # Set after the LLM_* sweep above, which would otherwise clear it.  The
+    # image modes always clear it, also with --keep-env: an inherited
+    # LLM_SIM_OPS would make the engine load the descriptor table instead of
+    # the image while the mode line says fill or strict.
+    if [ "$MODE" = ops ]; then
+        LLM_SIM_OPS=1
+        export LLM_SIM_OPS
+    elif [ -n "${LLM_SIM_OPS+1}" ]; then
+        unset LLM_SIM_OPS
+        [ "$KEEP_ENV" = 0 ] || echo "  注意  --keep-env 也不保留 LLM_SIM_OPS：$MODE 模式要讀核心檔（已清掉）"
+    fi
     echo "== 執行 llm --selftest $IMAGE（目錄 $OUT_DIR/run；模式 $MODE_NOTE）"
     mkdir -p "$OUT_DIR/run" || exit 2
     rm -f "$OUT_DIR/run"/llm_selftest_*.gguf
@@ -437,7 +495,8 @@ else
     if [ -s "$OUT_DIR/stderr.log" ]; then
         { echo "---- stderr ----"; cat "$OUT_DIR/stderr.log"; } >> "$LOG"
     fi
-    unset KUDA_SIM_FILL_TWINS
+    unset KUDA_SIM_FILL_TWINS KUDA_SIM_DROP_UNTWINNED
+    [ "$MODE" != ops ] || unset LLM_SIM_OPS
     echo "   輸出存在 $LOG（結束碼 $RC）"
 fi
 [ "$FROM_LOG" = 0 ] || { MODE=unknown; MODE_NOTE="unknown（不明：結果取自 --log 指定的輸出）"; }
@@ -455,12 +514,18 @@ UNFILLED=$(awk '/^kuda sim: KUDA_SIM_FILL_TWINS=1: / {
     n = split($0, seg, ";")
     for (i = 1; i <= n; i++) if (seg[i] ~ /not filled/) { s = seg[i]; sub(/^.*: /, "", s); print s }
     }' "$LOG" | tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')
+DROPPED=$(awk '/^kuda sim: KUDA_SIM_DROP_UNTWINNED=1: / {
+    s = $0; sub(/^.*left out of the module:/, "", s); print s }' "$LOG" \
+    | tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')
 ABSENT=$(sed -n 's/.*needs kernel \([A-Za-z0-9_]*\), absent from.*/\1/p' "$LOG" | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')
 if [ -n "$FILLED" ]; then
     echo "  注意  核心檔缺少這些核心，已用 C 對應版本補上（補齊模式）：$FILLED"
 fi
+if [ -n "$DROPPED" ]; then
+    echo "  注意  核心檔裡有、但沒有 C 對應版本的核心，模擬器跑不動，已從模組拿掉（引擎改走缺少這個核心時的退路，所以這些核心沒有被檢查到）：$DROPPED"
+fi
 if [ -n "$UNFILLED" ]; then
-    echo "  注意  核心檔缺少這些核心，但補不上（核心表已滿：上限 KUDA_MAX_KERNELS＝64，或對應版本的描述不合法）：$UNFILLED"
+    echo "  注意  核心檔缺少這些核心，但補不上（核心表已滿：上限 KUDA_MAX_KERNELS＝$KMAX，或對應版本的描述不合法）：$UNFILLED"
 fi
 
 # ---- 2. 從輸出整理出摘要、區段與失敗項目的鍵 ------------------------------------
@@ -545,12 +610,11 @@ fi
 
 BAD=0
 problem() { BAD=1; echo "  失敗  $1"; }
-STRICT_ARG=$( [ "$MODE" = strict ] && printf ' --image-strict' )
 # Re-arm advice: a completed run is recorded with --update; a run that still
 # aborts (other reason or position) is refused by --update and needs a new
 # reviewed --accept-abort record.
-REARM_RUN="基準要重新審查，再用 --update 重新記錄（sh $HOST_DIR/selftest_sim.sh --update$STRICT_ARG）"
-REARM_ABORT="基準要重新審查：先確認新的中止是上游造成的（例如用 --tree <乾淨的上游檢出> 比對），再用 --update --accept-abort 重新記錄（sh $HOST_DIR/selftest_sim.sh --update --accept-abort$STRICT_ARG）"
+REARM_RUN="基準要重新審查，再用 --update 重新記錄（sh $HOST_DIR/selftest_sim.sh --update$MODE_ARG）"
+REARM_ABORT="基準要重新審查：先確認新的中止是上游造成的（例如用 --tree <乾淨的上游檢出> 比對），再用 --update --accept-abort 重新記錄（sh $HOST_DIR/selftest_sim.sh --update --accept-abort$MODE_ARG）"
 
 # ---- 3. 讀基準（比對時）---------------------------------------------------------
 ABORT_REC=
@@ -626,16 +690,17 @@ if [ "$ACCEPTED" = 0 ] && grep -q 'load failed' "$LOG"; then
         for k in $ABSENT; do
             case " $UNFILLED " in
                 *" $k "*)
-                    echo "        $k：補齊模式也補不上，因為核心檔已經用完模組核心表的 64 格（KUDA_MAX_KERNELS，"
+                    echo "        $k：補齊模式也補不上，因為核心檔已經用完模組核心表的 $KMAX 格（KUDA_MAX_KERNELS，"
                     echo "        上游的 kuda/libs/kuda/src/internal.h）。這不是 fork 的程式造成的；要等上游提高上限"
-                    echo "        或更新核心檔。處理方法見下面「怎麼處理提早中止的自我測試」。"
+                    echo "        或更新核心檔，或改用描述表模式（不加 --image-fill、--image-strict）。"
+                    echo "        處理方法見下面「怎麼處理提早中止的自我測試」。"
                     ;;
                 *)
                     case " $FILLED " in
                         *" $k "*) ;;
                         *)
                             if [ "$MODE" = strict ]; then
-                                echo "        $k：這次是嚴格模式；不加 --image-strict（補齊模式）可以用 C 對應版本補上有對應版本的核心。"
+                                echo "        $k：這次是嚴格模式；改用 --image-fill（補齊模式）或描述表模式（預設）可以用 C 對應版本補上有對應版本的核心。"
                             else
                                 echo "        $k：ops/sim_kernels.c 裡也沒有這個核心的 C 對應版本。"
                             fi
@@ -700,6 +765,7 @@ if [ "$UPDATE" = 1 ]; then
         echo "# 產生時的核心檔：$IMG_NOTE"
         echo "# 產生時的模式：$MODE_NOTE"
         echo "# 核心檔缺少、由 C 對應版本補上的核心：${FILLED:-（無）}"
+        [ "$MODE" != fill ] || echo "# 核心檔裡有、沒有 C 對應版本而從模組拿掉的核心（沒有被檢查到）：${DROPPED:-（無）}"
         echo "# 產生時已清掉引擎與命令列程式會讀的 LLM_* 環境變數。"
         if [ "$ACCEPT_ABORT" = 1 ]; then
             echo "# 這次的自我測試提早中止（沒有摘要行），經人審查後用 --accept-abort 記錄："
@@ -791,7 +857,7 @@ if [ "$BAD" = 0 ]; then
         echo "$FEWER" | sed 's/^/          /'
     fi
     if [ -n "$FIXED" ] || [ -n "$FEWER" ] || { [ -n "$NPASS" ] && [ "$NPASS" -gt "$BPASS" ]; }; then
-        echo "  資訊  結果比基準好；確認無誤後可以用 --update 更新基準：sh $HOST_DIR/selftest_sim.sh --update"
+        echo "  資訊  結果比基準好；確認無誤後可以用 --update 更新基準：sh $HOST_DIR/selftest_sim.sh --update$MODE_ARG"
     fi
     if [ "$ACCEPTED" = 1 ]; then
         echo "已接受的例外：$ABORT_REC"
@@ -808,7 +874,7 @@ elif [ -n "$NEW" ] || [ -n "$GROWN" ] || [ -n "$LESSSEC" ] || { [ -n "$NPASS" ] 
    這些數字是這台主機（CPU、編譯器、最佳化選項）上的結果。先分清楚來源再動基準：
    1. 用同一個上游 commit 的乾淨上游樹（不含 fork 的修改）跑同樣的檢查，例如：
         git -C $HOST_PROJS worktree add <暫存目錄> <上游 commit>
-        sh $HOST_DIR/selftest_sim.sh --tree <暫存目錄>$( [ "$MODE" = strict ] && printf ' --image-strict' )
+        sh $HOST_DIR/selftest_sim.sh --tree <暫存目錄>$MODE_ARG
       （用完用 git -C $HOST_PROJS worktree remove <暫存目錄> 移除）
       乾淨上游樹也出現同樣的失敗鍵 → 是上游的程式在這台主機上的差異，不是 fork 的退步。
    2. 或和 fork 合併上游之前的 HEAD 比：在那個 commit 用同一個編譯器跑一次；合併前沒有、
@@ -817,7 +883,7 @@ elif [ -n "$NEW" ] || [ -n "$GROWN" ] || [ -n "$LESSSEC" ] || { [ -n "$NPASS" ] 
    3. 只有 fork 的樹出現 → fork 的退步，要先修好。
    4. 確認來自上游、而且可以接受之後，用 --update 記錄審查過的新基準（基準檔受版本控制，
       請在提交說明裡寫明原因與上面比對的結果）：
-        sh $HOST_DIR/selftest_sim.sh --update$( [ "$MODE" = strict ] && printf ' --image-strict' )
+        sh $HOST_DIR/selftest_sim.sh --update$MODE_ARG
       --update 只接受有摘要行、沒有 load failed 的結果；提早中止的執行見 --update --accept-abort。
 EOF_TRIAGE
 fi
@@ -825,11 +891,11 @@ if [ -z "${SELFTEST_SIM_TREE_RUN:-}" ] && [ "$ABORT_NEW" = 1 ]; then
     cat <<EOF_ABORT
 == 怎麼處理提早中止的自我測試
    1. 先用同一個上游 commit 的乾淨上游樹確認原因在哪一邊：
-        sh $HOST_DIR/selftest_sim.sh --tree <乾淨的上游檢出>$( [ "$MODE" = strict ] && printf ' --image-strict' )
+        sh $HOST_DIR/selftest_sim.sh --tree <乾淨的上游檢出>$MODE_ARG
       乾淨上游樹也在同一個區段之後、因同樣的原因中止 → 原因在上游；只有 fork 的樹中止 → fork 的退步，要先修好。
    2. 原因在上游時，審查中止前各區段的結果，再把這次的中止記錄成已接受的例外（基準最多一筆），
       並在提交說明裡寫明原因與上面比對的結果：
-        sh $HOST_DIR/selftest_sim.sh --update --accept-abort$( [ "$MODE" = strict ] && printf ' --image-strict' )
+        sh $HOST_DIR/selftest_sim.sh --update --accept-abort$MODE_ARG
       之後同樣原因、同樣位置的中止會通過並印出「已接受的例外：…」；跑完了，或原因、位置改變時
       比對會失敗，提醒重新審查：跑完了用 --update 記錄基準，還是中止就再用 --update --accept-abort。
 EOF_ABORT

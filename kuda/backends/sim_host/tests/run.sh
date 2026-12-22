@@ -1,6 +1,7 @@
 #!/bin/sh
 # run.sh - 主機模擬接合層 kuda/backends/sim_host/sim_image_host.c 的測試
-# （嚴格模式、補齊模式 KUDA_SIM_FILL_TWINS=1、核心表已滿、壞核心檔、卸載再載入）。
+# （嚴格模式、補齊模式 KUDA_SIM_FILL_TWINS=1、拿掉沒有 C 對應版本的核心
+# KUDA_SIM_DROP_UNTWINNED=1、核心表已滿、壞核心檔、卸載再載入）。
 #
 # 用法：sh kuda/backends/sim_host/tests/run.sh
 #   從這支腳本自己的位置找到 projects 目錄，不需要主倉庫的 system/ 目錄。
@@ -17,6 +18,8 @@
 #              補上的核心真的會被啟動）
 #   synthetic  只連結核心與接合層，對應版本表由測試自己提供（填充排列、無效描述、
 #              重複、比空位多的核心），用同樣兩份核心檔
+# 兩個測試程式另外也載入 kuda/cubin 裡的容器檔 ops.fatbin、ops.kfatbin（存在才測）：
+# 核心（module.c）會先依裝置的計算能力拆出 sm_87 那一份，接合層的裝置模型回報 sm_87。
 #
 # 最後一行固定是「sim_image: N passed, M failed」，M 為 0 時結束碼 0，否則 1。
 # 缺少前置條件（核心檔、編譯器）時印出「略過」的原因並以結束碼 4 結束。
@@ -35,6 +38,12 @@ skip() {
 [ -f "$IMG" ] || skip "沒有預先建好的核心檔 kuda/cubin/ops.cubin"
 [ -f "$ROOM_IMG" ] || skip "沒有預先建好的核心檔 kuda/cubin/vectorAdd.sm_87.cubin"
 command -v "${CC%% *}" >/dev/null 2>&1 || skip "找不到編譯器 $CC"
+
+# Containers the core unwraps before the glue (only those that exist).
+CONTAINERS=
+for f in "$PROJS/kuda/cubin/ops.fatbin" "$PROJS/kuda/cubin/ops.kfatbin"; do
+    [ -f "$f" ] && CONTAINERS="$CONTAINERS $f"
+done
 
 OWN_WORK=0
 if [ -n "${SIMIMG_OUT:-}" ]; then
@@ -96,7 +105,8 @@ build_test() {   # <name> <extra flags> <objs>
 }
 
 run_test() {   # <name>
-    "$W/test_$1" "$W" "$IMG" "$ROOM_IMG" > "$W/test_$1.log" 2>&1
+    # shellcheck disable=SC2086
+    "$W/test_$1" "$W" "$IMG" "$ROOM_IMG" $CONTAINERS > "$W/test_$1.log" 2>&1
     _rc=$?
     cat "$W/test_$1.log"
     _sum=$(grep "^test_sim_image($1): [0-9]* passed, [0-9]* failed\$" "$W/test_$1.log" | tail -1)

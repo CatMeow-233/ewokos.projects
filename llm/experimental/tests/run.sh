@@ -47,6 +47,12 @@
 #           X_TEST_TIMEOUT（每個測試程式與每個煙霧測試命令的時間上限，秒，預設 1800；
 #           0 表示不設上限；沒有 timeout 指令時不設上限。超過的算失敗）。
 #           通用的 OUT_DIR 不會被讀取（那是別的腳本的設定）。
+#           LLM_SIM_OPS：一律設成 1（不管原本的值）。模擬器只執行得了有 C 對應版本
+#           （kuda/libs/kuda/ops/sim_kernels.c）的核心；上游預建的 kuda/cubin/ops.cubin 裡有
+#           沒有 C 對應版本的核心（例如 rms_rope_qk），引擎載入核心檔就會選用它們，模擬器
+#           啟動時找不到而中止。設了 LLM_SIM_OPS=1，模擬版引擎改載入 C 描述表
+#           （上游 llm.c 在 LLM_HOST_UNIFIED_PTR 下的開關，上游 run_sim_selftest.sh 也這樣用）；
+#           測試程式照樣收到 kuda/cubin 的路徑。真顯卡版（假驅動）的檢查不受影響。
 # 所有產出都在 X_TESTS_OUT（預設在 git 不追蹤的 llm/build/ 底下），不會寫進程式碼庫。
 # 目錄安全：run.sh 在它建立或接手（原本是空的）的目錄裡寫一個標記檔 .x_tests_run；
 # 已經存在、不是空的、又沒有標記檔的目錄一律拒絕使用（結束碼 2）。清理時只刪它自己
@@ -92,6 +98,9 @@ while [ $# -gt 0 ]; do
 done
 CC=${CC:-cc}
 export CC
+# Engine loads the C descriptor instead of the prebuilt image (see the header).
+LLM_SIM_OPS=1
+export LLM_SIM_OPS
 
 TMO=${X_TEST_TIMEOUT:-1800}
 case $TMO in

@@ -46,7 +46,14 @@
 #           HOST_ORIN_BSP (dir of the upstream machine BSP, may not exist)
 #   HOST_SIM_IMAGE_KIND  glue or bsp: the parser SRC_KUDA_SIM links
 #                        (the value of HOST_SIM_IMAGE after its default)
-#   Flags:  HOST_CFLAGS  = -std=gnu99 $HOST_OPT -Wall -Wextra
+#   Flags:  HOST_CFLAGS  = -std=gnu99 $HOST_OPT -ffp-contract=off -Wall -Wextra
+#                          (-ffp-contract=off as in upstream
+#                          llm/scripts/build_host_llm.sh: the bit-exact twin
+#                          checks, e.g. iq*_row_dot_sim against host dequant
+#                          plus a sequential F32 dot, need every multiply and
+#                          add rounded separately; compilers that contract
+#                          a*b+c into FMA by default, as arm64 -O2 does,
+#                          fail them)
 #           DEFS_SIM     = -DKUDA_SIM -DLLM_HOST   (llm.c derives
 #                          LLM_HOST_UNIFIED_PTR: device pointers are host pointers)
 #           DEFS_CUDA    = -DLLM_HOST -DLLM_REAL_CUDA
@@ -64,7 +71,8 @@
 #   '-x c' and -DKUDA_SIM - host_compile_objs does that by extension):
 #           SRC_ENGINE   llm/libs/engine/src/llm.c
 #           SRC_TOK      llm/libs/tok/src/tok.c
-#           SRC_GGUF     gguf.c dequant.c quant.c
+#           SRC_GGUF     llm/libs/gguf/src/*.c (gguf.c dequant.c quant.c
+#                        iquant.c; the same wildcard as libs/gguf/Makefile)
 #           SRC_CLI      llm/bin/llm/llm.c (references llm_server_main, so the
 #                        CLI also needs SRC_SERVER and SRC_SYSDEPS)
 #           SRC_SERVER   llm/bin/llm_server/llm_server.c (needs SRC_SYSDEPS;
@@ -77,11 +85,21 @@
 #                        pending Orin files that kuda/libs/kuda/Makefile keeps
 #                        out through ORIN_PENDING; fallback list backend_ga10b.c
 #                        backend_orin.c ga10b.c)
-#                        + ops/*.cu + sim_kernels.c + sim_perf.c + the image
+#                        + ops/*.cu minus HOST_KUDA_OPS_DEVICE_ONLY
+#                        + sim_kernels.c + sim_perf.c + the image
 #                        parser chosen by HOST_SIM_IMAGE: the host glue
 #                        kuda/backends/sim_host/sim_image_host.c (glue,
 #                        default) or the machine BSP's image.c
 #                        (+ ga10b_model.c) (bsp).  Never both.
+#           HOST_KUDA_OPS_DEVICE_ONLY ops/*.cu files left out of
+#                        SRC_KUDA_SIM: board probes that call device
+#                        primitives the C shim (ops/kuda_sim_shim.h) does not
+#                        define (__threadfence, __syncthreads) and have no C
+#                        twin in sim_kernels.c, so the sim never launches
+#                        them.  Upstream build_host_llm.sh globs them in and
+#                        then fails: gcc at link time (undefined
+#                        __threadfence/__syncthreads), clang at compile time
+#                        (implicit declaration).  Listed by hand below.
 #           SRC_KUDA_CUDA kuda/backends/cuda_driver_b1/{kuda_cuda.c,cuda_bridge.c}
 #                        (+ mock_cuda.c when CUDA_MOCK=1)
 #           SRC_X_KERNELS_SIM kuda/experimental/ops/x_*.cu + sim_xkernels.c
@@ -174,7 +192,7 @@ else
     CUDA_LINK=${CUDA_LINK--L$CUDA_HOME/lib64/stubs -L$CUDA_HOME/lib64 -lcuda}
 fi
 
-HOST_CFLAGS="-std=gnu99 $HOST_OPT -Wall -Wextra"
+HOST_CFLAGS="-std=gnu99 $HOST_OPT -ffp-contract=off -Wall -Wextra"
 DEFS_SIM="-DKUDA_SIM -DLLM_HOST"
 DEFS_CUDA="-DLLM_HOST -DLLM_REAL_CUDA"
 HOST_LDLIBS="-lm -lpthread"
@@ -203,7 +221,7 @@ INC_X="-I$HOST_LLM/experimental/include -I$HOST_LLM/experimental/speed/include -
 # ---- stable components ----------------------------------------------------
 SRC_ENGINE="$HOST_LLM/libs/engine/src/llm.c"
 SRC_TOK="$HOST_LLM/libs/tok/src/tok.c"
-SRC_GGUF="$HOST_LLM/libs/gguf/src/gguf.c $HOST_LLM/libs/gguf/src/dequant.c $HOST_LLM/libs/gguf/src/quant.c"
+SRC_GGUF=$(host_list "$HOST_LLM"/libs/gguf/src/*.c)
 SRC_CLI="$HOST_LLM/bin/llm/llm.c"
 SRC_SERVER="$HOST_LLM/bin/llm_server/llm_server.c"
 SRC_HOST_SHIM="$HOST_LLM/tests/host/vfs_shim.c"
@@ -260,7 +278,22 @@ case ${HOST_SIM_IMAGE:-glue} in
         return 1 2>/dev/null || exit 1
         ;;
 esac
-SRC_KUDA_SIM="${_host_core# } $(host_list "$HOST_KUDA"/libs/kuda/ops/*.cu) \
+# ops/*.cu that cannot be C twins (see HOST_KUDA_OPS_DEVICE_ONLY above).
+# fence.cu: the fence_probe board probe of kuda/tests/opseq.  atomic_hist.cu
+# is not listed: its body is under #ifdef __CUDACC__, an empty unit here.
+# When upstream adds another such probe the sim link (gcc) or compile (clang)
+# fails naming __threadfence/__syncthreads; add the file here after checking
+# sim_kernels.c has no twin for it.
+HOST_KUDA_OPS_DEVICE_ONLY="fence.cu"
+_host_ops=
+for _host_f in "$HOST_KUDA"/libs/kuda/ops/*.cu; do
+    [ -f "$_host_f" ] || continue
+    case " $HOST_KUDA_OPS_DEVICE_ONLY " in
+        *" ${_host_f##*/} "*) ;;
+        *) _host_ops="$_host_ops $_host_f" ;;
+    esac
+done
+SRC_KUDA_SIM="${_host_core# } $_host_ops \
 $HOST_KUDA/libs/kuda/ops/sim_kernels.c $HOST_KUDA/libs/kuda/ops/sim_perf.c $_host_image"
 SRC_KUDA_SIM=$(echo $SRC_KUDA_SIM)
 
@@ -307,7 +340,7 @@ X_MOD_TESTS=${X_MOD_TESTS# }
 SRC_X_MOD_TOOLS=${SRC_X_MOD_TOOLS# }
 X_MOD_TOOL_NAMES=${X_MOD_TOOL_NAMES# }
 
-unset _host_b _host_core _host_image _host_f _host_m _host_p _host_s _host_t _host_x
+unset _host_b _host_core _host_image _host_f _host_m _host_ops _host_p _host_s _host_t _host_x
 
 # ---- functions ------------------------------------------------------------
 host_have_sys() {

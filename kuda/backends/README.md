@@ -24,15 +24,15 @@
 
 | 檔案 | 內容 |
 |---|---|
-| `kuda_cuda.c` | 21 個 `ku*` 函式的實作，只引入 `kuda.h` |
+| `kuda_cuda.c` | 24 個 `ku*` 函式的實作，只引入 `kuda.h` |
 | `cuda_bridge.c`、`cuda_bridge.h` | 真正呼叫 `cu*` 的那一半，只引入官方的 `<cuda.h>` |
 | `tests/` | 本機自檢：假的 `cuda.h` 與假驅動（`mock_cuda/`）、單元測試、假的 nvcc |
 
 連結時用 `kuda_cuda.c` 與 `cuda_bridge.c` 取代 `libkuda`，再連結官方的 `libcuda`。
-它只實作 `llm`、`llm_server` 與實驗層用到的 21 個函式；`kuda.h` 宣告了 46 個，
+它只實作 `llm`、`llm_server` 與實驗層用到的 24 個函式；`kuda.h` 宣告了 60 個（合併上游 `f79e78c` 之前是 21 與 46），
 其他的函式用到時會在連結時報缺少的符號，不會靜默出錯。
-兩個必須守住的行為（跨執行緒自動綁定 context、所有發射排在同一條 stream）寫在 `kuda_cuda.c` 開頭與
-[README_5090.md](cuda_driver_b1/README_5090.md)。
+三個必須守住的行為（跨執行緒自動綁定 context、所有發射排在同一條 stream、官方驅動的 719 改成會讓引擎停下的錯誤碼）
+寫在 `kuda_cuda.c` 開頭與 [README_5090.md](cuda_driver_b1/README_5090.md)。
 
 **用到它的建置**：
 
@@ -59,8 +59,8 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
 
 | 情況 | 最後一行 |
 |---|---|
-| 有主倉庫的 `system/` | `共 46 項：通過 46、失敗 0` |
-| 沒有 `system/`（`EWOKOS_SYS` 指向不存在的目錄） | `共 41 項：通過 41、失敗 0`（4 行「略過」） |
+| 有主倉庫的 `system/` | `共 53 項：通過 53、失敗 0` |
+| 沒有 `system/`（`EWOKOS_SYS` 指向不存在的目錄） | `共 47 項：通過 47、失敗 0`（4 行「略過」） |
 
 八個段落各檢查什麼、哪些需要 `system/`，見 [README_5090.md 的「本機自檢」](cuda_driver_b1/README_5090.md#本機自檢)。
 主機閘門的 b1 項就是這支腳本。
@@ -71,10 +71,12 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
 | `CC` | `cc` | C 編譯器 |
 | `OUT_DIR` | 用 `mktemp` 建的暫存目錄 | 所有產物的位置。沒指定時全部通過就刪掉暫存目錄，有失敗就保留並印出位置；指定的目錄永遠不刪 |
 | `SMOKE_TIMEOUT` | `900` | [8] 的一次 `llm --selftest` 最多跑幾秒（有 `timeout` 指令時才有作用） |
+| `SMOKE_STICKY_TIMEOUT` | `300` | [8] 那次 719 執行最多跑幾秒 |
 
-假驅動自己讀兩個變數，只給 [8] 用，腳本會自己設定：`MOCK_CUDA_ANY_KERNEL=1`（寬鬆模式：任何核心名稱都
-對應到一個什麼都不做的核心）與 `MOCK_CUDA_FAIL_ALLOC_AT=<n>`（讓第 n 次 `cuMemAlloc` 失敗）。
-腳本一開始會清掉繼承來的 `MOCK_CUDA_ANY_KERNEL`。
+假驅動自己讀三個變數，只給 [8] 用，腳本會自己設定：`MOCK_CUDA_ANY_KERNEL=1`（寬鬆模式：任何核心名稱都
+對應到一個什麼都不做的核心）、`MOCK_CUDA_FAIL_ALLOC_AT=<n>`（讓第 n 次 `cuMemAlloc` 失敗）與
+`MOCK_CUDA_STICKY_719_AT=<n>`（讓第 n 次發射回報 719，之後那個 context 上的每個呼叫都回報 719）。
+腳本一開始會清掉繼承來的 `MOCK_CUDA_ANY_KERNEL` 與 `MOCK_CUDA_STICKY_719_AT`。
 
 結束碼：全部通過 0，有失敗 1。
 
@@ -95,7 +97,11 @@ libkuda 的核心透過一個 BSP 掛鉤 `kuda_sim_module_load_image` 載入二�
 `sim_host/sim_image_host.c` 補上這個實作，只用於主機建置：
 
 - 接受原始 cubin（ELF）或 nvcc 的 fatbin 容器（fatbin 取 sm_87 的那一份；沒有時接受同一主版本、較低的 SM），用核心自己的
-  `cubin.c`／`fatbin.c` 解析，填好模組的核心表。
+  `cubin.c`／`fatbin.c` 解析，填好模組的核心表。合併上游 `f79e78c` 之後，核心（`module.c`）在呼叫這個掛鉤之前自己拆開
+  nvcc fatbin 與 kfatbin 容器，依裝置的運算能力挑一份。
+- 提供裝置模型 `kuda_sim_device_attr`：回報一個 sm_87（運算能力 8.7）的裝置，8 個 SM、每個 SM 1536 個執行緒、每個區塊最多
+  1024 個執行緒等。數值取 NVIDIA 公布的 8.7 上限，沒有和機器 BSP 的 `ga10b_model.c` 比對過，也沒有在板子上量過。
+  沒有它時，上游的弱定義回報運算能力 0.0，`kuda/cubin/ops.fatbin` 與 `ops.kfatbin` 以 `KUDA_ERROR_NO_BINARY_FOR_GPU` 載入失敗。
 - 發射時依核心名稱綁到 `kuda/libs/kuda/ops/sim_kernels.c` 的 C 對應版本（C twin：同一個 `.cu`
   用 `cc -DKUDA_SIM` 編成的 C 函式）。不上傳任何程式碼。
 
@@ -120,21 +126,38 @@ libkuda 的核心透過一個 BSP 掛鉤 `kuda_sim_module_load_image` 載入二�
 核心檔裡沒有、但 C 對應版本表裡有的核心會被補進這個模組的核心表，參數版面和核心處理描述表模組時相同。
 其他值或沒設時，就是一般的解析。解析失敗的核心檔在兩種模式下都被拒絕。
 
-補了的時候，stderr 印一行，例如這份樹的 `kuda/cubin/ops.cubin`（46 個核心，缺 `vadd`）：
+補了的時候，stderr 印一行，例如這份樹的 `kuda/cubin/ops.cubin`（合併上游 `f79e78c` 之後是 92 個核心；C 對應版本表有 87 個，
+其中 3 個核心檔沒有）：
 
 ```
-kuda sim: KUDA_SIM_FILL_TWINS=1: image (sm_87) lacks kernels that have C twins; filled: vadd
+kuda sim: KUDA_SIM_FILL_TWINS=1: image (sm_87) lacks kernels that have C twins; filled: q6k_gemvw q6k_roww vadd
 ```
 
-**核心表滿了的時候。** 一個模組最多 64 個核心（`KUDA_MAX_KERNELS`）。放不下的核心不補，
-同一行接著列出它們：`not filled (kernel table full or invalid twin descriptor): <名稱...>`。
-模組照樣載入成功；之後引擎找那些核心時找不到，需要它們的模型就載入失敗。上游 main 提交的
-`ops.cubin` 已經有 64 個核心，所以合併上游之後就是這個情況（見
-[README_5090.md 的「合併上游 main 之後」](cuda_driver_b1/README_5090.md#合併上游-main-之後)）。
+**核心表滿了的時候。** 一個模組最多 `KUDA_MAX_KERNELS` 個核心（上游 `kuda/libs/kuda/src/internal.h`；合併 `f79e78c`
+之後是 128，之前是 64）。放不下的核心不補，同一行接著列出它們：`not filled (kernel table full or invalid twin descriptor): <名稱...>`。
+模組照樣載入成功；之後引擎找那些核心時找不到，需要它們的模型就載入失敗。合併 `f79e78c` 之前，上游提交的 `ops.cubin`
+剛好有 64 個核心，qwen35 就因此在模擬器上載入失敗；現在表有空位，這種情況只在 simimg 的合成測試裡出現。
 
-`selftest_sim.sh` 預設用補齊模式（替 `llm` 設 `KUDA_SIM_FILL_TWINS=1`），並在結果裡列出補上的核心；
-`--image-strict` 改用嚴格模式，也會清掉繼承來的 `KUDA_SIM_FILL_TWINS`。
-在這份樹上，補齊模式的模擬自我測試是 `通過 569、失敗 25`，和提交的基準相同；補上的核心是 `vadd`。
+### 拿掉模式 `KUDA_SIM_DROP_UNTWINNED`
+
+反方向的問題：核心檔裡有、但 `sim_kernels.c` 沒有 C 對應版本的核心，模擬器跑不了。留在核心表裡，引擎找得到它，第一次發射
+就以 `named item not found` 失敗。環境變數 `KUDA_SIM_DROP_UNTWINNED` **正好是 `1`** 時，解析之後（補齊之前）把這些核心從
+核心表拿掉，引擎找不到它，就走缺少這個核心時的退路。stderr 印一行，例如這份樹的 `kuda/cubin/ops.cubin`：
+
+```
+kuda sim: KUDA_SIM_DROP_UNTWINNED=1: image (sm_87) kernels without a C twin, left out of the module: atomic_hist attention_decode_gqa2w attention_decode_gqa3_hd64 fence_probe gemv_f32_gelu rms_rope_qk rms_rope_qkv tf32rate_gemm
+```
+
+**拿掉的核心沒有被模擬器檢查到**；在真卡上，引擎會用其中的 `rms_rope_qk`、`rms_rope_qkv`、`gemv_f32_gelu`、
+`attention_decode_gqa2w`、`attention_decode_gqa3_hd64`（見 [README_5090.md 的「待真機驗證」](cuda_driver_b1/README_5090.md#待真機驗證)）。
+
+### `selftest_sim.sh` 用哪個模式
+
+`selftest_sim.sh` 預設是描述表模式（`LLM_SIM_OPS=1`，引擎不讀核心檔，改載入 C 描述表），所以不經過這個接合層；
+`--image-fill` 是讀核心檔的補齊模式（同時設 `KUDA_SIM_FILL_TWINS=1` 與 `KUDA_SIM_DROP_UNTWINNED=1`）；`--image-strict`
+是嚴格模式（兩個都清掉）。主機閘門的 selftest 項跑描述表模式與補齊模式各一次。在這份樹上，描述表模式是 `通過 1582、失敗 0`，
+補齊模式是 `通過 1551、失敗 0`，都和提交的基準（`selftest_sim.baseline`、`selftest_sim.fill.baseline`）相同。
+細節見 [llm/scripts/README.md](../../llm/scripts/README.md) 第 4 節。
 
 ### 在這裡怎麼測
 
@@ -143,15 +166,16 @@ sh kuda/backends/sim_host/tests/run.sh
 ```
 
 不需要主倉庫的 `system/`。它經由 `targets.sh` 建置（固定 `HOST_SIM_IMAGE=glue`），
-建兩個測試程式，各跑嚴格模式與補齊模式：
+建兩個測試程式，各跑嚴格模式、補齊模式與拿掉模式：
 
-- `real`：連結真的 C 對應版本表，載入 `kuda/cubin/ops.cubin` 與 `kuda/cubin/vectorAdd.sm_87.cubin`
-  （只有一個核心，空位多），真的發射補上的核心，和直接呼叫 C 對應版本比對。
+- `real`：連結真的 C 對應版本表，載入 `kuda/cubin/ops.cubin`、`kuda/cubin/vectorAdd.sm_87.cubin`
+  （只有一個核心，空位多）、`kuda/cubin/ops.fatbin` 與 `kuda/cubin/ops.kfatbin`（用核心自己的挑選函式從容器取出 sm_87 的那一份，
+  再另外用 cubin 解析器解析一次來比對，並檢查裝置模型回報的運算能力），真的發射補上的核心，和直接呼叫 C 對應版本比對。
 - `synthetic`：只連結核心與接合層，對應版本表由測試自己提供（含無效的描述、重複的名稱、
   比空位多的核心），用來測核心表滿了的路徑。
 
 兩者都另外測壞掉的核心檔、卸載再載入。最後一行是 `sim_image: N passed, M failed`。
-在這份樹上是 `sim_image: 689 passed, 0 failed`（`real` 266、`synthetic` 423）。
+在這份樹上是 `sim_image: 2192 passed, 0 failed`（`real` 945、`synthetic` 1247；合併上游 `f79e78c` 之前是 689）。
 
 | 環境變數 | 預設 | 作用 |
 |---|---|---|

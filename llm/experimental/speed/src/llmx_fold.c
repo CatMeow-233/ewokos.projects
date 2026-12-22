@@ -125,8 +125,11 @@ static int span_cmp(const void *a, const void *b)
     return x->start < y->start ? -1 : (x->start > y->start ? 1 : 0);
 }
 
-/* Absolute byte range of a tensor payload; 0 when outside the file. */
-static int tensor_span(const gguf_context *g, const gguf_tensor_info *ti,
+/* Absolute byte range of a tensor payload; 0 when outside the file.
+ * fsize is the size of the file on disk: gguf_context.file_size is only the
+ * extent of the tensor data (data_offset + the largest tensor end), so it
+ * cannot tell a truncated payload from a complete one. */
+static int tensor_span(const gguf_context *g, uint64_t fsize, const gguf_tensor_info *ti,
                        uint64_t *start, uint64_t *end)
 {
     uint64_t nb = gguf_tensor_nbytes(ti), s;
@@ -134,7 +137,7 @@ static int tensor_span(const gguf_context *g, const gguf_tensor_info *ti,
     if (ti->offset > UINT64_MAX - g->data_offset)
         return 0;
     s = g->data_offset + ti->offset;
-    if (nb > UINT64_MAX - s || s + nb > g->file_size)
+    if (nb > UINT64_MAX - s || s + nb > fsize)
         return 0;
     *start = s;
     *end = s + nb;
@@ -373,7 +376,7 @@ int llmx_fold_gguf(const char *in_path, const char *out_path,
     span *sp = NULL;
     unsigned char *buf = NULL, *buf2 = NULL;
     FILE *in = NULL, *out = NULL;
-    uint64_t nl = 0, n_embd = 0, i, pos;
+    uint64_t nl = 0, n_embd = 0, i, pos, fsize;
     size_t np_plan = 0, npt = 0, k;
     int c, rc = -1;
     size_t tmp_cap;
@@ -399,10 +402,17 @@ int llmx_fold_gguf(const char *in_path, const char *out_path,
         say(&lg, "錯誤：輸出 %s 與輸入是同一個檔案（連結），拒絕原地改寫", out_path);
         return -1;
     }
+    /* The whole input is copied; its size comes from the file system, not
+     * from gguf_open (see tensor_span). */
+    fsize = (uint64_t)si.st_size;
     g = gguf_open(in_path);
     if (!g) {
         say(&lg, "錯誤：%s 不是有效的 GGUF 檔", in_path);
         return -1;
+    }
+    if (g->data_offset > fsize) {
+        say(&lg, "錯誤：%s 不是有效的 GGUF 檔", in_path);
+        goto out;
     }
 
     arch = gguf_str(g, "general.architecture");
@@ -455,7 +465,7 @@ int llmx_fold_gguf(const char *in_path, const char *out_path,
         }
     }
     for (i = 0; i < g->n_tensors; i++) {
-        if (!tensor_span(g, &g->tensors[i], &sp[i].start, &sp[i].end)) {
+        if (!tensor_span(g, fsize, &g->tensors[i], &sp[i].start, &sp[i].end)) {
             say(&lg, "錯誤：張量 %s 超出檔案範圍", g->tensors[i].name);
             goto out;
         }
@@ -543,7 +553,7 @@ int llmx_fold_gguf(const char *in_path, const char *out_path,
         for (c = -1; c < p->nc; c++) {
             const gguf_tensor_info *ti = c < 0 ? p->tn : p->tc[c];
             fold_patch *q = &pt[npt++];
-            tensor_span(g, ti, &q->start, &q->end);
+            tensor_span(g, fsize, ti, &q->start, &q->end);
             q->p = p;
             q->is_norm = c < 0;
             sp[ti - g->tensors].patched = 1;
@@ -598,7 +608,7 @@ int llmx_fold_gguf(const char *in_path, const char *out_path,
             goto io_fail;
         pos = pt[k].end;
     }
-    if (copy_bytes(in, out, g->file_size - pos, buf) || fgetc(in) != EOF)
+    if (copy_bytes(in, out, fsize - pos, buf) || fgetc(in) != EOF)
         goto io_fail;
     fclose(in);
     in = NULL;
@@ -612,7 +622,7 @@ int llmx_fold_gguf(const char *in_path, const char *out_path,
         goto io_fail;
     }
     out = NULL;
-    if (verify_copy(in_path, tmp, pt, npt, g->file_size, buf, buf2)) {
+    if (verify_copy(in_path, tmp, pt, npt, fsize, buf, buf2)) {
         say(&lg, "錯誤：輸出檢查失敗（改寫區以外的位元組與輸入不同）");
         goto io_fail;
     }

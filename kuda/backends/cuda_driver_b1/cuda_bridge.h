@@ -25,6 +25,32 @@
 
 typedef unsigned long long kb_u64;
 
+/*
+ * 編譯期檢查用的工具：條件不成立時陣列長度是 -1，編譯失敗。
+ * 兩邊各自檢查：kuda_cuda.c 拿 kuda.h 的列舉值和下面的 KB_* 比，
+ * cuda_bridge.c 拿 <cuda.h> 的列舉值和 KB_* 比。兩邊都過，就代表
+ * kuda.h 與編譯時用的 <cuda.h> 對這些屬性給的編號相同，可以原樣轉交。
+ */
+#define KB_STATIC_ASSERT(name, cond) typedef char kb_assert_##name[(cond) ? 1 : -1]
+
+/* 核心函式屬性（CUfunction_attribute）：kuda.h 宣告的全部九個，NVIDIA 的編號。 */
+#define KB_FUNC_ATTR_MAX_THREADS_PER_BLOCK            0
+#define KB_FUNC_ATTR_SHARED_SIZE_BYTES                1
+#define KB_FUNC_ATTR_CONST_SIZE_BYTES                 2
+#define KB_FUNC_ATTR_LOCAL_SIZE_BYTES                 3
+#define KB_FUNC_ATTR_NUM_REGS                         4
+#define KB_FUNC_ATTR_PTX_VERSION                      5
+#define KB_FUNC_ATTR_BINARY_VERSION                   6
+#define KB_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES    8
+#define KB_FUNC_ATTR_PREFERRED_SHARED_MEMORY_CARVEOUT 9
+
+/* 裝置屬性（CUdevice_attribute）：llm 引擎查詢的兩個，加上自檢用到的三個。 */
+#define KB_DEV_ATTR_MAX_THREADS_PER_BLOCK    1
+#define KB_DEV_ATTR_WARP_SIZE                10
+#define KB_DEV_ATTR_MULTIPROCESSOR_COUNT     16
+#define KB_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR 75
+#define KB_DEV_ATTR_COMPUTE_CAPABILITY_MINOR 76
+
 /* ---- 初始化與裝置（不需要 context） ---- */
 int kb_init(unsigned int flags);
 int kb_device_count(int *count);
@@ -42,6 +68,11 @@ int kb_ctx_synchronize(void);                                 /* 等目前 conte
 int kb_module_load(void **pmod, const char *fname);
 int kb_module_unload(void *mod);
 int kb_module_get_function(void **pfn, void *mod, const char *name);
+
+/* ---- 核心函式的屬性與佔用率（需要 context） ---- */
+int kb_func_attr(int *value, int attrib, void *fn);           /* cuFuncGetAttribute */
+int kb_occupancy_max_blocks(int *blocks, void *fn,            /* cuOccupancyMaxActiveBlocksPerMultiprocessor */
+                            int block_size, size_t dyn_smem_bytes);
 
 /* ---- 裝置記憶體（全部是同步呼叫，走預設 stream） ---- */
 int kb_mem_alloc(kb_u64 *dptr, size_t bytes);

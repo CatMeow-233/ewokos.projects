@@ -421,6 +421,7 @@ static void test_strict_vs_permissive(void)
     printf("[5] 假驅動的寬鬆模式：只有 MOCK_CUDA_ANY_KERNEL=1 才開啟\n");
     mock_reset();
     unsetenv("MOCK_CUDA_ANY_KERNEL");
+    unsetenv("MOCK_CUDA_STICKY_719_AT");
     CHECK_OK(kuInit(0), "kuInit");
     CHECK_OK(kuDeviceGet(&dev, 0), "kuDeviceGet");
     CHECK_OK(kuCtxCreate(&ctx, 0, dev), "kuCtxCreate");
@@ -467,6 +468,219 @@ static void test_strict_vs_permissive(void)
     CHECK_OK(kuCtxDestroy(ctx), "kuCtxDestroy");
 }
 
+/* ------------------------------------------------------------------ */
+/* kuCtxSynchronize, kuFuncGetAttribute, kuOccupancy...: the three calls */
+/* the merged engine added (llm.c kuda_setup and its LLM_DBG dump)       */
+/* ------------------------------------------------------------------ */
+
+struct query_args {
+    CUfunction f;
+    CUresult attr_r, occ_r;
+    int regs, blocks;
+    int binds;              /* bindings the driver saw during this thread's calls */
+};
+
+/* A thread whose FIRST ku* call is kuFuncGetAttribute (as when another
+ * thread loaded the model), then an occupancy query. */
+static void *worker_query(void *arg)
+{
+    struct query_args *q = (struct query_args *)arg;
+    int before = mock_set_current_calls();
+
+    q->attr_r = kuFuncGetAttribute(&q->regs, KU_FUNC_ATTRIBUTE_NUM_REGS, q->f);
+    q->occ_r = kuOccupancyMaxActiveBlocksPerMultiprocessor(&q->blocks, q->f, 19 * 32, 0);
+    q->binds = mock_set_current_calls() - before;
+    return NULL;
+}
+
+static void test_sync_attr_occupancy(void)
+{
+    CUdevice dev = 0;
+    CUcontext ctx = NULL;
+    CUstream stream = NULL;
+    CUmodule mod = NULL;
+    CUfunction f_inc = NULL, f_add = NULL;
+    CUfunction f_bad = (CUfunction)(uintptr_t)0xBAD0;
+    CUdeviceptr buf = 0;
+    struct query_args q;
+    pthread_t t;
+    void *p[1];
+    int v, n, i, sync_before, attr_before, occ_before, cap;
+
+    printf("[6] kuCtxSynchronize、kuFuncGetAttribute、kuOccupancyMaxActiveBlocksPerMultiprocessor\n");
+    mock_reset();
+    CHECK_OK(kuInit(0), "kuInit");
+    CHECK_OK(kuDeviceGet(&dev, 0), "kuDeviceGet");
+
+    /* No context yet: the shim answers itself, nothing reaches the driver. */
+    v = -7; n = -7;
+    CHECK(kuCtxSynchronize() == KUDA_ERROR_INVALID_CONTEXT, "沒有 context 時 kuCtxSynchronize 應回 INVALID_CONTEXT");
+    CHECK(kuFuncGetAttribute(&v, KU_FUNC_ATTRIBUTE_NUM_REGS, f_bad) == KUDA_ERROR_INVALID_CONTEXT, "沒有 context 時 kuFuncGetAttribute 應回 INVALID_CONTEXT");
+    CHECK(kuOccupancyMaxActiveBlocksPerMultiprocessor(&n, f_bad, 256, 0) == KUDA_ERROR_INVALID_CONTEXT, "沒有 context 時 kuOccupancyMaxActiveBlocksPerMultiprocessor 應回 INVALID_CONTEXT");
+    CHECK(v == -7 && n == -7, "失敗時不應改動輸出參數");
+    CHECK(mock_no_context_errors() == 0 && mock_ctx_synchronize_calls() == 0
+          && mock_func_attr_calls() == 0 && mock_occupancy_calls() == 0, "沒有 context 的呼叫不應該到達驅動");
+
+    CHECK_OK(kuCtxCreate(&ctx, 0, dev), "kuCtxCreate");
+    CHECK_OK(kuStreamCreate(&stream, KU_STREAM_DEFAULT), "kuStreamCreate");
+    CHECK_OK(kuModuleLoad(&mod, module_path), "kuModuleLoad");
+    CHECK_OK(kuModuleGetFunction(&f_inc, mod, "inc_u32"), "取得 inc_u32");
+    CHECK_OK(kuModuleGetFunction(&f_add, mod, "add_u32"), "取得 add_u32");
+    CHECK_OK(kuMemAlloc(&buf, sizeof(uint32_t)), "kuMemAlloc");
+    CHECK_OK(kuMemsetD32(buf, 0, 1), "kuMemsetD32");
+
+    /* kuCtxSynchronize: waits for every queued launch, through the driver. */
+    p[0] = &buf;
+    for (i = 0; i < 3; i++)
+        CHECK_OK(kuLaunchKernel(f_inc, 1, 1, 1, 1, 1, 1, 0, stream, p, NULL), "kuLaunchKernel inc");
+    CHECK(mock_pending_launches() == 3, "同步之前假驅動應有 3 個還沒執行的發射");
+    sync_before = mock_ctx_synchronize_calls();
+    CHECK_OK(kuCtxSynchronize(), "kuCtxSynchronize");
+    CHECK(mock_ctx_synchronize_calls() == sync_before + 1, "kuCtxSynchronize 應轉交 cuCtxSynchronize 一次");
+    CHECK(mock_pending_launches() == 0, "kuCtxSynchronize 之後不應有還沒執行的發射");
+    CHECK(read_u32(buf) == 3, "同步之後讀回應為 3");
+
+    /* kuFuncGetAttribute: handle and attribute are passed on unchanged. */
+    attr_before = mock_func_attr_calls();
+    v = -1;
+    CHECK_OK(kuFuncGetAttribute(&v, KU_FUNC_ATTRIBUTE_NUM_REGS, f_inc), "kuFuncGetAttribute NUM_REGS inc_u32");
+    CHECK(v == MOCK_REGS_INC_U32, "inc_u32 的暫存器數應是假驅動給的值（屬性編號與核心把手原樣轉交）");
+    v = -1;
+    CHECK_OK(kuFuncGetAttribute(&v, KU_FUNC_ATTRIBUTE_NUM_REGS, f_add), "kuFuncGetAttribute NUM_REGS add_u32");
+    CHECK(v == MOCK_REGS_ADD_U32, "add_u32 的暫存器數應是假驅動給的值");
+    v = -1;
+    CHECK_OK(kuFuncGetAttribute(&v, KU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, f_inc), "kuFuncGetAttribute MAX_THREADS_PER_BLOCK");
+    CHECK(v == 1024, "MAX_THREADS_PER_BLOCK 的編號應與官方一致（讀到 1024）");
+    v = -1;
+    CHECK_OK(kuFuncGetAttribute(&v, KU_FUNC_ATTRIBUTE_BINARY_VERSION, f_inc), "kuFuncGetAttribute BINARY_VERSION");
+    CHECK(v == 120, "BINARY_VERSION 的編號應與官方一致（讀到 120）");
+    CHECK(mock_func_attr_calls() == attr_before + 4, "四次查詢都應到達驅動");
+    /* Failure paths: argument checks in the shim, driver errors passed on. */
+    v = -7;
+    CHECK(kuFuncGetAttribute(NULL, KU_FUNC_ATTRIBUTE_NUM_REGS, f_inc) == KUDA_ERROR_INVALID_VALUE, "NULL 輸出參數應回 INVALID_VALUE");
+    CHECK(kuFuncGetAttribute(&v, KU_FUNC_ATTRIBUTE_NUM_REGS, NULL) == KUDA_ERROR_INVALID_HANDLE, "NULL 核心應回 INVALID_HANDLE");
+    CHECK(mock_func_attr_calls() == attr_before + 4, "參數不對的呼叫不應到達驅動");
+    CHECK(kuFuncGetAttribute(&v, (CUfunction_attribute)99, f_inc) == KUDA_ERROR_INVALID_VALUE, "不認得的屬性：驅動的 INVALID_VALUE 應原樣轉交");
+    CHECK(kuFuncGetAttribute(&v, KU_FUNC_ATTRIBUTE_NUM_REGS, f_bad) == KUDA_ERROR_INVALID_HANDLE, "不認得的核心把手：驅動的 INVALID_HANDLE 應原樣轉交");
+    CHECK(v == -7, "失敗時不應改動 *pi");
+
+    /* kuOccupancyMaxActiveBlocksPerMultiprocessor (mock model: 1536 threads,
+     * 65536 registers and 32 blocks per SM, 1024 threads per block). */
+    occ_before = mock_occupancy_calls();
+    n = -1;
+    CHECK_OK(kuOccupancyMaxActiveBlocksPerMultiprocessor(&n, f_inc, 19 * 32, 0), "occupancy inc_u32 608 執行緒");
+    CHECK(n == 2, "608 執行緒（19 個 warp）：受 warp 數限制，每個 SM 2 個區塊");
+    n = -1;
+    CHECK_OK(kuOccupancyMaxActiveBlocksPerMultiprocessor(&n, f_add, 1024, 0), "occupancy add_u32 1024 執行緒");
+    CHECK(n == 1, "1024 執行緒：每個 SM 1 個區塊");
+    n = -1;
+    CHECK_OK(kuOccupancyMaxActiveBlocksPerMultiprocessor(&n, f_inc, 1056, 0), "occupancy 1056 執行緒");
+    CHECK(n == 0, "超過每個區塊 1024 執行緒的上限：成功並回報 0 個區塊");
+    n = -1;
+    CHECK_OK(kuOccupancyMaxActiveBlocksPerMultiprocessor(&n, f_inc, 256, 50 * 1024), "occupancy 帶動態共用記憶體");
+    CHECK(n == 2, "256 執行緒加 50 KB 動態共用記憶體：受共用記憶體限制，每個 SM 2 個區塊（大小原樣轉交）");
+    CHECK(mock_occupancy_calls() == occ_before + 4, "四次查詢都應到達驅動");
+    /* The engine's gqa3 loop: from 19 warps down to the first size with a
+     * resident block. */
+    for (cap = 19; cap > 0; cap--) {
+        n = 0;
+        if (kuOccupancyMaxActiveBlocksPerMultiprocessor(&n, f_inc, cap * 32, 0) != KUDA_SUCCESS || n > 0)
+            break;
+    }
+    CHECK(cap == 19 && n > 0, "引擎的 gqa3 迴圈：19 個 warp 就有可放的區塊");
+    occ_before = mock_occupancy_calls();
+    n = -7;
+    CHECK(kuOccupancyMaxActiveBlocksPerMultiprocessor(NULL, f_inc, 256, 0) == KUDA_ERROR_INVALID_VALUE, "NULL 輸出參數應回 INVALID_VALUE");
+    CHECK(kuOccupancyMaxActiveBlocksPerMultiprocessor(&n, f_inc, 0, 0) == KUDA_ERROR_INVALID_VALUE, "區塊大小 0 應回 INVALID_VALUE");
+    CHECK(kuOccupancyMaxActiveBlocksPerMultiprocessor(&n, f_inc, -32, 0) == KUDA_ERROR_INVALID_VALUE, "負的區塊大小應回 INVALID_VALUE");
+    CHECK(kuOccupancyMaxActiveBlocksPerMultiprocessor(&n, NULL, 256, 0) == KUDA_ERROR_INVALID_HANDLE, "NULL 核心應回 INVALID_HANDLE");
+    CHECK(mock_occupancy_calls() == occ_before, "參數不對的呼叫不應到達驅動");
+    CHECK(kuOccupancyMaxActiveBlocksPerMultiprocessor(&n, f_bad, 256, 0) == KUDA_ERROR_INVALID_HANDLE, "不認得的核心把手：驅動的 INVALID_HANDLE 應原樣轉交");
+    CHECK(n == -7, "失敗時不應改動 *numBlocks");
+
+    /* Another thread whose first call is a query: it binds by itself. */
+    memset(&q, 0, sizeof(q));
+    q.f = f_inc;
+    CHECK(pthread_create(&t, NULL, worker_query, &q) == 0, "建立執行緒");
+    pthread_join(t, NULL);
+    CHECK(q.attr_r == KUDA_SUCCESS && q.regs == MOCK_REGS_INC_U32, "新執行緒的第一個呼叫是 kuFuncGetAttribute：應成功");
+    CHECK(q.occ_r == KUDA_SUCCESS && q.blocks == 2, "新執行緒的 occupancy 查詢應成功");
+    CHECK(q.binds == 1, "新執行緒應自動綁定 context（剛好一次）");
+    CHECK(mock_no_context_errors() == 0, "驅動不應收到沒有 context 的呼叫");
+
+    CHECK_OK(kuMemFree(buf), "kuMemFree");
+    CHECK_OK(kuModuleUnload(mod), "kuModuleUnload");
+    CHECK_OK(kuStreamDestroy(stream), "kuStreamDestroy");
+    CHECK_OK(kuCtxDestroy(ctx), "kuCtxDestroy");
+    /* After destroy: refused by the shim again. */
+    sync_before = mock_ctx_synchronize_calls();
+    CHECK(kuCtxSynchronize() == KUDA_ERROR_INVALID_CONTEXT, "銷毀後 kuCtxSynchronize 應回 INVALID_CONTEXT");
+    CHECK(kuFuncGetAttribute(&v, KU_FUNC_ATTRIBUTE_NUM_REGS, f_inc) == KUDA_ERROR_INVALID_CONTEXT, "銷毀後 kuFuncGetAttribute 應回 INVALID_CONTEXT");
+    CHECK(mock_ctx_synchronize_calls() == sync_before && mock_no_context_errors() == 0, "銷毀後的呼叫不應到達驅動");
+}
+
+/*
+ * A sticky "unspecified launch failure" (CUDA_ERROR_LAUNCH_FAILED, 719) of
+ * the driver must not reach the caller as KUDA_ERROR_LAUNCH_FAILED: the
+ * engine's CHECK() treats that code as advisory and would keep running on a
+ * dead context.  The shim returns KUDA_ERROR_UNKNOWN instead and
+ * kuGetErrorString names the original code.
+ */
+static void test_sticky_launch_failure(void)
+{
+    CUdevice dev = 0;
+    CUcontext ctx = NULL;
+    CUmodule mod = NULL;
+    CUfunction f_inc = NULL;
+    CUdeviceptr buf = 0, buf2 = 0;
+    uint32_t zero = 0, back = 0x5a5a5a5au;
+    void *params[1];
+    const char *str = NULL;
+    CUresult r;
+
+    printf("[7] 驅動回報 CUDA_ERROR_LAUNCH_FAILED（719，context 失效）時，不可以原樣交給引擎\n");
+    mock_reset();
+    CHECK_OK(kuInit(0), "kuInit");
+    CHECK_OK(kuDeviceGet(&dev, 0), "kuDeviceGet");
+    CHECK_OK(kuCtxCreate(&ctx, 0, dev), "kuCtxCreate");
+    CHECK_OK(kuModuleLoad(&mod, module_path), "kuModuleLoad");
+    CHECK_OK(kuModuleGetFunction(&f_inc, mod, "inc_u32"), "取得 inc_u32");
+    CHECK_OK(kuMemAlloc(&buf, sizeof(zero)), "kuMemAlloc");
+    CHECK_OK(kuMemcpyHtoD(buf, &zero, sizeof(zero)), "kuMemcpyHtoD");
+    /* Before the fault: 999 keeps the driver's own text. */
+    CHECK_OK(kuGetErrorString(KUDA_ERROR_UNKNOWN, &str), "kuGetErrorString(UNKNOWN)");
+    CHECK(str != NULL && strstr(str, "719") == NULL, "沒有發生 719 時，UNKNOWN 應是驅動自己的文字");
+
+    mock_make_sticky_719();
+    params[0] = &buf;
+    r = kuLaunchKernel(f_inc, 1, 1, 1, 1, 1, 1, 0, NULL, params, NULL);
+    CHECK(r != KUDA_SUCCESS && r != KUDA_ERROR_LAUNCH_FAILED, "719 之後的發射：不可以成功，也不可以回 KUDA_ERROR_LAUNCH_FAILED");
+    CHECK(r == KUDA_ERROR_UNKNOWN, "719 之後的發射應回 KUDA_ERROR_UNKNOWN");
+    r = kuMemcpyDtoH(&back, buf, sizeof(back));
+    CHECK(r == KUDA_ERROR_UNKNOWN, "719 之後的讀回應回 KUDA_ERROR_UNKNOWN");
+    CHECK(back == 0x5a5a5a5au, "失敗的讀回不應改動主機緩衝區");
+    CHECK(kuCtxSynchronize() == KUDA_ERROR_UNKNOWN, "719 之後的 kuCtxSynchronize 應回 KUDA_ERROR_UNKNOWN");
+    CHECK(kuMemAlloc(&buf2, 16) == KUDA_ERROR_UNKNOWN, "719 之後的配置應回 KUDA_ERROR_UNKNOWN");
+    str = NULL;
+    CHECK_OK(kuGetErrorString(KUDA_ERROR_UNKNOWN, &str), "kuGetErrorString(UNKNOWN)");
+    CHECK(str != NULL && strstr(str, "CUDA_ERROR_LAUNCH_FAILED 719") != NULL, "錯誤字串應說出驅動原本的 719");
+    str = NULL;
+    CHECK_OK(kuGetErrorString(KUDA_ERROR_LAUNCH_FAILED, &str), "kuGetErrorString(LAUNCH_FAILED)");
+    CHECK(str != NULL && strcmp(str, "unspecified launch failure") == 0, "719 本身的文字仍交給驅動");
+
+    /* Teardown still releases the context; a new one starts clean. */
+    (void)kuMemFree(buf);
+    (void)kuModuleUnload(mod);
+    CHECK_OK(kuCtxDestroy(ctx), "kuCtxDestroy");
+    CHECK(mock_primary_refcount() == 0, "銷毀後 primary context 引用應歸零");
+    CHECK_OK(kuCtxCreate(&ctx, 0, dev), "重新 kuCtxCreate");
+    CHECK_OK(kuMemAlloc(&buf2, 16), "新 context 的配置應成功");
+    CHECK_OK(kuGetErrorString(KUDA_ERROR_UNKNOWN, &str), "kuGetErrorString(UNKNOWN)");
+    CHECK(str != NULL && strstr(str, "719") == NULL, "新 context 的 UNKNOWN 不應再沿用 719 的文字");
+    CHECK_OK(kuMemFree(buf2), "kuMemFree");
+    CHECK_OK(kuCtxDestroy(ctx), "kuCtxDestroy");
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -482,6 +696,8 @@ int main(int argc, char **argv)
     test_cross_thread_binding();
     test_recreate_context();
     test_strict_vs_permissive();
+    test_sync_attr_occupancy();
+    test_sticky_launch_failure();
 
     printf("共 %d 項檢查，失敗 %d 項\n", checks, failures);
     return failures ? 1 : 0;

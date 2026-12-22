@@ -51,13 +51,39 @@
  *   Without the variable (or with any other value) the behaviour is the
  *   plain parser's.  An image that fails to parse is rejected in both modes.
  *   The machine BSP parser (image.c) has no fill mode.
+ *
+ * Drop mode (opt-in, host diagnostics only):
+ *   With KUDA_SIM_DROP_UNTWINNED set to exactly "1", the image kernels that
+ *   have no C twin in kuda_sim_module_ops are removed from the module's
+ *   kernel table right after the parse (before fill mode, if both are set).
+ *   The sim cannot run such a kernel: kept in the table, the engine finds it
+ *   with kuModuleGetFunction and its first launch fails with "named item
+ *   not found".  Left out, the lookup fails like for any kernel the image
+ *   lacks, so the engine takes the fallback it has for a missing optional
+ *   kernel.  The kernels left out are therefore NOT exercised by the sim;
+ *   one line on stderr names them.  The machine BSP parser has no drop mode.
  *   Tested by tests/run.sh (test_sim_image.c): strict and fill tables, the
  *   filled layout against the core's descriptor conversion, real launches
  *   of filled twins, the table-full path, garbage images, unload/reload.
  *
+ * Device model (kuda_sim_device_attr):
+ *   The core now unwraps nvcc fatbins and kfatbin containers itself
+ *   (module.c module_load_data) before this hook sees the bytes, and picks
+ *   the entry for the device's compute capability.  The bsp_default.c weak
+ *   model reports compute capability 0.0, so with it every fatbin and
+ *   kfatbin (kuda/cubin/ops.fatbin, ops.kfatbin) failed with
+ *   KUDA_ERROR_NO_BINARY_FOR_GPU.  The upstream Orin BSP gives its host
+ *   simulator the GA10B model (hardwares/.../libs/kuda/src/ga10b_model.c).
+ *   The table below reports NVIDIA's published compute capability 8.7
+ *   limits, so container selection, occupancy and the engine's block-size
+ *   choices see an sm_87 device like the one the shipped images are built
+ *   for.  It was NOT compared with ga10b_model.c (the hardwares submodule
+ *   was not checked out when it was written), and nothing here was measured
+ *   on a board.
+ *
  * The other BSP symbols keep their bsp_default.c weak fallbacks
- * (kuda_backend_bsp -> CPU sim, generic device model, kuda_sim_arch_ok
- * accepting every arch); kuda_sim_module_ops comes from ops/sim_kernels.c.
+ * (kuda_backend_bsp -> CPU sim, kuda_sim_arch_ok accepting every arch);
+ * kuda_sim_module_ops comes from ops/sim_kernels.c.
  */
 #include "internal.h"
 #include "cubin.h"
@@ -67,11 +93,57 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Fatbin entry to pick: the shipped kuda/cubin/ops.fatbin is sm_87 (Orin).
- * fatbin_select also accepts a lower SM of the same major. */
+/* Fatbin entry to pick and compute capability of the device model: the
+ * shipped kuda/cubin/ops.fatbin is sm_87 (Orin).  fatbin_select also accepts
+ * a lower SM of the same major. */
 #ifndef KUDA_SIM_HOST_SM
 #define KUDA_SIM_HOST_SM 87
 #endif
+
+/* ---- device model ------------------------------------------------------ */
+
+/* sm_87 (Jetson Orin, GA10B): 8 SMs, 48 warps per SM, up to 164 KB of
+ * shared memory per SM (163 KB opt-in per block). */
+CUresult kuda_sim_device_attr(CUdevice_attribute attrib, int *pi)
+{
+    if (!pi)
+        return KUDA_ERROR_INVALID_VALUE;
+    switch (attrib) {
+    case KU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK:          *pi = 1024; break;
+    case KU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X:                *pi = 1024; break;
+    case KU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y:                *pi = 1024; break;
+    case KU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Z:                *pi = 64; break;
+    case KU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X:                 *pi = 0x7fffffff; break;
+    case KU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y:                 *pi = 65535; break;
+    case KU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z:                 *pi = 65535; break;
+    case KU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK:    *pi = 48 * 1024; break;
+    case KU_DEVICE_ATTRIBUTE_TOTAL_CONSTANT_MEMORY:          *pi = 64 * 1024; break;
+    case KU_DEVICE_ATTRIBUTE_WARP_SIZE:                      *pi = 32; break;
+    case KU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK:        *pi = 65536; break;
+    case KU_DEVICE_ATTRIBUTE_CLOCK_RATE:                     *pi = 625000; break;
+    case KU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT:           *pi = 8; break;
+    case KU_DEVICE_ATTRIBUTE_INTEGRATED:                     *pi = 1; break;
+    case KU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY:            *pi = 1; break;
+    case KU_DEVICE_ATTRIBUTE_CONCURRENT_KERNELS:             *pi = 1; break;
+    case KU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE:              *pi = 2133000; break;
+    case KU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH:        *pi = 128; break;
+    case KU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE:                  *pi = 512 * 1024; break;
+    case KU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR: *pi = 48 * 32; break;
+    case KU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT:             *pi = 2; break;
+    case KU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING:             *pi = 1; break;
+    case KU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR:       *pi = KUDA_SIM_HOST_SM / 10; break;
+    case KU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR:       *pi = KUDA_SIM_HOST_SM % 10; break;
+    case KU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: *pi = 164 * 1024; break;
+    case KU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR: *pi = 65536; break;
+    case KU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH:             *pi = 1; break;
+    case KU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: *pi = 163 * 1024; break;
+    case KU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR:  *pi = 16; break;
+    case KU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK: *pi = 1024; break;
+    default:
+        return KUDA_ERROR_INVALID_VALUE;
+    }
+    return KUDA_SUCCESS;
+}
 
 /* Translate a cubin.c parse status into a driver error code. */
 static CUresult parse_error(int rc)
@@ -182,6 +254,51 @@ static int twin_entry(struct kuda_kernel_info *k, const struct kuda_sim_kernel *
     return 0;
 }
 
+/* ---- drop mode ---------------------------------------------------------- */
+
+static int drop_untwinned_requested(void)
+{
+    const char *v = getenv("KUDA_SIM_DROP_UNTWINNED");
+    return v && strcmp(v, "1") == 0;
+}
+
+static int has_twin(const char *name)
+{
+    const struct kuda_sim_module *sm = &kuda_sim_module_ops;
+
+    for (unsigned i = 0; sm->kernels && i < sm->nkernels; i++)
+        if (sm->kernels[i].name && strcmp(sm->kernels[i].name, name) == 0)
+            return 1;
+    return 0;
+}
+
+/* Removes the image kernels that have no C twin, keeping the order of the
+ * others; prints one line naming them.  Runs before any lookup, so no
+ * function handle points into the table yet. */
+static void drop_untwinned(CUmodule mod)
+{
+    int kept = 0, dropped = 0;
+
+    for (int i = 0; i < mod->nkernels; i++) {
+        if (has_twin(mod->kernels[i].name)) {
+            if (kept != i)
+                mod->kernels[kept] = mod->kernels[i];
+            kept++;
+            continue;
+        }
+        if (dropped++ == 0)
+            fprintf(stderr, "kuda sim: KUDA_SIM_DROP_UNTWINNED=1: image (sm_%d) "
+                    "kernels without a C twin, left out of the module:", mod->arch);
+        fprintf(stderr, " %s", mod->kernels[i].name);
+    }
+    if (dropped) {
+        fputc('\n', stderr);
+        memset(&mod->kernels[kept], 0,
+               (size_t)(mod->nkernels - kept) * sizeof(mod->kernels[0]));
+        mod->nkernels = kept;
+    }
+}
+
 /* Appends the twins the image lacks; prints one line naming them. */
 static void fill_missing_twins(CUmodule mod)
 {
@@ -264,6 +381,8 @@ CUresult kuda_sim_module_load_image(CUmodule mod, const void *image,
     mod->arch = img->sm;
     mod->nkernels = img->nkernels;
     mod->be_priv = img;       /* freed by sim_module_unload */
+    if (drop_untwinned_requested())
+        drop_untwinned(mod);
     if (fill_twins_requested())
         fill_missing_twins(mod);
     return KUDA_SUCCESS;

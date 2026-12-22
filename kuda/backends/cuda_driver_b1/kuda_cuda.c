@@ -7,8 +7,8 @@
  *   連結時用這個檔加上 cuda_bridge.c **取代** libkuda.a，再連結官方的 libcuda。
  *
  * 範圍：
- *   只實作 projects/llm 實際用到的 21 個函式（清單見檔尾）。
- *   kuda.h 其餘的函式（event、occupancy、kuMemGetInfo 等）沒有實作；
+ *   只實作 projects/llm 實際用到的 24 個函式（清單見檔尾）。
+ *   kuda.h 其餘的函式（event、kuFuncSetAttribute、其他三個 kuOccupancy*、kuMemGetInfo 等）沒有實作；
  *   之後有程式用到時，連結器會直接報出缺少的符號，不會靜默出錯。
  *
  * 兩個必須守住的行為（都來自 llm 的實際用法）：
@@ -47,8 +47,27 @@
 
 #include "cuda_bridge.h"
 
+/*
+ * 編譯期檢查：kuda.h 的屬性編號和 cuda_bridge.h 的 KB_* 相同
+ * （cuda_bridge.c 那邊拿 <cuda.h> 做同樣的檢查），所以屬性可以原樣轉交給官方驅動。
+ */
+KB_STATIC_ASSERT(fa_max_threads, KU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK == KB_FUNC_ATTR_MAX_THREADS_PER_BLOCK);
+KB_STATIC_ASSERT(fa_shared, KU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES == KB_FUNC_ATTR_SHARED_SIZE_BYTES);
+KB_STATIC_ASSERT(fa_const, KU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES == KB_FUNC_ATTR_CONST_SIZE_BYTES);
+KB_STATIC_ASSERT(fa_local, KU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == KB_FUNC_ATTR_LOCAL_SIZE_BYTES);
+KB_STATIC_ASSERT(fa_num_regs, KU_FUNC_ATTRIBUTE_NUM_REGS == KB_FUNC_ATTR_NUM_REGS);
+KB_STATIC_ASSERT(fa_ptx, KU_FUNC_ATTRIBUTE_PTX_VERSION == KB_FUNC_ATTR_PTX_VERSION);
+KB_STATIC_ASSERT(fa_binary, KU_FUNC_ATTRIBUTE_BINARY_VERSION == KB_FUNC_ATTR_BINARY_VERSION);
+KB_STATIC_ASSERT(fa_max_dyn, KU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES == KB_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES);
+KB_STATIC_ASSERT(fa_carveout, KU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT == KB_FUNC_ATTR_PREFERRED_SHARED_MEMORY_CARVEOUT);
+KB_STATIC_ASSERT(da_max_threads, KU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK == KB_DEV_ATTR_MAX_THREADS_PER_BLOCK);
+KB_STATIC_ASSERT(da_warp, KU_DEVICE_ATTRIBUTE_WARP_SIZE == KB_DEV_ATTR_WARP_SIZE);
+KB_STATIC_ASSERT(da_sms, KU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT == KB_DEV_ATTR_MULTIPROCESSOR_COUNT);
+KB_STATIC_ASSERT(da_cc_major, KU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR == KB_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR);
+KB_STATIC_ASSERT(da_cc_minor, KU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR == KB_DEV_ATTR_COMPUTE_CAPABILITY_MINOR);
+
 /* ------------------------------------------------------------------ */
-/* 把手的實際內容                                                       */
+/* 把手的實際內容                                                      */
 /* ------------------------------------------------------------------ */
 
 /*
@@ -79,6 +98,41 @@ static struct CUstream_st g_stream; /* 交給呼叫端的 stream 把手（代表
 static __thread unsigned long tls_gen;
 
 /*
+ * Driver result -> ku* result.  Every code passes through unchanged except
+ * CUDA_ERROR_LAUNCH_FAILED (719), which is returned as KUDA_ERROR_UNKNOWN.
+ *
+ * Why: the engine's CHECK() (upstream llm.c) treats 719 as advisory and
+ * continues, because on GA10B the KUDA driver reports a false semaphore
+ * timeout with that code.  On the official driver 719 ("unspecified launch
+ * failure") is a sticky context error: every later launch, copy and
+ * allocation fails with it too, DtoH read-backs leave host buffers untouched
+ * and the engine would keep emitting tokens from stale data.  Returning a
+ * code that CHECK() treats as fatal stops the engine at the first failure.
+ * The original code is kept: g_drv_719 makes kuGetErrorString(UNKNOWN) name
+ * it.  Whether the RTX 5090 reports kernel faults as 719 or as another code
+ * (700, 716, ...) is not verified on the card.
+ *
+ * g_err_lock is separate from g_lock because kuCtxCreate maps results while
+ * holding g_lock.
+ */
+static pthread_mutex_t g_err_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_drv_719;               /* 1 once the driver returned 719 in this context */
+
+static const char g_drv_719_str[] =
+    "unspecified launch failure（官方驅動回報 CUDA_ERROR_LAUNCH_FAILED 719，"
+    "context 已失效；轉接層改回報 KUDA_ERROR_UNKNOWN，讓引擎停下）";
+
+static CUresult from_drv(int k)
+{
+    if (k != KUDA_ERROR_LAUNCH_FAILED)
+        return (CUresult)k;
+    pthread_mutex_lock(&g_err_lock);
+    g_drv_719 = 1;
+    pthread_mutex_unlock(&g_err_lock);
+    return KUDA_ERROR_UNKNOWN;
+}
+
+/*
  * 確保呼叫的執行緒已經綁定目前的 context。
  * 回傳 KUDA_SUCCESS，或是沒有 context／綁定失敗時的錯誤碼。
  */
@@ -100,7 +154,7 @@ static CUresult bind_current(void)
 
     r = kb_ctx_set_current(ctx);    /* 新執行緒，或 context 重建過：重新綁定 */
     if (r != 0)
-        return (CUresult)r;
+        return from_drv(r);
     tls_gen = gen;
     return KUDA_SUCCESS;
 }
@@ -117,35 +171,35 @@ static int stream_ok(CUstream h)
 
 CUresult kuInit(unsigned int Flags)
 {
-    return (CUresult)kb_init(Flags);
+    return from_drv(kb_init(Flags));
 }
 
 CUresult kuDeviceGetCount(int *count)
 {
     if (!count)
         return KUDA_ERROR_INVALID_VALUE;
-    return (CUresult)kb_device_count(count);
+    return from_drv(kb_device_count(count));
 }
 
 CUresult kuDeviceGet(CUdevice *device, int ordinal)
 {
     if (!device)
         return KUDA_ERROR_INVALID_VALUE;
-    return (CUresult)kb_device_get(device, ordinal);
+    return from_drv(kb_device_get(device, ordinal));
 }
 
 CUresult kuDeviceGetName(char *name, int len, CUdevice dev)
 {
     if (!name || len <= 0)
         return KUDA_ERROR_INVALID_VALUE;
-    return (CUresult)kb_device_name(name, len, dev);
+    return from_drv(kb_device_name(name, len, dev));
 }
 
 CUresult kuDeviceGetAttribute(int *pi, CUdevice_attribute attrib, CUdevice dev)
 {
     if (!pi)
         return KUDA_ERROR_INVALID_VALUE;
-    return (CUresult)kb_device_attr(pi, (int)attrib, dev);
+    return from_drv(kb_device_attr(pi, (int)attrib, dev));
 }
 
 /* ------------------------------------------------------------------ */
@@ -174,9 +228,12 @@ CUresult kuCtxCreate_v2(CUcontext *pctx, unsigned int flags, CUdevice dev)
     }
     if (r != 0) {
         pthread_mutex_unlock(&g_lock);
-        return (CUresult)r;
+        return from_drv(r);
     }
     g_cu_ctx = ctx;
+    pthread_mutex_lock(&g_err_lock);
+    g_drv_719 = 0;                       /* a new context starts without a sticky error */
+    pthread_mutex_unlock(&g_err_lock);
     g_ctx.dev = dev;
     g_ctx.gen = ++g_gen;
     tls_gen = g_ctx.gen;                 /* 建立者這條執行緒已經綁好 */
@@ -205,7 +262,20 @@ CUresult kuCtxDestroy_v2(CUcontext ctx)
 
     (void)kb_ctx_set_current(NULL);      /* 解除這條執行緒的綁定 */
     tls_gen = 0;
-    return (CUresult)kb_ctx_release(dev);
+    return from_drv(kb_ctx_release(dev));
+}
+
+CUresult kuCtxSynchronize(void)
+{
+    CUresult r = bind_current();
+
+    if (r != KUDA_SUCCESS)
+        return r;                        /* 沒有 context：INVALID_CONTEXT，不送進驅動 */
+    /*
+     * 等目前 context 裡排隊的工作全部做完（所有發射都在預設 stream 上，見檔頭）。
+     * 發射本身的執行錯誤（例如核心越界存取）通常要到這裡或下一個同步的複製才會回報。
+     */
+    return from_drv(kb_ctx_synchronize());   /* kuCtxSynchronize：轉交 cuCtxSynchronize */
 }
 
 /* ------------------------------------------------------------------ */
@@ -243,7 +313,7 @@ CUresult kuStreamSynchronize(CUstream hStream)
     if (r != KUDA_SUCCESS)
         return r;
     /* 所有工作都在預設 stream 上，等整個 context 做完就等於等這條 stream 做完。 */
-    return (CUresult)kb_ctx_synchronize();
+    return from_drv(kb_ctx_synchronize());
 }
 
 /* ------------------------------------------------------------------ */
@@ -263,7 +333,7 @@ CUresult kuModuleLoad(CUmodule *module, const char *fname)
         return r;
     k = kb_module_load(&mod, fname);
     if (k != 0)
-        return (CUresult)k;
+        return from_drv(k);
     *module = (CUmodule)mod;
     return KUDA_SUCCESS;
 }
@@ -277,7 +347,7 @@ CUresult kuModuleUnload(CUmodule hmod)
     r = bind_current();
     if (r != KUDA_SUCCESS)
         return r;
-    return (CUresult)kb_module_unload((void *)hmod);
+    return from_drv(kb_module_unload((void *)hmod));
 }
 
 CUresult kuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name)
@@ -299,8 +369,67 @@ CUresult kuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name)
      */
     k = kb_module_get_function(&fn, (void *)hmod, name);
     if (k != 0)
-        return (CUresult)k;
+        return from_drv(k);
     *hfunc = (CUfunction)fn;
+    return KUDA_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* 核心函式的屬性與佔用率                                               */
+/* ------------------------------------------------------------------ */
+
+/*
+ * llm 用它讀 q4k_gemvr 的暫存器數（KU_FUNC_ATTRIBUTE_NUM_REGS），決定
+ * 2048 列的 GEMV 用 256 還是 512 個執行緒的區塊。數值由官方驅動依 cubin 回報；
+ * 屬性編號與 NVIDIA 相同（檔頭的編譯期檢查），原樣轉交。
+ * 失敗時不動 *pi（和 kuModuleGetFunction 一樣）。
+ */
+CUresult kuFuncGetAttribute(int *pi, CUfunction_attribute attrib, CUfunction hfunc)
+{
+    int v = 0;
+    CUresult r;
+    int k;
+
+    if (!pi)
+        return KUDA_ERROR_INVALID_VALUE;
+    if (!hfunc)
+        return KUDA_ERROR_INVALID_HANDLE;
+    r = bind_current();
+    if (r != KUDA_SUCCESS)
+        return r;
+    k = kb_func_attr(&v, (int)attrib, (void *)hfunc);
+    if (k != 0)
+        return from_drv(k);              /* 不認得的屬性、失效的把手：驅動的錯誤碼原樣轉交 */
+    *pi = v;
+    return KUDA_SUCCESS;
+}
+
+/*
+ * llm 用它找 attention_decode_gqa3 / _hd64 的區塊大小上限：從 19（或 24）個 warp 往下試，
+ * 第一個「每個 SM 至少能放一個區塊」的大小就用它。
+ * 區塊大小必須是正數（libkuda 的實作也這樣檢查）。超過上限的大小：libkuda 回報 0 個區塊
+ * （成功），由呼叫端換更小的大小；官方驅動在這種情況回什麼，未在 RTX 5090 上驗證。
+ * 呼叫端用 CHECK 包著這個呼叫，所以驅動若改回錯誤碼，llm 會在載入時停下並印出它。
+ * 其他情況的結果與錯誤碼都原樣轉交。失敗時不動 *numBlocks。
+ */
+CUresult kuOccupancyMaxActiveBlocksPerMultiprocessor(int *numBlocks, CUfunction func,
+                                                     int blockSize, size_t dynamicSMemSize)
+{
+    int n = 0;
+    CUresult r;
+    int k;
+
+    if (!numBlocks || blockSize <= 0)
+        return KUDA_ERROR_INVALID_VALUE;
+    if (!func)
+        return KUDA_ERROR_INVALID_HANDLE;
+    r = bind_current();
+    if (r != KUDA_SUCCESS)
+        return r;
+    k = kb_occupancy_max_blocks(&n, (void *)func, blockSize, dynamicSMemSize);
+    if (k != 0)
+        return from_drv(k);
+    *numBlocks = n;
     return KUDA_SUCCESS;
 }
 
@@ -321,7 +450,7 @@ CUresult kuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize)
         return r;
     k = kb_mem_alloc(&p, bytesize);
     if (k != 0)
-        return (CUresult)k;
+        return from_drv(k);
     *dptr = (CUdeviceptr)p;
     return KUDA_SUCCESS;
 }
@@ -332,7 +461,7 @@ CUresult kuMemFree_v2(CUdeviceptr dptr)
 
     if (r != KUDA_SUCCESS)
         return r;
-    return (CUresult)kb_mem_free((kb_u64)dptr);
+    return from_drv(kb_mem_free((kb_u64)dptr));
 }
 
 CUresult kuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui, size_t N)
@@ -341,7 +470,7 @@ CUresult kuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui, size_t N)
 
     if (r != KUDA_SUCCESS)
         return r;
-    return (CUresult)kb_memset_d32((kb_u64)dstDevice, ui, N);
+    return from_drv(kb_memset_d32((kb_u64)dstDevice, ui, N));
 }
 
 CUresult kuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, size_t ByteCount)
@@ -350,7 +479,7 @@ CUresult kuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, size_t Byte
 
     if (r != KUDA_SUCCESS)
         return r;
-    return (CUresult)kb_memcpy_h2d((kb_u64)dstDevice, srcHost, ByteCount);
+    return from_drv(kb_memcpy_h2d((kb_u64)dstDevice, srcHost, ByteCount));
 }
 
 CUresult kuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice, size_t ByteCount)
@@ -360,7 +489,7 @@ CUresult kuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice, size_t ByteCount)
     if (r != KUDA_SUCCESS)
         return r;
     /* 同步讀回：在預設 stream 上執行，會等前面排隊的發射全部做完。 */
-    return (CUresult)kb_memcpy_d2h(dstHost, (kb_u64)srcDevice, ByteCount);
+    return from_drv(kb_memcpy_d2h(dstHost, (kb_u64)srcDevice, ByteCount));
 }
 
 CUresult kuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteCount)
@@ -369,7 +498,7 @@ CUresult kuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t By
 
     if (r != KUDA_SUCCESS)
         return r;
-    return (CUresult)kb_memcpy_d2d((kb_u64)dstDevice, (kb_u64)srcDevice, ByteCount);
+    return from_drv(kb_memcpy_d2d((kb_u64)dstDevice, (kb_u64)srcDevice, ByteCount));
 }
 
 /* ------------------------------------------------------------------ */
@@ -395,10 +524,10 @@ CUresult kuLaunchKernel(CUfunction f,
      * 不論呼叫端傳哪個 stream 把手，實際都排進預設 stream。
      * kernelParams 是「指向各參數的指標」陣列，格式和官方驅動相同，直接轉交。
      */
-    return (CUresult)kb_launch((void *)f,
-                               gridDimX, gridDimY, gridDimZ,
-                               blockDimX, blockDimY, blockDimZ,
-                               sharedMemBytes, kernelParams, extra);
+    return from_drv(kb_launch((void *)f,
+                              gridDimX, gridDimY, gridDimZ,
+                              blockDimX, blockDimY, blockDimZ,
+                              sharedMemBytes, kernelParams, extra));
 }
 
 /* ------------------------------------------------------------------ */
@@ -409,17 +538,30 @@ CUresult kuGetErrorString(CUresult error, const char **pStr)
 {
     if (!pStr)
         return KUDA_ERROR_INVALID_VALUE;
+    if (error == KUDA_ERROR_UNKNOWN) {
+        int seen;
+
+        pthread_mutex_lock(&g_err_lock);
+        seen = g_drv_719;
+        pthread_mutex_unlock(&g_err_lock);
+        if (seen) {
+            /* UNKNOWN that stands for a 719 from the driver (see from_drv). */
+            *pStr = g_drv_719_str;
+            return KUDA_SUCCESS;
+        }
+    }
     /* 錯誤碼數值與官方驅動相同，交給官方驅動轉成文字；不認得的碼會得到 NULL。 */
     return (CUresult)kb_error_string((int)error, pStr);
 }
 
 /*
- * 實作的 21 個函式（kuda.h 用巨集把不帶尾碼的名稱對到 _v2）：
+ * 實作的 24 個函式（kuda.h 用巨集把不帶尾碼的名稱對到 _v2）：
  *   kuInit
  *   kuDeviceGetCount  kuDeviceGet  kuDeviceGetName  kuDeviceGetAttribute
- *   kuCtxCreate(_v2)  kuCtxDestroy(_v2)
+ *   kuCtxCreate(_v2)  kuCtxDestroy(_v2)  kuCtxSynchronize
  *   kuStreamCreate  kuStreamDestroy(_v2)  kuStreamSynchronize
  *   kuModuleLoad  kuModuleUnload  kuModuleGetFunction
+ *   kuFuncGetAttribute  kuOccupancyMaxActiveBlocksPerMultiprocessor
  *   kuMemAlloc(_v2)  kuMemFree(_v2)  kuMemsetD32(_v2)
  *   kuMemcpyHtoD(_v2)  kuMemcpyDtoH(_v2)  kuMemcpyDtoD(_v2)
  *   kuLaunchKernel

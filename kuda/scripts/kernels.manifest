@@ -4,7 +4,9 @@
 # Format:   <group> <file> [deps...]
 #   group  required  llm.c fetches a kernel of this file with
 #                    CHECK(kuModuleGetFunction(...)): the engine cannot start
-#                    without it.
+#                    without it.  By exception also a file whose absence
+#                    makes an engine fallback compute wrong results (see
+#                    rms_add.cu below).
 #          optional  llm.c's optional kernel table: when missing, the slot is
 #                    NULL and the engine falls back to a slower path.  Also
 #                    kernels that only SOME architectures need at load time
@@ -13,6 +15,8 @@
 #                    compile drops the file from ops.cubin (exit code 0), so
 #                    only those architectures stop loading.
 #                    Only 'required' failures stop the sm_120 build (exit 1).
+#                    A file that ops_all.cu includes under a preprocessor
+#                    guard stays under that guard in ops.cubin's aggregate.
 #          other     in scripts/ops_all.cu but not used by llm.
 #          gpu       GPU-only performance kernels (ops/gpu/); never part of
 #                    ops.cubin, only of ops_full.cubin.
@@ -43,6 +47,14 @@ required q4k_gemv.cu
 required q6k_gemv.cu
 required q4k_row.cu
 required q6k_row.cu
+# rms_add.cu is fetched from llm.c's optional table, but it is required here:
+# the engine's last fallback for rms_add / rms_add_scale /
+# rms_add_scale_norm (k_rms_add without f_rms_add: k_rms(x, g, y) then
+# k_add(r, y, y)) overwrites the residual when y == r, which gemma4's layer
+# end does (k_rms_add_scale_norm(..., xo, s, xo, ...)), so an image without
+# all three gives wrong gemma4 logits and still loads.  rms_add.cu is
+# alias-safe and has no dependencies.  Keep it in the required group.
+required rms_add.cu
 
 # ---- optional -----------------------------------------------------------
 optional add_rmsnorm.cu
@@ -57,6 +69,47 @@ optional gemv_an.cu q4k_gemv.cu q6k_gemv.cu
 optional argmax_f32.cu
 # gelu.cu: gemma4 refuses to load without it.
 optional gelu.cu
+# q5k_row.cu, scale_f32.cu: gemma4 refuses to load without them (with
+# gelu.cu and rope_neox.cu); both are also in llm.c's optional table.
+optional q5k_row.cu
+optional scale_f32.cu
+# Fused accelerators from llm.c's optional table; each has a fallback
+# through the unfused kernels (rms_add.cu: see the required group).
+optional rms_add_scale.cu
+optional rms_add_scale_norm.cu
+optional gelu_mul.cu
+optional rms_rope_qk.cu
+# qwen35 and qwen4exp refuse to load without these ("<arch> needs kernel
+# ..."): ssm_conv_silu, gdn_step, rope_neox_part, sigmoid_mul.
+optional ssm_conv.cu
+optional gated_delta.cu
+optional rope_neox_part.cu
+optional sigmoid_mul.cu
+# qwen4exp device paths from llm.c's optional table (route_topk: expert
+# routing; idx_pool / idx_scores: the device indexer); without them the
+# engine does that work on the host.
+optional route_topk.cu
+optional idx_pool.cu
+optional idx_scores.cu
+# Quantized GEMVs from llm.c's optional table; a missing one falls back to
+# host dequantization and the F32 GEMV.
+optional q5k_gemv.cu
+optional q8_0_gemv.cu
+# q4_0_gemv.cu: scripts/ops_all.cu includes it only under KUDACC_PORTABLE,
+# which nvcc does not define, so it is NOT part of the sm_120 ops.cubin (as
+# in upstream's sm_87 build); it is still trial-compiled on its own.
+optional q4_0_gemv.cu
+# i-quant expert GEMVs (llm.c's iq_gemvs table), each with the same host
+# fallback.
+optional iq2xxs_gemv.cu
+optional iq2xs_gemv.cu
+optional iq2s_gemv.cu
+optional iq3xxs_gemv.cu
+optional iq3s_gemv.cu
+optional iq1s_gemv.cu
+optional iq1m_gemv.cu
+optional iq4xs_gemv.cu
+optional iq4nl_gemv.cu
 
 # ---- other --------------------------------------------------------------
 other gemm.cu
@@ -64,6 +117,11 @@ other layernorm.cu
 other softmax.cu
 other rope.cu
 other attention_decode.cu
+# Probes, not looked up by llm: fence_probe (fence.cu) and atomic_hist
+# (atomic_hist.cu, listed in ops_all.cu's GPU-only block but outside ops/gpu/,
+# so it stays in ops.cubin as in upstream's nvcc build).
+other fence.cu
+other atomic_hist.cu
 
 # ---- gpu ----------------------------------------------------------------
 gpu gpu/tiled_gemm.cu

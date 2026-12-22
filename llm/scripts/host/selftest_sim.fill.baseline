@@ -1,0 +1,71 @@
+# selftest_sim.baseline - CPU 模擬自我測試（llm --selftest）的基準。
+# 由 llm/scripts/host/selftest_sim.sh --update 產生，請不要手動修改。
+# 格式：
+#   passed <N>     通過項數：之後的執行不得少於這個數
+#   failed <M>     失敗項數：之後的執行不得多於這個數
+#   section <p> <f> <區段標題>
+#                  自我測試的區段（「== ... ==」標題，數字換成 #），依出現順序，附通過數 p
+#                  與失敗數 f；之後每個區段都要出現，通過數不得少於 p。新的區段只列為資訊。
+#   fail <n> <鍵>  已知的失敗項目與出現次數 n，鍵是「<區段標題> :: <檢查名稱>」，數字換成 #；
+#                  之後的失敗項目必須是這些的子集，次數不得多於 n。依字典序排列。
+#   abort <原因>   （最多一行）已接受的提早中止，只由 --update --accept-abort 寫入；
+#                  之後必須在最後一個 section 之後、因同樣的原因中止，否則比對失敗。
+# 比對不會發現的情況（刻意的限制）：
+#   - 失敗鍵不含位置、只比對次數：已知的失敗換到同一個鍵的另一個位置，次數不變時不會被發現；
+#   - 不記錄已知失敗的數值（max_diff 等）：已知的失敗在數值上變得更糟不會被發現。
+#   原因：有幾個已知的失敗只差在捨入誤差，會隨編譯器與主機換位置；通過的檢查由引擎自己的
+#   容許誤差判定。
+# 產生時的核心檔：kuda/cubin
+# 產生時的模式：fill（補齊模式：KUDA_SIM_FILL_TWINS=1、KUDA_SIM_DROP_UNTWINNED=1）
+# 核心檔缺少、由 C 對應版本補上的核心：q6k_gemvw q6k_roww vadd
+# 核心檔裡有、沒有 C 對應版本而從模組拿掉的核心（沒有被檢查到）：atomic_hist attention_decode_gqa2w attention_decode_gqa3_hd64 fence_probe gemv_f32_gelu rms_rope_qk rms_rope_qkv tf32rate_gemm
+# 產生時已清掉引擎與命令列程式會讀的 LLM_* 環境變數。
+passed 1551
+failed 0
+section 36 0 llama F32: llama embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 llama quantized (Q4_K/Q6_K/F32): llama embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 mistral F32: mistral embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 mistral quantized (Q4_K/Q6_K/F32): mistral embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 qwen2 F32: qwen2 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 qwen2 quantized (Q4_K/Q6_K/F32): qwen2 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 qwen3 F32: qwen3 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 qwen3 quantized (Q4_K/Q6_K/F32): qwen3 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 gemma F32: gemma embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 gemma quantized (Q4_K/Q6_K/F32): gemma embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 gemma2 F32: gemma2 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 gemma2 quantized (Q4_K/Q6_K/F32): gemma2 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 phi3 F32: phi3 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 phi3 quantized (Q4_K/Q6_K/F32): phi3 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 gemma4 F32: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 gemma4 quantized: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 72 0 qwen35 F32: qwen35 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 27 0 qwen35 F32: MTP block
+section 72 0 qwen35 quantized (Q4_K/Q5_K/Q6_K/Q8_0/F32): qwen35 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 27 0 qwen35 quantized (Q4_K/Q5_K/Q6_K/Q8_0/F32): MTP block
+section 72 0 qwen35 Q8_0 tied head and Q/gate: qwen35 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 72 0 qwen35 Q5_K tied head and Q/gate: qwen35 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 4 0 qwen4exp route_topk unit checks
+section 8 0 qwen4exp indexer selection / pooling unit checks
+section 20 0 qwen4exp PLE n-gram hash / dilated conv unit checks
+section 30 0 qwen4exp F32: wide-residual + MoE embd=# L=# vocab=# ctx=#
+section 140 0 qwen4exp expert pool: ON==OFF encapsulation + eviction + hits
+section 30 0 qwen4exp IQ2_XXS experts: wide-residual + MoE embd=# L=# vocab=# ctx=#
+section 30 0 qwen4exp IQ2_XS experts: wide-residual + MoE embd=# L=# vocab=# ctx=#
+section 30 0 qwen4exp IQ2_S experts: wide-residual + MoE embd=# L=# vocab=# ctx=#
+section 30 0 qwen4exp IQ3_XXS experts: wide-residual + MoE embd=# L=# vocab=# ctx=#
+section 30 0 qwen4exp IQ3_S experts: wide-residual + MoE embd=# L=# vocab=# ctx=#
+section 30 0 qwen4exp IQ1_S experts: wide-residual + MoE embd=# L=# vocab=# ctx=#
+section 30 0 qwen4exp IQ1_M experts: wide-residual + MoE embd=# L=# vocab=# ctx=#
+section 30 0 qwen4exp IQ4_XS experts: wide-residual + MoE embd=# L=# vocab=# ctx=#
+section 30 0 qwen4exp IQ4_NL experts: wide-residual + MoE embd=# L=# vocab=# ctx=#
+section 19 0 qwen4exp long top_k=#: QSA indexer long ctx=#
+section 9 0 llama F32: long sequence heads=#/# ctx=#
+section 17 0 llama F32: prompt KV reuse
+section 9 0 llama quantized: long sequence heads=#/# ctx=#
+section 17 0 llama quantized: prompt KV reuse
+section 9 0 qwen35 F32: long sequence heads=#/# ctx=#
+section 6 0 qwen35 F32: MTP drafting
+section 30 0 qwen35 F32: prompt reuse by checkpoints
+section 9 0 qwen35 quantized: long sequence heads=#/# ctx=#
+section 6 0 qwen35 quantized, draft head: MTP drafting
+section 30 0 qwen35 quantized: prompt reuse by checkpoints

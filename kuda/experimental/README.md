@@ -22,9 +22,9 @@
   `ops_x` 編不過時，`kuda/scripts/build_cubins_sm120.sh` 的結束碼不變，`ops.cubin` 照樣產生。
 - **名稱不會互相洩漏**。測試會確認：經由穩定模組找不到任何 `x_` 核心，經由 `ops_x` 也找不到
   `vec_add`、`gemm`、`softmax`、`rmsnorm` 這些穩定核心，兩個模組的發射可以交錯進行。
-- **CPU 模擬器的核心表有上限**。模擬器每個模組最多 64 個核心（`KUDA_MAX_KERNELS`，在
-  `kuda/libs/kuda/src/internal.h`）。上游 main 提交的 `kuda/cubin/ops.cubin` 已經有 64 個核心，
-  沒有空位可以再塞；`ops_x` 是另一個模組，有自己的 64 格。
+- **CPU 模擬器的核心表有上限**。模擬器每個模組最多 `KUDA_MAX_KERNELS` 個核心（在
+  `kuda/libs/kuda/src/internal.h`；合併上游 `f79e78c` 之後是 128，之前是 64）。上游提交的 `kuda/cubin/ops.cubin`
+  合併之前剛好用完 64 格，現在是 92 個核心；而且上游隨時可能再加。`ops_x` 是另一個模組，有自己的核心表。
 
 現有 8 個核心，都是**參考等級**：正確、簡單，沒有調校（不用張量核心、不做 tiling）。
 
@@ -311,15 +311,16 @@ sh kuda/experimental/ops/tests/abi_check.sh <核心目錄>  # 檢查一份改過
 用 `kuModuleGetFunction` 取自己要的核心（見 [llm/experimental/README.md](../../llm/experimental/README.md)
 的「新增一個實驗演算法」步驟 3）。真顯卡上，加了核心之後要重新產生 `ops_x.cubin`；舊的檔裡沒有新核心。
 
-實驗程式只能呼叫 B1 轉接層實作的 21 個 `ku*` 函式，`kuModuleLoadData` 只能寫在 `KUDA_SIM` 的分支裡
+實驗程式只能呼叫 B1 轉接層實作的 24 個 `ku*` 函式（清單在 DESIGN 的 C6），`kuModuleLoadData` 只能寫在 `KUDA_SIM` 的分支裡
 （DESIGN 的規則 C6）。B1 自檢的 [2] 會檢查這件事，見 [kuda/backends/README.md](../backends/README.md)。
 
 ## 9. 限制
 
 - **未在 RTX 5090 上驗證。** 沒有用真的 nvcc 編過，沒有在 GPU 上跑過，速度沒有量過。
   真卡上的結果預期和模擬器在同樣的 fp32 容許誤差內一致，但不會逐位元相同（FMA 合併、裝置的 `expf`）。
-- **每個模組最多 64 個核心**（模擬器的 `KUDA_MAX_KERNELS`），每個核心最多 32 個參數。
-  `abi_check.sh` 與 `test_xkernels` 都會檢查。
+- **每個模組最多 64 個核心**，每個核心最多 32 個參數。`abi_check.sh` 與 `test_xkernels` 都檢查這兩個上限。
+  64 是合併上游 `f79e78c` 之前模擬器的 `KUDA_MAX_KERNELS`；現在核心的上限是 128，這兩個檢查還是 64（比核心嚴，不會放過
+  核心載入不了的模組）。
 - **全有或全無。** 建置時合併的 `ops_x_all.cu` 編不過，就沒有 `ops_x.cubin`（不會拿掉某個核心再試）；
   載入時少任何一個用到的核心，`llmx_dev_open()` 就失敗。
 - **只能是彼此獨立的執行緒**：沒有共享記憶體、同步與 atomic，所以 GEMM 這類核心在真卡上不會快。

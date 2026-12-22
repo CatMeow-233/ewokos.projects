@@ -7,13 +7,17 @@
 #                   （沒有執行的項目在總表裡列為「未執行」並註明原因；這時最後一行是
 #                   「結果：通過（N 項未執行：<項目>）」而不是「全部通過」，結束碼不變）
 #   --cc <編譯器>   指定 C 編譯器（等同 CC=<編譯器>；預設 cc）
-#   --image-strict  模擬自我測試用嚴格模式（核心檔缺少的核心不補齊；傳給 selftest_sim.sh）
+#   --image-fill    模擬自我測試只跑讀核心檔的補齊模式（傳給 selftest_sim.sh）
+#   --image-strict  模擬自我測試只跑讀核心檔的嚴格模式（核心檔缺少的核心不補齊；傳給 selftest_sim.sh）
+#                   （兩者都不加：描述表模式與補齊模式各跑一次；見下面的 selftest 與 selftest_sim.sh）
 #   --list          列出項目後結束
 #   -h, --help      顯示這段說明
 #
 # 項目（依序執行）：
 #   b1        路線 B1 轉接層自檢     kuda/backends/cuda_driver_b1/tests/run_selfcheck.sh
 #   selftest  CPU 模擬自我測試與基準比對  llm/scripts/host/selftest_sim.sh（含 --selftest）
+#             兩次：描述表模式（selftest_sim.baseline）與讀 kuda/cubin 的補齊模式
+#             （selftest_sim.fill.baseline）；加 --image-fill 只跑後者，加 --image-strict 只跑嚴格模式
 #   simimg    主機模擬接合層的測試    kuda/backends/sim_host/tests/run.sh（整個 sim_host 目錄不存在時略過）
 #   api       穩定版標頭的 API 鎖     llm/scripts/host/api_lock.sh（含 --selftest）
 #   x         實驗層全部測試          llm/experimental/tests/run.sh
@@ -103,7 +107,11 @@ while [ $# -gt 0 ]; do
             CC=${1#--cc=}
             [ -n "$CC" ] || usage_err "--cc 後面要接編譯器名稱"
             ;;
-        --image-strict) SELFTEST_OPTS=--image-strict ;;
+        --image-fill|--image-strict)
+            [ -z "$SELFTEST_OPTS" ] || [ "$SELFTEST_OPTS" = "$1" ] ||
+                usage_err "--image-fill 與 --image-strict 只能選一個"
+            SELFTEST_OPTS=$1
+            ;;
         --list)
             echo "$ALL_STEPS"
             exit 0
@@ -297,18 +305,55 @@ step_b1() {
 }
 
 # ---- selftest -------------------------------------------------------------------
+# Without --image-fill / --image-strict the step runs two passes: the
+# descriptor mode (ops, selftest_sim.baseline), and the fill mode against the
+# shipped kuda/cubin image (selftest_sim.fill.baseline), the only pass in
+# which the engine looks up its kernels and lays out their arguments against
+# that image.  --image-fill runs only the fill pass, --image-strict only the
+# strict one (against selftest_sim.baseline, as before).
+# selftest_pass <log> <work dir> <selftest_sim.sh options...>: sets P_RC and
+# P_CNT (the counts line, with filled / left-out kernels and an accepted
+# exception) and P_ACC (the accepted exception, or empty).
+selftest_pass() {
+    _pl=$1; _pw=$2
+    shift 2
+    rm -rf "$_pw"
+    OUT_DIR=$_pw run_log "$_pl" sh "$LLM/scripts/host/selftest_sim.sh" "$@"
+    P_RC=$?
+    P_CNT=$(grep '這次：' "$_pl" | tail -1 | sed 's/^ *//')
+    _fill=$(grep '已用 C 對應版本補上' "$_pl" | tail -1 | sed 's/^.*：//')
+    [ -z "$_fill" ] || P_CNT="$P_CNT；核心檔缺少、已補上的核心：$_fill"
+    _drop=$(grep '已從模組拿掉' "$_pl" | tail -1 | sed 's/^.*：//')
+    [ -z "$_drop" ] || P_CNT="$P_CNT；沒有 C 對應版本、沒有檢查到的核心：$_drop"
+    P_ACC=$(grep '^已接受的例外：' "$_pl" | tail -1)
+    [ -z "$P_ACC" ] || P_CNT="$P_ACC（用了基準裡審查過的例外，不是乾淨的通過）；$P_CNT"
+}
 step_selftest() {
     log=$CH/selftest.log
     : > "$log"
-    rm -rf "$CH/selftest_work"
-    # shellcheck disable=SC2086
-    OUT_DIR=$CH/selftest_work run_log "$log" sh "$LLM/scripts/host/selftest_sim.sh" $SELFTEST_OPTS
-    rc=$?
-    cnt=$(grep '這次：' "$log" | tail -1 | sed 's/^ *//')
-    fill=$(grep '已用 C 對應版本補上' "$log" | tail -1 | sed 's/^.*：//')
-    [ -z "$fill" ] || cnt="$cnt；核心檔缺少、已補上的核心：$fill"
-    acc=$(grep '^已接受的例外：' "$log" | tail -1)
-    [ -z "$acc" ] || cnt="$acc（用了基準裡審查過的例外，不是乾淨的通過）；$cnt"
+    rm -rf "$CH/selftest_work" "$CH/selftest_fill_work"
+    rc=0; cnt=""; acc=""
+    if [ "$SELFTEST_OPTS" != --image-fill ]; then
+        # shellcheck disable=SC2086
+        selftest_pass "$log" "$CH/selftest_work" $SELFTEST_OPTS
+        rc=$P_RC; acc=$P_ACC
+        cnt="$( [ -z "$SELFTEST_OPTS" ] && printf '描述表模式 ')$P_CNT"
+    fi
+    if [ -z "$SELFTEST_OPTS" ] || [ "$SELFTEST_OPTS" = --image-fill ]; then
+        flog=$CH/selftest_fill.log
+        : > "$flog"
+        selftest_pass "$flog" "$CH/selftest_fill_work" --image-fill \
+            --baseline "$LLM/scripts/host/selftest_sim.fill.baseline"
+        cat "$flog" >> "$log"
+        rm -f "$flog"
+        # A failure of either pass wins over a missing prerequisite (4),
+        # and that over a pass.
+        if [ "$rc" -eq 0 ] || { [ "$rc" -eq 4 ] && [ "$P_RC" -ne 0 ]; }; then
+            rc=$P_RC
+        fi
+        [ -z "$P_ACC" ] || acc="${acc:+$acc；}$P_ACC"
+        cnt="${cnt:+$cnt；}補齊模式（讀 kuda/cubin）$P_CNT"
+    fi
     run_log "$log" sh "$LLM/scripts/host/selftest_sim.sh" --selftest
     rc2=$?
     timed_out selftest "$log" && return
@@ -318,7 +363,7 @@ step_selftest() {
     elif [ "$rc" -eq 0 ] && [ "$rc2" -eq 0 ]; then
         row selftest 通過 "$(elapsed)" "$cnt；比對邏輯 $st"
         [ -z "$acc" ] || { N_ACC=$((N_ACC + 1)); ACC_NAMES="${ACC_NAMES:+$ACC_NAMES }selftest"; }
-        rm -rf "$CH/selftest_work"
+        rm -rf "$CH/selftest_work" "$CH/selftest_fill_work"
     else
         row selftest 失敗 "$(elapsed)" "自我測試 $(rc_note "$rc")（$cnt），比對邏輯 $(rc_note "$rc2")；記錄：$log"
         grep -E '^  (失敗|注意)  |^        (原因：|[A-Za-z0-9_]+：)|^          [^ ]' "$log" | head -14 | sed 's/^/      /'

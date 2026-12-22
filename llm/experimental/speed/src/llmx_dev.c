@@ -10,7 +10,7 @@
  * module_path (ops_x.cubin) with kuModuleLoad as a second module in the
  * borrowed context.
  *
- * Only the ku* functions of DESIGN C6 are called (the 21 the Route B1 shim
+ * Only the ku* functions of DESIGN C6 are called (the 24 the Route B1 shim
  * implements, plus kuModuleLoadData under KUDA_SIM).  The context and the
  * stream are borrowed: this file never creates or destroys either.
  *

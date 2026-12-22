@@ -11,7 +11,9 @@
 #   2. 符號：使用端（llm、llm_server 與實驗元件，以真顯卡設定編譯）用到的 ku* 符號
 #      都由轉接層提供，而轉接層提供的每個 ku* 都是 kuda.h 宣告的函式（不寫死個數）
 #   3. 單元測試（含跨執行緒自動綁定 context、重建 context、讀回順序）
-#   4. 反向驗證：故意拿掉綁定、故意把發射排到別條 stream，測試必須失敗
+#   4. 反向驗證：故意拿掉綁定、故意把發射排到別條 stream、故意讓 kuCtxSynchronize 不等驅動、
+#      故意把驅動的 719 原樣交給引擎、
+#      故意轉交錯的函式屬性或區塊大小，測試必須失敗
 #   5. llm.c 的開關：模擬建置不變；真顯卡建置走 GPU 分支
 #   6. 用真的建置腳本 build_linux_5090.sh 對假驅動連結出 llm 與 llm_server
 #   7. build_cubins_sm120.sh 在各種情況下的摘要與結束碼（用假的 nvcc），
@@ -22,7 +24,9 @@
 #      沒有任何驅動呼叫失敗（引擎 CHECK 的錯誤行），而且要嘛跑到摘要行，
 #      要嘛停在允許清單裡的、和資料有關的中止訊息。
 #      數值沒有意義，所以不看任何數值檢查有沒有通過。
-#      判定規則另外用幾份固定的記錄，以及讓假驅動故意配置失敗的一次執行做反向驗證
+#      判定規則另外用幾份固定的記錄，以及讓假驅動故意配置失敗的一次執行做反向驗證；
+#      再讓假驅動在第 200 次發射回報 719（context 失效，之後每個呼叫都失敗），
+#      引擎必須在第一個失敗的 CHECK 停下，不可以當成提醒繼續跑
 #
 # 所有產物都寫到暫存目錄，不會寫進這個程式碼庫。
 # 用法：sh run_selfcheck.sh        （可用 CC、OUT_DIR 覆寫編譯器與暫存目錄）
@@ -46,7 +50,7 @@ case $SYS in
 esac
 MOCK="$TESTS/mock_cuda"
 # The mock's permissive mode is switched on for [8] only; all else runs strict.
-unset MOCK_CUDA_ANY_KERNEL
+unset MOCK_CUDA_ANY_KERNEL MOCK_CUDA_STICKY_719_AT
 
 CC=${CC:-cc}
 # OWN_OUT=1: the scratch dir was created here by mktemp, so it is ours to
@@ -213,7 +217,7 @@ else
         # Negative controls: the check itself must catch both kinds of problem.
         printf '%s\n' '#include <kuda.h>' \
             'int neg_consumer(CUdeviceptr p);' \
-            'int neg_consumer(CUdeviceptr p) { kuMemsetD8(p, 0, 4); return (int)kuCtxSynchronize(); }' > "$NM/neg_consumer.c"
+            'int neg_consumer(CUdeviceptr p) { kuMemsetD8(p, 0, 4); return (int)kuStreamQuery(NULL); }' > "$NM/neg_consumer.c"
         printf '%s\n' '#include <kuda.h>' \
             'CUresult kuNotInKudaH(void);' \
             'CUresult kuNotInKudaH(void) { return KUDA_SUCCESS; }' > "$NM/neg_shim.c"
@@ -226,8 +230,8 @@ else
             # differs only in the point under test.
             { cat "$NM/defined.txt"; syms_undefined "$NM/neg_consumer.o"; } | sort -u > "$NM/used_neg.txt"
             if ! sym_check "$NM/used_neg.txt" "$NM/defined.txt" > "$NM/neg_a.log" \
-                    && grep -q 'kuMemsetD8_v2' "$NM/neg_a.log" && grep -q 'kuCtxSynchronize' "$NM/neg_a.log"; then
-                ok "反向驗證：使用端呼叫轉接層沒有的 kuMemsetD8、kuCtxSynchronize 時，檢查會失敗"
+                    && grep -q 'kuMemsetD8_v2' "$NM/neg_a.log" && grep -q 'kuStreamQuery' "$NM/neg_a.log"; then
+                ok "反向驗證：使用端呼叫轉接層沒有的 kuMemsetD8、kuStreamQuery 時，檢查會失敗"
             else
                 bad "反向驗證：使用端呼叫轉接層沒有的函式，檢查卻沒有失敗"
             fi
@@ -286,6 +290,34 @@ else
         bad "反向驗證 (b) 編譯失敗"
     fi
 fi
+# (c)-(e): mutations of kuda_cuda.c for the three calls the merged engine
+# added.  Each sed must change the file (otherwise the script is out of date)
+# and the mutated shim must fail the unit test.
+# mut_shim <tag> <sed script> <description>
+mut_shim() {
+    sed "$2" "$B1/kuda_cuda.c" > "$OUT/mut_$1.c"
+    if cmp -s "$B1/kuda_cuda.c" "$OUT/mut_$1.c"; then
+        bad "反向驗證 ($1) 沒有改到程式碼（kuda_cuda.c 的寫法變了，請更新這支腳本）"
+    elif $CC -std=gnu99 -O1 -I"$KUDA/include" -I"$B1" -c "$OUT/mut_$1.c" -o "$OUT/mut_$1.o" > "$OUT/last.log" 2>&1 \
+            && $CC "$OUT/mut_$1.o" "$OUT/cuda_bridge.o" "$OUT/mock_cuda.o" "$OUT/test.o" -lpthread -o "$OUT/test_mut_$1" >> "$OUT/last.log" 2>&1; then
+        check_fails "$3" "$OUT/test_mut_$1" "$B1/kuda_cuda.c"
+    else
+        bad "反向驗證 ($1) 編譯失敗"
+    fi
+}
+# (c) kuCtxSynchronize answers success without waiting for the driver.
+mut_shim c 's|return from_drv(kb_ctx_synchronize());   /\* kuCtxSynchronize：.*|return KUDA_SUCCESS;|' \
+    "kuCtxSynchronize 不轉交驅動、直接回成功時，測試會失敗"
+# (d) kuFuncGetAttribute passes a fixed attribute instead of the caller's.
+mut_shim d 's|kb_func_attr(&v, (int)attrib, (void \*)hfunc)|kb_func_attr(\&v, 0, (void *)hfunc)|' \
+    "kuFuncGetAttribute 轉交錯的屬性編號時，測試會失敗"
+# (e) kuOccupancyMaxActiveBlocksPerMultiprocessor passes a fixed block size.
+mut_shim e 's|kb_occupancy_max_blocks(&n, (void \*)func, blockSize, dynamicSMemSize)|kb_occupancy_max_blocks(\&n, (void *)func, 32, dynamicSMemSize)|' \
+    "kuOccupancyMaxActiveBlocksPerMultiprocessor 轉交錯的區塊大小時，測試會失敗"
+# (f) A sticky CUDA_ERROR_LAUNCH_FAILED (719) reaches the engine unchanged,
+# where CHECK() would treat it as advisory and keep going.
+mut_shim f 's|if (k != KUDA_ERROR_LAUNCH_FAILED)|if (1)|' \
+    "驅動的 719 原樣交給引擎（引擎會當成提醒繼續跑）時，測試會失敗"
 
 echo
 echo "[5] llm.c 的建置開關"
@@ -368,6 +400,42 @@ if [ -f "$OUT/cub_ok/ops_llm.cu" ] && ! grep '^#include' "$OUT/cub_ok/ops_llm.cu
 else
     bad "彙總檔內容不對（預期 $NAGG 個核心檔）"
 fi
+# Every kernel file of the aggregate must sit under the same preprocessor
+# conditionals as in ops_all.cu (e.g. q4_0_gemv.cu under #ifdef
+# KUDACC_PORTABLE, which nvcc does not define): the include count above is
+# the same with or without them.
+# agg_guards <file>: one line per include, "<file under ops/><TAB><stack of
+# the conditionals around it>", sorted.
+agg_guards() {
+    awk '{
+        l = $0; sub(/^[ \t]+/, "", l); gsub(/[ \t]+/, " ", l); sub(/^# /, "#", l)
+        if (l ~ /^#(if|ifdef|ifndef)([^A-Za-z0-9_]|$)/) { st[++n] = l; next }
+        if (l ~ /^#(elif|else)([^A-Za-z0-9_]|$)/) { if (n > 0) st[n] = st[n] " / " l; next }
+        if (l ~ /^#endif([^A-Za-z0-9_]|$)/) { if (n > 0) n--; next }
+        if (l ~ /^#include "/) {
+            f = l; sub(/^[^"]*"/, "", f); sub(/".*/, "", f); sub(/.*\/ops\//, "", f)
+            g = ""; for (i = 1; i <= n; i++) g = g st[i] ";"
+            print f "\t" g
+        }
+    }' "$1" | sort
+}
+if [ -f "$OUT/cub_ok/ops_llm.cu" ]; then
+    agg_guards "$KUDA/scripts/ops_all.cu" > "$OUT/guards_all.txt"
+    agg_guards "$OUT/cub_ok/ops_llm.cu" > "$OUT/guards_llm.txt"
+    NGUARD=$(awk -F'\t' '$2 != ""' "$OUT/guards_all.txt" | wc -l | tr -d ' ')
+    GUARD_BAD=$(comm -23 "$OUT/guards_llm.txt" "$OUT/guards_all.txt" | cut -f1 | tr '\n' ' ')
+    # Negative control: the aggregate with its conditionals stripped.
+    grep -vE '^[[:space:]]*#[[:space:]]*(if|ifdef|ifndef|elif|else|endif)([^A-Za-z0-9_]|$)' "$OUT/cub_ok/ops_llm.cu" > "$OUT/ops_llm_noguard.cu"
+    agg_guards "$OUT/ops_llm_noguard.cu" > "$OUT/guards_neg.txt"
+    if [ "$NGUARD" -gt 0 ] && [ -z "$GUARD_BAD" ] && [ -s "$OUT/guards_llm.txt" ] \
+            && [ -n "$(comm -23 "$OUT/guards_neg.txt" "$OUT/guards_all.txt")" ]; then
+        ok "彙總檔裡每個核心檔都在和 ops_all.cu 相同的條件編譯之下（ops_all.cu 有 $NGUARD 個檔在條件編譯裡；拿掉條件編譯的對照組會被抓到）"
+    elif [ "$NGUARD" -eq 0 ]; then
+        bad "ops_all.cu 裡找不到任何在條件編譯之下的核心檔（ops_all.cu 的寫法變了，請更新這支腳本）"
+    else
+        bad "彙總檔的條件編譯和 ops_all.cu 不同：${GUARD_BAD:-（對照組沒有被抓到）}"
+    fi
+fi
 # Deliberately a failure: a merge that adds kernel files must classify them.
 UNCL=$(awk -F'\t' '$1 == "E" && $5 == "unclassified" { printf "%s ", $3 }' "$OUT/cub_ok/logs/classes.txt" 2>/dev/null)
 if [ -n "$UNCL" ] || grep -q '未分類' "$OUT/cub_ok.log"; then
@@ -385,7 +453,7 @@ if [ -n "$UNCL" ] || grep -q '未分類' "$OUT/cub_ok.log"; then
         怎麼判斷：在 llm/libs/engine/src/llm.c 的 kuda_setup() 找這個檔的核心名稱
         （CHECK(...) 是 required；opt[] 表或「needs kernel」「requires」的架構檢查是 optional）。
         用到別的核心檔的裝置函式或巨集時，把那些檔寫在後面當相依檔。
-        例：optional rms_add.cu
+        例：optional gelu_mul.cu
             optional gemv_an.cu q4k_gemv.cu q6k_gemv.cu
         同一批行也要照抄進 kuda/scripts/build_cubins_sm120.sh 的 FALLBACK_MANIFEST（下一項會比對兩者）。
 EOF
@@ -529,6 +597,15 @@ else
     fi
 fi
 
+# rms_add.cu is required although llm.c fetches it from its optional table
+# (see kernels.manifest): without it gemma4's layer end falls back to a path
+# that overwrites the residual.  It must stop the build like any required file.
+rc=$(run_cub cub_rms FAKE_NVCC_FAIL=rms_add)
+if [ "$rc" = 1 ] && [ ! -f "$OUT/cub_rms/ops.cubin" ] && grep -q "\[必備\] rms_add.cu" "$OUT/cub_rms.log"; then
+    ok "rms_add.cu 編不過：結束碼 1，不產生 ops.cubin（gemma4 層尾的退路會蓋掉殘差，所以它是必備）"
+else
+    bad "rms_add.cu 編不過時建置沒有失敗（結束碼 ${rc}）：沒有它時 gemma4 會算出錯的 logits 卻照樣載入"
+fi
 rc=$(run_cub cub_req FAKE_NVCC_FAIL=q4k_gemv)
 if [ "$rc" = 1 ] && [ ! -f "$OUT/cub_req/ops.cubin" ] && grep -q "q4k_gemv.cu" "$OUT/cub_req.log"; then ok "必備核心編不過：結束碼 1，指出是哪個檔"; else bad "必備核心編不過的情況不對（結束碼 ${rc}）"; fi
 DEP_BAD=""
@@ -733,6 +810,10 @@ SMOKE_CUBIN="$KUDA/cubin/ops.cubin"
 # honoured only by mock_cuda.c).  150 lands after the first sections, where
 # the engine stops through CHECK(kuMemAlloc(...)) with a normal exit.
 SMOKE_FAIL_ALLOC_AT=150
+# Launch number that fails stickily with 719 (MOCK_CUDA_STICKY_719_AT, also
+# honoured only by mock_cuda.c), and the time limit of that run (seconds).
+SMOKE_STICKY_AT=200
+SMOKE_STICKY_TIMEOUT=${SMOKE_STICKY_TIMEOUT:-300}
 smoke_run() { # <dir> <log> [env assignments...]
     sr_dir=$1; sr_log=$2; shift 2
     if command -v timeout > /dev/null 2>&1; then
@@ -748,8 +829,8 @@ elif [ ! -x "$OUT/build/llm" ]; then
 elif [ ! -f "$SMOKE_CUBIN" ]; then
     bad "找不到 $SMOKE_CUBIN"
 else
-    rm -rf "$OUT/smoke" "$OUT/smoke_neg" "$OUT/smoke_fail"
-    mkdir -p "$OUT/smoke" "$OUT/smoke_neg" "$OUT/smoke_fail"
+    rm -rf "$OUT/smoke" "$OUT/smoke_neg" "$OUT/smoke_fail" "$OUT/smoke_719"
+    mkdir -p "$OUT/smoke" "$OUT/smoke_neg" "$OUT/smoke_fail" "$OUT/smoke_719"
     rc=$(smoke_run "$OUT/smoke" "$OUT/smoke.log" MOCK_CUDA_ANY_KERNEL=1 MOCK_CUDA_FAIL_ALLOC_AT=)
     smoke_judge "$OUT/smoke.log" "$rc"
     if [ -z "$SJ_RULE" ]; then
@@ -772,6 +853,29 @@ else
     else
         bad "反向驗證：假驅動讓第 $SMOKE_FAIL_ALLOC_AT 次 cuMemAlloc 失敗，煙霧測試卻判為通過（結束碼 ${rc}）"
         tail -4 "$OUT/smoke_fail.log" | sed 's/^/        /'
+    fi
+    # Sticky launch failure: the mock fails launch number SMOKE_STICKY_AT with
+    # CUDA_ERROR_LAUNCH_FAILED (719) and every later call on that context
+    # with 719 too, as the official driver does.  The engine's CHECK() treats
+    # KUDA_ERROR_LAUNCH_FAILED as advisory (a GA10B workaround, upstream
+    # llm.c), so the shim must hand it on as a fatal code: the engine has to
+    # stop on its own with a normal non-zero exit, print a CHECK error line
+    # that names 719, and never print an "(advisory #N, continuing)" line.
+    # Its own time limit: without the mapping the engine keeps running.
+    rc=$(SMOKE_TIMEOUT=$SMOKE_STICKY_TIMEOUT smoke_run "$OUT/smoke_719" "$OUT/smoke_719.log" MOCK_CUDA_ANY_KERNEL=1 MOCK_CUDA_FAIL_ALLOC_AT= MOCK_CUDA_STICKY_719_AT=$SMOKE_STICKY_AT)
+    st_why=""
+    if [ "$rc" = 0 ] || [ "$rc" -ge 124 ]; then
+        st_why="結束碼 ${rc}（應是引擎自己以非零結束碼停下；124 是逾時，128 以上是訊號）"
+    elif grep -q '(advisory #[0-9]*, continuing)' "$OUT/smoke_719.log"; then
+        st_why="引擎把 719 當成提醒繼續跑：$(grep -m1 '(advisory #' "$OUT/smoke_719.log")"
+    elif ! grep -Eq '^llm: [^ :]+\.c:[0-9]+: .* -> .*CUDA_ERROR_LAUNCH_FAILED 719' "$OUT/smoke_719.log"; then
+        st_why="沒有指出 719 的 CHECK 錯誤行（最後一行：$(grep -v '^[[:space:]]*$' "$OUT/smoke_719.log" | tail -1)）"
+    fi
+    if [ -z "$st_why" ]; then
+        ok "假驅動讓第 $SMOKE_STICKY_AT 次發射回報 719（context 失效）時，引擎在第一個失敗的 CHECK 停下（結束碼 ${rc}）"
+    else
+        bad "假驅動讓第 $SMOKE_STICKY_AT 次發射回報 719 時，引擎沒有停下：$st_why"
+        tail -4 "$OUT/smoke_719.log" | sed 's/^/        /'
     fi
 fi
 echo

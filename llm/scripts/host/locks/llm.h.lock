@@ -10,9 +10,20 @@ decl int llm_chat_style(const llm_engine *)
 decl int llm_complete(llm_engine *, const char *, int, const llm_params *, llm_token_cb, void *, llm_stats *)
 decl int llm_ctx(const llm_engine *)
 decl int llm_draft_lookup(void *, const int *, int, int *, int)
+decl int llm_draft_mtp(void *, const int *, int, int *, int)
 decl int llm_generate_ids(llm_engine *, const int *, int, const llm_params *, llm_stats *)
+decl int llm_has_mtp(const llm_engine *)
+decl int llm_keep(llm_engine *, int)
+decl int llm_mtp(llm_engine *, int)
+decl int llm_mtp_logits(llm_engine *, int, int, float *)
 decl int llm_pair(llm_engine *, int, int, int, float *)
+decl int llm_q4e_dev_route_enabled(void)
+decl int llm_q4e_idx_dev_enabled(void)
+decl int llm_q4e_iq_gemv_enabled(void)
+decl int llm_q4e_iq_group_enabled(void)
+decl int llm_q4e_pool_enabled(void)
 decl int llm_ref_forward(llm_engine *, const int *, int, double *)
+decl int llm_ref_mtp(llm_engine *, const int *, int, double *)
 decl int llm_step(llm_engine *, int, int, float *)
 decl int llm_triple(llm_engine *, int, int, int, int, float *)
 decl llm_engine *llm_load(const char *, const char *, int)
@@ -23,7 +34,25 @@ decl typedef struct {} llm_cfg
 decl typedef struct {} llm_lookup
 decl typedef struct {} llm_params
 decl typedef struct {} llm_stats
+decl uint64_t llm_q4e_dev_route_calls(void)
+decl uint64_t llm_q4e_idx_dev_calls(void)
+decl uint64_t llm_q4e_iq_group_calls(void)
+decl unsigned long llm_launch_advisories(void)
+decl unsigned long llm_launches(void)
+decl unsigned long llm_stream_launches(void)
+decl unsigned long long llm_stream_bytes(void)
 decl void llm_free(llm_engine *)
+decl void llm_q4e_idx_pool(const float *, const float *, float *, int, int, int, int, float, float)
+decl void llm_q4e_idx_scores(const float *, const float *, float *, const float *, float *, int, int, int, int, int, float, float)
+decl void llm_q4e_idx_select(const float *, int, int, int, int, int *, int *)
+decl void llm_q4e_ple_context(int, int, const int32_t *, uint32_t *)
+decl void llm_q4e_ple_conv(const float *, const float *, float *, int, int, int, float *)
+decl void llm_q4e_ple_rows(int, int, const uint64_t *, const uint64_t *, const uint64_t *, const uint32_t *, uint32_t *)
+decl void llm_q4e_pool_clear(void)
+decl void llm_q4e_pool_reset_stats(void)
+decl void llm_q4e_pool_set(int, double, int)
+decl void llm_q4e_pool_stats(uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *)
+decl void llm_q4e_route_topk(const float *, int, int, int *, float *)
 decl void llm_set_ignore_eos(int)
 decl void llm_set_prof(int)
 define LLM_LOOKUP_MAX 8
@@ -65,3 +94,4 @@ struct llm_stats #005 double decode_ms
 struct llm_stats #006 int finish
 struct llm_stats #007 int spec_drafts
 struct llm_stats #008 int spec_accepted
+struct llm_stats #009 int prompt_cached

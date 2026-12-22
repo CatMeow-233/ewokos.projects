@@ -5,6 +5,14 @@ decl const char *ggml_type_name(uint32_t)
 decl const char *gguf_str(const gguf_context *, const char *)
 decl const gguf_kv *gguf_kv_find(const gguf_context *, const char *)
 decl const gguf_tensor_info *gguf_tensor_find(const gguf_context *, const char *)
+decl const uint8_t *ggml_iq1s_grid(void)
+decl const uint8_t *ggml_iq2s_grid(void)
+decl const uint8_t *ggml_iq2xs_grid(void)
+decl const uint8_t *ggml_iq2xxs_grid(void)
+decl const uint8_t *ggml_iq3s_grid(void)
+decl const uint8_t *ggml_iq3xxs_grid(void)
+decl const uint8_t *ggml_ksigns_iq2xs(void)
+decl const uint8_t *ggml_kvalues_iq4nl(void)
 decl enum ggml_type
 decl enum gguf_type
 decl float ggml_f16_to_f32(uint16_t)
@@ -21,7 +29,10 @@ decl uint32_t ggml_block_size(uint32_t)
 decl uint32_t ggml_type_size(uint32_t)
 decl uint64_t gguf_n_elements(const gguf_tensor_info *)
 decl uint64_t gguf_tensor_nbytes(const gguf_tensor_info *)
+decl unsigned long long gguf_read_bytes(void)
+decl unsigned long long gguf_read_ns(void)
 decl void gguf_close(gguf_context *)
+decl void gguf_read_account(unsigned long long, unsigned long long)
 define GGUF_MAGIC 1179993927
 enum GGML_TYPE_BF16 = 30
 enum GGML_TYPE_F16 = 1
@@ -79,6 +90,7 @@ struct gguf_context #006 uint32_t alignment
 struct gguf_context #007 uint64_t data_offset
 struct gguf_context #008 uint64_t file_size
 struct gguf_context #009 FILE *fp
+struct gguf_context #010 void *str_arena
 struct gguf_kv #001 char *key
 struct gguf_kv #002 uint32_t type
 struct gguf_kv #003 union { uint8_t u8; int8_t i8; uint16_t u16; int16_t i16; uint32_t u32; int32_t i32; float f32; uint8_t boolean; uint64_t u64; int64_t i64; double f64; char *str; struct { uint32_t elem_type; uint64_t count; void *data; } arr; } v

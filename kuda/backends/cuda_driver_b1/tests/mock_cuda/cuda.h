@@ -40,6 +40,7 @@ typedef enum cudaError_enum {
     CUDA_ERROR_NOT_FOUND               = 500,
     CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE  = 708,
     CUDA_ERROR_CONTEXT_IS_DESTROYED    = 709,
+    CUDA_ERROR_LAUNCH_FAILED           = 719,
     CUDA_ERROR_UNKNOWN                 = 999
 } CUresult;
 
@@ -50,6 +51,20 @@ typedef enum CUdevice_attribute_enum {
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75,
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76
 } CUdevice_attribute;
+
+/* Numbering as in NVIDIA's documentation of CUfunction_attribute. */
+typedef enum CUfunction_attribute_enum {
+    CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK            = 0,
+    CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES                = 1,
+    CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES                 = 2,
+    CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES                 = 3,
+    CU_FUNC_ATTRIBUTE_NUM_REGS                         = 4,
+    CU_FUNC_ATTRIBUTE_PTX_VERSION                      = 5,
+    CU_FUNC_ATTRIBUTE_BINARY_VERSION                   = 6,
+    CU_FUNC_ATTRIBUTE_CACHE_MODE_CA                    = 7,
+    CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES    = 8,
+    CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT = 9
+} CUfunction_attribute;
 
 CUresult cuInit(unsigned int Flags);
 
@@ -67,6 +82,10 @@ CUresult cuCtxSynchronize(void);
 CUresult cuModuleLoad(CUmodule *module, const char *fname);
 CUresult cuModuleUnload(CUmodule hmod);
 CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name);
+
+CUresult cuFuncGetAttribute(int *pi, CUfunction_attribute attrib, CUfunction hfunc);
+CUresult cuOccupancyMaxActiveBlocksPerMultiprocessor(int *numBlocks, CUfunction func,
+                                                     int blockSize, size_t dynamicSMemSize);
 
 CUresult cuMemAlloc(CUdeviceptr *dptr, size_t bytesize);
 CUresult cuMemFree(CUdeviceptr dptr);

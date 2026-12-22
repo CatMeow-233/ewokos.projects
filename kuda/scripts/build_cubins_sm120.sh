@@ -79,6 +79,7 @@ required q4k_gemv.cu
 required q6k_gemv.cu
 required q4k_row.cu
 required q6k_row.cu
+required rms_add.cu
 optional add_rmsnorm.cu
 optional silu_mul.cu
 optional rope_qk.cu
@@ -86,11 +87,38 @@ optional q46k_gemv.cu q4k_gemv.cu q6k_gemv.cu
 optional gemv_an.cu q4k_gemv.cu q6k_gemv.cu
 optional argmax_f32.cu
 optional gelu.cu
+optional q5k_row.cu
+optional scale_f32.cu
+optional rms_add_scale.cu
+optional rms_add_scale_norm.cu
+optional gelu_mul.cu
+optional rms_rope_qk.cu
+optional ssm_conv.cu
+optional gated_delta.cu
+optional rope_neox_part.cu
+optional sigmoid_mul.cu
+optional route_topk.cu
+optional idx_pool.cu
+optional idx_scores.cu
+optional q5k_gemv.cu
+optional q8_0_gemv.cu
+optional q4_0_gemv.cu
+optional iq2xxs_gemv.cu
+optional iq2xs_gemv.cu
+optional iq2s_gemv.cu
+optional iq3xxs_gemv.cu
+optional iq3s_gemv.cu
+optional iq1s_gemv.cu
+optional iq1m_gemv.cu
+optional iq4xs_gemv.cu
+optional iq4nl_gemv.cu
 other gemm.cu
 other layernorm.cu
 other softmax.cu
 other rope.cu
 other attention_decode.cu
+other fence.cu
+other atomic_hist.cu
 gpu gpu/tiled_gemm.cu
 gpu gpu/wmma_gemm.cu
 gpu gpu/tf32rate_gemm.cu'
@@ -289,7 +317,7 @@ if [ -n "$UNCLASSIFIED" ]; then
     echo "未分類的核心檔（清單沒有列；可能是上游新加的）：$UNCLASSIFIED"
     echo "  暫時當成「加速」（ops/gpu/ 底下的當成「純 GPU」）處理。"
     echo "  請在 $MANIFEST 為每個檔加一行「<分組> <檔名.cu> [相依檔.cu ...]」，"
-    echo "  分組是 required、optional、other 或 gpu（說明在清單開頭），例如：optional rms_add.cu"
+    echo "  分組是 required、optional、other 或 gpu（說明在清單開頭），例如：optional gelu_mul.cu"
 fi
 echo
 
@@ -394,10 +422,19 @@ AGG="$OUT_DIR/ops_llm.cu"
 OPS_SED=$(printf '%s\n' "$OPS" | sed 's/[\\|&]/\\&/g')
 
 # gen_agg <要排除的核心名稱，以空白分隔>：產生彙總檔。
+# The preprocessor conditionals of ops_all.cu (#if/#ifdef/#ifndef/#elif/
+# #else/#endif at the start of a line) are copied too, so a guarded include
+# (e.g. q4_0_gemv.cu under KUDACC_PORTABLE, which nvcc does not define) stays
+# guarded exactly as in upstream's own nvcc build of ops_all.cu.
 gen_agg() {
     {
         echo "/* 由 build_cubins_sm120.sh 產生的彙總檔（不含純 GPU 效能核心）。請勿手動編輯。 */"
-        grep '^#include' "$OPS_ALL" 2>/dev/null | grep -v '/gpu/' | while read -r line; do
+        grep -E '^[[:space:]]*#[[:space:]]*(include|if|ifdef|ifndef|elif|else|endif)([^A-Za-z0-9_]|$)' "$OPS_ALL" 2>/dev/null \
+            | grep -v '/gpu/' | while read -r line; do
+            case "$line" in
+                '#include'*|'# include'*) ;;
+                *) echo "$line"; continue ;;
+            esac
             skip=0
             for x in $1 $GPU_FILES; do
                 case "$line" in *"/$x.cu\""*) skip=1 ;; esac

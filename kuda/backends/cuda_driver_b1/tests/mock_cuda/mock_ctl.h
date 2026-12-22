@@ -30,8 +30,28 @@ int mock_primary_refcount(void);
 int mock_ctx_synchronize_calls(void);
 int mock_contexts_created(void);
 
+/* Launches queued on any stream and not yet executed (0 right after a
+ * cuCtxSynchronize). */
+int mock_pending_launches(void);
+
+/* Calls of cuFuncGetAttribute / cuOccupancyMaxActiveBlocksPerMultiprocessor
+ * that reached the mock (whatever they returned). */
+int mock_func_attr_calls(void);
+int mock_occupancy_calls(void);
+
+/* Register count the mock reports for the kernels it knows. */
+#define MOCK_REGS_INC_U32 16
+#define MOCK_REGS_ADD_U32 24
+#define MOCK_REGS_NOOP    32
+
 /* Launches of the permissive-mode no-op kernel (MOCK_CUDA_ANY_KERNEL=1).
  * Cumulative for the whole process: mock_reset does not clear it. */
 int mock_noop_launches(void);
+
+/* Make the current primary context fail like the official driver after an
+ * "unspecified launch failure": from now on every call that needs this
+ * context returns CUDA_ERROR_LAUNCH_FAILED (719).  A primary context created
+ * later (refcount back to zero, then retained again) starts clean. */
+void mock_make_sticky_719(void);
 
 #endif /* MOCK_CTL_H */

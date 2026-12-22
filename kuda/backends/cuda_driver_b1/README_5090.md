@@ -1,7 +1,7 @@
 # 在 RTX 5090 上跑 projects/llm：官方驅動轉接包（路線 B1）
 
 這個目錄讓 `projects/llm` 在裝了 NVIDIA 官方驅動的 Linux 主機上，直接用真的顯卡推論。
-做法是用一層薄轉接，把 llm 用到的 21 個 `ku*` 函式轉給官方的 CUDA Driver API。
+做法是用一層薄轉接，把 llm 用到的 24 個 `ku*` 函式轉給官方的 CUDA Driver API。
 不經 libkuda 的核心，不需要 EwokOS，也不需要自己寫顯卡驅動。
 兩個主機後端（這個轉接層與模擬器的映像載入）的總覽在 [kuda/backends/README.md](../README.md)。
 
@@ -21,10 +21,12 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh
 
 它依序跑六項：b1（這個目錄的本機自檢）、selftest（CPU 模擬自我測試與基準比對）、simimg（模擬器的映像載入）、
 api（穩定標頭的 API 鎖）、x（實驗層的測試）、abi（實驗核心的參數版面）。
-大約 100 秒。最後一行要是 `結果：全部通過`，結束碼 0。
-選項、輸出目錄、各種最後一行的意思見 [llm/scripts/README.md](../../../llm/scripts/README.md)。
+合併上游 `f79e78c` 之後要十幾分鐘以上（selftest 把上游完整的自我測試跑兩次；量到的秒數見
+[llm/scripts/README.md](../../../llm/scripts/README.md) 第 2 節）。最後一行要是 `結果：全部通過`，結束碼 0。
+選項、輸出目錄、各種最後一行的意思也在那份文件。
 
-在這份樹的一份乾淨副本上（Linux，用 gcc 13 與 clang 18 各跑一次，後者加 `--cc clang`）兩次都是 `結果：全部通過`。
+在這份樹的乾淨副本上（Linux，gcc 13 與 clang 18，後者加 `--cc clang`）六項都通過：b1 `共 53 項：通過 53、失敗 0`、selftest 描述表模式
+`通過 1582、失敗 0` 與補齊模式 `通過 1551、失敗 0`、simimg `sim_image: 2192 passed, 0 failed`、api、x `12 項，檢查通過 6492、失敗 0`、abi。
 
 ## 需要的東西
 
@@ -125,8 +127,10 @@ llm/build/linux_5090/llm --selftest kuda/cubin/sm_120/ops.cubin
 
 關於自檢結果：`handover.md` 記載在 Orin 的真 GPU 上是 273 項通過、39 項失敗，失敗的都是量化模型的
 批次與逐步結果的容差問題。所以在 5090 上看到一批同類的失敗不代表轉接層有錯，要看失敗的是哪一類。
-作為對照，CPU 模擬器在這份樹上是 `通過 569、失敗 25`（`sh llm/scripts/host/selftest_sim.sh`，
-需要主倉庫的 `system/`：預設在 projects 旁邊，或用 `EWOKOS_SYS` 指定）；本機自檢 [8] 在假驅動上的數字沒有意義，不能拿來比。
+作為對照，CPU 模擬器在這份樹上是 `通過 1582、失敗 0`（描述表模式，`sh llm/scripts/host/selftest_sim.sh`）與
+`通過 1551、失敗 0`（讀 `kuda/cubin` 的補齊模式，`sh llm/scripts/host/selftest_sim.sh --image-fill --baseline llm/scripts/host/selftest_sim.fill.baseline`），
+都需要主倉庫的 `system/`（預設在 projects 旁邊，或用 `EWOKOS_SYS` 指定）。模擬器只跑得了有 C 對應版本的核心，
+所以 sm_120 上會用到的幾個核心模擬器沒有檢查到（見「待真機驗證」第 5 項）；本機自檢 [8] 在假驅動上的數字沒有意義，不能拿來比。
 
 同時建議在同一台機器上用現成的推論程式跑同一個模型，記下每秒 token 數當對照。
 
@@ -197,7 +201,7 @@ server {
 |---|---|---|---|---|
 | 0 | 主機閘門（出發前） | `EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh` | `結果：全部通過` | |
 | 1 | 工具鏈 | `nvcc --version` | 12.8 以上 | |
-| 2 | 試編核心 | `sh kuda/scripts/build_cubins_sm120.sh` | 結束碼 0；摘要「必備核心：通過 13、失敗 0」 | |
+| 2 | 試編核心 | `sh kuda/scripts/build_cubins_sm120.sh` | 結束碼 0；摘要「必備核心：通過 14、失敗 0」 | |
 | 3 | 加速核心 | 同上的摘要 | 哪些加速核心編不過（llm 會退回較慢的路徑，或某些架構無法載入） | |
 | 4 | `q4k_gemv`、`q6k_gemv` | 同上 | 整數張量核心指令在 sm_120 編得過嗎 | |
 | 5 | 實驗模組 | 同上的摘要 | `實驗模組 ops_x（不影響結束碼）：通過` | |
@@ -210,7 +214,7 @@ server {
 | 12 | 實驗層自檢 | `llm_x selftest --module llm/build/cubin_sm_120/ops_x.cubin` | `llm_x selftest: N passed, 0 failed` | |
 | 13 | 實驗層對照 | `llm_x ce … --check` | 和穩定版的差距在容許值內 | |
 
-必備核心的個數 13 是 `kernels.manifest` 的 `required` 行數。
+必備核心的個數 14 是 `kernels.manifest` 的 `required` 行數（合併上游 `f79e78c` 之後；之前是 13，多的是 `rms_add.cu`，原因見下一節）。
 
 ## `kernels.manifest`：核心的分組
 
@@ -219,10 +223,18 @@ server {
 
 | 分組（試編摘要裡的名稱） | 是什麼 | 編不過時 |
 |---|---|---|
-| `required`（必備） | `llm.c` 用 `CHECK(kuModuleGetFunction(...))` 取用，每個模型都要；目前 13 個檔 | 合併也失敗時建置失敗（結束碼 1），不產生 `ops.cubin`。只有這一組會擋下建置 |
+| `required`（必備） | `llm.c` 用 `CHECK(kuModuleGetFunction(...))` 取用，每個模型都要；另加一個例外 `rms_add.cu`（見下面）；目前 14 個檔 | 合併也失敗時建置失敗（結束碼 1），不產生 `ops.cubin`。只有這一組會擋下建置 |
 | `optional`（加速） | `llm.c` 選用表裡的核心（少了退回較慢的路徑），或只有某些架構載入時要的核心（註解寫明架構，例如 `gelu.cu` 是 gemma4 要的） | 從 `ops.cubin` 拿掉再合併，結束碼 0；需要它的架構無法載入 |
 | `other`（其他） | `ops_all.cu` 裡有、llm 用不到 | 同樣拿掉，結束碼 0 |
 | `gpu`（純 GPU） | `ops/gpu/` 的純 GPU 效能核心 | 不進 `ops.cubin`，只影響 `ops_full.cubin` |
+
+`rms_add.cu` 是 `llm.c` 從選用表取用的，照理是 `optional`，但列在 `required`：`rms_add`、`rms_add_scale`、
+`rms_add_scale_norm` 三個融合核心都缺時，引擎最後的退路在輸出與殘差是同一塊記憶體時會蓋掉殘差，gemma4 的層尾正是
+這樣呼叫，於是 gemma4 照樣載入、卻算出錯的 logits（上游 `llm.c` 的行為；在 CPU 模擬器上把三個核心都從模組拿掉時
+重現過，只拿掉後兩個時不會）。所以 `rms_add.cu` 在 sm_120 上編不過時，建置以結束碼 1 停下。
+
+合併成 `ops.cubin` 的彙總檔照抄 `kuda/scripts/ops_all.cu` 的條件編譯：`q4_0_gemv.cu` 在 `#ifdef KUDACC_PORTABLE`
+裡，nvcc 不定義它，所以它不在 sm_120 的 `ops.cubin` 裡（和上游自己的 nvcc 建置相同），只單獨試編。
 
 相依檔是要先引入同一個編譯單元的檔（例如 `optional q46k_gemv.cu q4k_gemv.cu q6k_gemv.cu`）；
 相依檔編不過時，依賴它的檔回報「失敗（相依 <檔名> 失敗）」。
@@ -254,8 +266,23 @@ llm 引擎假設「同步的讀回與複製會等前面排隊的發射做完」�
 轉接層改用 `cuDevicePrimaryCtxRetain`／`Release`，兩個版本的簽章相同。
 
 **模組直接交給官方驅動。**
-`kuModuleLoad` 轉呼叫 `cuModuleLoad`，轉接層自己不保存核心表，所以沒有 CPU 模擬器那種「每個模組最多 64 個核心」的上限。
+`kuModuleLoad` 轉呼叫 `cuModuleLoad`，轉接層自己不保存核心表，所以沒有 CPU 模擬器那種每個模組的核心數上限（`KUDA_MAX_KERNELS`，合併 `f79e78c` 之後是 128）。
 實驗層的 `ops_x.cubin` 也是這樣，以第二個模組載入同一個 context。
+
+**719 的處理。**
+上游引擎的 `CHECK()` 把 `KUDA_ERROR_LAUNCH_FAILED`（719）當成 Orin（GA10B）上信號同步的假逾時：印一行
+`(advisory #N, continuing)` 之後繼續跑。官方驅動的 719 意思不同：核心真的出錯了，context 已經失效，之後每個呼叫都會失敗。
+照原樣交給引擎的話，引擎會帶著失效的 context 一直跑下去。所以轉接層把驅動回報的 719 改成 `KUDA_ERROR_UNKNOWN`（999），
+引擎的 `CHECK()` 就印出錯誤並停下；`kuGetErrorString` 對這個 999 回傳的文字寫明原本是 719。重新建立 context 之後重新開始。
+其他錯誤碼都原樣轉交。RTX 5090 回報核心錯誤時用 719 還是別的碼（例如 700），未在 RTX 5090 上驗證。
+
+**合併上游之後新加的三個函式。**
+`kuCtxSynchronize` 轉給 `cuCtxSynchronize`；`kuFuncGetAttribute` 轉給 `cuFuncGetAttribute`；
+`kuOccupancyMaxActiveBlocksPerMultiprocessor` 轉給同名的官方函式。轉接層自己只擋空指標、空的函式把手與 `blockSize <= 0`；
+不認得的屬性、失效的把手、過大的區塊都交給驅動，驅動的回答原樣傳回。屬性的編號在編譯時對兩邊的標頭各檢查一次
+（`kuda.h` 與 `<cuda.h>`）。引擎用 `KU_FUNC_ATTRIBUTE_NUM_REGS` 決定一種 Q4_K GEMV（`q4k_gemvr`）的區塊大小
+（每個執行緒的暫存器不超過 64 個時用 256 個執行緒，否則 512），用 occupancy 決定 `attention_decode_gqa3` 與
+`attention_decode_gqa3_hd64` 每個區塊最多幾個 warp；`kuCtxSynchronize` 只在除錯變數 `LLM_DBG` 的路徑上。
 
 ## 檔案
 
@@ -263,7 +290,7 @@ llm 引擎假設「同步的讀回與複製會等前面排隊的發射做完」�
 
 | 檔案 | 用途 |
 |---|---|
-| `kuda/backends/cuda_driver_b1/kuda_cuda.c` | 轉接層：21 個 `ku*` 函式，含跨執行緒綁定 context 與單一 stream 的策略 |
+| `kuda/backends/cuda_driver_b1/kuda_cuda.c` | 轉接層：24 個 `ku*` 函式，含跨執行緒綁定 context、單一 stream 與 719 改碼的策略 |
 | `kuda/backends/cuda_driver_b1/cuda_bridge.c` | 實際呼叫 `cu*` 的那一半，只引入 `<cuda.h>` |
 | `kuda/backends/cuda_driver_b1/cuda_bridge.h` | 上面兩個檔之間的私有介面，只用 C 的基本型別 |
 | `kuda/backends/cuda_driver_b1/tests/run_selfcheck.sh` | 本機自檢，不需要顯卡 |
@@ -279,20 +306,25 @@ llm 引擎假設「同步的讀回與複製會等前面排隊的發射做完」�
 - 把 `LLM_HOST` 身兼的兩個意思拆開。原本 `LLM_HOST` 同時代表「在一般主機上編譯」與「裝置指標就是主機指標，可以直接讀寫」。
   後者只在 CPU 模擬時成立，接真顯卡會當掉。新增 `LLM_HOST_UNIFIED_PTR` 代表後者；只定義 `LLM_HOST` 時它會自動開啟，
   所以既有的模擬建置不變。真顯卡的主機建置用 `-DLLM_HOST -DLLM_REAL_CUDA`，這時不開啟它；兩者同時定義會在編譯時報錯。
-  改用新巨集的有 3 處：`k_scale`、`g4_ple_prepare`，以及載入模型時對 gemma4 的核心檢查（不一起改的話，
-  真顯卡建置會跳過這個檢查，載入缺核心的 gemma4 之後當掉）。
-- 兩個照上游原文移植的修正。`weights_bind()` 補上 gemma4 專用的四個權重槽的配置。沒有它時，非 gemma4 的模型在主機建置的
-  `weights_upload` 會記憶體區段錯誤（SIGSEGV）。本機自檢 [8] 是它的回歸測試。
-  另外，`generate_ids()` 在 `tok_is_spm(E.tok)` 之前加上 `E.tok` 的空指標防護。
+  合併上游 `f79e78c` 之後改用新巨集的有 7 處：模擬器標頭 `kuda_sim.h` 的引入、`kuda_setup()` 裡 `LLM_SIM_OPS=1`
+  載入描述表模組的分支、`k_scale`、`g4_ple_prepare` 的兩處（每層嵌入列在主機上反量化，或上傳後用核心反量化）、
+  `kv_alloc` 裡那個上傳用的暫存緩衝區，以及載入模型時對 gemma4 的核心檢查（不一起改的話，真顯卡建置會跳過這個檢查，
+  載入缺核心的 gemma4 之後當掉）。只寫 `LLM_HOST` 的話，這些地方在真顯卡建置裡會直接讀寫裝置指標，或連結不起來。
 
-本機自檢 [5] 檢查第一項；合併上游之後也要通過，確認修改還在。
+這是 fork 唯一改動的引擎內容。fork 以前另外照上游原文移植的兩個修正（`weights_bind()` 補上 gemma4 專用的四個權重槽的
+配置；`generate_ids()` 在 `tok_is_spm(E.tok)` 之前的 `E.tok` 空指標防護）已經在上游 `f79e78c` 裡。本機自檢 [8] 照舊是前者的
+回歸測試（少了它，非 gemma4 的模型在主機建置的 `weights_upload` 會記憶體區段錯誤）。
+
+本機自檢 [5] 檢查拆分；合併上游之後也要通過，確認修改還在。
 
 沒有動到：EwokOS 核心、libkuda 的核心（`kuda/libs/kuda/src/`）、Orin 與 Adreno 的既有檔案。
 
-**上游的主機腳本。** `llm/scripts/run_sim_selftest.sh` 與 `build_host_server.sh` 是上游的檔，沒有改。
-它們用 `kuda/libs/kuda/src/*.c` 把還沒移植完的舊後端（`backend_orin.c` 等）也編進去。
-在 Linux、gcc 13 上試過 `run_sim_selftest.sh`，在這份樹上編不過：`backend_orin.c`、`ga10b.c` 的錯誤，以及
-`-std=c99` 下看不到 `clock_gettime`、`off_t`。`build_host_server.sh` 用同一組原始檔與 `-std=c99`，沒有另外試。fork 的 CPU 模擬建置改走 `llm/scripts/host/targets.sh`，模擬器載入核心檔的實作在
+**上游的主機腳本。** `llm/scripts/run_sim_selftest.sh`、`build_host_server.sh` 與上游新加的 `build_host_llm.sh` 是上游的檔，沒有改。
+合併 `f79e78c` 之前，在 Linux、gcc 13 上試過 `run_sim_selftest.sh`，編不過（`backend_orin.c`、`ga10b.c` 的錯誤，以及
+`-std=c99` 下看不到 `clock_gettime`、`off_t`）。合併之後，在這台主機上用 hardwares 子模組的機器 BSP 試過上游的
+`build_host_llm.sh`：它把 `ops/fence.cu` 一起編，gcc 在連結時找不到 `__threadfence`、`__syncthreads`，clang 在編譯時就失敗
+（應回報上游）。合併之後沒有重試 `run_sim_selftest.sh` 與 `build_host_server.sh`。fork 的 CPU 模擬建置改走
+`llm/scripts/host/targets.sh`（它不收 `fence.cu`），模擬器載入核心檔的實作在
 `kuda/backends/sim_host/`（見 [kuda/backends/README.md](../README.md)）；模擬自我測試用 `llm/scripts/host/selftest_sim.sh`。
 
 ## 本機自檢
@@ -304,12 +336,12 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
 不需要顯卡與 CUDA。用的是 `tests/mock_cuda/` 的假標頭與假驅動，所以它能證明的是「轉接層自己前後一致、行為符合設計」，
 不能證明和真的 CUDA 完全相容。腳本也處理 macOS 的 `nm` 格式，但這一版只在 Linux 上跑過。
 
-在這份樹上的結果（Linux、gcc 13；主機閘門裡用 clang 18 跑也相同）：
+在這份樹上的結果（合併上游 `f79e78c` 之後，經由主機閘門的 b1 項在 Linux 上執行；gcc 13 與 clang 18 相同，沒有 `system/` 那一列用 `cc`）：
 
 | 情況 | 最後一行 | 結束碼 |
 |---|---|---|
-| 有主倉庫的 `system/` | `共 46 項：通過 46、失敗 0` | 0 |
-| 沒有 `system/` | `共 41 項：通過 41、失敗 0`，另有 4 行「略過」 | 0 |
+| 有主倉庫的 `system/` | `共 53 項：通過 53、失敗 0` | 0 |
+| 沒有 `system/` | `共 47 項：通過 47、失敗 0`，另有 4 行「略過」 | 0 |
 
 各段檢查什麼：
 
@@ -317,26 +349,27 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
 |---|---|---|
 | [1] 編譯 | `kuda_cuda.c`、`cuda_bridge.c`、`mock_cuda.c`、`test_kuda_cuda.c` 在 `-Wall -Wextra -Werror` 下無警告 | 照跑 |
 | [2] 符號 | 「使用端」＝`llm/scripts/host/targets.sh` 的原始檔清單：`ENGINE TOK GGUF CLI SERVER`，加上 targets.sh 定義的每個實驗元件 `SRC_X_*`（目前 `X_CLI X_ENGINE X_SPEED`，以及照慣例找到的實驗模組 `X_MODS` 與模組工具 `X_MOD_TOOLS`；只給模擬器的 `X_KERNELS_SIM` 除外），以真顯卡設定編譯後的未定義 `ku*` 符號。通過條件：用到的都由轉接層提供，轉接層提供的都是 `kuda.h` 宣告的函式。不寫死個數。另有兩個反向驗證與一個正向驗證 | `CLI`、`SERVER` 略過（各一行「略過」），其他照跑 |
-| [3] 單元測試 | 對假驅動的單元測試，含跨執行緒自動綁定 context、重建 context、讀回順序 | 照跑 |
-| [4] 反向驗證 | 故意拿掉跨執行緒綁定、故意把發射排到別條 stream，測試都必須失敗 | 照跑 |
+| [3] 單元測試 | 對假驅動的單元測試，含跨執行緒自動綁定 context、重建 context、讀回順序、三個合併後新加的函式（沒有 context、參數錯誤、不認得的屬性、過大的區塊）、719 之後 context 失效 | 照跑 |
+| [4] 反向驗證 | 故意拿掉跨執行緒綁定、故意把發射排到別條 stream、`kuCtxSynchronize` 不轉交驅動、`kuFuncGetAttribute` 轉交錯的屬性、occupancy 轉交錯的區塊大小、719 原樣交給引擎，測試都必須失敗 | 照跑 |
 | [5] `llm.c` 的開關 | 模擬建置預設「裝置指標即主機指標」；真顯卡建置編進去的引擎程式碼與板端相同；`k_scale` 與 gemma4 檢查的分支；兩個巨集同時定義會報錯；真顯卡模式下 `-Werror` 無警告 | 照跑 |
 | [6] 連結 | 用 `build_linux_5090.sh` 對假驅動連結出 `llm` 與 `llm_server`；`llm` 能啟動並印出用法 | 略過（一行「略過」，少 2 項） |
 | [7] 核心試編腳本 | 用 `tests/fake_nvcc.sh` 跑 `build_cubins_sm120.sh` 的各種情況（見下） | 照跑 |
-| [8] 煙霧測試 | 真顯卡建置的引擎在假驅動上能載入並執行（見下） | 判定規則照跑；三次執行略過（一行「略過」，少 3 項） |
+| [8] 煙霧測試 | 真顯卡建置的引擎在假驅動上能載入並執行；驅動回報 719 之後引擎會停下（見下） | 判定規則照跑；需要 [6] 的 `llm` 的四次執行略過（一行「略過」，少 4 項） |
 
 這些數字的來源：
 
-- [2]：`轉接層定義 21 個 ku* 符號，都是 kuda.h 宣告的函式（共 46 個）；使用端（ENGINE TOK GGUF CLI SERVER X_CLI X_ENGINE X_MODS X_MOD_TOOLS X_SPEED）用到的 21 個都有提供`。
-  `X_MODS` 與 `X_MOD_TOOLS` 目前是 `formula`、`ceql` 兩個模組與工具 `fnetc`，它們不呼叫任何 `ku*` 函式，
-  所以個數仍是 21。
-- [3]：`單元測試全部通過（共 143 項檢查，失敗 0 項）`。
+- [2]：`轉接層定義 24 個 ku* 符號，都是 kuda.h 宣告的函式（共 60 個）；使用端（ENGINE TOK GGUF CLI SERVER X_CLI X_ENGINE X_MODS X_MOD_TOOLS X_SPEED）用到的 24 個都有提供`。
+  `X_MODS` 與 `X_MOD_TOOLS` 目前是 `formula`、`ceql` 兩個模組與工具 `fnetc`，它們不呼叫任何 `ku*` 函式。
+  合併上游 `f79e78c` 之前是 21 與 46；多的三個（`kuCtxSynchronize`、`kuFuncGetAttribute`、
+  `kuOccupancyMaxActiveBlocksPerMultiprocessor`）是合併後的引擎要的。
+- [3]：`單元測試全部通過（共 236 項檢查，失敗 0 項）`。
 
 **[7] 的內容。** 預期值都從樹上算出來，不寫死：
 
-- 全部編得過：結束碼 0，產生 `ops.cubin` 與 `ops_full.cubin`；彙總檔的核心檔數依 `ops_all.cu` 與清單算出（這份樹是 25 個），不含 `ops/gpu/`。
+- 全部編得過：結束碼 0，產生 `ops.cubin` 與 `ops_full.cubin`；彙總檔的核心檔數依 `ops_all.cu` 與清單算出（這份樹是 53 個，數的是 `#include` 行，含被條件編譯擋掉的 `q4_0_gemv.cu`），不含 `ops/gpu/`；彙總檔裡每個核心檔都在和 `ops_all.cu` 相同的條件編譯之下（這份樹有 7 個檔在條件編譯裡），另有拿掉條件編譯的對照組。
 - 清單規則：`kernels.manifest` 涵蓋 `ops/` 的每個核心檔（有未分類的檔就**故意判失敗**，並印出怎麼分類）；
-  `FALLBACK_MANIFEST` 和清單逐行一致（這份樹是 28 行）；`llm.c` 用 `CHECK` 取用的每個核心（這份樹是 14 個）都定義在
-  `required` 組的檔裡，另有一個把 `q6k_row.cu` 降成 `optional` 的反向驗證。
+  `FALLBACK_MANIFEST` 和清單逐行一致（這份樹是 56 行）；`llm.c` 用 `CHECK` 取用的每個核心（這份樹是 14 個）都定義在
+  `required` 組的檔裡，另有一個把 `q6k_row.cu` 降成 `optional` 的反向驗證；`rms_add.cu` 編不過時結束碼 1、不產生 `ops.cubin`。
 - 輸出目錄有 `.gitignore`。
 - 實驗模組：`ops_x.cubin` 產生在 `X_OUT_DIR`，不在 `ops.cubin` 的目錄；實驗核心編不過時結束碼仍為 0、`ops.cubin` 照樣產生、
   沒有 `ops_x.cubin`；名稱不符合規則的檔（`x_a-b.cu`）提醒後不採用；`OUT_DIR` 與 `X_OUT_DIR` 用不同寫法指向同一個目錄時，
@@ -361,8 +394,13 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
 
 判定規則另外用 10 份固定的記錄驗證。兩個對照組：不開寬鬆模式時，必須因 `named symbol not found` 結束；
 假驅動讓第 150 次 `cuMemAlloc` 失敗時，必須判為失敗。在這份樹上那一項是
-`寬鬆模式下真顯卡建置的引擎能載入並執行（結束碼 1，走過 18 個檢查段落，selftest: 380 passed, 214 failed；mock: 36980 no-op launches, max 647 between syncs）`
+`寬鬆模式下真顯卡建置的引擎能載入並執行（結束碼 1，走過 56 個檢查段落，selftest: 1084 passed, 454 failed；mock: 806610 no-op launches, max 7053 between syncs）`
 ——這些數字只說明它跑完了，沒有其他意義。
+
+再一次執行檢查 719：假驅動讓第 200 次發射回報 `CUDA_ERROR_LAUNCH_FAILED`（719），之後那個 context 上的每個呼叫都回報 719
+（`MOCK_CUDA_STICKY_719_AT=200`，模仿官方驅動在核心出錯後的行為）。引擎必須自己以非零結束碼停下、印出指出 719 的
+`CHECK` 錯誤行，而且不能印 `(advisory #N, continuing)`。在這份樹上是
+`假驅動讓第 200 次發射回報 719（context 失效）時，引擎在第一個失敗的 CHECK 停下（結束碼 1）`。原因見下面的「719 的處理」。
 
 | 環境變數 | 預設 | 作用 |
 |---|---|---|
@@ -370,6 +408,7 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
 | `CC` | `cc` | C 編譯器 |
 | `OUT_DIR` | 用 `mktemp` 建的暫存目錄 | 所有產物的位置；沒指定時全部通過就刪掉，有失敗就保留並印出位置 |
 | `SMOKE_TIMEOUT` | `900` | [8] 每次 `llm --selftest` 的秒數上限（有 `timeout` 指令時才有作用） |
+| `SMOKE_STICKY_TIMEOUT` | `300` | [8] 那次 719 執行的秒數上限（沒有改碼時引擎會一直跑下去） |
 
 結束碼：全部通過 0，有失敗 1。
 
@@ -386,25 +425,46 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
 
 這些在沒有 RTX 5090 的機器上無法確認：
 
-1. **核心能不能編成 sm_120**，尤其是 `q4k_gemv.cu`、`q6k_gemv.cu` 的整數張量核心指令。步驟 1 會回答。
+1. **核心能不能編成 sm_120**，尤其是 `q4k_gemv.cu`（必備）與 `q6k_gemv.cu` 的行內 PTX 整數張量核心指令：
+   `mma.sync.aligned.m16n8k64` 的 4 位元（`u4.s4`）與 `m16n8k32` 的 8 位元（`s8`、`u8.s8`）。ptxas 不接受或改用模擬時，
+   步驟 1 以結束碼 1 停下，或核心變慢。步驟 1 會回答。
 2. **各 `.cu` 檔能不能單獨編譯**。試編腳本逐檔編譯時，先引入清單寫的相依檔；如果某個檔其實還依賴別的檔，逐檔會顯示失敗，但合併的結果才算數（腳本已經這樣處理）。
 3. **連結 `libcuda`**。預設的搜尋路徑是 `$CUDA_HOME/lib64/stubs` 與 `$CUDA_HOME/lib64`，實際位置依發行版而不同。
-4. **真的驅動的行為是否和假驅動模擬的一致**：預設 stream 上的同步複製是否確實等到先前的發射完成；跨執行緒 `cuCtxSetCurrent` 之後是否一切正常。
-5. **推論結果是否正確**。步驟 3 的對拍會回答。
+4. **真的驅動的行為是否和假驅動模擬的一致**：預設 stream 上的同步複製是否確實等到先前的發射完成；跨執行緒 `cuCtxSetCurrent` 之後是否一切正常；
+   核心出錯時回報的是不是 719（轉接層只改 719，見「719 的處理」）。
+5. **推論結果是否正確**。步驟 3 的對拍會回答。特別要看的：
+   - 數值：`iq_common.h`、`idx_scores.cu`、`route_topk.cu` 宣稱和主機的計算順序逐位元相同，但 nvcc 預設 `--fmad=true`（把乘加合併成 FMA），
+     裝置的 `expf`、`powf`、`cosf`、`sinf` 也和主機的 libm 不同，所以貪婪解碼的 token 或自檢裡的精確比對在 sm_120 上可能不同。
+   - 主機模擬器沒有檢查到的核心：`rms_rope_qk`、`rms_rope_qkv`、`gemv_f32_gelu`、`attention_decode_gqa2w`、`attention_decode_gqa3_hd64`
+     沒有 C 對應版本，模擬自我測試的兩種模式都沒有跑到它們（描述表模式裡沒有；補齊模式把它們從模組拿掉），真卡上的引擎卻會用。
+   - 上游的程式（讀程式碼看到的，沒有在任何地方執行過）：`attention_decode_gqa3_hd64` 在指標沒有對齊時直接返回、不寫 `out[]`；
+     `q5k_gemv.cu` 的 nvcc 路徑以 `uint4` 讀 176 位元組的區塊，假設權重的起點 16 位元組對齊（`cuMemAlloc` 的新配置成立，權重若是從大塊裡切出來就要看位移）。
 6. **實驗層**：`ops_x.cubin` 能不能用真的 nvcc 編出來；`llm_x selftest` 與 `llm_x ce --check` 在真卡上的結果。步驟 4 會回答。
-7. **速度**。核心的區塊大小等常數是針對 Orin 的 GA10B 調的（例如 `llm.c` 的 `gemv_warp_cap`，預設 128，可用環境變數 `KUDA_GEMV_WARPS` 在 16 到 1024 之間改），5090 上需要重調。速度、記憶體、每秒 token 數都待 RTX 5090 實測。
-8. **對真的 CUDA 標頭編譯**。這裡的建置與連結都只對假的 `cuda.h` 做過；對真的 CUDA Toolkit 標頭與 libcuda 的完整建置還沒試過。
+7. **區塊大小與暫存器**。合併後的引擎在載入時依裝置與核心挑區塊大小：`launch_block_max` 取裝置的 `MAX_THREADS_PER_BLOCK`；
+   `q4k_gemvr` 每個執行緒的暫存器不超過 64 個時用 256 個執行緒，否則 512；`attention_decode_gqa3` 從 19 個 warp 往下、
+   `attention_decode_gqa3_hd64` 從 24 個 warp 每次減 4，找 occupancy 回答至少 1 個區塊的大小（找不到就拒絕載入，
+   `llm: GQA has no legal block size`）。待確認：官方驅動對超過限制的區塊大小是回答 0 個區塊（libkuda 與假驅動這樣做），還是回錯誤碼
+   （引擎用 `CHECK` 包住，錯誤碼會讓載入停下）；沒有 occupancy 查詢的大區塊發射（`argmax_f32` 1024 個執行緒、`attention_decode_gqa`
+   在 hd=256 時 768 個執行緒）在 sm_120 的暫存器用量下會不會以資源不足失敗。有工具鏈時用 `nvcc -Xptxas -v` 看暫存器數。
+8. **速度**。核心的區塊大小等常數是針對 Orin 的 GA10B 調的（例如 `llm.c` 的 `gemv_warp_cap`，合併後預設 512，可用環境變數
+   `KUDA_GEMV_WARPS` 在 16 到 2048 之間改），5090 上需要重調。`idx_scores.cu`、`route_topk.cu` 用雙精度照主機的順序加總，
+   消費級顯卡的 FP64 很慢。速度、記憶體、每秒 token 數都待 RTX 5090 實測。
+9. **對真的 CUDA 標頭編譯**。這裡的建置與連結都只對假的 `cuda.h` 做過；對真的 CUDA Toolkit 標頭與 libcuda 的完整建置還沒試過。
+   `cuda_bridge.c` 裡核對屬性編號的編譯期檢查，要等對真的 `<cuda.h>` 編譯時才真的比對到官方的數值。
 
 ## 已知限制
 
-- 只實作 llm 與實驗層用到的 21 個函式。其他程式若用到 `kuda.h` 的別的函式，連結時會報缺少符號。
+- 只實作 llm 與實驗層用到的 24 個函式（`kuda.h` 宣告 60 個）。其他程式若用到 `kuda.h` 的別的函式，連結時會報缺少符號。
 - 同一時間只支援一個 context。
 - 不替呼叫端做並行保護：兩條執行緒不可以同時呼叫 `ku*` 函式。`llm_server` 用全域鎖讓推論一次只跑一個，符合這個條件。
-- 合併上游之前，`llm.c` 會取用的核心裡有 17 個名稱在 `kuda/libs/kuda/ops/` 沒有 CUDA 原始碼（例如 `q5k_row`、`scale_f32`、`q4k_gemvc3`）。
-  後果是 gemma4 在真顯卡上會被拒絕載入（它需要 `q5k_row` 與 `scale_f32`），投機解碼會自動停用（它需要 `q4k_gemvc3` 與 `q6k_gemvc3`）。
-  這不是轉接層造成的：這份樹提交的 `kuda/cubin/ops.cubin`（sm_87）也沒有這些核心。
-  合併上游 main 之後多了 `q5k_row.cu`、`scale_f32.cu` 等核心檔，gemma4 這一項可能改變；`q4k_gemvc3`、`q6k_gemvc3`
-  在上游 main 仍然沒有 CUDA 原始碼，投機解碼照樣停用。兩者都未在 RTX 5090 上驗證。
+- sm_120 的 `ops.cubin` 只含 nvcc 看得到的核心。上游 `ops_all.cu` 與核心檔裡有不少核心放在 `KUDACC_*` 的條件編譯裡（給
+  kudacc 的 Orin、Adreno、V3D、RISC-V 目標），nvcc 不定義那些巨集，所以它們不在 sm_120 的 `ops.cubin` 裡，和上游自己的 nvcc 建置相同。
+  `llm.c` 會找、但以 `cpp -D__CUDACC__ -D__NVCC__`（不是 nvcc）前置處理後看不到的選用核心有：`q4k_gemvr8s1`、`q6k_gemvw`、`q6k_roww`、
+  `q4k_gemv2`、`q4k_gemv3x2`、`q4k_gemvc3`、`q4k_gemvc3s1`、`q4k_gemv3p`、`q6k_gemv2`、`q6k_gemvc3`、`q4k_qk_an`、`q4k_qk_rope_an`、
+  `q4q6k_ffn_an`、`q6k_gemv_an`、`attention_decode_gqa4_rows`、`gelu_mul_rows`、所有 `*_gemm`、`q4_1_*`、`q4_0_*` 與 `k3_prepack`。
+  引擎對這些都有退路；其中投機解碼需要 `q4k_gemvc3` 與 `q6k_gemvc3`，所以預設停用（`LLM_SPEC_FORCE=1` 強制開啟）。速度的影響待 RTX 5090 實測。
+- 合併之前提到的「gemma4 在真顯卡上被拒絕載入」：上游 `f79e78c` 有了 `q5k_row.cu` 與 `scale_f32.cu`（manifest 的 `optional`），
+  兩個都在 sm_120 編得過時 gemma4 就不再因為缺核心被拒絕；編不過時仍會被拒絕。未在 RTX 5090 上驗證。
 - 沒有非同步傳輸與鎖頁記憶體，上傳權重是同步的。
 - 主倉庫的 `system/basic/libs/tinyjson/src/tinyjson.c` 用 `-Wall -Wextra` 編譯時有警告（在 Linux、gcc 13 上看到 3 個，例如 `defined but not used`），不在這個 fork 的範圍內。
 
@@ -413,26 +473,70 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
 ## 合併上游 main 之後
 
 > 這一節只在把上游 projects 的 main 合併進 fork 之後才相關。完整的步驟（兩個倉庫的合併順序、跑閘門、
-> 手動步驟、再跑閘門、提交）在 [llm/scripts/README.md](../../../llm/scripts/README.md) 的第 6 節。
+> 逐項查明原因、產生的檔、再跑閘門、提交）在 [llm/scripts/README.md](../../../llm/scripts/README.md) 的第 6 節，
+> 以合併上游 `f79e78c` 為例。
 
-合併之後，維護者會遇到這幾件事：
+### 每次合併都要看的三件事
 
-1. **本機自檢 [7] 會故意失敗**：上游新加的核心檔（例如 `rms_add.cu`、`ssm_conv.cu`、`q5k_row.cu`）沒有列在
-   `kernels.manifest`，[7] 列出未分類的檔並說明怎麼分類。在 `kernels.manifest` 與 `FALLBACK_MANIFEST` 補上分類之後才會通過。
-   新加的檔都不是 `llm.c` 用 `CHECK` 取用的，所以都是 `optional`：在 5090 上編不過時，結束碼仍是 0；融合加速的核心缺了會退回較慢的路徑，
-   qwen35 或 gemma4 要的核心缺了，那個架構就無法載入（未在 RTX 5090 上驗證）。
-2. **模擬器的穩定核心表滿了**（上游的行為）。上游提交的 `kuda/cubin/ops.cubin` 已經有 64 個核心，等於模擬器每個模組的上限。
-   補齊模式沒有空位，`gdn_step rope_neox_part sigmoid_mul ssm_conv_silu vadd` 補不上，qwen35 在模擬器上載入失敗，
-   模擬自我測試在那裡中止。處理方式是把這個審查過的中止記進基準（`selftest_sim.sh --update --accept-abort`），步驟在 llm/scripts/README.md。
-   這個上限只屬於 CPU 模擬器；真顯卡上 `ops.cubin` 由 `build_cubins_sm120.sh` 從原始碼建出，經轉接層交給官方驅動，沒有這個上限。
-3. **qwen35 prefill 的 verify 步驟會結束行程**（上游的行為，讀上游 `llm.c` 得到的）。qwen35 一步送進的 token 數超過 4 個（`Q35_VERIFY_T`）時，
-   印出 `llm: qwen35 verify step of 8 tokens > 4` 這類訊息並結束行程。prefill 預設一步最多送 8 個 token（環境變數 `LLM_PB` 可以改；
-   八欄的 GEMV 核心不齊、只有三欄的時是 3），所以在預設設定下，6 個以上 token 的提示就會碰到。本機自檢 [8] 在合併後的樹上會看到這一行，
-   它在允許清單裡，所以 [8] 照樣通過。**在真卡上預期也會發生同樣的事，但未在 RTX 5090 上驗證。**
-4. `llm.c` 的 fork 修改（`LLM_HOST_UNIFIED_PTR` 等）要保留下來，本機自檢 [5] 會檢查。
+1. **本機自檢 [2]**：上游的引擎開始用轉接層沒有的 `ku*` 函式時，[2] 列出它們。轉接層要補上（`kuda_cuda.c` 與
+   `cuda_bridge.c/.h`，加上假驅動、單元測試與 [4] 的反向驗證），不能改引擎。`f79e78c` 這次是 `kuCtxSynchronize`、
+   `kuFuncGetAttribute`、`kuOccupancyMaxActiveBlocksPerMultiprocessor`。
+2. **本機自檢 [7]**：上游新加的核心檔沒有列在 `kernels.manifest` 時故意失敗，列出未分類的檔並說明怎麼分類。
+   在 `kernels.manifest` 與 `FALLBACK_MANIFEST` 補上分類之後才會通過。`llm.c` 用 `CHECK` 取用的放 `required`；選用表裡的放
+   `optional`，除非缺了它的退路會算錯（像 `rms_add.cu`）；`ops_all.cu` 有、`llm` 不找的放 `other`。另外要看 `ops_all.cu`
+   有沒有新的條件編譯，[7] 會核對彙總檔照抄了它。
+3. **`llm.c` 的拆分**：上游新加的、只在主機上直接讀寫裝置指標的地方（`#ifdef LLM_HOST`）要改成 `LLM_HOST_UNIFIED_PTR`，
+   本機自檢 [5] 檢查既有的幾處。`f79e78c` 這次 `llm.c` 有一處合併衝突，就在這裡。
 
-在合併後的樹上做完那些手動步驟之後，主機閘門的最後一行是 `結果：通過（1 項用了已接受的例外：selftest）`，
-不是 `結果：全部通過`；那是在提醒模擬自我測試用了審查過的例外。
+### 合併 `f79e78c` 之後的引擎對這條路線的意義
+
+**環境變數**（合併後的上游 `llm.c` 新讀的，或改了範圍的；都只改變挑哪條路或調校，沒設時是預設行為）。和真顯卡關係較大的：
+
+| 變數 | 作用 |
+|---|---|
+| `KUDA_GEMV_WARPS` | GEMV 的 warp 上限，16 到 2048（合併前是 16 到 1024），預設 512 |
+| `KUDA_GEMV_BLOCK` | 融合多矩陣 GEMV 的區塊大小，64 到 1024、32 的倍數 |
+| `LLM_HOST_WEIGHT_MB` | 以 F32 計超過這個大小（MB）的 GEMV 權重留在主機記憶體，推論時經串流緩衝區上傳；沒設時全部放在顯示記憶體 |
+| `LLM_STREAM_RING`、`LLM_STREAM_MB` | 權重串流的環形緩衝區格數與每格大小（4 到 256 MB） |
+| `LLM_PACKED_GEMV=0`、`LLM_Q6PAD=0` | 關掉 Q4_K／Q6_K 權重重新排列的版面 |
+| `LLM_EXPERT_POOL_MB` 等 `LLM_EXPERT_*` | qwen4exp 專家池的大小與替換策略 |
+| `LLM_KV_REUSE=0`、`LLM_CKPT` | 關掉提示的 KV 重用；qwen35 的檢查點個數（預設 4） |
+| `LLM_SPEC_FORCE=1` | 沒有三欄 GEMV 核心時也強制投機解碼 |
+| `LLM_HOST_ARGMAX` | 貪婪解碼在主機上取 argmax，不用 `argmax_f32` |
+| `LLM_Q4E_*_OFF` | 關掉 qwen4exp 的各條裝置路徑（路由、索引器、i-quant GEMV、PLE） |
+| `LLM_PHASE`、`LLM_TRACE`、`LLM_VERBOSE` | 印出載入的分段時間、前幾次發射、較多訊息 |
+| `LLM_DBG`、`LLM_LOGITS_DBG`、`LLM_MXCHECK` | 除錯用。`LLM_DBG` 的路徑呼叫 `kuCtxSynchronize`，而且有幾個 `ku*` 的回傳值沒有檢查；量速度時不要設 |
+
+`LLM_SIM_OPS`：真顯卡建置的引擎不讀它（只在模擬建置 `LLM_HOST_UNIFIED_PTR` 下改載入 C 描述表）；`llm --selftest` 看到它時，
+qwen4exp 的區段多做幾項「path active」檢查（裝置路徑真的啟用了）。這張表是從程式碼整理的，沒有一個在真卡上試過。
+
+**核心**：manifest 現在有 14 個 `required`、32 個 `optional`、7 個 `other`、3 個 `gpu`。合併新加的 28 個檔裡：
+
+- `required`：`rms_add.cu`（例外，原因見「`kernels.manifest`：核心的分組」）。
+- 缺了某個架構就拒絕載入的 `optional`：`q5k_row.cu`、`scale_f32.cu`（gemma4，連同既有的 `gelu.cu`、`rope_neox.cu`）；
+  `ssm_conv.cu`、`gated_delta.cu`、`rope_neox_part.cu`、`sigmoid_mul.cu`（qwen35 與 qwen4exp，訊息 `<架構> needs kernel …`）。
+- 有退路的 `optional`：融合的 `rms_add_scale.cu`、`rms_add_scale_norm.cu`、`gelu_mul.cu`、`rms_rope_qk.cu`；qwen4exp 的裝置路徑
+  `route_topk.cu`、`idx_pool.cu`、`idx_scores.cu`（缺了改在主機上做）；量化 GEMV `q5k_gemv.cu`、`q8_0_gemv.cu`、`q4_0_gemv.cu`
+  （後者不進 sm_120 的 `ops.cubin`，見上一節）與九個 `iq*_gemv.cu`（缺了改成主機反量化再做 F32 GEMV）。
+- `other`：`fence.cu`（`fence_probe`）、`atomic_hist.cu`。
+
+**已知的上游行為**（上游的檔，fork 依 DESIGN C1 不改；應回報上游）：
+
+1. `CHECK()` 把 719 當成提醒繼續跑（Orin 的變通）。轉接層已經把官方驅動的 719 改成會停下的錯誤碼（「719 的處理」）。
+2. `rms_add` 的最後退路在 `y == r` 時蓋掉殘差（gemma4 會算錯）。`rms_add.cu` 因此列為 `required`。
+3. `attention_decode_gqa3_hd64` 在指標沒有對齊時不寫輸出（讀程式碼看到的；這個核心沒有 C 對應版本，主機上沒有檢查到）。
+4. 只在除錯變數下執行的幾個 `ku*` 呼叫沒有檢查回傳值。
+5. 上游提交的 `kuda/cubin/ops.cubin` 有 8 個核心沒有 C 對應版本（`atomic_hist attention_decode_gqa2w attention_decode_gqa3_hd64
+   fence_probe gemv_f32_gelu rms_rope_qk rms_rope_qkv tf32rate_gemm`），讀這份核心檔的模擬自我測試會在 `qwen3 F32` 之後中止；
+   fork 的閘門因此改用描述表模式，並在補齊模式裡把它們拿掉（[llm/scripts/README.md](../../../llm/scripts/README.md) 第 4 節）。
+   這只影響 CPU 模擬器，真顯卡用的是 `build_cubins_sm120.sh` 從原始碼建出的 `ops.cubin`。
+6. 上游的 `build_host_llm.sh` 在 Linux 上連結不起來（`fence.cu`，見「檔案」一節最後）。
+
+合併之前寫在這裡的「qwen35 的 verify 步驟會結束行程」（`llm: qwen35 verify step of N tokens > 4`）：那行程式碼還在上游
+`llm.c` 裡，但這次合併後的模擬自我測試（兩種模式）與本機自檢 [8] 都跑到了摘要行，沒有碰到它；[8] 的允許清單照舊保留它。
+真卡上會不會碰到，未在 RTX 5090 上驗證。
+
+做完第 6 節的步驟之後，主機閘門的最後一行是 `結果：全部通過`（兩份基準都沒有中止記錄）。
 
 ## 相關文件
 

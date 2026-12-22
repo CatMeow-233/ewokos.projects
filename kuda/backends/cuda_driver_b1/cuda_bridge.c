@@ -32,6 +32,25 @@ typedef char kb_assert_deviceptr_is_64bit[(sizeof(CUdeviceptr) == sizeof(kb_u64)
 /* 編譯期檢查：CUdevice 必須能放進 int（kuda.h 的 CUdevice 就是 int）。 */
 typedef char kb_assert_device_fits_int[(sizeof(CUdevice) == sizeof(int)) ? 1 : -1];
 
+/*
+ * 編譯期檢查：屬性編號和 cuda_bridge.h 的 KB_* 相同（kuda_cuda.c 那邊拿 kuda.h 做同樣的檢查）。
+ * 用真的 <cuda.h> 編譯時，這幾行就是「kuda.h 的編號等於這一版 CUDA 的編號」的證明。
+ */
+KB_STATIC_ASSERT(fa_max_threads, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK == KB_FUNC_ATTR_MAX_THREADS_PER_BLOCK);
+KB_STATIC_ASSERT(fa_shared, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES == KB_FUNC_ATTR_SHARED_SIZE_BYTES);
+KB_STATIC_ASSERT(fa_const, CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES == KB_FUNC_ATTR_CONST_SIZE_BYTES);
+KB_STATIC_ASSERT(fa_local, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == KB_FUNC_ATTR_LOCAL_SIZE_BYTES);
+KB_STATIC_ASSERT(fa_num_regs, CU_FUNC_ATTRIBUTE_NUM_REGS == KB_FUNC_ATTR_NUM_REGS);
+KB_STATIC_ASSERT(fa_ptx, CU_FUNC_ATTRIBUTE_PTX_VERSION == KB_FUNC_ATTR_PTX_VERSION);
+KB_STATIC_ASSERT(fa_binary, CU_FUNC_ATTRIBUTE_BINARY_VERSION == KB_FUNC_ATTR_BINARY_VERSION);
+KB_STATIC_ASSERT(fa_max_dyn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES == KB_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES);
+KB_STATIC_ASSERT(fa_carveout, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT == KB_FUNC_ATTR_PREFERRED_SHARED_MEMORY_CARVEOUT);
+KB_STATIC_ASSERT(da_max_threads, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK == KB_DEV_ATTR_MAX_THREADS_PER_BLOCK);
+KB_STATIC_ASSERT(da_warp, CU_DEVICE_ATTRIBUTE_WARP_SIZE == KB_DEV_ATTR_WARP_SIZE);
+KB_STATIC_ASSERT(da_sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT == KB_DEV_ATTR_MULTIPROCESSOR_COUNT);
+KB_STATIC_ASSERT(da_cc_major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR == KB_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR);
+KB_STATIC_ASSERT(da_cc_minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR == KB_DEV_ATTR_COMPUTE_CAPABILITY_MINOR);
+
 /* ------------------------------------------------------------------ */
 /* 初始化與裝置                                                         */
 /* ------------------------------------------------------------------ */
@@ -128,6 +147,22 @@ int kb_module_get_function(void **pfn, void *mod, const char *name)
     if (r == CUDA_SUCCESS && pfn)
         *pfn = (void *)fn;
     return (int)r;
+}
+
+/* ------------------------------------------------------------------ */
+/* 核心函式的屬性與佔用率                                               */
+/* ------------------------------------------------------------------ */
+
+int kb_func_attr(int *value, int attrib, void *fn)
+{
+    /* 屬性編號與 NVIDIA 相同（上面的編譯期檢查），原樣轉交。 */
+    return (int)cuFuncGetAttribute(value, (CUfunction_attribute)attrib, (CUfunction)fn);
+}
+
+int kb_occupancy_max_blocks(int *blocks, void *fn, int block_size, size_t dyn_smem_bytes)
+{
+    return (int)cuOccupancyMaxActiveBlocksPerMultiprocessor(blocks, (CUfunction)fn,
+                                                           block_size, dyn_smem_bytes);
 }
 
 /* ------------------------------------------------------------------ */

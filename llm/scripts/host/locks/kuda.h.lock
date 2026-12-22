@@ -24,6 +24,16 @@ decl CUresult kuFuncGetAttribute(int *, CUfunction_attribute, CUfunction)
 decl CUresult kuFuncSetAttribute(CUfunction, CUfunction_attribute, int)
 decl CUresult kuGetErrorName(CUresult, const char **)
 decl CUresult kuGetErrorString(CUresult, const char **)
+decl CUresult kuGraphAddDependencies(CUgraph, const CUgraphNode *, const CUgraphNode *, size_t)
+decl CUresult kuGraphAddEmptyNode(CUgraphNode *, CUgraph, const CUgraphNode *, size_t)
+decl CUresult kuGraphAddKernelNode(CUgraphNode *, CUgraph, const CUgraphNode *, size_t, const KUDA_KERNEL_NODE_PARAMS *)
+decl CUresult kuGraphCreate(CUgraph *, unsigned int)
+decl CUresult kuGraphDestroy(CUgraph)
+decl CUresult kuGraphExecDestroy(CUgraphExec)
+decl CUresult kuGraphGetNodes(CUgraph, CUgraphNode *, size_t *)
+decl CUresult kuGraphInstantiate(CUgraphExec *, CUgraph, unsigned long long)
+decl CUresult kuGraphKernelNodeSetParams(CUgraphNode, const KUDA_KERNEL_NODE_PARAMS *)
+decl CUresult kuGraphLaunch(CUgraphExec, CUstream)
 decl CUresult kuInit(unsigned int)
 decl CUresult kuLaunchKernel(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void **, void **)
 decl CUresult kuMemAlloc_v2(CUdeviceptr *, size_t)
@@ -42,22 +52,33 @@ decl CUresult kuOccupancyMaxActiveBlocksPerMultiprocessor(int *, CUfunction, int
 decl CUresult kuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int *, CUfunction, int, size_t, unsigned int)
 decl CUresult kuOccupancyMaxPotentialBlockSize(int *, int *, CUfunction, CUoccupancyB2DSize, size_t, int)
 decl CUresult kuOccupancyMaxPotentialBlockSizeWithFlags(int *, int *, CUfunction, CUoccupancyB2DSize, size_t, int, unsigned int)
+decl CUresult kuStreamBeginCapture(CUstream, CUstreamCaptureMode)
 decl CUresult kuStreamCreate(CUstream *, unsigned int)
 decl CUresult kuStreamDestroy_v2(CUstream)
+decl CUresult kuStreamEndCapture(CUstream, CUgraph *)
+decl CUresult kuStreamGetCaptureInfo(CUstream, CUstreamCaptureStatus *, unsigned long long *)
+decl CUresult kuStreamIsCapturing(CUstream, CUstreamCaptureStatus *)
 decl CUresult kuStreamQuery(CUstream)
 decl CUresult kuStreamSynchronize(CUstream)
 decl CUresult kuStreamWaitEvent(CUstream, CUevent, unsigned int)
 decl typedef enum CUdevice_attribute_enum CUdevice_attribute
 decl typedef enum CUfunction_attribute_enum CUfunction_attribute
+decl typedef enum CUgraphNodeType_enum CUgraphNodeType
 decl typedef enum CUoccupancy_flags_enum CUoccupancy_flags
+decl typedef enum CUstreamCaptureMode_enum CUstreamCaptureMode
+decl typedef enum CUstreamCaptureStatus_enum CUstreamCaptureStatus
 decl typedef enum kudaError_enum CUresult
 decl typedef int CUdevice
 decl typedef size_t (*CUoccupancyB2DSize)(int)
 decl typedef struct CUctx_st *CUcontext
 decl typedef struct CUevent_st *CUevent
 decl typedef struct CUfunc_st *CUfunction
+decl typedef struct CUgraphExec_st *CUgraphExec
+decl typedef struct CUgraphNode_st *CUgraphNode
+decl typedef struct CUgraph_st *CUgraph
 decl typedef struct CUmod_st *CUmodule
 decl typedef struct CUstream_st *CUstream
+decl typedef struct KUDA_KERNEL_NODE_PARAMS_st KUDA_KERNEL_NODE_PARAMS
 decl typedef unsigned long long CUdeviceptr
 define KUDA_VERSION 12000
 define KU_CTX_LMEM_RESIZE_TO_MAX 16
@@ -91,6 +112,7 @@ define kuStreamDestroy kuStreamDestroy_v2
 enum KUDA_ERROR_CONTEXT_IS_DESTROYED = 709
 enum KUDA_ERROR_DEINITIALIZED = 4
 enum KUDA_ERROR_FILE_NOT_FOUND = 301
+enum KUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE = 902
 enum KUDA_ERROR_INVALID_CONTEXT = 201
 enum KUDA_ERROR_INVALID_DEVICE = 101
 enum KUDA_ERROR_INVALID_HANDLE = 400
@@ -107,6 +129,8 @@ enum KUDA_ERROR_NOT_SUPPORTED = 801
 enum KUDA_ERROR_NO_BINARY_FOR_GPU = 209
 enum KUDA_ERROR_NO_DEVICE = 100
 enum KUDA_ERROR_OUT_OF_MEMORY = 2
+enum KUDA_ERROR_STREAM_CAPTURE_INVALIDATED = 901
+enum KUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED = 900
 enum KUDA_ERROR_UNKNOWN = 999
 enum KUDA_SUCCESS = 0
 enum KU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT = 40
@@ -148,5 +172,23 @@ enum KU_FUNC_ATTRIBUTE_NUM_REGS = 4
 enum KU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT = 9
 enum KU_FUNC_ATTRIBUTE_PTX_VERSION = 5
 enum KU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES = 1
+enum KU_GRAPH_NODE_TYPE_EMPTY = 1
+enum KU_GRAPH_NODE_TYPE_KERNEL = 0
 enum KU_OCCUPANCY_DEFAULT = 0
 enum KU_OCCUPANCY_DISABLE_CACHING_OVERRIDE = 1
+enum KU_STREAM_CAPTURE_MODE_GLOBAL = 0
+enum KU_STREAM_CAPTURE_MODE_RELAXED = 2
+enum KU_STREAM_CAPTURE_MODE_THREAD_LOCAL = 1
+enum KU_STREAM_CAPTURE_STATUS_ACTIVE = 1
+enum KU_STREAM_CAPTURE_STATUS_INVALIDATED = 2
+enum KU_STREAM_CAPTURE_STATUS_NONE = 0
+struct KUDA_KERNEL_NODE_PARAMS #001 CUfunction func
+struct KUDA_KERNEL_NODE_PARAMS #002 unsigned int gridDimX
+struct KUDA_KERNEL_NODE_PARAMS #003 unsigned int gridDimY
+struct KUDA_KERNEL_NODE_PARAMS #004 unsigned int gridDimZ
+struct KUDA_KERNEL_NODE_PARAMS #005 unsigned int blockDimX
+struct KUDA_KERNEL_NODE_PARAMS #006 unsigned int blockDimY
+struct KUDA_KERNEL_NODE_PARAMS #007 unsigned int blockDimZ
+struct KUDA_KERNEL_NODE_PARAMS #008 unsigned int sharedMemBytes
+struct KUDA_KERNEL_NODE_PARAMS #009 void **kernelParams
+struct KUDA_KERNEL_NODE_PARAMS #010 void **extra

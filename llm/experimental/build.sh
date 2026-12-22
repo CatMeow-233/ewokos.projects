@@ -33,7 +33,7 @@
 #   （都在 git 不追蹤的 llm/build/ 底下）。
 #
 # 沒有 CUDA Toolkit 時（例如這個容器），cuda 版改用 B1 測試的假驅動，只檢查編譯與連結
-# （包含「只能用轉接層提供的 21 個 ku* 函式」這條規則：用到別的函式會連結失敗）：
+# （包含「只能用轉接層提供的 24 個 ku* 函式」這條規則：用到別的函式會連結失敗）：
 #   CUDA_MOCK=1 sh llm/experimental/build.sh cuda
 #   MOCK_CUDA_ANY_KERNEL=1 llm/build/x_cuda_mock/llm_x selftest --module kuda/cubin/ops.cubin
 # 假驅動的核心什麼都不做，所以結果沒有意義（selftest 會回報失敗），只確認程式能跑完、不會當掉。

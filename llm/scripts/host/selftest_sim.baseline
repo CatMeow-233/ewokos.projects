@@ -16,11 +16,11 @@
 #   原因：有幾個已知的失敗只差在捨入誤差，會隨編譯器與主機換位置；通過的檢查由引擎自己的
 #   容許誤差判定。
 # 產生時的核心檔：kuda/cubin
-# 產生時的模式：fill（補齊模式：KUDA_SIM_FILL_TWINS=1）
-# 核心檔缺少、由 C 對應版本補上的核心：vadd
+# 產生時的模式：ops（描述表模式：LLM_SIM_OPS=1，引擎載入 ops/sim_kernels.c 的 C 對應版本，不讀核心檔）
+# 核心檔缺少、由 C 對應版本補上的核心：（無）
 # 產生時已清掉引擎與命令列程式會讀的 LLM_* 環境變數。
-passed 569
-failed 25
+passed 1582
+failed 0
 section 36 0 llama F32: llama embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
 section 36 0 llama quantized (Q4_K/Q6_K/F32): llama embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
 section 36 0 mistral F32: mistral embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
@@ -35,11 +35,36 @@ section 36 0 gemma2 F32: gemma2 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
 section 36 0 gemma2 quantized (Q4_K/Q6_K/F32): gemma2 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
 section 36 0 phi3 F32: phi3 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
 section 36 0 phi3 quantized (Q4_K/Q6_K/F32): phi3 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
-section 23 13 gemma4 F32: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
-section 24 12 gemma4 quantized: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 gemma4 F32: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 36 0 gemma4 quantized: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 72 0 qwen35 F32: qwen35 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 27 0 qwen35 F32: MTP block
+section 72 0 qwen35 quantized (Q4_K/Q5_K/Q6_K/Q8_0/F32): qwen35 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 27 0 qwen35 quantized (Q4_K/Q5_K/Q6_K/Q8_0/F32): MTP block
+section 72 0 qwen35 Q8_0 tied head and Q/gate: qwen35 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 72 0 qwen35 Q5_K tied head and Q/gate: qwen35 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=#
+section 4 0 qwen4exp route_topk unit checks
+section 8 0 qwen4exp indexer selection / pooling unit checks
+section 20 0 qwen4exp PLE n-gram hash / dilated conv unit checks
+section 30 0 qwen4exp F32: wide-residual + MoE embd=# L=# vocab=# ctx=#
+section 170 0 qwen4exp expert pool: ON==OFF encapsulation + eviction + hits
+section 30 0 qwen4exp IQ2_XXS experts: wide-residual + MoE embd=# L=# vocab=# ctx=#
+section 30 0 qwen4exp IQ2_XS experts: wide-residual + MoE embd=# L=# vocab=# ctx=#
+section 30 0 qwen4exp IQ2_S experts: wide-residual + MoE embd=# L=# vocab=# ctx=#
+section 30 0 qwen4exp IQ3_XXS experts: wide-residual + MoE embd=# L=# vocab=# ctx=#
+section 30 0 qwen4exp IQ3_S experts: wide-residual + MoE embd=# L=# vocab=# ctx=#
+section 30 0 qwen4exp IQ1_S experts: wide-residual + MoE embd=# L=# vocab=# ctx=#
+section 30 0 qwen4exp IQ1_M experts: wide-residual + MoE embd=# L=# vocab=# ctx=#
+section 30 0 qwen4exp IQ4_XS experts: wide-residual + MoE embd=# L=# vocab=# ctx=#
+section 30 0 qwen4exp IQ4_NL experts: wide-residual + MoE embd=# L=# vocab=# ctx=#
+section 20 0 qwen4exp long top_k=#: QSA indexer long ctx=#
 section 9 0 llama F32: long sequence heads=#/# ctx=#
+section 17 0 llama F32: prompt KV reuse
 section 9 0 llama quantized: long sequence heads=#/# ctx=#
-fail 8 gemma4 F32: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=# :: logits pos # vs double ref
-fail 5 gemma4 F32: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=# :: token pos # vs ref argmax
-fail 8 gemma4 quantized: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=# :: logits pos # vs double ref
-fail 4 gemma4 quantized: gemma4 embd=# L=# heads=#/# hd=# ff=# vocab=# ctx=# :: token pos # vs ref argmax
+section 17 0 llama quantized: prompt KV reuse
+section 9 0 qwen35 F32: long sequence heads=#/# ctx=#
+section 6 0 qwen35 F32: MTP drafting
+section 30 0 qwen35 F32: prompt reuse by checkpoints
+section 9 0 qwen35 quantized: long sequence heads=#/# ctx=#
+section 6 0 qwen35 quantized, draft head: MTP drafting
+section 30 0 qwen35 quantized: prompt reuse by checkpoints

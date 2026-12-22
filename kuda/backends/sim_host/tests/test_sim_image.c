@@ -19,12 +19,23 @@
  *   (kuModuleLoadData), and filled twins are really launched and compared
  *   with a direct call of the twin.  Garbage images and unload/reload cycles
  *   use the first image.  Scratch files go to <work dir>.
+ *   An image may also be an nvcc fatbin or a kfatbin container: the core
+ *   unwraps those itself (module.c) for the device's compute capability,
+ *   which the glue's device model reports as sm_87.  For ELF images and for
+ *   the sm_87 entry of a container (picked with the core's own fatbin /
+ *   kfatbin selection helpers) the strict table is compared with a parse
+ *   of those bytes that does not go through the glue.
+ *   Drop mode (KUDA_SIM_DROP_UNTWINNED=1): the expected table is the strict
+ *   table without the kernels that have no twin, in the same order, and the
+ *   expected stderr line is computed from the documented rule.
  *
  * Last line: "test_sim_image(<real|synthetic>): N passed, M failed";
  * exit status 0 iff M is 0.
  */
 #include "internal.h"
 #include "cubin.h"
+#include "fatbin.h"
+#include "kfatbin.h"
 #include <kuda.h>
 #include <kuda_sim.h>
 #include "kuda_sim_shim.h"
@@ -45,6 +56,10 @@ static int npass, nfail;
     printf("FAIL %s:%d ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 static const char *workdir;
+
+/* Compute capability the glue's device model reports (sim_image_host.c
+ * KUDA_SIM_HOST_SM); containers are unwrapped for it. */
+#define KUDA_SIM_HOST_SM_EXPECT 87
 
 /* ---- stderr capture --------------------------------------------------- */
 static char errbuf[1 << 16];
@@ -411,7 +426,7 @@ static int launch_synthetic(CUmodule m)
 #endif
 
 /* ---- per-image checks ------------------------------------------------- */
-static int total_filled, total_unfilled, total_launched, full_images;
+static int total_filled, total_unfilled, total_launched, full_images, total_dropped;
 
 static void check_image(const char *img)
 {
@@ -434,9 +449,38 @@ static void check_image(const char *img)
         size_t n;
         unsigned char *b = read_file(img, &n);
         static struct cubin_image ci;
-        if (b && n > 4 && memcmp(b, "\177ELF", 4) == 0) {
+        /* The bytes the core hands to the glue: the file itself, or the
+         * sm_87 entry of a container, selected with the same fatbin /
+         * kfatbin helpers the core uses (a selection bug there would not
+         * show up here; the cubin_parse below is independent of the glue). */
+        const uint8_t *pb = b;
+        size_t pn = n;
+        if (b && kfatbin_probe(b, n)) {
+            size_t total = kfatbin_image_size(b);
+            int sel = total && total <= n ?
+                kfatbin_select(b, total, KUDA_SIM_HOST_SM_EXPECT, &pb, &pn) : KFATBIN_ERR_IMAGE;
+            CHECK(sel == KFATBIN_OK, "kfatbin: no sm_%d entry (%d)", KUDA_SIM_HOST_SM_EXPECT, sel);
+            if (sel != KFATBIN_OK)
+                pb = NULL;
+            else
+                printf("  container: kfatbin, %u entries, sm_%d entry %zu bytes\n",
+                       kfatbin_entry_count(b), KUDA_SIM_HOST_SM_EXPECT, pn);
+        } else if (b && fatbin_probe(b, n)) {
+            size_t total = fatbin_image_size(b);
+            int sel = total && total <= n ?
+                fatbin_select(b, total, KUDA_SIM_HOST_SM_EXPECT, &pb, &pn) : FATBIN_ERR_IMAGE;
+            CHECK(sel == FATBIN_OK, "fatbin: no sm_%d entry (%d)", KUDA_SIM_HOST_SM_EXPECT, sel);
+            if (sel != FATBIN_OK)
+                pb = NULL;
+            else
+                printf("  container: fatbin, sm_%d entry %zu bytes\n", KUDA_SIM_HOST_SM_EXPECT, pn);
+        }
+        if (b && pb != b)
+            CHECK(arch == KUDA_SIM_HOST_SM_EXPECT, "container entry is sm_%d, want sm_%d",
+                  arch, KUDA_SIM_HOST_SM_EXPECT);
+        if (pb && pn > 4 && memcmp(pb, "\177ELF", 4) == 0) {
             memset(&ci, 0, sizeof(ci));
-            int ok = cubin_parse(&ci, b, n) == KUBIN_OK && ci.nkernels == n_img;
+            int ok = cubin_parse(&ci, pb, pn) == KUBIN_OK && ci.nkernels == n_img;
             for (int i = 0; ok && i < n_img; i++) {
                 const struct cubin_kernel *ck = &ci.kernels[i];
                 ok = strcmp(ck->name, ref[i].name) == 0 && ck->nparams == ref[i].nparams &&
@@ -576,6 +620,67 @@ static void check_image(const char *img)
 #endif
     CHECK(kuModuleUnload(m1) == KUDA_SUCCESS, "fill unload");
 
+    /* 7. drop mode: the image kernels without a twin are left out, the
+     * others stay byte-for-byte in order; any other value changes nothing */
+    {
+        static struct kuda_kernel_info keep[KUDA_MAX_KERNELS];
+        static char dmsg[1 << 15];
+        int nkeep = 0, ndrop = 0;
+        memset(keep, 0, sizeof(keep));
+        dmsg[0] = 0;
+        for (int i = 0; i < n_img; i++) {
+            if (twin_by_name(ref[i].name)) {
+                keep[nkeep++] = ref[i];
+                continue;
+            }
+            if (ndrop++ == 0) {
+                char head[160];
+                snprintf(head, sizeof(head), "kuda sim: KUDA_SIM_DROP_UNTWINNED=1: image (sm_%d) "
+                         "kernels without a C twin, left out of the module:", arch);
+                cat(dmsg, sizeof(dmsg), head);
+            }
+            cat(dmsg, sizeof(dmsg), " ");
+            cat(dmsg, sizeof(dmsg), ref[i].name);
+        }
+        if (ndrop)
+            cat(dmsg, sizeof(dmsg), "\n");
+        CUmodule md;
+        setenv("KUDA_SIM_DROP_UNTWINNED", "1", 1);
+        r = load_mode(&md, img, NULL, &err);
+        CHECK(r == KUDA_SUCCESS, "drop load: %d", r);
+        if (r == KUDA_SUCCESS) {
+            CHECK(md->nkernels == nkeep && memcmp(md->kernels, keep, sizeof(keep)) == 0,
+                  "drop mode: %d kernels, want the %d strict entries that have a twin, in order",
+                  md->nkernels, nkeep);
+            CHECK(strcmp(err, dmsg) == 0, "drop-mode stderr\n  got:  %s\n  want: %s", err, dmsg);
+            for (int i = 0; i < n_img; i++)
+                CHECK(has(md, ref[i].name) == (twin_by_name(ref[i].name) != NULL),
+                      "drop mode: %s resolves %s", ref[i].name,
+                      twin_by_name(ref[i].name) ? "not (it has a twin)" : "although it has no twin");
+            kuModuleUnload(md);
+        }
+        /* with fill mode too: nothing without a twin, every kept entry */
+        r = load_mode(&md, img, "1", &err);
+        CHECK(r == KUDA_SUCCESS, "drop+fill load: %d", r);
+        if (r == KUDA_SUCCESS) {
+            int ok = md->nkernels >= nkeep &&
+                     memcmp(md->kernels, keep, sizeof(keep[0]) * (size_t)nkeep) == 0;
+            for (int i = 0; ok && i < md->nkernels; i++)
+                ok = twin_by_name(md->kernels[i].name) != NULL;
+            CHECK(ok, "drop+fill mode: kept entries changed or an entry without a twin is left");
+            kuModuleUnload(md);
+        }
+        setenv("KUDA_SIM_DROP_UNTWINNED", "0", 1);
+        r = load_mode(&md, img, NULL, &err);
+        CHECK(r == KUDA_SUCCESS && md->nkernels == n_img && memcmp(md->kernels, ref, sizeof(ref)) == 0
+              && err[0] == 0, "KUDA_SIM_DROP_UNTWINNED='0': table differs from strict mode");
+        if (r == KUDA_SUCCESS)
+            kuModuleUnload(md);
+        unsetenv("KUDA_SIM_DROP_UNTWINNED");
+        printf("  drop mode: %d of %d image kernels without a twin left out\n", ndrop, n_img);
+        total_dropped += ndrop;
+    }
+
     /* 6. strict again after a fill-mode module: nothing carried over */
     CUmodule m2;
     if (load_mode(&m2, img, NULL, &err) == KUDA_SUCCESS) {
@@ -696,7 +801,16 @@ int main(int argc, char **argv)
     CHECK(kuInit(0) == KUDA_SUCCESS, "kuInit");
     CHECK(kuDeviceGet(&dev, 0) == KUDA_SUCCESS, "kuDeviceGet");
     CHECK(kuCtxCreate(&ctx, 0, dev) == KUDA_SUCCESS, "kuCtxCreate");
+    {
+        int ma = -1, mi = -1;
+        CHECK(kuDeviceGetAttribute(&ma, KU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev) == KUDA_SUCCESS &&
+              kuDeviceGetAttribute(&mi, KU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev) == KUDA_SUCCESS &&
+              ma * 10 + mi == KUDA_SIM_HOST_SM_EXPECT,
+              "device model: compute capability %d.%d, want sm_%d", ma, mi, KUDA_SIM_HOST_SM_EXPECT);
+    }
 
+    /* Drop mode only where a check asks for it. */
+    unsetenv("KUDA_SIM_DROP_UNTWINNED");
     for (int i = 2; i < argc; i++)
         check_image(argv[i]);
 
@@ -704,6 +818,7 @@ int main(int argc, char **argv)
            total_filled, total_unfilled, total_launched, full_images);
     /* Coverage this build exists for. */
     CHECK(total_launched > 0, "no filled twin was launched on any image");
+    CHECK(total_dropped > 0, "drop mode left out no kernel on any image");
 #ifdef SIMIMG_SYNTHETIC
     CHECK(full_images > 0, "the table-full path was not reached");
     CHECK(total_launched >= 3, "only %d synthetic twins launched", total_launched);

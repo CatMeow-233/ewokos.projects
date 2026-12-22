@@ -27,12 +27,25 @@
  * between two syncs, more than the queue holds.  Any other value, or no
  * variable at all, keeps the strict default (unknown name -> NOT_FOUND).
  *
+ * Kernel attributes and occupancy: cuFuncGetAttribute reports a fixed
+ * register count per known kernel (MOCK_REGS_* in mock_ctl.h) and
+ * cuOccupancyMaxActiveBlocksPerMultiprocessor applies a small resident-block
+ * model (block, warp, register and shared memory limits).  Both need the
+ * calling thread's context, like every other call here.
+ *
  * Failure injection (negative control of the smoke test only): when
  * MOCK_CUDA_FAIL_ALLOC_AT is a positive integer N, the N-th cuMemAlloc call
  * of the process (counted from 1, never reset) returns
  * CUDA_ERROR_OUT_OF_MEMORY; every other call behaves as usual.  Unset, empty
  * or anything else: no injection.  The real shim and the real driver know
  * nothing of this variable.
+ *
+ * Sticky launch failure (smoke test only): when MOCK_CUDA_STICKY_719_AT is a
+ * positive integer N, the N-th cuLaunchKernel call of the process returns
+ * CUDA_ERROR_LAUNCH_FAILED (719) and marks the context as failed; from then
+ * on every call that needs that context returns 719 as well, as the official
+ * driver does after an "unspecified launch failure".  mock_make_sticky_719()
+ * does the same for the unit test.
  */
 #include "cuda.h"
 #include "mock_ctl.h"
@@ -45,13 +58,22 @@
 
 /* ---- 內部物件 ---- */
 
-struct CUctx_st { int id; int alive; };
+struct CUctx_st { int id; int alive; int sticky; };  /* sticky: 719 on every call */
 struct CUmod_st { int alive; };
-struct CUfunc_st { int kind; };          /* 1 = inc_u32，2 = add_u32，3 = no-op */
+struct CUfunc_st { int kind; int regs; };  /* kind: 1 = inc_u32，2 = add_u32，3 = no-op */
 
-static struct CUfunc_st fn_inc = { 1 };
-static struct CUfunc_st fn_add = { 2 };
-static struct CUfunc_st fn_nop = { 3 };  /* permissive mode only */
+static struct CUfunc_st fn_inc = { 1, MOCK_REGS_INC_U32 };
+static struct CUfunc_st fn_add = { 2, MOCK_REGS_ADD_U32 };
+static struct CUfunc_st fn_nop = { 3, MOCK_REGS_NOOP };  /* permissive mode only */
+
+/* Device limits of the occupancy model below.  Mock values in the range NVIDIA
+ * publishes for compute capability 12.0; nothing here was read from a card. */
+#define MOCK_THREADS_PER_BLOCK 1024
+#define MOCK_THREADS_PER_SM    1536
+#define MOCK_BLOCKS_PER_SM     32
+#define MOCK_REGS_PER_SM       65536
+#define MOCK_SMEM_PER_SM       (100 * 1024)
+#define MOCK_SMEM_PER_BLOCK    (99 * 1024)
 
 #define MAX_PENDING 256
 struct pending {
@@ -73,6 +95,7 @@ static struct queue q_default, q_other;
 
 static int n_set_current, n_no_ctx, n_stale, n_launch_default, n_launch_other;
 static int n_allocs, n_modules, n_ctx_sync, n_ctx_created;
+static int n_func_attr, n_occupancy;
 /* No-op launches (permissive mode): total, current and largest run between
  * two points where the queues are flushed.  Not cleared by mock_reset so the
  * exit report covers the whole process. */
@@ -81,6 +104,9 @@ static int n_nop_burst, n_nop_max_burst;
 /* cuMemAlloc calls of the whole process, for MOCK_CUDA_FAIL_ALLOC_AT.  Not
  * cleared by mock_reset. */
 static long n_alloc_calls;
+/* cuLaunchKernel calls of the whole process, for MOCK_CUDA_STICKY_719_AT.
+ * Not cleared by mock_reset. */
+static long n_launch_calls;
 
 /* 每個執行緒各自的「目前 context」。 */
 static __thread struct CUctx_st *tls_current;
@@ -96,6 +122,7 @@ void mock_reset(void)
     q_default.count = q_other.count = 0;
     n_set_current = n_no_ctx = n_stale = n_launch_default = n_launch_other = 0;
     n_allocs = n_modules = n_ctx_sync = n_ctx_created = 0;
+    n_func_attr = n_occupancy = 0;
     pthread_mutex_unlock(&lock);
     tls_current = NULL;
 }
@@ -112,6 +139,9 @@ GETTER(mock_primary_refcount, primary_refs)
 GETTER(mock_ctx_synchronize_calls, n_ctx_sync)
 GETTER(mock_contexts_created, n_ctx_created)
 GETTER(mock_noop_launches, (int)n_nop_launch)
+GETTER(mock_pending_launches, q_default.count + q_other.count)
+GETTER(mock_func_attr_calls, n_func_attr)
+GETTER(mock_occupancy_calls, n_occupancy)
 
 /* Permissive mode is read on every lookup, so a test can switch it. */
 static int any_kernel_mode(void)
@@ -132,6 +162,27 @@ static long fail_alloc_at(void)
         return 0;
     n = strtol(v, &end, 10);
     return (*end == '\0' && n > 0) ? n : 0;
+}
+
+/* The cuLaunchKernel call number that fails stickily (MOCK_CUDA_STICKY_719_AT), or 0. */
+static long sticky_719_at(void)
+{
+    const char *v = getenv("MOCK_CUDA_STICKY_719_AT");
+    char *end;
+    long n;
+
+    if (v == NULL || *v == '\0')
+        return 0;
+    n = strtol(v, &end, 10);
+    return (*end == '\0' && n > 0) ? n : 0;
+}
+
+void mock_make_sticky_719(void)
+{
+    pthread_mutex_lock(&lock);
+    if (primary)
+        primary->sticky = 1;
+    pthread_mutex_unlock(&lock);
 }
 
 /* Exit report for smoke runs: printed only when the no-op was launched and
@@ -159,6 +210,8 @@ static CUresult need_ctx_locked(void)
         n_no_ctx++;
         return CUDA_ERROR_CONTEXT_IS_DESTROYED;
     }
+    if (tls_current->sticky)
+        return CUDA_ERROR_LAUNCH_FAILED;
     return CUDA_SUCCESS;
 }
 
@@ -267,6 +320,7 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev)
         primary = (struct CUctx_st *)malloc(sizeof(*primary));
         primary->id = next_ctx_id++;
         primary->alive = 1;
+        primary->sticky = 0;
         n_ctx_created++;
     }
     primary_refs++;
@@ -387,6 +441,94 @@ CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name)
         *hfunc = &fn_nop;
     else
         return CUDA_ERROR_NOT_FOUND;
+    return CUDA_SUCCESS;
+}
+
+/* ---- function attributes and occupancy ---- */
+
+/* The kernels this mock hands out; anything else is not a function handle. */
+static int known_function(CUfunction f)
+{
+    return f == &fn_inc || f == &fn_add || f == &fn_nop;
+}
+
+CUresult cuFuncGetAttribute(int *pi, CUfunction_attribute attrib, CUfunction hfunc)
+{
+    CUresult r;
+    int v;
+
+    pthread_mutex_lock(&lock);
+    r = need_ctx_locked();
+    if (r == CUDA_SUCCESS)
+        n_func_attr++;
+    pthread_mutex_unlock(&lock);
+    if (r != CUDA_SUCCESS)
+        return r;
+    if (!pi)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (!known_function(hfunc))
+        return CUDA_ERROR_INVALID_HANDLE;
+    switch (attrib) {
+    case CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK:            v = MOCK_THREADS_PER_BLOCK; break;
+    case CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES:                v = 0; break;
+    case CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES:                 v = 0; break;
+    case CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES:                 v = 0; break;
+    case CU_FUNC_ATTRIBUTE_NUM_REGS:                         v = hfunc->regs; break;
+    case CU_FUNC_ATTRIBUTE_PTX_VERSION:                      v = 0; break;
+    case CU_FUNC_ATTRIBUTE_BINARY_VERSION:                   v = 120; break;
+    case CU_FUNC_ATTRIBUTE_CACHE_MODE_CA:                    v = 0; break;
+    case CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES:    v = 48 * 1024; break;
+    case CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT: v = -1; break;
+    default: return CUDA_ERROR_INVALID_VALUE;
+    }
+    *pi = v;
+    return CUDA_SUCCESS;
+}
+
+/*
+ * Resident blocks per SM: the smallest of the block, warp, register and shared
+ * memory limits (registers per warp rounded to 256, shared memory to 128 B).
+ * A block size above the per-block thread limit, or dynamic shared memory
+ * above the per-block limit, gives 0 blocks and success, as libkuda's
+ * occupancy.c does.  Not a model of any real card.
+ */
+CUresult cuOccupancyMaxActiveBlocksPerMultiprocessor(int *numBlocks, CUfunction func,
+                                                     int blockSize, size_t dynamicSMemSize)
+{
+    CUresult r;
+    int warps, n, by_warps, by_regs;
+    unsigned regs_warp;
+
+    pthread_mutex_lock(&lock);
+    r = need_ctx_locked();
+    if (r == CUDA_SUCCESS)
+        n_occupancy++;
+    pthread_mutex_unlock(&lock);
+    if (r != CUDA_SUCCESS)
+        return r;
+    if (!numBlocks || blockSize <= 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (!known_function(func))
+        return CUDA_ERROR_INVALID_HANDLE;
+    if (blockSize > MOCK_THREADS_PER_BLOCK || dynamicSMemSize > MOCK_SMEM_PER_BLOCK) {
+        *numBlocks = 0;
+        return CUDA_SUCCESS;
+    }
+    warps = (blockSize + 31) / 32;
+    n = MOCK_BLOCKS_PER_SM;
+    by_warps = MOCK_THREADS_PER_SM / 32 / warps;
+    if (by_warps < n)
+        n = by_warps;
+    regs_warp = ((unsigned)func->regs * 32u + 255u) / 256u * 256u;
+    by_regs = (int)(MOCK_REGS_PER_SM / regs_warp) / warps;
+    if (by_regs < n)
+        n = by_regs;
+    if (dynamicSMemSize > 0) {
+        int by_smem = (int)(MOCK_SMEM_PER_SM / ((dynamicSMemSize + 127) / 128 * 128));
+        if (by_smem < n)
+            n = by_smem;
+    }
+    *numBlocks = n;
     return CUDA_SUCCESS;
 }
 
@@ -517,6 +659,19 @@ CUresult cuLaunchKernel(CUfunction f,
     (void)blockDimX; (void)blockDimY; (void)blockDimZ;
     (void)sharedMemBytes; (void)extra;
 
+    pthread_mutex_lock(&lock);
+    r = CUDA_SUCCESS;
+    if (++n_launch_calls == sticky_719_at()) {
+        r = need_ctx_locked();
+        if (r == CUDA_SUCCESS) {
+            tls_current->sticky = 1;    /* this launch "faults" */
+            r = CUDA_ERROR_LAUNCH_FAILED;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    if (r != CUDA_SUCCESS)
+        return r;
+
     if (f == &fn_nop) {
         /* Same per-thread context check as any launch, but nothing to run
          * and nothing queued (see the permissive mode note at the top). */
@@ -572,6 +727,8 @@ CUresult cuGetErrorString(CUresult error, const char **pStr)
     case CUDA_ERROR_INVALID_HANDLE:         *pStr = "invalid resource handle"; break;
     case CUDA_ERROR_NOT_FOUND:              *pStr = "named symbol not found"; break;
     case CUDA_ERROR_CONTEXT_IS_DESTROYED:   *pStr = "context is destroyed"; break;
+    case CUDA_ERROR_LAUNCH_FAILED:          *pStr = "unspecified launch failure"; break;
+    case CUDA_ERROR_UNKNOWN:                *pStr = "unknown error"; break;
     default:
         *pStr = NULL;
         return CUDA_ERROR_INVALID_VALUE;

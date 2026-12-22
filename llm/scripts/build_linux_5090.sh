@@ -6,7 +6,8 @@
 #   - 不編 libkuda 的核心與 CPU 模擬後端，改編
 #     projects/kuda/backends/cuda_driver_b1/ 的轉接層（ku* 轉呼叫官方 CUDA Driver API）；
 #   - 巨集用 -DLLM_HOST -DLLM_REAL_CUDA（POSIX 主機環境，但裝置記憶體不是主機記憶體）；
-#   - 補上原本主機腳本漏掉的 libs/gguf/src/quant.c（llm.c 會用到 ggml_quantize_q4_K）；
+#   - 補上原本主機腳本漏掉的 libs/gguf/src/quant.c（llm.c 會用到 ggml_quantize_q4_K）
+#     與 libs/gguf/src/iquant.c（llm.c 的 i-quant 路徑用到它的碼本，例如 ggml_iq2xxs_grid）；
 #   - 用 -std=gnu99（glibc 在嚴格的 c99 模式下看不到 fseeko、clock_gettime）；
 #   - 連結官方的 libcuda。
 #
@@ -61,7 +62,7 @@ if [ ! -f "$CUDA_INC/cuda.h" ]; then
     echo "請安裝 CUDA Toolkit，或用 CUDA_HOME／CUDA_INC 指定位置。" >&2
     exit 1
 fi
-for f in "$B1/kuda_cuda.c" "$B1/cuda_bridge.c" libs/gguf/src/quant.c; do
+for f in "$B1/kuda_cuda.c" "$B1/cuda_bridge.c" libs/gguf/src/quant.c libs/gguf/src/iquant.c; do
     if [ ! -f "$f" ]; then
         echo "缺少原始檔：$f" >&2
         exit 1

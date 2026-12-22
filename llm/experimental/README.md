@@ -68,7 +68,7 @@
 
 - 不改變穩定核心的行為與介面（1.2）。
 - `llm/experimental/tests/run.sh` 的全部測試在 CPU 模擬器上通過，gcc 與 clang 都一樣。
-- 真顯卡版（路線 B1）能編譯、能和假驅動連結，而且只用轉接層提供的 21 個 `ku*` 函式。
+- 真顯卡版（路線 B1）能編譯、能和假驅動連結，而且只用轉接層提供的 24 個 `ku*` 函式。
 
 不承諾：
 
@@ -147,8 +147,8 @@ CUDA_MOCK=1 sh llm/experimental/build.sh cuda   # 沒有 CUDA Toolkit：用 B1 �
   `工具 <工具>：建置失敗（<原因>）`，其他目標照建，結束碼 1。
 - 結束碼：0 成功；1 建置失敗；2 用法錯誤。
 - 主倉庫的 `system/` 目錄：`llm_x` 與大部分測試程式不需要。`test_ext`、`test_e2e`、`mksyn` 會編進穩定版 CLI
-  `llm/bin/llm/llm.c` 的合成模型產生器；fork 目前的 CLI 不需要 `system/`，上游較新的 CLI 需要
-  （`<ewoksys/vfsc.h>`）。這時沒有 `system/` 的話這三個列為「略過」。用 `EWOKOS_SYS=<主倉庫>/system` 指定。
+  `llm/bin/llm/llm.c` 的合成模型產生器；合併上游 `f79e78c` 之後這個 CLI 需要 `system/` 的標頭
+  （`<ewoksys/vfsc.h>`），所以沒有 `system/` 的話這三個列為「略過」。用 `EWOKOS_SYS=<主倉庫>/system` 指定。
 
 ### 3.2 測試：`tests/run.sh`
 
@@ -179,6 +179,7 @@ sh llm/experimental/tests/run.sh --keep          # 通過了也保留建置與�
 | `X_TESTS_OUT` | `llm/build/x_tests_run` | 建置與執行目錄。`run.sh` 在它建立或接手（原本是空的）的目錄裡寫標記檔 `.x_tests_run`；已存在、不是空的、又沒有標記檔的目錄一律拒絕（結束碼 2）。清理時只刪它自己產生的東西 |
 | `X_TEST_TIMEOUT` | `1800`（秒） | 每個測試程式與每個煙霧測試命令的時間上限；`0` 表示不設上限；系統沒有 `timeout` 指令時不設上限。超過算失敗 |
 | `LLMX_NO_WRAP=1` | 不設 | `test_dev` 不用 GNU ld 的 `--wrap` 建置，少跑故障注入與裝置記憶體帳目檢查；總表多一列 `test_dev_wrap 略過`，結果不會是「全部通過」 |
+| `LLM_SIM_OPS` | 一律設成 `1` | 不管原本的值。模擬版引擎因此載入 C 描述表，不讀核心檔：上游提交的 `kuda/cubin/ops.cubin` 有沒有 C 對應版本的核心（例如 `rms_rope_qk`），引擎讀核心檔就會選用它，模擬器發射時找不到而中止（合併上游 `f79e78c` 之後）。測試程式照樣收到 `kuda/cubin` 的路徑；真顯卡版（假驅動）的檢查不受影響 |
 
 通用的 `OUT_DIR` 不會被 `run.sh` 讀取。沒有設 `LLMX_NO_WRAP` 時，`build.sh` 先用一個小程式試連結
 `-Wl,--wrap`，連結器不支援才改用不含記憶體帳的版本。
@@ -206,7 +207,8 @@ sh llm/experimental/tests/run.sh
 | `smoke` | 39 | `llm_x` 的用法錯誤、`fold`→`ce --check` 的一致性、`gemma` 拒絕、`bench` 小尺寸。需要 `kuda/cubin/ops.cubin` 與 `mksyn` |
 | `cuda_mock` | 7 | `CUDA_MOCK=1 build.sh cuda` 能編譯連結；假驅動的嚴格模式回報 `named symbol not found`、寬鬆模式跑完不當掉（結果沒有意義） |
 
-最後兩行是 `合計：12 項，檢查通過 6492、失敗 0` 與 `結果：全部通過`；在這台主機上一次約 61 秒（gcc 與 clang 各量一次，都是 61 秒；總檢查的 `x` 步驟量到 59 到 61 秒）。
+最後兩行是 `合計：12 項，檢查通過 6492、失敗 0` 與 `結果：全部通過`；合併上游 `f79e78c` 之後，總檢查的 `x` 步驟在這台主機上量到 211 秒（gcc，依序跑完整閘門的那一次）；和別的工作一起跑、主機很忙時量過
+491 秒（gcc）與 519 秒（clang）。合併之前約 61 秒。各列的檢查數和合併之前相同。
 `test_ceql` 與 `test_formula` 是兩個實驗模組的測試（依模組名稱排序，排在 `llm_x_selftest` 之後）。
 另外可能出現的列：`test_dev_wrap`（見 3.2）、之後新增的實驗模組的 `test_<名稱>`、沒建好的模組工具
 `tool:<名稱>`（失敗，見 3.2）、有原始碼或工具卻沒有測試的模組 `mod:<名稱> 略過`（見第 6 節），以及模組測試
@@ -260,8 +262,8 @@ llm/build/x_sim/mksyn llama f32 llm/build/x_demo/llama.gguf 16
 ```
 
 `mksyn <架構> <f32|quant> <輸出.gguf> [ctx]` 寫出穩定版自我測試用的小型合成模型
-（架構：llama、mistral、qwen2、qwen3、gemma、gemma2、phi3、gemma4）。上游較新的 CLI 需要 `system/` 才能建出
-`mksyn`（3.1），這時在命令前加 `EWOKOS_SYS=<主倉庫>/system`。設計上的細節在 [DESIGN.md](DESIGN.md) 3.1–3.5。
+（架構：llama、mistral、qwen2、qwen3、gemma、gemma2、phi3、gemma4）。合併上游 `f79e78c` 之後的 CLI 需要 `system/` 才能建出
+`mksyn`（3.1），所以 `system/` 不在 projects 旁邊時，在命令前加 `EWOKOS_SYS=<主倉庫>/system`。設計上的細節在 [DESIGN.md](DESIGN.md) 3.1–3.5。
 
 ### 4.1 RMSNorm 權重折疊
 
@@ -1105,7 +1107,7 @@ clang 在預設與 `-ffp-contract=fast-honor-pragmas` 下遵守，但 clang 的 
 2. **只用允許的介面。** 模組只透過 `llm.h`、`llm_ext.h`、`llmx_speed.h`、`kuda.h`（和自己的標頭）使用引擎與裝置；
    唯一的例外是步驟 3 的 `#ifdef KUDA_SIM` 分支，那裡另外引入 `kuda_sim.h` 與 `xkernels.h`。include 路徑不會擋住
    別的標頭，這是規則，不是編譯器的限制。
-   `ku*` 只能用真顯卡轉接層提供的 21 個（清單在 [DESIGN.md](DESIGN.md) 的 C6），`kuModuleLoadData` 只能寫在
+   `ku*` 只能用真顯卡轉接層提供的 24 個（清單在 [DESIGN.md](DESIGN.md) 的 C6），`kuModuleLoadData` 只能寫在
    `#ifdef KUDA_SIM` 裡。只有總檢查的 `b1` 步驟（第 [2] 段，使用端清單裡的 `X_MODS` 與模組工具的 `X_MOD_TOOLS`）
    會檢查每個模組與工具用到的 `ku*`：`build.sh cuda` 只編譯模組與工具、不連結它們，所以 `tests/run.sh` 的
    `cuda_mock` 列抓不到這種錯。不需要引擎與裝置的模組（例如 `formula`、`ceql`）可以只用 C 標準函式庫。
@@ -1182,7 +1184,7 @@ clang 在預設與 `-ffp-contract=fast-honor-pragmas` 下遵守，但 clang 的 
    - C3：這裡沒有 GPU；需要真顯卡的東西標成「待 RTX 5090 實測」，不能寫成量過。
    - C4：建置產出只放在 `llm/build/` 底下，不寫進受追蹤的路徑。
    - C5：程式註解用英文；fork 自有檔案的使用者訊息與說明用正體中文。
-   - C6：只用轉接層提供的 21 個 `ku*` 函式；載入引擎時借用它的 context 與 stream。
+   - C6：只用轉接層提供的 24 個 `ku*` 函式；載入引擎時借用它的 context 與 stream。
    - C7：主倉庫的 `system/` 目錄用 `EWOKOS_SYS` 指定。
 
 9. **寫文件。** 在這份 README 的第 4 節加一小節（算什麼、介面、命令、測試實際檢查的條件、限制），
