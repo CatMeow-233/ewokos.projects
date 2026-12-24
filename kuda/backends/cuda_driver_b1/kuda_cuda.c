@@ -44,6 +44,9 @@
 
 #include <pthread.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "cuda_bridge.h"
 
@@ -130,6 +133,157 @@ static CUresult from_drv(int k)
     g_drv_719 = 1;
     pthread_mutex_unlock(&g_err_lock);
     return KUDA_ERROR_UNKNOWN;
+}
+
+/*
+ * Programmatic dependent launch (KUDA_B1_PDL=1; off by default).
+ *
+ * Only the kernels named in g_pdl_names are launched with the attribute
+ * (kb_launch_pdl).  Both execute griddepcontrol.wait before any global
+ * load other than their cp.async weight copies, and write global memory
+ * only after it (x_mv_ring.h xmv_prologue; llm/scripts/host/pdl_sass_check.sh
+ * checks the sm_120 SASS).  Every other kernel, stable or experimental
+ * (x_attn_split, x_q*k_gemm, ...), keeps the plain launch and so the full
+ * serialization after its predecessor.
+ *
+ * The weight copies before the wait are the one exception to "reads after
+ * the wait", so they must not race with a kernel that writes the weights.
+ * The only kernel of upstream llm.c that writes weights is k3_prepack (at
+ * the end of weights_upload; the host repacks go through HtoD copies, which
+ * keep full ordering).  So the attribute is armed only by a synchronizing
+ * call (a DtoH copy, kuCtxSynchronize or kuStreamSynchronize; armed as the
+ * call starts, which is the same thing because the caller issues nothing
+ * until it returns), and disarmed again by kuModuleLoad and by every
+ * launch of a kernel named in g_pdl_writers.  The handle tables are cleared
+ * by kuModuleUnload and kuCtxDestroy, so a reused handle value never
+ * inherits the attribute (handles looked up before that lose it: safe).
+ *
+ * An attributed launch that fails is retried without the attribute.  If
+ * the plain launch succeeds, the attribute was the cause whatever the code
+ * (CUDA_ERROR_NOT_SUPPORTED, CUDA_ERROR_INVALID_VALUE, ...): the feature is
+ * off until kuCtxDestroy.  If the plain launch fails too, its error is
+ * returned and the feature stays on (the failure was not the attribute's).
+ * One line goes to stderr per context on the first launch that carries the
+ * attribute and on a refusal, so a timing run shows whether PDL engaged.
+ * KUDA_B1_PDL is read when a handle is looked up, not when it is launched;
+ * it is on only for the value 1.
+ */
+#define KB_PDL_MAX 8
+
+static const char *const g_pdl_names[] = { "x_q4k_mv", "x_q6k_mv" };
+static const char *const g_pdl_writers[] = { "k3_prepack" };
+
+static pthread_mutex_t g_pdl_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_pdl_refused;           /* the driver refused the attribute */
+static int g_pdl_said;              /* the first attributed launch was reported */
+static int g_pdl_armed;
+static int g_pdl_n, g_pdl_wn;
+static void *g_pdl_fn[KB_PDL_MAX];
+static void *g_pdl_wfn[KB_PDL_MAX];
+
+/* KUDA_B1_PDL is read at every kuModuleGetFunction (rare, so cheap). */
+static int pdl_env_on(void)
+{
+    const char *v = getenv("KUDA_B1_PDL");
+
+    return v != NULL && strcmp(v, "1") == 0;
+}
+
+static int pdl_listed(const char *name, const char *const *names, size_t n)
+{
+    size_t i;
+
+    for (i = 0; i < n; i++)
+        if (strcmp(name, names[i]) == 0)
+            return 1;
+    return 0;
+}
+
+static void pdl_add(void **tab, int *n, void *fn)
+{
+    int i;
+
+    for (i = 0; i < *n; i++)
+        if (tab[i] == fn)
+            return;
+    if (*n < KB_PDL_MAX)
+        tab[(*n)++] = fn;
+}
+
+static void pdl_record(void *fn, const char *name)
+{
+    pthread_mutex_lock(&g_pdl_lock);
+    if (pdl_env_on() && !g_pdl_refused) {
+        if (pdl_listed(name, g_pdl_names, sizeof(g_pdl_names) / sizeof(g_pdl_names[0])))
+            pdl_add(g_pdl_fn, &g_pdl_n, fn);
+        if (pdl_listed(name, g_pdl_writers, sizeof(g_pdl_writers) / sizeof(g_pdl_writers[0])))
+            pdl_add(g_pdl_wfn, &g_pdl_wn, fn);
+    }
+    pthread_mutex_unlock(&g_pdl_lock);
+}
+
+static void pdl_set_armed(int armed)
+{
+    pthread_mutex_lock(&g_pdl_lock);
+    g_pdl_armed = armed;
+    pthread_mutex_unlock(&g_pdl_lock);
+}
+
+static void pdl_forget(void)
+{
+    pthread_mutex_lock(&g_pdl_lock);
+    g_pdl_n = 0;
+    g_pdl_wn = 0;
+    g_pdl_armed = 0;
+    pthread_mutex_unlock(&g_pdl_lock);
+}
+
+/* 1 when this launch of fn gets the attribute; a weight writer disarms */
+static int pdl_use(void *fn)
+{
+    int i, use = 0;
+
+    pthread_mutex_lock(&g_pdl_lock);
+    if (!g_pdl_refused) {
+        for (i = 0; i < g_pdl_wn; i++)
+            if (g_pdl_wfn[i] == fn)
+                g_pdl_armed = 0;
+        if (g_pdl_armed)
+            for (i = 0; i < g_pdl_n; i++)
+                if (g_pdl_fn[i] == fn)
+                    use = 1;
+    }
+    pthread_mutex_unlock(&g_pdl_lock);
+    return use;
+}
+
+static void pdl_refused(int code)
+{
+    int say;
+
+    pthread_mutex_lock(&g_pdl_lock);
+    say = !g_pdl_refused;
+    g_pdl_refused = 1;
+    g_pdl_n = 0;
+    g_pdl_wn = 0;
+    pthread_mutex_unlock(&g_pdl_lock);
+    if (say)
+        fprintf(stderr, "kuda_b1：KUDA_B1_PDL：驅動不接受 programmatic 屬性（錯誤碼 %d），"
+                        "這個 context 改用一般發射\n", code);
+}
+
+/* the first launch of a context that carried the attribute */
+static void pdl_used(void)
+{
+    int say;
+
+    pthread_mutex_lock(&g_pdl_lock);
+    say = !g_pdl_said;
+    g_pdl_said = 1;
+    pthread_mutex_unlock(&g_pdl_lock);
+    if (say)
+        fprintf(stderr, "kuda_b1：KUDA_B1_PDL：驅動接受 programmatic 屬性，"
+                        "x_q4k_mv／x_q6k_mv 以 programmatic dependent launch 發射\n");
 }
 
 /*
@@ -262,6 +416,11 @@ CUresult kuCtxDestroy_v2(CUcontext ctx)
 
     (void)kb_ctx_set_current(NULL);      /* 解除這條執行緒的綁定 */
     tls_gen = 0;
+    pdl_forget();
+    pthread_mutex_lock(&g_pdl_lock);
+    g_pdl_refused = 0;                   /* a new context asks the driver again */
+    g_pdl_said = 0;
+    pthread_mutex_unlock(&g_pdl_lock);
     return from_drv(kb_ctx_release(dev));
 }
 
@@ -275,6 +434,7 @@ CUresult kuCtxSynchronize(void)
      * 等目前 context 裡排隊的工作全部做完（所有發射都在預設 stream 上，見檔頭）。
      * 發射本身的執行錯誤（例如核心越界存取）通常要到這裡或下一個同步的複製才會回報。
      */
+    pdl_set_armed(1);                        /* a synchronizing point (PDL note) */
     return from_drv(kb_ctx_synchronize());   /* kuCtxSynchronize：轉交 cuCtxSynchronize */
 }
 
@@ -313,6 +473,7 @@ CUresult kuStreamSynchronize(CUstream hStream)
     if (r != KUDA_SUCCESS)
         return r;
     /* 所有工作都在預設 stream 上，等整個 context 做完就等於等這條 stream 做完。 */
+    pdl_set_armed(1);
     return from_drv(kb_ctx_synchronize());
 }
 
@@ -331,6 +492,7 @@ CUresult kuModuleLoad(CUmodule *module, const char *fname)
     r = bind_current();
     if (r != KUDA_SUCCESS)
         return r;
+    pdl_set_armed(0);
     k = kb_module_load(&mod, fname);
     if (k != 0)
         return from_drv(k);
@@ -347,6 +509,7 @@ CUresult kuModuleUnload(CUmodule hmod)
     r = bind_current();
     if (r != KUDA_SUCCESS)
         return r;
+    pdl_forget();
     return from_drv(kb_module_unload((void *)hmod));
 }
 
@@ -370,6 +533,7 @@ CUresult kuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name)
     k = kb_module_get_function(&fn, (void *)hmod, name);
     if (k != 0)
         return from_drv(k);
+    pdl_record(fn, name);
     *hfunc = (CUfunction)fn;
     return KUDA_SUCCESS;
 }
@@ -489,6 +653,7 @@ CUresult kuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice, size_t ByteCount)
     if (r != KUDA_SUCCESS)
         return r;
     /* 同步讀回：在預設 stream 上執行，會等前面排隊的發射全部做完。 */
+    pdl_set_armed(1);
     return from_drv(kb_memcpy_d2h(dstHost, (kb_u64)srcDevice, ByteCount));
 }
 
@@ -524,6 +689,26 @@ CUresult kuLaunchKernel(CUfunction f,
      * 不論呼叫端傳哪個 stream 把手，實際都排進預設 stream。
      * kernelParams 是「指向各參數的指標」陣列，格式和官方驅動相同，直接轉交。
      */
+    if (pdl_use((void *)f)) {
+        int k = kb_launch_pdl((void *)f,
+                              gridDimX, gridDimY, gridDimZ,
+                              blockDimX, blockDimY, blockDimZ,
+                              sharedMemBytes, kernelParams, extra);
+        int k2;
+
+        if (k == 0) {
+            pdl_used();
+            return KUDA_SUCCESS;
+        }
+        /* see the PDL note at the top: retry plainly */
+        k2 = kb_launch((void *)f,
+                       gridDimX, gridDimY, gridDimZ,
+                       blockDimX, blockDimY, blockDimZ,
+                       sharedMemBytes, kernelParams, extra);
+        if (k2 == 0)
+            pdl_refused(k);
+        return from_drv(k2);
+    }
     return from_drv(kb_launch((void *)f,
                               gridDimX, gridDimY, gridDimZ,
                               blockDimX, blockDimY, blockDimZ,

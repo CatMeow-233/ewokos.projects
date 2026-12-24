@@ -98,7 +98,7 @@ enum {
     X(cuOccupancyMaxActiveBlocksPerMultiprocessor) X(cuMemAlloc) X(cuMemFree) \
     X(cuMemsetD32) X(cuMemsetD32Async) X(cuMemcpyHtoD) X(cuMemcpyHtoDAsync) \
     X(cuMemcpyDtoH) X(cuMemcpyDtoD) X(cuMemcpyDtoDAsync) X(cuMemHostAlloc) \
-    X(cuMemFreeHost) X(cuLaunchKernel) X(cuStreamSynchronize) X(cuEventCreate) \
+    X(cuMemFreeHost) X(cuLaunchKernel) X(cuLaunchKernelEx) X(cuStreamSynchronize) X(cuEventCreate) \
     X(cuEventRecord) X(cuEventSynchronize) X(cuEventQuery) X(cuEventDestroy) \
     X(cuGraphCreate) X(cuGraphDestroy) X(cuGraphAddKernelNode) \
     X(cuGraphAddMemcpyNode) X(cuGraphAddMemsetNode) X(cuGraphInstantiate) \
@@ -1128,6 +1128,29 @@ FC_API fc_res cuLaunchKernel(void *f, unsigned gx, unsigned gy, unsigned gz,
     }
     UNLOCK();
     return r;
+}
+
+/* The C bridge's kb_launch_pdl (KUDA_B1_PDL=1).  Laid out as NVIDIA's
+ * CUlaunchConfig; the attributes are ignored (this driver runs every launch
+ * in order, a superset of what programmatic serialization keeps), and the
+ * launch is queued by cuLaunchKernel, which counts it once more. */
+struct fc_launch_config {
+    unsigned gx, gy, gz, bx, by, bz, smem;
+    void *stream;
+    void *attrs;
+    unsigned nattrs;
+};
+
+FC_API fc_res cuLaunchKernelEx(const struct fc_launch_config *c, void *f,
+                               void **params, void **extra)
+{
+    LOCK();
+    COUNT(cuLaunchKernelEx);
+    UNLOCK();
+    if (!c || (c->nattrs > 0 && !c->attrs))
+        return FC_INVALID_VALUE;
+    return cuLaunchKernel(f, c->gx, c->gy, c->gz, c->bx, c->by, c->bz, c->smem,
+                          c->stream, params, extra);
 }
 
 /* ---------------------------------------------------------------- */

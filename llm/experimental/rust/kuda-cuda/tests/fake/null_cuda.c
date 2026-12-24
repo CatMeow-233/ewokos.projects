@@ -125,6 +125,12 @@ API int cuLaunchKernel(void *f, unsigned a, unsigned b, unsigned c, unsigned d, 
     (void)f; (void)a; (void)b; (void)c; (void)d; (void)e; (void)g; (void)s; (void)st; (void)p; (void)x;
     return 0;
 }
+/* The C bridge's kb_launch_pdl (KUDA_B1_PDL=1); same no-op. */
+API int cuLaunchKernelEx(const void *cfg, void *f, void **p, void **x)
+{
+    (void)cfg; (void)f; (void)p; (void)x;
+    return 0;
+}
 API int cuEventCreate(void **e, unsigned f) { (void)f; *e = handle(); return 0; }
 API int cuEventRecord(void *e, void *s) { (void)e; (void)s; return 0; }
 API int cuEventSynchronize(void *e) { (void)e; return 0; }

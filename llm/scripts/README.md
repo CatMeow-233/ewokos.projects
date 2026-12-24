@@ -192,20 +192,20 @@ fork 的樹（合併上游 `f79e78c` 之後）、有 `system/`、gcc。下面的
 simimg 55、api 109、abi 4、x 519。
 
 上面 x 那一列是加實驗核心與 `engine_ab` 之前（12 列）的。現在的樹（完整的一次 `check_host.sh`，gcc 與
-`--cc clang` 各一次，結束碼 0，主機同時有別的工作在跑）是 `x  通過  915 秒  實驗層測試：結果：全部通過（28 項，檢查通過 8203、失敗 0）`
-（clang 也是 8203，472 秒），`abi` 是 `abi_check：全部通過（18 個核心檔，clang sm_90）`。x 的 28 列（`x.log` 的總表，gcc 與 clang 相同）：
+`--cc clang` 各一次，結束碼 0，主機同時有別的工作在跑）是 `x  通過  411 秒  實驗層測試：結果：全部通過（28 項，檢查通過 8212、失敗 0）`
+（clang 也是 8212，398 秒），b1 是 `共 61 項：通過 61、失敗 0`，`abi` 是 `abi_check：全部通過（18 個核心檔，clang sm_90）`。x 的 28 列（`x.log` 的總表，gcc 與 clang 相同）：
 `build_sim` 1、`test_xkernels` 316、`test_ref` 151、`test_fold` 114、`test_dev` 5097、`test_ext` 249、`test_e2e` 311、
-`llm_x_selftest` 59、`test_ceql` 85、`test_formula` 346、`test_hook` 165、`test_profile` 47、`test_sampler_exact` 2、
-`test_x_attn_e2e` 12、`test_x_gemm_e2e` 21、`test_x_gemm_plan` 47、`test_x_mv_e2e` 17、`test_emu` 146、`test_emu_stable` 44、`test_x_argmax_emu` 160、`test_x_attn_emu` 411、
+`llm_x_selftest` 59、`test_ceql` 85、`test_formula` 346、`test_hook` 166、`test_profile` 47、`test_sampler_exact` 2、
+`test_x_attn_e2e` 12、`test_x_gemm_e2e` 21、`test_x_gemm_plan` 55、`test_x_mv_e2e` 17、`test_emu` 146、`test_emu_stable` 44、`test_x_argmax_emu` 160、`test_x_attn_emu` 411、
 `test_x_gemm_tile_emu` 108、`test_x_gemm_emu` 32、`test_x_mv_bulk_emu` 61、`test_x_mv_emu` 98、`smoke` 50、`cuda_mock` 7、`engine_ab` 46
 （以前的樹：加分塊 GEMM 之前的完整一次是 24 項、7786；只加分塊 GEMM 是 25 項、8066）。`engine_ab`
 （[llm/experimental/README.md](../experimental/README.md) 4.8）在 `tests/run.sh` 的第 2 步開始時於背景執行，總表前收回
-（上面那兩次它的一列是 882 秒與 444 秒，更早一次是 298 秒，和別的列重疊）；它單獨跑時約 187 秒（`sh llm/experimental/tests/engine_ab.sh <空目錄>`，同一台主機，
+（上面那兩次它的一列是 380 秒與 374 秒，更早一次是 298 秒，和別的列重疊）；它單獨跑時約 187 秒（`sh llm/experimental/tests/engine_ab.sh <空目錄>`，同一台主機，
 那時是 40 項；後來加的 6 項是每一種取樣設定換 seed 的檢查與取樣器呼叫的計數，多 7 次小模型的執行，每次不到 0.1 秒）。緊接著先後各跑一次
 `--only x`：沒有 `engine_ab` 的樹 365 秒、有的樹 349 秒，所以它多花的時間在這台主機（4 個 CPU）上量不出來（各一次，
 在負載的雜訊之內）；CPU 少或主機很忙時會變長。
 
-沒有 `system/` 時（`EWOKOS_SYS` 指向不存在的目錄，用 `cc`，結束碼 0）：b1 是 `共 47 項：通過 47、失敗 0（其中有 4 行略過訊息，見記錄）`，
+沒有 `system/` 時（`EWOKOS_SYS` 指向不存在的目錄，用 `cc`，結束碼 0）：b1 是 `共 55 項：通過 55、失敗 0（其中有 4 行略過訊息，見記錄）`，
 selftest 是 `略過`，x 是 `結果：通過（3 項略過）（12 項，檢查通過 5891、失敗 0）`（12 列的舊樹上量的；現在另外多一列 `engine_ab` 略過；合併之後的穩定版 CLI 需要 `system/` 的標頭
 `<ewoksys/vfsc.h>`，所以 test_ext、test_e2e、smoke 略過，`cuda_mock` 裡要用 mksyn 的一小項也略過，是 5 項），最後一行是
 `結果：通過（1 項略過；2 項部分略過：b1 x）`。那次量的時候還沒有 rust 這一項；現在 rust 的 [6]（真的引擎）沒有 `system/`
@@ -849,6 +849,24 @@ sh llm/scripts/host/sass_audit_sm120.sh                     # 建置後稽核，
 sh llm/scripts/host/sass_audit_sm120.sh --cubin <ops.cubin> [--xcubin <ops_x.cubin>]   # 稽核現成的映像
 sh llm/scripts/host/tests/test_sass_audit.sh                # 稽核腳本自己的測試（不需要 nvcc）
 ```
+
+`host/pdl_sass_check.sh` 是同一類的小檢查，給 B1 轉接層的 `KUDA_B1_PDL=1`：把 `x_q4k_mv.cu`、`x_q6k_mv.cu` 各自編成 sm_120
+（或用 `--cubin` 讀現成的 `ops_x.cubin`、`--parse` 讀 `cuobjdump -sass` 的輸出），確認每個核心在第一個 `ACQBULK`
+（`griddepcontrol.wait`）沿控制流走：每一條沒有經過等待就走得到的路上，存取全域記憶體的只有從全域到共享的非同步複製
+（`LDGSTS`、`UBLKCP.S.G`），沒有其他碰全域記憶體的指令（看名稱開頭：`LDG`、`STG`、泛用的 `LD`／`ST`、`ATOM`／`ATOMG`、
+`RED`／`REDG`、`SU`、`UTMA`、其他的 `UBLK`（包括寫回全域的 `UBLKCP.G.S`）、`CCTL`），
+沒有 `EXIT`／`RET`（有條件的也算：沒等待就結束的 grid 會讓下一個核心提早開始），也沒有間接分支或呼叫；
+而且這些複製的個數（靜態的指令數）要等於 `PDL_COPIES` 的預期值（預設 `x_q4k_mv=10 x_q6k_mv=14`：序幕複製兩個項目的權重，
+每個項目 ceil(wb／16／32) 輪）。機器碼分不出複製的來源是權重還是 x，所以是用個數擋：把 x 的複製（每個項目 2 個）移到等待之前，
+個數就變成 12 或 16 而不通過；個數不變而把權重複製換成 x 的複製，這個檢查看不出來。
+沒有 nvcc 或 cuobjdump 時印「略過」、結束碼 0；產物在 `llm/build/pdl_sass_check/`。不在閘門裡（閘門不需要 CUDA Toolkit）。
+`--selftest` 用手寫的小段機器碼測這個檢查本身（27 個情況，不需要 nvcc）。
+nvcc 13.5 的結果：兩個都通過，等待之前 `x_q4k_mv` 10 個、`x_q6k_mv` 14 個 `LDGSTS`，和預期相同（`sh llm/scripts/host/pdl_sass_check.sh`）。
+在副本裡把 `xmv_prologue` 第一個 `xmv_copy_x` 移到等待之前再編，檢查回報 `x_q4k_mv` 12 個、不通過；
+一個在等待之前做 `atomicAdd` 與 `cp.async.bulk.global.shared::cta` 的小核心（`REDG`、`UBLKCP.G.S`）也不通過。
+上一版的檢查只比對完整的指令名稱、也不比個數，這兩個都回報通過。
+上一版的兩個核心在 N＝0 時沒有等待就 `EXIT`，上一版的檢查只看分支、沒看 `EXIT`，所以沒抓到；現在的檢查對那份機器碼回報不通過。
+改了 `x_mv_ring.h` 的序幕或轉接層的允許清單（`kuda_cuda.c` 的 `g_pdl_names`，和腳本的 `PDL_KERNELS` 要相同）之後要重跑。
 
 - 建置交給 `kuda/scripts/build_cubins_sm120.sh`（`OUT_DIR`、`X_OUT_DIR` 指到輸出目錄底下），不動 `kuda/cubin/`。
 - `audit.txt` 依序是：工具鏈版本與兩個映像的 cksum；`host/probe_sm120.cu` 的七個探測（每個單獨編譯）；

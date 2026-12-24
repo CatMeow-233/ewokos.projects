@@ -140,8 +140,13 @@ x_q6k_mv(const uint8_t *__restrict__ W0, float *y0, int N0,
 {
     xmv_sched S;
     xmv_plan(S, N0, N1, N2, K, ks, X6_NSLOT);
-    if (S.Gt == 0)
+    /* An empty launch (the hook's N = 0 no-op) still waits: under PDL the
+     * next plain launch is ordered only after this grid, so this grid must
+     * not finish before its predecessor has. */
+    if (S.Gt == 0) {
+        x_griddep_wait();
         return;
+    }
     X_SHARED(uint4, s_stg, XMV_NW * XMV_S * (X6_STAGE / 16));
     X_SHARED(uint4, s_dig, XMV_NW * X6_NSLOT * (X6_SLOT / 16));
     X_SHARED(uint4, s_zero, 4);

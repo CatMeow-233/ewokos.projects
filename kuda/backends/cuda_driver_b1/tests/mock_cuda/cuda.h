@@ -41,6 +41,7 @@ typedef enum cudaError_enum {
     CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE  = 708,
     CUDA_ERROR_CONTEXT_IS_DESTROYED    = 709,
     CUDA_ERROR_LAUNCH_FAILED           = 719,
+    CUDA_ERROR_NOT_SUPPORTED           = 801,
     CUDA_ERROR_UNKNOWN                 = 999
 } CUresult;
 
@@ -99,6 +100,36 @@ CUresult cuLaunchKernel(CUfunction f,
                         unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ,
                         unsigned int sharedMemBytes, CUstream hStream,
                         void **kernelParams, void **extra);
+
+/* Launch attributes: only the subset kb_launch_pdl uses, numbered and laid
+ * out as in NVIDIA's documentation (the value union is 64 bytes there). */
+typedef enum CUlaunchAttributeID_enum {
+    CU_LAUNCH_ATTRIBUTE_IGNORE                              = 0,
+    CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION   = 6
+} CUlaunchAttributeID;
+
+typedef union CUlaunchAttributeValue_union {
+    char pad[64];
+    int programmaticStreamSerializationAllowed;
+} CUlaunchAttributeValue;
+
+typedef struct CUlaunchAttribute_st {
+    CUlaunchAttributeID id;
+    char pad[8 - sizeof(CUlaunchAttributeID)];
+    CUlaunchAttributeValue value;
+} CUlaunchAttribute;
+
+typedef struct CUlaunchConfig_st {
+    unsigned int gridDimX, gridDimY, gridDimZ;
+    unsigned int blockDimX, blockDimY, blockDimZ;
+    unsigned int sharedMemBytes;
+    CUstream hStream;
+    CUlaunchAttribute *attrs;
+    unsigned int numAttrs;
+} CUlaunchConfig;
+
+CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f,
+                          void **kernelParams, void **extra);
 
 CUresult cuGetErrorString(CUresult error, const char **pStr);
 

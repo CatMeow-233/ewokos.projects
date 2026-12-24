@@ -62,8 +62,8 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
 
 | 情況 | 最後一行 |
 |---|---|
-| 有主倉庫的 `system/` | `共 53 項：通過 53、失敗 0` |
-| 沒有 `system/`（`EWOKOS_SYS` 指向不存在的目錄） | `共 47 項：通過 47、失敗 0`（4 行「略過」） |
+| 有主倉庫的 `system/` | `共 61 項：通過 61、失敗 0` |
+| 沒有 `system/`（`EWOKOS_SYS` 指向不存在的目錄） | `共 55 項：通過 55、失敗 0`（4 行「略過」） |
 
 八個段落各檢查什麼、哪些需要 `system/`，見 [README_5090.md 的「本機自檢」](cuda_driver_b1/README_5090.md#本機自檢)。
 主機閘門的 b1 項就是這支腳本。
@@ -80,6 +80,9 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
 對應到一個什麼都不做的核心）、`MOCK_CUDA_FAIL_ALLOC_AT=<n>`（讓第 n 次 `cuMemAlloc` 失敗）與
 `MOCK_CUDA_STICKY_719_AT=<n>`（讓第 n 次發射回報 719，之後那個 context 上的每個呼叫都回報 719）。
 腳本一開始會清掉繼承來的 `MOCK_CUDA_ANY_KERNEL` 與 `MOCK_CUDA_STICKY_719_AT`。
+另外，[3] 的單元測試自己設定、清掉 `MOCK_CUDA_PDL_REFUSE=1`（讓帶屬性的 `cuLaunchKernelEx` 回 `CUDA_ERROR_NOT_SUPPORTED`；
+`=2` 回 `CUDA_ERROR_INVALID_VALUE`）
+與轉接層的 `KUDA_B1_PDL`（見 [README_5090.md 步驟 6](cuda_driver_b1/README_5090.md) A/B 第 3 步第 7 項）。
 
 結束碼：全部通過 0，有失敗 1。
 

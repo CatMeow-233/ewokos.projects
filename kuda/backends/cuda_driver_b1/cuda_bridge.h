@@ -88,6 +88,18 @@ int kb_launch(void *fn,
               unsigned int bx, unsigned int by, unsigned int bz,
               unsigned int shared_mem_bytes, void **params, void **extra);
 
+/*
+ * Same launch on the same default stream, through cuLaunchKernelEx with
+ * CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION = 1 (programmatic
+ * dependent launch).  Only for kernels that execute griddepcontrol.wait
+ * before they read anything a previous kernel may have written; kuda_cuda.c
+ * decides which (KUDA_B1_PDL).
+ */
+int kb_launch_pdl(void *fn,
+                  unsigned int gx, unsigned int gy, unsigned int gz,
+                  unsigned int bx, unsigned int by, unsigned int bz,
+                  unsigned int shared_mem_bytes, void **params, void **extra);
+
 /* ---- 錯誤字串 ---- */
 int kb_error_string(int err, const char **pstr);
 

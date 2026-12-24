@@ -804,12 +804,27 @@ x_scatter_set  （同上的簽名）在範圍內時 Z[r, idx[r*k+i]-off] = val[r
 x_gemm_nt_tile / x_gemm_nn_acc_tile / x_gemm_tn_tile
                （和上面三個 GEMM 相同的簽名與語意）[8,8,8,4,4,4]；GPU 本體＋C 對應版本，block 256、任意 1-D grid
                （grid-stride 走過輸出分塊）；每個輸出 acc = +0，k 由小到大 acc = fma(a, b, acc)（x_gemm_tile.h）
-x_xquant       (const float *x, uint8_t *dig, int T, int K)                             [8,8,4,4]
-               T 欄輸入 → 多欄核心要讀的數位（含 Q6_K 的零點項）；GPU 本體，C 對應版本只寫檢查標記；block 128、任意 grid
-x_q4k_gemm / x_q6k_gemm
-               (const uint8_t *W, const float *x, const uint8_t *dig, float *y, int T, int N, int K, int ks)
-               [8,8,8,8,4,4,4,4]；Y = W X，每一欄和 x_q4k_mv／x_q6k_mv 逐位元相同；block 128、任意 grid
+x_attn_split   (const float *q, const float *K, const float *V, float *out, int heads, int kv_heads, int hd,
+                int plen, int maxpos, float scale, float *ws, int nsplit, const int *plen_dev)
+                                                                                       [8,8,8,8,4,4,4,4,4,4,8,4,8]
+               GQA 解碼注意力，位置分段，最後一個 CTA 合併   grid kv_heads*nsplit，block 32..256
+x_q4k_mv       (const uint8_t *W0, float *y0, int N0, const uint8_t *W1, float *y1, int N1,
+                const uint8_t *W2, float *y2, int N2, const float *x, int K, int ks, int row0,
+                unsigned long long *amx, int fin)                                      [8,8,4,8,8,4,8,8,4,8,4,4,4,8,4]
+               最多三個 packed Q4_K 矩陣的 y = W x，分段 K，可合併 argmax   block 128
+x_q6k_mv       （同上的簽名，Q6_K）                                                     [8,8,4,8,8,4,8,8,4,8,4,4,4,8,4]
+x_argmax       (const float *x, int n, int *out, unsigned long long *ws)               [8,4,8,8]
+               argmax_f32 的規則，多個 CTA，ws[0..1] 的票號選出最後一個 CTA   block 256
+x_xquant       (const float *x, uint8_t *dig, int T, int K)                            [8,8,4,4]
+               T 欄 x 的數位槽（每欄每個超區塊 1280 位元組）   每個 (欄, 超區塊) 一個 warp，block 128
+x_q4k_gemm     (const uint8_t *W, const float *x, const uint8_t *dig, float *y, int T, int N, int K, int ks)
+                                                                                       [8,8,8,8,4,4,4,4]
+               T 欄的 Y = W X，一個 packed Q4_K 矩陣，讀 x_xquant 的數位槽   block 128
+x_q6k_gemm     （同上的簽名，Q6_K）                                                     [8,8,8,8,4,4,4,4]
 ```
+
+後面七個是給實驗版引擎取代穩定核心或填多欄槽位用的，有 GPU 本體（`kuda/experimental/README.md` 第 1 節）；
+語意、發射形狀與別名規則寫在各自 `.cu` 檔的開頭。
 
 **主機端規則**：`kernelParams` 的每個元素指向型別**正好**是那個參數型別的主機物件（`int` 區域變數、
 `CUdeviceptr` 區域變數）；大小與 block 數用 `size_t`／`long long` 算；單次發射的 block 數超過

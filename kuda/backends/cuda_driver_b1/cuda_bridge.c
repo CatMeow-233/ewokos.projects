@@ -24,6 +24,7 @@
 #endif
 
 #include <cuda.h>
+#include <string.h>
 
 #include "cuda_bridge.h"
 
@@ -221,6 +222,41 @@ int kb_launch(void *fn,
     return (int)cuLaunchKernel((CUfunction)fn, gx, gy, gz, bx, by, bz,
                                shared_mem_bytes, NULL /* 預設 stream */,
                                params, extra);
+}
+
+int kb_launch_pdl(void *fn,
+                  unsigned int gx, unsigned int gy, unsigned int gz,
+                  unsigned int bx, unsigned int by, unsigned int bz,
+                  unsigned int shared_mem_bytes, void **params, void **extra)
+{
+    /*
+     * Same stream as kb_launch (NULL, the legacy default stream).  The
+     * attribute only relaxes the kernel-to-kernel dependency: the driver may
+     * start this grid once the previous kernel in the stream has triggered
+     * (griddepcontrol.launch_dependents, or its completion); this grid's
+     * griddepcontrol.wait still waits for that kernel to complete and flush.
+     * Copies and memsets keep their full ordering.  The header documents no
+     * restriction for the legacy stream; the behaviour there is not verified
+     * on an RTX 5090.
+     */
+    CUlaunchAttribute attr;
+    CUlaunchConfig cfg;
+
+    memset(&attr, 0, sizeof(attr));
+    memset(&cfg, 0, sizeof(cfg));
+    attr.id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+    attr.value.programmaticStreamSerializationAllowed = 1;
+    cfg.gridDimX = gx;
+    cfg.gridDimY = gy;
+    cfg.gridDimZ = gz;
+    cfg.blockDimX = bx;
+    cfg.blockDimY = by;
+    cfg.blockDimZ = bz;
+    cfg.sharedMemBytes = shared_mem_bytes;
+    cfg.hStream = NULL;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    return (int)cuLaunchKernelEx(&cfg, (CUfunction)fn, params, extra);
 }
 
 /* ------------------------------------------------------------------ */

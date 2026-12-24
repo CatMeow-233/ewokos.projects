@@ -65,6 +65,16 @@ struct CUfunc_st { int kind; int regs; };  /* kind: 1 = inc_u32，2 = add_u32，
 static struct CUfunc_st fn_inc = { 1, MOCK_REGS_INC_U32 };
 static struct CUfunc_st fn_add = { 2, MOCK_REGS_ADD_U32 };
 static struct CUfunc_st fn_nop = { 3, MOCK_REGS_NOOP };  /* permissive mode only */
+/* Named handles for the PDL allow-list tests; all run the inc_u32 body. */
+static struct CUfunc_st fn_xq4 = { 1, MOCK_REGS_INC_U32 };
+static struct CUfunc_st fn_xq6 = { 1, MOCK_REGS_INC_U32 };
+static struct CUfunc_st fn_xattn = { 1, MOCK_REGS_INC_U32 };
+static struct CUfunc_st fn_prepack = { 1, MOCK_REGS_INC_U32 };
+
+static int inc_like(CUfunction f)
+{
+    return f == &fn_inc || f == &fn_xq4 || f == &fn_xq6 || f == &fn_xattn || f == &fn_prepack;
+}
 
 /* Device limits of the occupancy model below.  Mock values in the range NVIDIA
  * publishes for compute capability 12.0; nothing here was read from a card. */
@@ -96,6 +106,7 @@ static struct queue q_default, q_other;
 static int n_set_current, n_no_ctx, n_stale, n_launch_default, n_launch_other;
 static int n_allocs, n_modules, n_ctx_sync, n_ctx_created;
 static int n_func_attr, n_occupancy;
+static int n_launch_pdl, last_launch_pdl;
 /* No-op launches (permissive mode): total, current and largest run between
  * two points where the queues are flushed.  Not cleared by mock_reset so the
  * exit report covers the whole process. */
@@ -123,6 +134,7 @@ void mock_reset(void)
     n_set_current = n_no_ctx = n_stale = n_launch_default = n_launch_other = 0;
     n_allocs = n_modules = n_ctx_sync = n_ctx_created = 0;
     n_func_attr = n_occupancy = 0;
+    n_launch_pdl = last_launch_pdl = 0;
     pthread_mutex_unlock(&lock);
     tls_current = NULL;
 }
@@ -142,6 +154,8 @@ GETTER(mock_noop_launches, (int)n_nop_launch)
 GETTER(mock_pending_launches, q_default.count + q_other.count)
 GETTER(mock_func_attr_calls, n_func_attr)
 GETTER(mock_occupancy_calls, n_occupancy)
+GETTER(mock_launches_pdl, n_launch_pdl)
+GETTER(mock_last_launch_pdl, last_launch_pdl)
 
 /* Permissive mode is read on every lookup, so a test can switch it. */
 static int any_kernel_mode(void)
@@ -182,6 +196,14 @@ void mock_make_sticky_719(void)
     pthread_mutex_lock(&lock);
     if (primary)
         primary->sticky = 1;
+    pthread_mutex_unlock(&lock);
+}
+
+void mock_clear_sticky(void)
+{
+    pthread_mutex_lock(&lock);
+    if (primary)
+        primary->sticky = 0;
     pthread_mutex_unlock(&lock);
 }
 
@@ -437,6 +459,14 @@ CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name)
         *hfunc = &fn_inc;
     else if (strcmp(name, "add_u32") == 0)
         *hfunc = &fn_add;
+    else if (strcmp(name, "x_q4k_mv") == 0)
+        *hfunc = &fn_xq4;
+    else if (strcmp(name, "x_q6k_mv") == 0)
+        *hfunc = &fn_xq6;
+    else if (strcmp(name, "x_attn_split") == 0)
+        *hfunc = &fn_xattn;
+    else if (strcmp(name, "k3_prepack") == 0)
+        *hfunc = &fn_prepack;
     else if (any_kernel_mode())
         *hfunc = &fn_nop;
     else
@@ -449,7 +479,7 @@ CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name)
 /* The kernels this mock hands out; anything else is not a function handle. */
 static int known_function(CUfunction f)
 {
-    return f == &fn_inc || f == &fn_add || f == &fn_nop;
+    return inc_like(f) || f == &fn_add || f == &fn_nop;
 }
 
 CUresult cuFuncGetAttribute(int *pi, CUfunction_attribute attrib, CUfunction hfunc)
@@ -645,11 +675,59 @@ CUresult cuMemcpyDtoD(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteC
 
 /* ---- 發射 ---- */
 
+static CUresult launch_any(CUfunction f,
+                           unsigned int gridDimX, unsigned int gridDimY, unsigned int gridDimZ,
+                           unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ,
+                           unsigned int sharedMemBytes, CUstream hStream,
+                           void **kernelParams, void **extra, int pdl);
+
 CUresult cuLaunchKernel(CUfunction f,
                         unsigned int gridDimX, unsigned int gridDimY, unsigned int gridDimZ,
                         unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ,
                         unsigned int sharedMemBytes, CUstream hStream,
                         void **kernelParams, void **extra)
+{
+    return launch_any(f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ,
+                      sharedMemBytes, hStream, kernelParams, extra, 0);
+}
+
+/* The PDL attribute changes nothing here: the mock executes launches in
+ * order (at the next synchronizing call), as a strict superset of the
+ * ordering PDL keeps.  It only records which launches carried it. */
+CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f,
+                          void **kernelParams, void **extra)
+{
+    const char *refuse = getenv("MOCK_CUDA_PDL_REFUSE");
+    unsigned int i;
+    int pdl = 0;
+
+    if (!config || (config->numAttrs > 0 && !config->attrs))
+        return CUDA_ERROR_INVALID_VALUE;
+    for (i = 0; i < config->numAttrs; i++) {
+        if (config->attrs[i].id == CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION) {
+            int v = config->attrs[i].value.programmaticStreamSerializationAllowed;
+
+            if (v != 0 && v != 1)
+                return CUDA_ERROR_INVALID_VALUE;
+            pdl = v;
+        } else if (config->attrs[i].id != CU_LAUNCH_ATTRIBUTE_IGNORE) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+    }
+    if (pdl && refuse != NULL && strcmp(refuse, "1") == 0)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    if (pdl && refuse != NULL && strcmp(refuse, "2") == 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    return launch_any(f, config->gridDimX, config->gridDimY, config->gridDimZ,
+                      config->blockDimX, config->blockDimY, config->blockDimZ,
+                      config->sharedMemBytes, config->hStream, kernelParams, extra, pdl);
+}
+
+static CUresult launch_any(CUfunction f,
+                           unsigned int gridDimX, unsigned int gridDimY, unsigned int gridDimZ,
+                           unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ,
+                           unsigned int sharedMemBytes, CUstream hStream,
+                           void **kernelParams, void **extra, int pdl)
 {
     CUresult r;
     struct queue *q;
@@ -685,7 +763,7 @@ CUresult cuLaunchKernel(CUfunction f,
         pthread_mutex_unlock(&lock);
         return r;
     }
-    if (f != &fn_inc && f != &fn_add)
+    if (!inc_like(f) && f != &fn_add)
         return CUDA_ERROR_INVALID_HANDLE;
     if (!kernelParams)
         return CUDA_ERROR_INVALID_VALUE;
@@ -703,6 +781,8 @@ CUresult cuLaunchKernel(CUfunction f,
             r = CUDA_ERROR_OUT_OF_MEMORY;
         } else {
             q->items[q->count++] = item;
+            n_launch_pdl += pdl;
+            last_launch_pdl = pdl;
             if (hStream)
                 n_launch_other++;
             else

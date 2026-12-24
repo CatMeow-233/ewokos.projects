@@ -34,6 +34,8 @@ abi `12 個核心檔`、rust `rust: 46 passed, 0 failed, 0 skipped`（`CUDA_INC`
 abi `15 個核心檔`；其他項目沒有重跑。
 又加了多欄 prefill 核心（`LLM_EXT_X_GEMM=1`）與一輪檢查的修正之後，完整閘門（gcc 與 `--cc clang`）都是 `結果：全部通過`：
 x `28 項，檢查通過 8203、失敗 0`、abi `18 個核心檔`、rust `rust: 47 passed, 0 failed, 0 skipped`，b1 `共 53 項：通過 53、失敗 0`。
+再加了轉接層的 PDL（`KUDA_B1_PDL=1`，預設關）與多欄核心分段模型的修正之後，兩次完整閘門同樣全部通過：b1 `共 61 項：通過 61、失敗 0`、
+x `28 項，檢查通過 8212、失敗 0`，其他幾項的數字不變。
 
 ## 需要的東西
 
@@ -123,6 +125,8 @@ sh llm/scripts/build_linux_5090.sh
 Rust 版在執行時用 `KUDA_RS_MODE=graph` 打開批次模式：重複的發射序列建成一次 CUDA graph，之後每個 token 只更新引數有變的節點、
 再送出一次。在會執行的假驅動上，一個 16 層的合成模型每個 token 的驅動呼叫從 134.0 次變成 34.6 次（`llm/experimental/rust/kuda-cuda/tests/run.sh` 第 [6] 步的計數，不是速度）；
 真卡上有沒有變快待 RTX 5090 實測，做法見那份 README 第 6 節。不設時（`direct`）呼叫的驅動函式和 C 版完全相同。
+C 版另有執行時的 `KUDA_B1_PDL=1`（預設關）：`x_q4k_mv`、`x_q6k_mv` 改用 `cuLaunchKernelEx` 加 programmatic 屬性發射，
+說明見步驟 6 A/B 第 3 步第 7 項；Rust 版忽略這個變數。
 
 實際的原始檔清單與編譯參數在 `llm/scripts/host/targets.sh`，這支腳本做完檢查後轉呼叫 `llm/scripts/host/build.sh cuda`。
 
@@ -341,8 +345,12 @@ Rust 轉接層的測試另外用實驗版引擎跑 graph 模式（掛鉤看得�
    3. `LLM_EXT_X_ARGMAX=1`（應該逐位元相同）；
    4. `LLM_EXT_X_MV=1`；
    5. `LLM_EXT_X_ATTN=1`；
-   6. `LLM_EXT_X_GEMM=1`（prefill；`LLM_X5090=1` 不會打開它）。看三件事：發射統計裡 `q4k_gemm`／`q6k_gemm` 那幾列的
-      第二欄有 `x_q4k_gemm`／`x_q6k_gemm`，T 至少 4 的每一次前面有一次 `x_xquant`（也列在 `q4k_gemm`／`q6k_gemm` 底下）；T＝2、3 改跑穩定版 `*_gemv2r`／`*_gemvc3r`，那時多欄核心只有 grid 1 的空發射。統計不印 T：512 個 token 的提示是 4 段（每段最多 128 欄），看每個矩陣的發射次數是不是 4；
+   6. `LLM_EXT_X_GEMM=1`（prefill；`LLM_X5090=1` 不會打開它）。看三件事：發射統計裡 `q4k_gemm`／`q6k_gemm` 開頭的列有三種：
+      第二欄是 `x_xquant` 的（轉接函式在每次多欄發射之前自己發射的量化）、第二欄是 `x_q4k_gemm`／`x_q6k_gemm` 而 grid 大於 1 的
+      （真的多欄發射，次數加起來和 `x_xquant` 那幾列相同），以及第二欄是 `x_q4k_gemm`／`x_q6k_gemm`、grid 1 的空發射（T＝2、3
+      或不交給多欄核心的發射：轉接函式已經先跑了穩定版 `*_gemv2r`／`*_gemvc3r`／`*_gemvr`，那些名稱也各有自己的列）。
+      統計的摘要不印 T（T 只記在 `llm_ext_census_get` 給的記錄的 `scalar` 裡，`LLM_TRACE` 也不印），所以「512 個 token 的提示
+      分成 4 次 T＝128」從這個輸出看不出來，只能從多欄發射的次數與 grid 推；
       512 個 token 的提示開與不開的 prefill 時間（`LLM_PHASE=1` 的 `prefill`）；`ncu` 看 `x_q4k_gemm` 的張量核心使用率與
       DRAM 讀取量（權重應該大約每 128 欄讀一次）：
 
@@ -373,33 +381,76 @@ Rust 轉接層的測試另外用實驗版引擎跑 graph 模式（掛鉤看得�
       16 時脈估計：每個排程器一個項目的指令發射約 618／1311 時脈，張量核心約 512／1024 時脈，所以兩個都受指令發射限制。
       換成每個 SM（4 個排程器同時做不同的項目）是約 155／328 時脈，也就是張量核心效率的上限約 0.83／0.78；這個上限本身
       比穩定版的 526／767 快，跟上面的比較用同一個單位。這也是估計。
-      **數位流量**（估計，待 RTX 5090 實測）：一個 warp 項目從數位暫存區讀 8 欄的 B 片段，`x_q4k_gemm` 約 8 KB
-      （nvcc 13.5 的 sm_120 機器碼裡項目迴圈每個 lane 16 個 `LDG.E.128`），`x_q6k_gemm` 約 8 KB 加 1 KB 的零點項。
+      **數位流量**（估計，待 RTX 5090 實測）：一個 warp 項目從數位暫存區讀 8 欄的 B 片段，`x_q4k_gemm` 要的是 8 KB
+      （nvcc 13.5 的 sm_120 機器碼裡每個 lane 16 個 `LDG.E.128`），`x_q6k_gemm` 8 KB 加 1 KB 的零點項（48 個）。
+      但 L2 以 32 位元組的 sector 搬：一個數位槽是 16 列、每列 80 位元組，偶數列的 64 個數位位元組跨 2 個 sector、
+      奇數列（80r 除以 32 餘 16）跨 3 個，16 列合起來就是槽的全部 40 個 sector（填充位元組裡的和、步長、Q6_K 的零點項
+      也在這些 sector 裡）。所以兩個型別一個項目從 L2 搬的都是 8 個槽，10240 位元組；下面的數字都以 sector 計。
       分段數 ks＝4 時一個 CTA 的 4 個 warp 做同一組、同一個欄區塊、不相交的超區塊段，讀的位元組互不相同；
       讀同一個欄區塊的其他 CTA 做別的組、大多在別的 SM 上，所以每個項目的數位都從 L2 讀。ks＝1、2 時讀同一段的
       4／ks 個 warp 讀同樣的位元組，可能在 L1 命中（沒有保證）。以前的分段選擇只看路徑長，對 8B 的四種形狀
-      （T＝128、C＝510）全部選 ks＝4：512 個 token 的 prefill 從 L2 送到 SM 約 0.9 TB（Q4_K 約 0.76 TB、Q6_K 約 0.14 TB）。
+      （T＝128、C＝510）全部選 ks＝4：512 個 token 的 prefill 從 L2 送到 SM 約 1.1 TB（Q4_K 約 0.96 TB、Q6_K 約 0.16 TB）。
       除了數位，每個 warp 項目還要用 `cp.async.cg`（略過 L1）把自己的權重區塊複製進共用記憶體：Q4_K 2304 位元組、
       Q6_K 3360 位元組，和 ks 無關（同一個 CTA 的其他 warp 不讀這些位元組，同一個組的其他欄區塊在別的 SM 上）。
       所以權重也從 L2 送到 SM 64 次，約 0.27 TB，和穩定版從 DRAM 讀的量相同。
       現在 `llm/experimental/engine/llm_x_gemm_plan.h` 把數位與權重的 L2 時間都算進項目的成本（假設 L2 到 SM 每個 SM 每時脈 16 位元組，約 6.6 TB/s；
-      RTX 5090 的 L2 頻寬沒有公開，這是假設），Q4_K 四種形狀都選 ks＝1，Q6_K 選 ks＝1（N 1024）或 2（`ffn_down`）。
-      換成每個 SM：效率 0.45 時 Q4_K 每 284 時脈讀 2 KB 數位加 2304 位元組權重（4352，約 15 位元組／時脈；ks＝2 時 6400、約 22.5，
-      ks＝4 時約 37），Q6_K 每 569 時脈讀 4.5 KB 加 3360（7968，約 14；ks＝4 時 12576、約 22，超過假設的 16）。
-      數位 L1 命中時約 0.26 TB、不命中時約 0.91 TB，加上權重，L2 到 SM 的總量約 0.53 TB（命中）到 1.18 TB（不命中）。
-      （上一版只算數位、選 Q4_K ks＝2、Q6_K ks＝4，加上權重是約 0.79–1.18 TB；那一版寫的 3.5–6 TB/s 漏了權重。）
+      RTX 5090 的 L2 頻寬沒有公開，這是假設），並且以最忙的 SM 的工作量比較分段數（grid 小於 C 時，不同的分段數放在一個 SM 上的
+      CTA 數不同）。T＝128 時 Q4_K 四種形狀都選 ks＝1，Q6_K 選 ks＝1（N 1024）或 2（`ffn_down`）；T 小於 128（短提示、長提示的
+      最後一段）時選擇會變，例如 Q4_K 的 k/v（N 1024）在 T＝4–16 選 ks＝4、T＝17–40 選 2、T＝41 起選 1（`test_x_gemm_plan` 檢查 T＝128
+      與幾個較短的 T，並對 T＝1–128 全部和自己的模型副本比）。
+      換成每個 SM：效率 0.45 時 Q4_K 每 284 時脈讀 2560 位元組數位加 2304 位元組權重（4864，約 17.1 位元組／時脈，超過假設的 16：
+      在這個假設下項目的成本是 L2 的 304 時脈，不是張量核心的 284；ks＝2 時 7424、約 26，ks＝4 時 12544、約 44），
+      Q6_K 每 569 時脈讀 5120 加 3360（8480，約 14.9；ks＝4 時 13600、約 24，超過假設的 16）。
+      數位 L1 命中時約 0.32 TB、不命中時約 1.12 TB，加上權重，L2 到 SM 的總量約 0.58 TB（命中）到 1.38 TB（不命中）。
+      （上一版以請求的位元組計，寫成 0.53–1.18 TB；再上一版只算數位、選 Q4_K ks＝2、Q6_K ks＝4，加上權重是約 0.79–1.18 TB，
+      那一版寫的 3.5–6 TB/s 漏了權重。）
       和穩定版每 8 欄讀一次權重的路徑比（權重從 DRAM 讀 64 次，約 0.27 TB，1.79 TB/s 下約 149 ms，理想值），
-      多欄核心的線性層要比它快，L2 持續送到 SM 的頻寬要高於約 3.6 TB/s（0.53 TB）到 7.9 TB/s（1.18 TB）；做到上面 87 ms
-      的低端要約 6.1–13.5 TB/s。在假設的 6.6 TB/s 下，光是 L2 流量就要約 80 ms（命中）到 180 ms（不命中），
-      不命中時線性層比穩定版的理想值還慢。所以範圍的低端是沒有增益，Q4_K 和 Q6_K 都一樣。
+      多欄核心的線性層要比它快，L2 持續送到 SM 的頻寬要高於約 3.9 TB/s（0.58 TB）到 9.3 TB/s（1.38 TB）；做到上面 87 ms
+      的低端要約 6.7–15.9 TB/s。在假設的 6.6 TB/s 下，光是 L2 流量就要約 88 ms（命中）到 210 ms（不命中）：命中時也已經比
+      87 ms 的張量核心低端長，不命中時線性層比穩定版的理想值還慢。所以範圍的低端是沒有增益，Q4_K 和 Q6_K 都一樣。
       `LLM_EXT_MV_KS=1|2|4` 固定分段數，可以在卡上直接比。其他沒算進去的：L2 是否留住一個權重區塊（同一組的 16 個單位
-      在相鄰的 CTA，大多同時執行，但沒有保證；沒留住時權重要從 DRAM 多讀幾次）、每欄的整數收尾。量法（待 RTX 5090 實測）：`ncu` 看 `x_q4k_gemm`／`x_q6k_gemm` 的 L2 到 SM 流量與 L1 命中率
+      在相鄰的 CTA，大多同時執行，但沒有保證；沒留住時權重要從 DRAM 多讀幾次）、每欄的整數收尾，以及 `x_xquant`：
+      每次多欄發射前面都有自己的一次（同一個 x 的 q、k、v 也各量化一次），讀 T·K·4 位元組的 x、寫 T·(K/256)·1280 位元組的數位。
+      8B 的形狀、512 個 token 的提示是每層每段 7 次、共 896 次多出來的發射，約 3.2 GB 的數位寫入加約 2.6 GB 的 x 讀取
+      （一次發射寫的數位最多約 9 MB，大多留在 L2，接著被多欄核心讀）；估計是幾 ms 以內，只有 `LLM_EXT_X_GEMM=1` 的路徑要付，
+      待 RTX 5090 實測。量法（待 RTX 5090 實測）：`ncu` 看 `x_q4k_gemm`／`x_q6k_gemm` 的 L2 到 SM 流量與 L1 命中率
       （`lts__t_bytes.sum`、`l1tex__t_sector_hit_rate.pct`）與張量核心使用率，`LLM_EXT_MV_KS` 設 1、2、4 各量一次
       `prefill` 時間。
       `T > 1` 時注意力仍然一列一列發射（`attention_decode_gqa_rows` 的退路），可能成為下一個瓶頸。
       T＝2、3（推測解碼的驗證步、提示最後幾欄）不交給多欄核心：轉接函式改跑穩定版 `q4k_gemv2r`／`q4k_gemvc3r`、
       `q6k_gemv2r`／`q6k_gemvc3r`（多欄核心一個單位一律算 8 欄，T＝2 時 3/4 白做；解碼也保持穩定版的數值）。要比較時設
       `LLM_EXT_X_GEMM_SMALL=1` 讓它們也走多欄核心，量推測解碼的驗證步時間與接受率（待 RTX 5090 實測）。
+   7. `KUDA_B1_PDL=1`（轉接層的變數，不屬於 `LLM_X5090`；要和第 4 項的 `LLM_EXT_X_MV=1` 一起開，只有 C 版轉接層看它，
+      `KUDA_CUDA_IMPL=rust` 忽略它）。C 版轉接層在 `kuModuleGetFunction` 時記下 `x_q4k_mv`、`x_q6k_mv` 兩個把手，之後發射它們改用
+      `cuLaunchKernelEx` 加 `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION`（programmatic dependent launch，同樣排在預設 stream）。
+      兩個核心本來就在 `griddepcontrol.wait` 之前先發出權重的 `cp.async`、之後才讀 x 與寫結果（`x_mv_ring.h`），
+      沒有這個屬性時那些指令沒有作用。其他核心（穩定版的、`x_attn_split`、`x_q*k_gemm`）一律照舊發射，所以它們後面的核心照舊完整排隊。
+      權重在等待之前讀，所以前一個核心不可以寫權重：屬性要等第一個同步點（讀回、`kuCtxSynchronize`、`kuStreamSynchronize`）之後才用，
+      `kuModuleLoad` 與每次發射 `k3_prepack`（上游 `llm.c` 唯一寫權重的核心）之後再等下一個同步點；
+      帶屬性的發射失敗時改用一般發射；一般發射成功就當成驅動不接受這個屬性（不論錯誤碼：`CUDA_ERROR_NOT_SUPPORTED`、
+      `CUDA_ERROR_INVALID_VALUE` 等），同一個 context 不再試；一般發射也失敗時回報那個錯誤，屬性照舊。`<cuda.h>` 的說明沒有寫
+      預設 stream（legacy）不能用這個屬性，但在那裡的實際行為沒有驗證過。
+      **讀時間之前先看 stderr**：每個 context 第一次真的帶屬性發射時，轉接層印一行
+      `kuda_b1：KUDA_B1_PDL：驅動接受 programmatic 屬性，…`；被拒絕時印
+      `kuda_b1：KUDA_B1_PDL：驅動不接受 programmatic 屬性（錯誤碼 N），這個 context 改用一般發射`。
+      `KUDA_B1_PDL=1` 的那次執行兩行都沒有，就是屬性沒有用上（例如 `LLM_EXT_X_MV` 沒開）；只有第二行時，0 與 1 的時間相同不代表沒有增益，
+      而是 PDL 沒有啟用。`KUDA_B1_PDL` 只有值是 `1` 時才開。
+      空發射也要等：hook 會用 N＝0 發射一次 `x_q4k_mv`（`q4q6k_gemv3r` 的第三次與 `q6k_gemvr` 的 split-K），這個 grid
+      也帶屬性，下一個一般發射的核心只排在它之後。所以兩個核心在 N＝0 時先執行 `griddepcontrol.wait` 再結束；
+      以前是直接結束，那樣下一個核心可能在前一個 `x_q6k_mv` 寫完 y 之前開始。
+      主機上檢查過的（假驅動與機器碼，不是顯卡）：B1 自檢的單元測試 [8]（只有那兩個把手帶屬性、同步點前不帶、`k3_prepack`
+      與 `kuModuleLoad` 之後不帶、被拒絕時退回、沒設變數時從不帶）、[9]（`kuModuleUnload` 與 `kuCtxDestroy` 清掉把手表、
+      一般錯誤不算拒絕、其他錯誤碼的拒絕、拒絕後新的 context 再試、`KUDA_B1_PDL=0` 是關、stderr 的兩行各印幾次）與 [4] 裡 PDL 的八個反向驗證；
+      `sh llm/scripts/host/pdl_sass_check.sh`（需要 nvcc 與 cuobjdump）用 nvcc 13.5 的 sm_120 機器碼確認兩個核心從入口沿控制流
+      每一條沒有經過 `ACQBULK`（`griddepcontrol.wait`）的路上，存取全域記憶體的只有從全域到共享的非同步複製（`LDGSTS`，
+      沒有 `REDG`、`UBLKCP.G.S` 這類寫入），而且個數等於預期的權重複製個數（`x_q4k_mv` 10 個、`x_q6k_mv` 14 個；
+      機器碼分不出來源，個數是唯一的區分：x 的複製移到等待之前會多 2 個而不通過，個數不變的調換看不出來），
+      也沒有 `EXIT`／`RET`（N＝0 的路先 `ACQBULK` 再 `EXIT`）；`--selftest` 用手寫的機器碼確認這個檢查抓得到提早結束、跳過等待等違規。
+      估計（不是量測，待 RTX 5090 實測）：每個 token 約 130–160 次 `x_q*k_mv` 發射，前一個多半是穩定版核心
+      （`add_rms`、rope、注意力、`silu_mul`），它們不提早觸發，只有完成後的記憶體排清與發射處理能和權重預取重疊，
+      每次約 0.4–1.0 µs：P＝512 的解碼每個 token 約省 0.06–0.18 ms（4.2–5.6 ms 的 1–4%），也可能沒有增益。
+      量法：同一個模型、`LLM_EXT_X_MV=1`，`KUDA_B1_PDL` 設 0 與 1 各跑 `--bench`，再用 `nsys` 看兩個核心之間的空隙；
+      `--selftest` 的數字與貪婪 `--gen-ids` 的 token 必須和沒設時完全相同（屬性不改變計算，只改變排隊）。
    第 4、5、6 項的 token 和穩定版不同時，先看差在 logits 很接近的位置（`llm_x ce --check` 與 `xmv`／`xattn` 的容許值），
    再決定是不是錯。哪一項變慢就把它的變數設成 `0`，其他照開。
 4. 全部一起：`LLM_X5090=1`，再跑一次第 3 步的三件事，以及 `llm_server`（加 `LLM_X5090=1`）的服務測試。發射統計只有
@@ -414,6 +465,7 @@ Rust 轉接層的測試另外用實驗版引擎跑 graph 模式（掛鉤看得�
 | `LLM_EXT_X_GEMM=1`：512 個 token 的 prefill 時間、發射統計的 T＝128、`x_q4k_gemm` 的張量核心使用率 | A/B 第 3 步第 6 項 | 待 RTX 5090 實測 |
 | `x_q4k_gemm` 對 `q4k_gemvc8r`、`x_q6k_gemm` 對 `q6k_gemvc8r`：每個權重型別各自快還是慢（估計 Q6_K 可能比較慢） | A/B 第 3 步第 6 項（`ncu`） | 待 RTX 5090 實測 |
 | `LLM_EXT_X_GEMM_SMALL=1`：推測解碼驗證步（T＝2、3）的時間與接受率 | A/B 第 3 步第 6 項 | 待 RTX 5090 實測 |
+| `KUDA_B1_PDL=1`：token 與 `--selftest` 和沒設時相同、P＝512 每個 token 的時間、`nsys` 的發射空隙 | A/B 第 3 步第 7 項 | 待 RTX 5090 實測 |
 
 **主機上量到的取樣成本（不是顯卡的結果）。** 在這台主機（4 個 CPU，和別的工作共用）上，以 C 轉接層連結
 `llm/experimental/rust/kuda-cuda/tests/fake/null_cuda.c` 的空驅動（核心什麼都不做），合成的 32 層模型
@@ -582,8 +634,8 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
 
 | 情況 | 最後一行 | 結束碼 |
 |---|---|---|
-| 有主倉庫的 `system/` | `共 53 項：通過 53、失敗 0` | 0 |
-| 沒有 `system/` | `共 47 項：通過 47、失敗 0`，另有 4 行「略過」 | 0 |
+| 有主倉庫的 `system/` | `共 61 項：通過 61、失敗 0` | 0 |
+| 沒有 `system/` | `共 55 項：通過 55、失敗 0`，另有 4 行「略過」 | 0 |
 
 各段檢查什麼：
 
@@ -592,7 +644,7 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
 | [1] 編譯 | `kuda_cuda.c`、`cuda_bridge.c`、`mock_cuda.c`、`test_kuda_cuda.c` 在 `-Wall -Wextra -Werror` 下無警告 | 照跑 |
 | [2] 符號 | 「使用端」＝`llm/scripts/host/targets.sh` 的原始檔清單：`ENGINE TOK GGUF CLI SERVER`，加上 targets.sh 定義的每個實驗元件 `SRC_X_*`（目前 `X_CLI X_ENGINE X_SPEED`，以及照慣例找到的實驗模組 `X_MODS` 與模組工具 `X_MOD_TOOLS`；只給模擬器的 `X_KERNELS_SIM` 除外），以真顯卡設定編譯後的未定義 `ku*` 符號。通過條件：用到的都由轉接層提供，轉接層提供的都是 `kuda.h` 宣告的函式。不寫死個數。另有兩個反向驗證與一個正向驗證 | `CLI`、`SERVER` 略過（各一行「略過」），其他照跑 |
 | [3] 單元測試 | 對假驅動的單元測試，含跨執行緒自動綁定 context、重建 context、讀回順序、三個合併後新加的函式（沒有 context、參數錯誤、不認得的屬性、過大的區塊）、719 之後 context 失效 | 照跑 |
-| [4] 反向驗證 | 故意拿掉跨執行緒綁定、故意把發射排到別條 stream、`kuCtxSynchronize` 不轉交驅動、`kuFuncGetAttribute` 轉交錯的屬性、occupancy 轉交錯的區塊大小、719 原樣交給引擎，測試都必須失敗 | 照跑 |
+| [4] 反向驗證 | 故意拿掉跨執行緒綁定、故意把發射排到別條 stream、`kuCtxSynchronize` 不轉交驅動、`kuFuncGetAttribute` 轉交錯的屬性、occupancy 轉交錯的區塊大小、719 原樣交給引擎、`KUDA_B1_PDL=1` 的屬性不看允許清單、不等同步點、`kuModuleUnload` 或 `kuCtxDestroy` 不清把手表、拒絕延續到新的 context、`KUDA_B1_PDL=0` 也開啟、一般錯誤當成拒絕、只把 801 當成拒絕，測試都必須失敗 | 照跑 |
 | [5] `llm.c` 的開關 | 模擬建置預設「裝置指標即主機指標」；真顯卡建置編進去的引擎程式碼與板端相同；`k_scale` 與 gemma4 檢查的分支；兩個巨集同時定義會報錯；真顯卡模式下 `-Werror` 無警告 | 照跑 |
 | [6] 連結 | 用 `build_linux_5090.sh` 對假驅動連結出 `llm` 與 `llm_server`；`llm` 能啟動並印出用法 | 略過（一行「略過」，少 2 項） |
 | [7] 核心試編腳本 | 用 `tests/fake_nvcc.sh` 跑 `build_cubins_sm120.sh` 的各種情況（見下） | 照跑 |
@@ -604,7 +656,7 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
   `X_MODS` 與 `X_MOD_TOOLS` 目前是 `formula`、`ceql` 兩個模組與工具 `fnetc`，它們不呼叫任何 `ku*` 函式。
   合併上游 `f79e78c` 之前是 21 與 46；多的三個（`kuCtxSynchronize`、`kuFuncGetAttribute`、
   `kuOccupancyMaxActiveBlocksPerMultiprocessor`）是合併後的引擎要的。
-- [3]：`單元測試全部通過（共 236 項檢查，失敗 0 項）`。
+- [3]：`單元測試全部通過（共 337 項檢查，失敗 0 項）`（gcc，`sh llm/scripts/check_host.sh --only b1`）。
 
 **[7] 的內容。** 預期值都從樹上算出來，不寫死：
 
@@ -707,6 +759,9 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
     `x_*` 轉接函式第一次經過真的驅動模組（`cuModuleLoad` 一個真的 `ops_x.cubin` 再發射）會是在卡上：主機上它們只在模擬建置裡、
     經由內建的描述表執行過，假驅動不接受 sm_120 的映像，Rust graph 模式的測試裡也沒有 `x_*` 取代。所以步驟 6 的 A/B 第 3 步的
     第 3 到 5 項要加 `LLM_EXT_CENSUS=1`，並和穩定版的執行檔比。全部待 RTX 5090 實測。
+11. **`KUDA_B1_PDL=1`（步驟 6 A/B 第 3 步第 7 項）**：官方驅動在預設 stream（legacy）上是否接受
+    `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION`（stderr 的 `kuda_b1：KUDA_B1_PDL：…` 那一行會說）、是否真的讓 `x_q4k_mv`／`x_q6k_mv` 和前一個核心重疊；
+    token 是否和沒設時相同；省下多少時間（估計 0.06–0.18 ms／token，可能沒有增益）。全部待 RTX 5090 實測。
 
 ## 已知限制
 
