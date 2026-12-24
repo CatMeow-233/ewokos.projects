@@ -421,6 +421,7 @@ static void test_strict_vs_permissive(void)
     printf("[5] 假驅動的寬鬆模式：只有 MOCK_CUDA_ANY_KERNEL=1 才開啟\n");
     mock_reset();
     unsetenv("MOCK_CUDA_ANY_KERNEL");
+    unsetenv("KUDA_B1_PDL");
     unsetenv("MOCK_CUDA_STICKY_719_AT");
     CHECK_OK(kuInit(0), "kuInit");
     CHECK_OK(kuDeviceGet(&dev, 0), "kuDeviceGet");
@@ -681,6 +682,114 @@ static void test_sticky_launch_failure(void)
     CHECK_OK(kuCtxDestroy(ctx), "kuCtxDestroy");
 }
 
+/*
+ * [8] Programmatic dependent launch (KUDA_B1_PDL=1): only x_q4k_mv and
+ * x_q6k_mv get the attribute, only once armed by a synchronizing call, a
+ * weight writer (k3_prepack) or a module load disarms, a refusing driver
+ * falls back to the plain launch, and without the switch nothing changes.
+ */
+static int launch1(CUfunction f, CUdeviceptr *buf)
+{
+    void *params[1];
+
+    params[0] = buf;
+    return kuLaunchKernel(f, 1, 1, 1, 1, 1, 1, 0, NULL, params, NULL) == KUDA_SUCCESS;
+}
+
+static void test_pdl_allow_list(void)
+{
+    CUdevice dev = 0;
+    CUcontext ctx = NULL;
+    CUmodule mod = NULL, mod2 = NULL;
+    CUfunction f_q4 = NULL, f_q6 = NULL, f_attn = NULL, f_inc = NULL, f_pre = NULL;
+    CUdeviceptr buf = 0;
+    uint32_t zero = 0;
+    int n = 0;
+
+    printf("[8] KUDA_B1_PDL=1：只有 x_q4k_mv、x_q6k_mv 帶 programmatic 屬性，且只在同步點之後\n");
+    mock_reset();
+    unsetenv("MOCK_CUDA_PDL_REFUSE");
+    setenv("KUDA_B1_PDL", "1", 1);
+    CHECK_OK(kuInit(0), "kuInit");
+    CHECK_OK(kuDeviceGet(&dev, 0), "kuDeviceGet");
+    CHECK_OK(kuCtxCreate(&ctx, 0, dev), "kuCtxCreate");
+    CHECK_OK(kuModuleLoad(&mod, module_path), "kuModuleLoad");
+    CHECK_OK(kuModuleGetFunction(&f_q4, mod, "x_q4k_mv"), "取得 x_q4k_mv");
+    CHECK_OK(kuModuleGetFunction(&f_q6, mod, "x_q6k_mv"), "取得 x_q6k_mv");
+    CHECK_OK(kuModuleGetFunction(&f_attn, mod, "x_attn_split"), "取得 x_attn_split");
+    CHECK_OK(kuModuleGetFunction(&f_inc, mod, "inc_u32"), "取得 inc_u32");
+    CHECK_OK(kuModuleGetFunction(&f_pre, mod, "k3_prepack"), "取得 k3_prepack");
+    CHECK_OK(kuMemAlloc(&buf, sizeof(zero)), "kuMemAlloc");
+    CHECK_OK(kuMemcpyHtoD(buf, &zero, sizeof(zero)), "kuMemcpyHtoD");
+
+    n += launch1(f_q4, &buf);
+    CHECK(mock_launches_pdl() == 0, "還沒有同步點（載入中）：x_q4k_mv 不應帶屬性");
+    CHECK(read_u32(buf) == (uint32_t)n, "讀回應等於發射次數");
+
+    n += launch1(f_q4, &buf);
+    CHECK(mock_launches_pdl() == 1 && mock_last_launch_pdl() == 1, "讀回之後：x_q4k_mv 應帶屬性");
+    n += launch1(f_q6, &buf);
+    CHECK(mock_launches_pdl() == 2 && mock_last_launch_pdl() == 1, "x_q6k_mv 應帶屬性");
+    n += launch1(f_attn, &buf);
+    CHECK(mock_launches_pdl() == 2 && mock_last_launch_pdl() == 0, "x_attn_split 不可以帶屬性");
+    n += launch1(f_inc, &buf);
+    CHECK(mock_launches_pdl() == 2 && mock_last_launch_pdl() == 0, "穩定版核心不可以帶屬性");
+    n += launch1(f_q4, &buf);
+    CHECK(mock_launches_pdl() == 3, "穩定版核心之後的 x_q4k_mv 仍帶屬性");
+
+    n += launch1(f_pre, &buf);
+    CHECK(mock_last_launch_pdl() == 0, "k3_prepack（寫權重）不可以帶屬性");
+    n += launch1(f_q4, &buf);
+    CHECK(mock_launches_pdl() == 3, "k3_prepack 之後、下一個同步點之前：x_q4k_mv 不應帶屬性");
+    CHECK_OK(kuCtxSynchronize(), "kuCtxSynchronize");
+    n += launch1(f_q6, &buf);
+    CHECK(mock_launches_pdl() == 4, "kuCtxSynchronize 之後重新啟用");
+
+    CHECK_OK(kuModuleLoad(&mod2, module_path), "第二次 kuModuleLoad");
+    n += launch1(f_q4, &buf);
+    CHECK(mock_launches_pdl() == 4, "kuModuleLoad 之後、下一個同步點之前：不應帶屬性");
+    CHECK(read_u32(buf) == (uint32_t)n, "讀回應等於發射次數");
+    n += launch1(f_q4, &buf);
+    CHECK(mock_launches_pdl() == 5, "讀回之後重新啟用");
+
+    setenv("MOCK_CUDA_PDL_REFUSE", "1", 1);
+    n += launch1(f_q4, &buf);
+    CHECK(mock_launches_pdl() == 5 && mock_last_launch_pdl() == 0, "驅動拒絕屬性時：改用一般發射，而且要成功");
+    unsetenv("MOCK_CUDA_PDL_REFUSE");
+    CHECK_OK(kuStreamSynchronize(NULL), "kuStreamSynchronize");
+    n += launch1(f_q4, &buf);
+    CHECK(mock_launches_pdl() == 5, "被拒絕過之後，同一個 context 不再嘗試");
+    CHECK(read_u32(buf) == (uint32_t)n, "所有發射都執行了（讀回等於發射次數）");
+    CHECK(mock_launches_other() == 0, "所有發射都在預設 stream");
+
+    (void)kuModuleUnload(mod2);
+    n += launch1(f_q4, &buf);
+    CHECK(read_u32(buf) == (uint32_t)n && mock_launches_pdl() == 5, "kuModuleUnload 清掉把手表之後不帶屬性");
+    CHECK_OK(kuMemFree(buf), "kuMemFree");
+    (void)kuModuleUnload(mod);
+    CHECK_OK(kuCtxDestroy(ctx), "kuCtxDestroy");
+
+    /* Without the switch: the same lookups and launches never use it. */
+    unsetenv("KUDA_B1_PDL");
+    mock_reset();
+    n = 0;
+    CHECK_OK(kuInit(0), "kuInit");
+    CHECK_OK(kuCtxCreate(&ctx, 0, dev), "kuCtxCreate");
+    CHECK_OK(kuModuleLoad(&mod, module_path), "kuModuleLoad");
+    CHECK_OK(kuModuleGetFunction(&f_q4, mod, "x_q4k_mv"), "取得 x_q4k_mv");
+    CHECK_OK(kuModuleGetFunction(&f_q6, mod, "x_q6k_mv"), "取得 x_q6k_mv");
+    CHECK_OK(kuMemAlloc(&buf, sizeof(zero)), "kuMemAlloc");
+    CHECK_OK(kuMemcpyHtoD(buf, &zero, sizeof(zero)), "kuMemcpyHtoD");
+    CHECK(read_u32(buf) == 0, "讀回 0");
+    n += launch1(f_q4, &buf);
+    n += launch1(f_q6, &buf);
+    CHECK(read_u32(buf) == (uint32_t)n, "讀回應等於發射次數");
+    CHECK(mock_launches_pdl() == 0, "沒有設定 KUDA_B1_PDL：從不帶屬性");
+    CHECK_OK(kuMemFree(buf), "kuMemFree");
+    (void)kuModuleUnload(mod);
+    CHECK_OK(kuCtxDestroy(ctx), "kuCtxDestroy");
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -698,6 +807,7 @@ int main(int argc, char **argv)
     test_strict_vs_permissive();
     test_sync_attr_occupancy();
     test_sticky_launch_failure();
+    test_pdl_allow_list();
 
     printf("共 %d 項檢查，失敗 %d 項\n", checks, failures);
     return failures ? 1 : 0;

@@ -1142,6 +1142,14 @@ Q6_K 選 ks＝1（N 1024）或 2（`ffn_down`）（讀同一段數位的 warp �
 README_5090 步驟 6，全部待 RTX 5090 實測。`xgemm/tests/test_x_gemm_plan.c` 檢查這個模型對 8B 形狀的選擇（不用顯卡；只檢查模型，不檢查速度），
 拿掉數位或權重那一項時它會失敗（手動跑過，不在閘門裡）。
 
+**`KUDA_B1_PDL=1`：讓 `x_q4k_mv`／`x_q6k_mv` 的權重預取真的和前一個核心重疊。** 這是 C 版 B1 轉接層的變數（預設關，
+`LLM_X5090` 不打開它，Rust 轉接層忽略它）。兩個核心在 `griddepcontrol.wait` 之前只發出權重的 `cp.async`，但以前轉接層用
+`cuLaunchKernel` 發射，那些指令沒有作用。打開之後轉接層只對這兩個把手改用 `cuLaunchKernelEx` 加
+programmatic stream serialization，而且要等第一個同步點之後（`k3_prepack` 與 `kuModuleLoad` 之後再等一次），其他核心照舊。
+計算不變，只改排隊，所以 token 應該完全相同。主機上的檢查（假驅動的單元測試與反向驗證、`llm/scripts/host/pdl_sass_check.sh`
+看 sm_120 機器碼裡等待之前只有 `LDGSTS`）、估計（P＝512 每個 token 約 0.06–0.18 ms，可能沒有增益）與量法見 README_5090 步驟 6
+A/B 第 3 步第 7 項，全部待 RTX 5090 實測。
+
 **精確的快速取樣器接進引擎。** `llm_ext_unit.c` 在 `#include llm.c` 之前定義一個函式型巨集 `sample_token(a, b, c)`，
 把第一個引數的第一個記號接在 `LLMX_SAMPLE_` 後面：定義裡那個記號是 `float`（`float *logits`），展開成
 `llmx_stable_sample_token(float *logits, …)`，也就是穩定版的函式改名後原樣保留；呼叫裡是 `logits`，展開成

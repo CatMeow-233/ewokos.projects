@@ -54,4 +54,13 @@ int mock_noop_launches(void);
  * later (refcount back to zero, then retained again) starts clean. */
 void mock_make_sticky_719(void);
 
+/* cuLaunchKernelEx calls that carried
+ * CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION = 1, and whether the
+ * most recent accepted launch (either entry point) carried it.  The kernels
+ * "x_q4k_mv", "x_q6k_mv", "x_attn_split" and "k3_prepack" are distinct
+ * handles that run the inc_u32 body.  MOCK_CUDA_PDL_REFUSE=1 makes
+ * cuLaunchKernelEx return CUDA_ERROR_NOT_SUPPORTED (801). */
+int mock_launches_pdl(void);
+int mock_last_launch_pdl(void);
+
 #endif /* MOCK_CTL_H */

@@ -10,10 +10,11 @@
 #   1. 轉接層兩個檔在 -Wall -Wextra -Werror 下編譯無警告
 #   2. 符號：使用端（llm、llm_server 與實驗元件，以真顯卡設定編譯）用到的 ku* 符號
 #      都由轉接層提供，而轉接層提供的每個 ku* 都是 kuda.h 宣告的函式（不寫死個數）
-#   3. 單元測試（含跨執行緒自動綁定 context、重建 context、讀回順序）
+#   3. 單元測試（含跨執行緒自動綁定 context、重建 context、讀回順序、KUDA_B1_PDL 的允許清單）
 #   4. 反向驗證：故意拿掉綁定、故意把發射排到別條 stream、故意讓 kuCtxSynchronize 不等驅動、
 #      故意把驅動的 719 原樣交給引擎、
-#      故意轉交錯的函式屬性或區塊大小，測試必須失敗
+#      故意轉交錯的函式屬性或區塊大小、故意讓 programmatic 屬性（KUDA_B1_PDL=1）
+#      不看允許清單或不等同步點，測試必須失敗
 #   5. llm.c 的開關：模擬建置不變；真顯卡建置走 GPU 分支
 #   6. 用真的建置腳本 build_linux_5090.sh 對假驅動連結出 llm 與 llm_server
 #   7. build_cubins_sm120.sh 在各種情況下的摘要與結束碼（用假的 nvcc），
@@ -318,6 +319,14 @@ mut_shim e 's|kb_occupancy_max_blocks(&n, (void \*)func, blockSize, dynamicSMemS
 # where CHECK() would treat it as advisory and keep going.
 mut_shim f 's|if (k != KUDA_ERROR_LAUNCH_FAILED)|if (1)|' \
     "驅動的 719 原樣交給引擎（引擎會當成提醒繼續跑）時，測試會失敗"
+# (g) KUDA_B1_PDL=1 gives the attribute to every looked-up kernel, not only
+# to x_q4k_mv / x_q6k_mv (x_attn_split and stable kernels would race).
+mut_shim g 's|if (g_pdl_fn\[i\] == fn)|if (1)|' \
+    "programmatic 屬性不看允許清單時，測試會失敗"
+# (h) The attribute is used before the first synchronizing call (while the
+# weights may still be written by k3_prepack).
+mut_shim h 's|if (g_pdl_armed)|if (1)|' \
+    "programmatic 屬性不等同步點就啟用時，測試會失敗"
 
 echo
 echo "[5] llm.c 的建置開關"

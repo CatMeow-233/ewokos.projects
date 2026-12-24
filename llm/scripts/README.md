@@ -851,6 +851,13 @@ sh llm/scripts/host/sass_audit_sm120.sh --cubin <ops.cubin> [--xcubin <ops_x.cub
 sh llm/scripts/host/tests/test_sass_audit.sh                # 稽核腳本自己的測試（不需要 nvcc）
 ```
 
+`host/pdl_sass_check.sh` 是同一類的小檢查，給 B1 轉接層的 `KUDA_B1_PDL=1`：把 `x_q4k_mv.cu`、`x_q6k_mv.cu` 各自編成 sm_120
+（或用 `--cubin` 讀現成的 `ops_x.cubin`、`--parse` 讀 `cuobjdump -sass` 的輸出），確認每個核心在第一個 `ACQBULK`
+（`griddepcontrol.wait`）之前存取全域記憶體的只有 `LDGSTS`／`UBLKCP`，而且沒有分支跳過等待或繞回等待之前。
+沒有 nvcc 或 cuobjdump 時印「略過」、結束碼 0；產物在 `llm/build/pdl_sass_check/`。不在閘門裡（閘門不需要 CUDA Toolkit）。
+nvcc 13.5 的結果：兩個都通過，等待之前 `x_q4k_mv` 10 個、`x_q6k_mv` 14 個 `LDGSTS`（`sh llm/scripts/host/pdl_sass_check.sh`）。
+改了 `x_mv_ring.h` 的序幕或轉接層的允許清單（`kuda_cuda.c` 的 `g_pdl_names`，和腳本的 `PDL_KERNELS` 要相同）之後要重跑。
+
 - 建置交給 `kuda/scripts/build_cubins_sm120.sh`（`OUT_DIR`、`X_OUT_DIR` 指到輸出目錄底下），不動 `kuda/cubin/`。
 - `audit.txt` 依序是：工具鏈版本與兩個映像的 cksum；`host/probe_sm120.cu` 的七個探測（每個單獨編譯）；
   摘要（原生或模擬 u4.s4 的核心、溢出、暫存器超過 64、靜態共享記憶體超過 48 KB）；名稱符合
