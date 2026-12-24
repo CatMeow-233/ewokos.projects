@@ -448,7 +448,9 @@ nvcc 13.5（sm_120）：`x_ce_p1_tile` 55 個暫存器、`x_lse_fold` 34 個，�
 **未在 RTX 5090 上驗證。**
 
 速度只有估計（分析，不是量測），N = 64、V = 152064、E = 3584、分塊 GEMM 已開：`LLMX_DEV_FUSED_P1` 省掉第 1 遍逐列的
-核心（約 0.9–4.6 ms）和每塊兩次發射，只算損失時約從 3.5–12 ms 降到 1.8–3.6 ms；`LLMX_DEV_STORE_Z` 省掉第 2 遍的
+核心（約 1.4–6.8 ms）、每塊兩次發射（約 0.1–0.3 ms）和第 1 遍 logits 的寫入再讀回，只算損失時約從 3.5–12 ms 降到
+1.8–3.6 ms（兩個數字出自同一份分析；之後的數字是分塊 nt GEMM 加上 `x_lse_fold` 的時間，那份分析假設一次發射涵蓋整個
+V、用 64×64 的分塊，這裡是每塊一次發射、用 `x_gemm_nt_tile` 的 64×32 分塊，可能比它慢）；`LLMX_DEV_STORE_Z` 省掉第 2 遍的
 `x_gemm_nt`（一次 2.18 GB 的 W 讀取），約 1.0–3.5 ms，多用 38.9 MB；`LLMX_DEV_KEEP` 省掉每次呼叫十幾次的
 `kuMemAlloc`／`kuMemFree`，約 0.1–0.6 ms。全部待 RTX 5090 實測（第 5 節步驟 7）。沒有做的：KL 的融合第 1 遍
 （要在分塊裡套用 top-K 遮罩）與線上累加 gH 的單次讀 W 排程（要另一種累加順序，而且收益取決於 L2 是否留得住 W 的一塊）。
@@ -1381,16 +1383,25 @@ Rust 轉接層的測試（`rust/kuda-cuda/tests/run.sh` [6]）另外把實驗版
    與三個一起開，`--chunk` 用 8192 與 1024，先確認 `其他選用部分：…` 一行和設定相符。`LLMX_DEV_KEEP` 與
    `LLMX_DEV_STORE_Z` 單獨開時，`損失（…）` 一行與兩行 `梯度摘要（…）` 要和步驟 6 的分塊模式一字不差（`STORE_Z` 的
    發射次數每塊少 1）；`LLMX_DEV_FUSED_P1` 改變 fp32 捨入，所以只比 `selftest`（FP64 容許誤差內），CE 的發射次數第 1 遍
-   每塊 2 次。把每次的耗時填進結果表。
+   每塊 2 次。把每次的耗時填進結果表。`bench` 的每次耗時是所有重複的平均，四組設定依序用同一個 handle；
+   `LLMX_DEV_KEEP` 開著時，每組的第一次仍要配置或加大暫存區（CE 梯度要 gWb，存 logits 時 Z 變成 N×V，KL 要 mt／st
+   與較大的 N·K 緩衝區），所以下面用 `--iters 20`，讓第一次的配置只占平均的一小部分。
 
    ```sh
    for v in LLMX_DEV_KEEP LLMX_DEV_STORE_Z LLMX_DEV_FUSED_P1; do for c in 8192 1024; do
        env LLMX_DEV_TILED=1 $v=1 llm/build/x_cuda/llm_x bench --n 64 --v 152064 --e 3584 --k 32 --chunk $c \
-           --module llm/build/cubin_sm_120/ops_x.cubin
+           --iters 20 --module llm/build/cubin_sm_120/ops_x.cubin
    done; done
+   for c in 8192 1024; do
+       LLMX_DEV_TILED=1 LLMX_DEV_KEEP=1 LLMX_DEV_STORE_Z=1 LLMX_DEV_FUSED_P1=1 \
+           llm/build/x_cuda/llm_x bench --n 64 --v 152064 --e 3584 --k 32 --chunk $c \
+           --iters 20 --module llm/build/cubin_sm_120/ops_x.cubin
+   done
    LLMX_DEV_TILED=1 LLMX_DEV_KEEP=1 LLMX_DEV_STORE_Z=1 LLMX_DEV_FUSED_P1=1 \
        llm/build/x_cuda/llm_x selftest --module llm/build/cubin_sm_120/ops_x.cubin
    ```
+
+   比較 `LLMX_DEV_KEEP` 的耗時時，步驟 6 的分塊模式也用同樣的 `--iters 20` 再跑一次，兩邊的平均才可比。
 
 真顯卡的結果預期和模擬器在同樣的 fp32 容許誤差內一致，但不會逐位元相同（FMA 合併、裝置的 `expf`）。
 
