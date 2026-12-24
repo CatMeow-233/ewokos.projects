@@ -1,0 +1,245 @@
+/*
+ * test_x_gemm_e2e.c - EXPERIMENTAL: the ops_x kernels x_xquant +
+ * x_q4k_gemm / x_q6k_gemm installed through the launch hook
+ * (llm/experimental/engine/llm_x_mv.inc) in the engine's multi-column slots
+ * q4k_gemm / q6k_gemm, which the stable module leaves empty, end to end on
+ * the CPU sim.
+ *
+ * argv[1]: the kuda/cubin directory (the engine's cubin path; LLM_SIM_OPS=1).
+ *
+ * With both slots filled the engine raises its prefill column count from 8
+ * to 128 (llm.c, n_embd > 512, not gemma4).  On the sim the twins run the
+ * stable twins' order per column, so the only change is the chunking of
+ * the prompt.  The test requires:
+ *
+ *   switch    LLM_EXT_X_GEMM=1 and LLM_EXT_SUBST=q4k_gemm=x_q4k_gemm,
+ *             q6k_gemm=x_q6k_gemm both install the two kernels;
+ *             LLM_X5090=1 alone does not (no stable kernel to fall back
+ *             to); LLM_EXT_X_GEMM=0 keeps them off;
+ *   prefill   a 200-token prompt on a llama model with n_embd 768 (Q4_K
+ *             and Q6_K layers): the census sees x_q4k_gemm and x_q6k_gemm
+ *             launches with T = 128 (the raised cap) and one with the rest
+ *             of the prompt (more than 8 columns), each after one x_xquant
+ *             launch; greedy ids of the next 8
+ *             tokens identical to the stable engine; the logits of one
+ *             llm_step after the prompt within 1e-5 max|logit| of the
+ *             stable engine (whose prefill uses 8 columns);
+ *   small     the 14 selftest models (n_embd 256: the cap stays 8): the
+ *             slots run for T = 2..8 and the results match as above.
+ *
+ * It says nothing about the GPU bodies (kuda/experimental/ops/tests/
+ * test_x_gemm_emu.cpp checks those against x_q4k_mv / x_q6k_mv) and
+ * nothing about speed (待 RTX 5090 實測).
+ *
+ * Last line: "x_gemm_e2e: N passed, M failed".
+ */
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <kuda.h>
+#include <llm.h>
+#include <llm_ext.h>
+#include "../../hook/tests/hook_syn.h"
+
+static int n_pass, n_fail;
+static char cubin[1024];
+static const char *MODEL = "x_gemm_e2e_model.gguf";
+
+#define NGEN 8
+#define NPROMPT 200
+
+static void ck(int ok, const char *what)
+{
+    if (ok) {
+        n_pass++;
+    } else {
+        n_fail++;
+        printf("失敗 %s\n", what);
+    }
+}
+
+static double rel_diff(const float *a, const float *b, size_t n)
+{
+    double mx = 0, d = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (fabs((double)a[i]) > mx)
+            mx = fabs((double)a[i]);
+        if (fabs((double)a[i] - (double)b[i]) > d)
+            d = fabs((double)a[i] - (double)b[i]);
+    }
+    return mx > 0 ? d / mx : d;
+}
+
+typedef struct {
+    int ok;
+    float *lg;
+    int ids[64], nids;
+    unsigned long g4, g6, xq;   /* census records: x_q4k_gemm, x_q6k_gemm, x_xquant */
+    int tmax, trest;            /* largest T seen; largest T below 128 */
+} run_out;
+
+/* mode: 0 stable, 1 LLM_EXT_X_GEMM=1, 2 LLM_EXT_SUBST, 3 LLM_X5090=1 only,
+ * 4 LLM_X5090=1 with LLM_EXT_X_GEMM=0 */
+static void set_mode(int mode)
+{
+    unsetenv("LLM_EXT_X_GEMM");
+    unsetenv("LLM_EXT_SUBST");
+    unsetenv("LLM_X5090");
+    if (mode == 1)
+        setenv("LLM_EXT_X_GEMM", "1", 1);
+    else if (mode == 2)
+        setenv("LLM_EXT_SUBST", "q4k_gemm=x_q4k_gemm,q6k_gemm=x_q6k_gemm", 1);
+    else if (mode == 3)
+        setenv("LLM_X5090", "1", 1);
+    else if (mode == 4) {
+        setenv("LLM_X5090", "1", 1);
+        setenv("LLM_EXT_X_GEMM", "0", 1);
+    }
+}
+
+static void run(const hs_spec *s, int mode, const int *prompt, int np, run_out *o)
+{
+    memset(o, 0, sizeof(*o));
+    if (hs_write(s, MODEL) != 0) {
+        printf("寫不出測試模型 %s\n", MODEL);
+        return;
+    }
+    set_mode(mode);
+    llm_engine *e = llm_load(MODEL, cubin, s->ctx);
+    set_mode(0);
+    if (!e)
+        return;
+    o->lg = calloc((size_t)s->V, sizeof(float));
+    if (!o->lg) {
+        llm_free(e);
+        return;
+    }
+    llm_ext_census_start(1u << 16, 0);
+    llm_params p;
+    memset(&p, 0, sizeof(p));
+    p.max_tokens = NGEN;
+    p.out_ids = o->ids;
+    p.n_out_ids = &o->nids;
+    p.out_ids_cap = 64;
+    llm_set_ignore_eos(1);
+    llm_stats st;
+    memset(&st, 0, sizeof(st));
+    o->ok = llm_generate_ids(e, prompt, np, &p, &st) == 0 && o->nids == NGEN;
+    llm_ext_census_stop();
+    for (size_t i = 0; i < llm_ext_census_count(); i++) {
+        llm_ext_census_rec r;
+        llm_ext_census_get(i, &r);
+        if (!r.xname)
+            continue;
+        if (strcmp(r.xname, "x_xquant") == 0) {
+            o->xq++;
+            continue;
+        }
+        int g4 = strcmp(r.xname, "x_q4k_gemm") == 0, g6 = strcmp(r.xname, "x_q6k_gemm") == 0;
+        if (!g4 && !g6)
+            continue;
+        o->g4 += g4;
+        o->g6 += g6;
+        if (r.nscalar >= 1) {
+            int T = (int)r.scalar[0];
+            o->tmax = T > o->tmax ? T : o->tmax;
+            if (T < 128 && T > o->trest)
+                o->trest = T;
+        }
+    }
+    llm_ext_census_clear();
+    /* one step after the prompt: its logits read the prefill's KV */
+    if (o->ok && llm_step(e, prompt[np - 1], np, o->lg) != 0)
+        o->ok = 0;
+    llm_free(e);
+}
+
+static int same_ids(const run_out *a, const run_out *b)
+{
+    return a->nids == b->nids && memcmp(a->ids, b->ids, sizeof(a->ids)) == 0;
+}
+
+static void t_prefill(void)
+{
+    static const int q6[2] = { 1, 0 };
+    hs_spec s = hs_llama_mix(768, 12, 4, 64, 1024, 512, 2, q6, 320);
+    int prompt[NPROMPT];
+    for (int i = 0; i < NPROMPT; i++)
+        prompt[i] = 1 + (i * 37 + 11) % (s.V - 1);
+    run_out a, b, c, d, f;
+    run(&s, 0, prompt, NPROMPT, &a);
+    run(&s, 1, prompt, NPROMPT, &b);
+    run(&s, 2, prompt, NPROMPT, &c);
+    run(&s, 3, prompt, NPROMPT, &d);
+    run(&s, 4, prompt, NPROMPT, &f);
+    ck(a.ok && b.ok && c.ok && d.ok && f.ok, "prefill：五種設定都載入並跑完");
+    ck(a.g4 + a.g6 + a.xq == 0, "prefill：穩定版沒有發射多欄核心");
+    printf("      prefill：LLM_EXT_X_GEMM=1：x_q4k_gemm %lu、x_q6k_gemm %lu、x_xquant %lu 筆，"
+           "最大 T = %d，其次 %d\n", b.g4, b.g6, b.xq, b.tmax, b.trest);
+    ck(b.g4 > 0 && b.g6 > 0 && b.xq == b.g4 + b.g6,
+       "prefill：LLM_EXT_X_GEMM=1 發射 x_q4k_gemm 與 x_q6k_gemm，各帶一次 x_xquant");
+    ck(b.tmax == 128 && b.trest > 8, "prefill：欄數上限提高到 128，剩下的一段也是多於 8 欄的一次發射");
+    ck(c.g4 == b.g4 && c.g6 == b.g6 && c.tmax == 128,
+       "prefill：LLM_EXT_SUBST 指定的效果與 LLM_EXT_X_GEMM=1 相同");
+    ck(d.g4 + d.g6 + d.xq == 0, "prefill：只有 LLM_X5090=1 時不打開（沒有穩定版的退路）");
+    ck(f.g4 + f.g6 + f.xq == 0, "prefill：LLM_X5090=1 加 LLM_EXT_X_GEMM=0 時不打開");
+    double db = a.ok && b.ok ? rel_diff(a.lg, b.lg, (size_t)s.V) : 1;
+    double dc = a.ok && c.ok ? rel_diff(a.lg, c.lg, (size_t)s.V) : 1;
+    printf("      prefill：提示之後一步的 logit 差 / max|logit| = %.3e（LLM_EXT_SUBST %.3e）\n", db,
+           dc);
+    ck(a.ok && b.ok && same_ids(&a, &b) && same_ids(&a, &c),
+       "prefill：接下來 8 個貪婪 ids 與穩定版相同");
+    ck(db <= 1e-5 && dc <= 1e-5, "prefill：提示之後一步的 logits 在 max|logit| 的 1e-5 以內");
+    free(a.lg);
+    free(b.lg);
+    free(c.lg);
+    free(d.lg);
+    free(f.lg);
+}
+
+static void t_small(void)
+{
+    int all_ok = 1, all_ids = 1, used = 1, cap8 = 1;
+    double worst = 0;
+    static const int prompt[] = { 1, 7, 3, 12, 5, 9, 2, 4, 11, 6, 8 };
+    for (int fm = 0; fm < HS_NFAM; fm++) {
+        hs_spec s = hs_selftest(fm, 1);
+        run_out a, b;
+        run(&s, 0, prompt, 11, &a);
+        run(&s, 1, prompt, 11, &b);
+        all_ok &= a.ok && b.ok;
+        if (a.ok && b.ok) {
+            all_ids &= same_ids(&a, &b);
+            double d = rel_diff(a.lg, b.lg, (size_t)s.V);
+            worst = d > worst ? d : worst;
+            used &= b.g4 + b.g6 > 0;
+            cap8 &= b.tmax <= 8;
+        }
+        free(a.lg);
+        free(b.lg);
+    }
+    ck(all_ok, "small：7 個量化的 selftest 模型（有無多欄核心）都載入並跑完");
+    ck(all_ids, "small：貪婪 ids 與穩定版相同");
+    printf("      small：logit 最大差 / max|logit| = %.3e\n", worst);
+    ck(worst <= 1e-5, "small：logits 在 max|logit| 的 1e-5 以內");
+    ck(used, "small：每個模型都發射了多欄核心");
+    ck(cap8, "small：n_embd 256 的模型欄數上限仍是 8");
+}
+
+int main(int argc, char **argv)
+{
+    setenv("LLM_SIM_OPS", "1", 1);
+    unsetenv("LLM_EXT_PROFILE");
+    unsetenv("LLM_EXT_CENSUS");
+    unsetenv("LLM_EXT_MV_KS");
+    unsetenv("LLM_PB");
+    set_mode(0);
+    snprintf(cubin, sizeof(cubin), "%s/ops.cubin", argc > 1 ? argv[1] : "kuda/cubin");
+    t_prefill();
+    t_small();
+    remove(MODEL);
+    printf("x_gemm_e2e: %d passed, %d failed\n", n_pass, n_fail);
+    return n_fail ? 1 : 0;
+}

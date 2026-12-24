@@ -60,6 +60,16 @@ void x_q6k_mv(const uint8_t *W0, float *y0, int N0, const uint8_t *W1,
 /* exact argmax (argmax_f32 rule), multi-CTA, last-CTA ticket in ws[0..1]
  * (GPU body + twin; block 256, any grid)                           [8,4,8,8] */
 void x_argmax(const float *x, int n, int *out, unsigned long long *ws);
+/* digit slots of T columns of x for x_q4k_gemm / x_q6k_gemm (GPU body;
+ * the twin does nothing; block 128, any grid)                     [8,8,4,4] */
+void x_xquant(const float *x, uint8_t *dig, int T, int K);
+/* Y = W X for T columns against one packed Q4_K / Q6_K matrix, from the
+ * digit slots of x_xquant (GPU body; the twin runs x_q4k_mv / x_q6k_mv's
+ * twin per column of x; block 128, any grid)       [8,8,8,8,4,4,4,4] */
+void x_q4k_gemm(const uint8_t *W, const float *x, const uint8_t *dig, float *y,
+                int T, int N, int K, int ks);
+void x_q6k_gemm(const uint8_t *W, const float *x, const uint8_t *dig, float *y,
+                int T, int N, int K, int ks);
 
 /* Descriptor module of the kernels above (sim_xkernels.c). */
 extern const struct kuda_sim_module kuda_sim_module_ops_x;

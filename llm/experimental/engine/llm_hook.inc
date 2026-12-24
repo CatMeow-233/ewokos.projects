@@ -80,6 +80,8 @@ static int llmx_mv_adapter(llm_ext_launch *L);
 static int llmx_mv3_adapter(llm_ext_launch *L);
 static int llmx_mv46_adapter(llm_ext_launch *L);
 static int llmx_argmax_adapter(llm_ext_launch *L);
+static int llmx_gemm_adapter(llm_ext_launch *L);
+static int llmx_gemm_ready(const char **why);
 static const llmx_builtin llmx_builtins[] = {
     { "attention_decode_gqa3",      "x_attn_split", llmx_attn_adapter,   "LLM_EXT_X_ATTN" },
     { "attention_decode_gqa3_hd64", "x_attn_split", llmx_attn_adapter,   "LLM_EXT_X_ATTN" },
@@ -90,6 +92,10 @@ static const llmx_builtin llmx_builtins[] = {
     { "q6k_gemv3r",                 "x_q6k_mv",     llmx_mv3_adapter,    "LLM_EXT_X_MV" },
     { "q4q6k_gemv3r",               "x_q4k_mv",     llmx_mv46_adapter,   "LLM_EXT_X_MV" },
     { "argmax_f32",                 "x_argmax",     llmx_argmax_adapter, "LLM_EXT_X_ARGMAX" },
+    /* no stable kernel behind these two slots: LLM_X5090 does not turn the
+     * group on, only LLM_EXT_X_GEMM=1 or LLM_EXT_SUBST (llmx_env_subst) */
+    { "q4k_gemm",                   "x_q4k_gemm",   llmx_gemm_adapter,   "LLM_EXT_X_GEMM" },
+    { "q6k_gemm",                   "x_q6k_gemm",   llmx_gemm_adapter,   "LLM_EXT_X_GEMM" },
     { NULL, NULL, NULL, NULL },
 };
 
@@ -513,6 +519,14 @@ CUresult llmx_getfn_hook(CUfunction *hfunc, CUmodule hmod, const char *name)
     if (!s->looked_up) {
         s->looked_up = 1;
         s->sf = r == KUDA_SUCCESS ? *hfunc : NULL;
+        const char *nwhy = NULL;
+        if (s->fn == llmx_gemm_adapter && !llmx_gemm_ready(&nwhy)) {
+            /* the multi-column kernels read only the packed layout */
+            char w[160];
+            snprintf(w, sizeof(w), "%s→%s", s->name, s->xname);
+            llmx_refuse(w, nwhy);
+            return r;
+        }
         if (!s->sf && s->from_env == 2) {
             /* LLM_X5090 defaults only replace kernels that have a way back */
             char w[160];
@@ -732,9 +746,11 @@ CUresult llmx_ctxdestroy_hook(CUcontext ctx)
 /* The substitutions of the environment, through the built-in adapters:
  *   LLM_EXT_SUBST=name=xname,...  when set (also to "" or "0" = none) it is
  *                                 the whole list;
- *   otherwise, per group of built-in rows, LLM_EXT_X_ATTN, LLM_EXT_X_MV and
- *   LLM_EXT_X_ARGMAX (0 or 1) and, for a group whose variable is unset,
- *   LLM_X5090=1 (every built-in row on). */
+ *   otherwise, per group of built-in rows, LLM_EXT_X_ATTN, LLM_EXT_X_MV,
+ *   LLM_EXT_X_ARGMAX and LLM_EXT_X_GEMM (0 or 1) and, for a group whose
+ *   variable is unset, LLM_X5090=1 (every built-in row on, except
+ *   LLM_EXT_X_GEMM: its slots have no stable kernel, so only its own
+ *   variable turns it on, as an explicit choice like LLM_EXT_SUBST). */
 static void llmx_env_subst(void)
 {
     for (int i = 0; i < llmx_nsub;) {
@@ -745,29 +761,35 @@ static void llmx_env_subst(void)
             i++;
         }
     }
-    static const char *const groups[] = { "LLM_EXT_X_ATTN", "LLM_EXT_X_MV", "LLM_EXT_X_ARGMAX" };
+    static const char *const groups[] = { "LLM_EXT_X_ATTN", "LLM_EXT_X_MV", "LLM_EXT_X_ARGMAX",
+                                          "LLM_EXT_X_GEMM" };
+#define LLMX_NGROUP 4
+#define LLMX_GROUP_GEMM 3
     const char *e = getenv("LLM_EXT_SUBST");
     if (!e) {
-        int on[3];
-        for (int g = 0; g < 3; g++) {
+        int on[LLMX_NGROUP], set[LLMX_NGROUP];
+        for (int g = 0; g < LLMX_NGROUP; g++) {
             on[g] = llmx_env01(groups[g]);
+            set[g] = on[g] >= 0;
             if (on[g] < 0)
-                on[g] = llmx_x5090;
+                on[g] = g == LLMX_GROUP_GEMM ? 0 : llmx_x5090;
         }
         for (size_t k = 0; llmx_builtins[k].name; k++) {
             const llmx_builtin *bi = &llmx_builtins[k];
             int g = 0;
-            while (g < 2 && strcmp(groups[g], bi->group) != 0)
+            while (g < LLMX_NGROUP - 1 && strcmp(groups[g], bi->group) != 0)
                 g++;
             if (!on[g] || llmx_sub_find(bi->name))
                 continue;
-            /* from_env 2: only with a stable kernel to fall back to */
-            if (llmx_sub_put(bi->name, bi->xname, bi->fn, NULL, 2) != 0)
+            /* from_env 2: only with a stable kernel to fall back to;
+             * LLM_EXT_X_GEMM=1 is an explicit choice (from_env 1) */
+            int fe = g == LLMX_GROUP_GEMM && set[g] ? 1 : 2;
+            if (llmx_sub_put(bi->name, bi->xname, bi->fn, NULL, fe) != 0)
                 llmx_refuse(bi->name, "加不進取代表");
         }
         return;
     }
-    for (int g = 0; g < 3; g++) {
+    for (int g = 0; g < LLMX_NGROUP; g++) {
         const char *v = getenv(groups[g]);
         if (v) {
             char w[96];
@@ -775,6 +797,8 @@ static void llmx_env_subst(void)
             llmx_refuse(w, "已經用 LLM_EXT_SUBST 指定取代清單，忽略");
         }
     }
+#undef LLMX_NGROUP
+#undef LLMX_GROUP_GEMM
     if (!*e || strcmp(e, "0") == 0)
         return;
     char buf[1024];

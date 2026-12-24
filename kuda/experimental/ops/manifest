@@ -36,3 +36,6 @@ optional x_attn_split.cu
 optional x_q4k_mv.cu
 optional x_q6k_mv.cu
 optional x_argmax.cu
+optional x_xquant.cu
+optional x_q4k_gemm.cu
+optional x_q6k_gemm.cu

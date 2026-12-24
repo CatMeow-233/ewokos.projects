@@ -27,9 +27,11 @@
   `kuda/libs/kuda/src/internal.h`；合併上游 `f79e78c` 之後是 128，之前是 64）。上游提交的 `kuda/cubin/ops.cubin`
   合併之前剛好用完 64 格，現在是 92 個核心；而且上游隨時可能再加。`ops_x` 是另一個模組，有自己的核心表。
 
-現有 12 個核心檔（`ops/manifest` 的 12 行）。最早的 8 個（`x_gemm_*`、`x_lse_acc`、`x_gather`、`x_softmax_scale`、
+現有 15 個核心檔（`ops/manifest` 的 15 行）。最早的 8 個（`x_gemm_*`、`x_lse_acc`、`x_gather`、`x_softmax_scale`、
 `x_scatter_*`）是**參考等級**：正確、簡單，沒有調校（不用張量核心、不做 tiling）；後來的 4 個（`x_attn_split`、
-`x_q4k_mv`、`x_q6k_mv`、`x_argmax`）是給實驗版引擎取代穩定核心用的，有 GPU 本體。
+`x_q4k_mv`、`x_q6k_mv`、`x_argmax`）是給實驗版引擎取代穩定核心用的，有 GPU 本體；最後的 3 個（`x_xquant`、
+`x_q4k_gemm`、`x_q6k_gemm`）也有 GPU 本體，填的是穩定版模組沒有核心的多欄槽位 `q4k_gemm`、`q6k_gemm`
+（[llm/experimental/README.md](../../llm/experimental/README.md) 4.8）。
 
 核心分兩種（規則在第 3 節）：
 
@@ -211,7 +213,7 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --only x,abi
 
 在樹的一份副本裡加了一個玩具核心 `x_toy_scale(float *Z, int n, float a)`（參數大小 `[8,4,4]`），
 一步一步做，下面是實際看到的訊息（節錄，省略「通過」的行）。
-這一節的數字是在只有 8 個核心檔的舊樹上量的；現在的樹有 12 個核心檔、`test_xkernels` 是 215 項，訊息的樣子不變，數字要照著加上去。
+這一節的數字是在只有 8 個核心檔的舊樹上量的；現在的樹有 15 個核心檔、`test_xkernels` 是 236 項，訊息的樣子不變，數字要照著加上去。
 
 只加了 `.cu` 檔，四個地方都沒改：`abi_check.sh` 結束碼 1：
 
@@ -458,7 +460,8 @@ sh kuda/experimental/ops/tests/abi_check.sh <核心目錄>  # 檢查一份改過
 **實驗版引擎的取代。** 實驗版引擎（`llm/experimental/engine/llm_ext_unit.c`）的發射掛鉤自己載入 `ops_x`
 （`llm_hook.inc` 的 `llmx_xmod_get`：模擬建置用內建的描述表，設了 `LLM_EXT_XMODULE` 時改讀那個檔；真顯卡照上一節的順序找 `ops_x.cubin`），
 並用內建的轉接函式把穩定核心換成 `x_attn_split`、`x_q4k_mv`、`x_q6k_mv`、`x_argmax`。這些取代只在
-`LLM_EXT_SUBST`、`LLM_EXT_X_ATTN`／`LLM_EXT_X_MV`／`LLM_EXT_X_ARGMAX` 或總開關 `LLM_X5090=1` 打開時發生，
+`LLM_EXT_SUBST`、`LLM_EXT_X_ATTN`／`LLM_EXT_X_MV`／`LLM_EXT_X_ARGMAX` 或總開關 `LLM_X5090=1` 打開時發生；
+多欄槽位的 `x_q4k_gemm`、`x_q6k_gemm` 沒有穩定版的退路，只在 `LLM_EXT_X_GEMM=1` 或 `LLM_EXT_SUBST` 打開時發生（`LLM_X5090=1` 不打開），
 `llm_x` 與連結實驗引擎的測試程式也一樣。主機建置腳本的 `LLM_ENGINE=ext` 讓 `llm` 與 `llm_server` 也連結實驗版引擎；
 sim 建置那時另外編進這個目錄的 `x_*.cu` 與 `sim_xkernels.c`。每個取代和穩定版的結果是否逐位元相同
 （`x_argmax` 是，`x_attn_split`、`x_q4k_mv`、`x_q6k_mv` 不是，在端對端測試的界限內），見

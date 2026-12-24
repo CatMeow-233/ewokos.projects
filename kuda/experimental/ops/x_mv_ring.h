@@ -1,7 +1,9 @@
 /*
  * x_mv_ring.h - shared shell of the EXPERIMENTAL packed GEMV kernels
  * x_q4k_mv.cu and x_q6k_mv.cu (ops_x), plus the order key of the exact
- * argmax (x_argmax.cu and the head epilogue of both GEMVs).
+ * argmax (x_argmax.cu and the head epilogue of both GEMVs), plus the
+ * multi-column shell of x_q4k_gemm.cu and x_q6k_gemm.cu (end of file; the
+ * digit slots they read come from x_xquant.cu).
  *
  * Included by the kernel files after x_common.h.  The argmax key below is
  * plain C (it is used by the C twins too); everything else is the GPU body
@@ -536,6 +538,111 @@ XMV_DEV void xmv_store(const xmv_sched &S, int tile, int buf, float r0, float r1
         if (S.lane == 0 && k)
             atomicMax(&amx[0], k);
     }
+}
+
+
+/* ======================== multi-column shell ============================
+ * Shared by x_q4k_gemm.cu and x_q6k_gemm.cu: Y[t] = W X[t] for T columns
+ * of x against one packed matrix, with the digits of every column already
+ * written by x_xquant.cu (one XMV_DIG slot per column and super-block,
+ * slot (t, b) at dig + (t * nb + b) * XMV_DIG, the same bytes xmv_quant
+ * writes into a warp's slot, padding zero).
+ *
+ * Schedule: the groups, tiles, splits and slices of xmv_plan (one matrix),
+ * times ceil(T / XGM_TB) token blocks.  A unit is (tile, token block),
+ * u = tile * ntb + tb; CTA c takes units c, c + gridDim.x, ... so CTAs
+ * with neighbouring indices read the same weight tile at about the same
+ * time (the tile is read from DRAM about once and then from L2; an
+ * estimate, 待 RTX 5090 實測).  A warp's items are its units' super-blocks
+ * in order; the weights of an item flow through the same two-stage ring as
+ * in the GEMVs (cp.async 16 B per lane only, no x part), are read into
+ * registers once and used for all XGM_TB columns of the unit, whose B
+ * fragments the lanes load from the digit slots (global, L1/L2).
+ * Every column runs exactly the per-item arithmetic of the single-column
+ * kernel and the same lane and split sums, so column t of the result is
+ * bit for bit the x_q4k_mv / x_q6k_mv result for x column t at the same ks
+ * (checked by tests/test_x_gemm_emu.cpp).  Columns t >= T of the last
+ * block read column T - 1 and are not stored. */
+#define XGM_TB 8            /* columns per unit */
+
+/* nvcc: exactly 128 threads (four worker warps), so the column
+ * accumulators of a lane may use up to 255 registers; other compilers:
+ * nothing */
+#if defined(__NVCC__)
+#define XGM_BOUNDS __launch_bounds__(128)
+#else
+#define XGM_BOUNDS
+#endif
+
+struct xgm_sched {
+    int ntb, units;         /* token blocks, units */
+    int n;                  /* items of the warp */
+};
+
+XMV_DEV void xgm_plan(xgm_sched &U, const xmv_sched &S, int T)
+{
+    U.ntb = T > 0 ? (T + XGM_TB - 1) / XGM_TB : 0;
+    U.units = S.tiles * U.ntb;
+    int nu = 0;
+    if (S.worker && S.L > 0 && S.Gt > S.gi && U.ntb > 0) {
+        int tmax = (S.Gt - S.gi + S.gtile - 1) / S.gtile;     /* tile < tmax */
+        int umax = tmax * U.ntb;                              /* u < umax */
+        if ((int)blockIdx.x < umax)
+            nu = (umax - 1 - (int)blockIdx.x) / (int)gridDim.x + 1;
+    }
+    U.n = nu * S.L;
+}
+
+/* issue cursor: the next item's unit and super-block */
+struct xgm_cursor {
+    int u, sb, n;
+};
+
+/* copies item (C.u, C.sb) into stage `stg` and moves past it; after the
+ * warp's last weight copy it signals programmatic dependents */
+XMV_DEV void xgm_issue(xgm_cursor &C, const xmv_sched &S, const xgm_sched &U,
+                       X_SPTR(uint4) stg, const uint8_t *W, unsigned wb)
+{
+    if (C.n > 0) {
+        int gl = (C.u / U.ntb) * S.gtile + S.gi;
+        const uint8_t *src = W + ((long long)gl * S.nb + C.sb) * (long long)wb;
+#pragma unroll
+        for (int r = 0; r < (int)((wb / 16 + 31) / 32); r++) {
+            int i = r * 32 + S.lane;
+            if (i < (int)(wb / 16))
+                x_cp_async16(stg + i, src + 16 * i);
+        }
+        C.n--;
+        if (++C.sb == S.shi) {
+            C.sb = S.slo;
+            C.u += (int)gridDim.x;
+        }
+        if (C.n == 0)
+            x_griddep_launch();
+    }
+    x_cp_async_commit();   /* empty groups keep the wait count uniform */
+}
+
+/* both stages, then griddepcontrol.wait: the digits (written by the
+ * previous kernel) are read only after it */
+XMV_DEV void xgm_prologue(xgm_cursor &C, const xmv_sched &S, const xgm_sched &U,
+                          X_SPTR(uint4) sg0, X_SPTR(uint4) sg1, const uint8_t *W, unsigned wb)
+{
+    C.u = (int)blockIdx.x;
+    C.sb = S.slo;
+    C.n = U.n;
+    xgm_issue(C, S, U, sg0, W, wb);
+    xgm_issue(C, S, U, sg1, W, wb);
+    if (U.n == 0)
+        x_griddep_launch();
+    x_griddep_wait();
+}
+
+/* the digit slot of column t (clamped to T - 1), super-block sb */
+XMV_DEV const uint8_t *xgm_slot(const uint8_t *dig, int t, int T, int nb, int sb)
+{
+    t = t < T ? t : T - 1;
+    return dig + ((long long)t * nb + sb) * (long long)XMV_DIG;
 }
 
 #endif /* !KUDA_SIM */

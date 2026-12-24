@@ -281,6 +281,9 @@ static const struct expect_kernel g_expect[] = {   /* DESIGN 3.4 */
     { "x_q4k_mv",       15, { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4, 4, 4, 8, 4 } },
     { "x_q6k_mv",       15, { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4, 4, 4, 8, 4 } },
     { "x_argmax",        4, { 8, 4, 8, 8 } },
+    { "x_xquant",        4, { 8, 8, 4, 4 } },
+    { "x_q4k_gemm",      8, { 8, 8, 8, 8, 4, 4, 4, 4 } },
+    { "x_q6k_gemm",      8, { 8, 8, 8, 8, 4, 4, 4, 4 } },
 };
 #define NEXPECT ((int)(sizeof(g_expect) / sizeof(g_expect[0])))
 
@@ -1387,6 +1390,77 @@ static void test_mv_argmax(void)
     test_argmax_case(0, 0);
 }
 
+/* x_q4k_gemm / x_q6k_gemm twins: column t equals the stable packed twin
+ * (q4k_gemvr / q6k_gemvr) on column t of x, bitwise; nothing written past
+ * T * N; T = 0 or N = 0 writes nothing.  x_xquant's twin writes nothing. */
+static void test_gemm_case(int q6, int T, int N, int K)
+{
+    const char *xn = q6 ? "x_q6k_gemm" : "x_q4k_gemm", *sn = q6 ? "q6k_gemvr" : "q4k_gemvr";
+    int nb = K / 256;
+    size_t nx = (size_t)(T > 0 ? T : 0) * (size_t)K, ny = (size_t)(T > 0 ? T : 0) * (size_t)N;
+    float *x = (float *)xmalloc((nx ? nx : 1) * 4);
+    for (size_t k = 0; k < nx; k++)
+        x[k] = frand(-2.0f, 2.0f) * (((k % (size_t)K) / 256) % 3 == 1 ? 32.0f : 1.0f);
+    CUdeviceptr dx = dup_h(x, (nx ? nx : 1) * 4);
+    size_t wb = (size_t)((N + 15) / 16) * nb * (q6 ? 3360 : 2304);
+    uint8_t *W = xm_weights(q6, N, nb);
+    CUdeviceptr dW = dup_h(W, wb ? wb : 16);
+    float *y = (float *)xmalloc((ny + 1) * 4);
+    float *ys = (float *)xmalloc(((size_t)N + 1) * 4);
+    for (size_t i = 0; i < ny; i++)
+        y[i] = 0.0f;
+    CUdeviceptr dy = dup_guarded(y, ny);
+    /* the digit buffer: x_xquant's twin must leave it as it is */
+    size_t ndig = (size_t)(T > 0 ? T : 0) * nb * 1280;
+    uint8_t *dg = (uint8_t *)xmalloc(ndig + 16);
+    for (size_t i = 0; i < ndig + 16; i++)
+        dg[i] = (uint8_t)(i * 37u + 11u);
+    CUdeviceptr ddig = dup_h(dg, ndig + 16);
+    void *pq[] = { &dx, &ddig, &T, &K };
+    CK(kuLaunchKernel(xfn("x_xquant"), 2, 1, 1, 128, 1, 1, 0, g_st, pq, NULL));
+    int ks = 2;
+    void *p[] = { &dW, &dx, &ddig, &dy, &T, &N, &K, &ks };
+    CK(kuLaunchKernel(xfn(xn), 3, 1, 1, 128, 1, 1, 0, g_st, p, NULL));
+    int guard = down_guarded(y, dy, ny), same = 1;
+    uint8_t *dg2 = (uint8_t *)xmalloc(ndig + 16);
+    down(dg2, ddig, ndig + 16);
+    int untouched = memcmp(dg, dg2, ndig + 16) == 0;
+    CUfunction fs;
+    CK(kuModuleGetFunction(&fs, g_core, sn));
+    CUdeviceptr ds = dalloc(((size_t)N + 1) * 4);
+    for (int t = 0; t < T && N > 0; t++) {
+        CUdeviceptr xt = dx + (size_t)t * K * 4;
+        int nn = N;
+        void *ps[] = { &dW, &xt, &ds, &nn, &K };
+        CK(kuLaunchKernel(fs, 2, 1, 1, 256, 1, 1, 0, g_st, ps, NULL));
+        down(ys, ds, (size_t)N * 4);
+        for (int i = 0; i < N; i++)
+            same &= fbits(y[(size_t)t * N + i]) == fbits(ys[i]);
+    }
+    report(same && guard && untouched,
+           "%s T=%d N=%d K=%d: column t == stable %s twin on x column t bitwise, nothing "
+           "written past T*N, x_xquant twin leaves the digits alone",
+           xn, T, N, K, sn);
+    free(W);
+    free(x);
+    free(y);
+    free(ys);
+    free(dg);
+    free(dg2);
+    dfree_all();
+}
+
+static void test_gemm_twins(void)
+{
+    static const int sh[][3] = {
+        { 3, 40, 512 }, { 9, 16, 256 }, { 1, 33, 1024 }, { 0, 16, 256 }, { 4, 0, 256 },
+        { 17, 21, 768 },
+    };
+    for (int q6 = 0; q6 < 2; q6++)
+        for (size_t i = 0; i < sizeof(sh) / sizeof(sh[0]); i++)
+            test_gemm_case(q6, sh[i][0], sh[i][1], sh[i][2]);
+}
+
 static void test_modules_before(const char *cubin)
 {
     CUresult r = kuModuleLoad(&g_core, cubin);
@@ -1467,6 +1541,7 @@ int main(int argc, char **argv)
     test_modules_before(argv[1]);
     test_attn_split();
     test_mv_argmax();
+    test_gemm_twins();
     test_gemms();
     test_lse();
     test_lse_edges();

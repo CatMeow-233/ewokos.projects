@@ -13,6 +13,7 @@ ewokos 主倉庫檢出。
 - **實驗版引擎給 `llm` 與 `llm_server`**：建置時 `LLM_ENGINE=ext`（`llm/scripts/host/build.sh`、`llm/scripts/build_linux_5090.sh`；
   預設 `stable` 完全照舊）讓它們連結 `llm/experimental/engine/llm_ext_unit.c`。執行時 `LLM_X5090=1` 打開給這張卡的部分
   （設定檔 `sm120`、穩定版模組也有的核心換成 `ops_x` 的實驗核心；不碰推測解碼），每一部分另有自己的變數且優先；
+  prefill 的多欄核心 `x_q4k_gemm`／`x_q6k_gemm` 沒有穩定版的退路，只有 `LLM_EXT_X_GEMM=1` 打開（`LLM_X5090=1` 不開）；
   精確的快速取樣器在實驗版引擎裡預設就開（逐位元相同，`LLM_EXT_SAMPLER=stable` 改回）。載入時印一行
   `llm_ext：引擎 ext；…`（`LLM_EXT_CENSUS=1` 才看得到真的執行了哪些取代、取樣器各呼叫幾次）。`build_linux_5090.sh` 的
   `OUT_DIR` 從 `projects/llm` 算起，另外指定時寫絕對路徑。說明在 [README_5090.md](kuda/backends/cuda_driver_b1/README_5090.md) 步驟 6 與

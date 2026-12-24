@@ -134,6 +134,26 @@ static void inv_x_argmax(const void *packed)
              PTR(b, 24, unsigned long long *));
 }
 
+/* x_xquant(x@0, dig@8, T@16, K@20) */
+static void inv_x_xquant(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    x_xquant(PTR(b, 0, const float *), PTR(b, 8, uint8_t *), INT(b, 16), INT(b, 20));
+}
+
+/* x_q4k_gemm / x_q6k_gemm (W@0, x@8, dig@16, y@24, T@32, N@36, K@40, ks@44) */
+#define INV_QGEMM(fn)                                                       \
+    static void inv_##fn(const void *packed)                               \
+    {                                                                      \
+        const uint8_t *b = (const uint8_t *)packed;                        \
+        fn(PTR(b, 0, const uint8_t *), PTR(b, 8, const float *),           \
+           PTR(b, 16, const uint8_t *), PTR(b, 24, float *), INT(b, 32),   \
+           INT(b, 36), INT(b, 40), INT(b, 44));                            \
+    }
+
+INV_QGEMM(x_q4k_gemm)
+INV_QGEMM(x_q6k_gemm)
+
 static const struct kuda_sim_kernel x_kernels[] = {
     { "x_gemm_nt",       6, { 8, 8, 8, 4, 4, 4 },    inv_x_gemm_nt, 0 },
     { "x_gemm_nn_acc",   6, { 8, 8, 8, 4, 4, 4 },    inv_x_gemm_nn_acc, 0 },
@@ -147,6 +167,9 @@ static const struct kuda_sim_kernel x_kernels[] = {
     { "x_q4k_mv",       15, { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4, 4, 4, 8, 4 }, inv_x_q4k_mv, 0 },
     { "x_q6k_mv",       15, { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4, 4, 4, 8, 4 }, inv_x_q6k_mv, 0 },
     { "x_argmax",        4, { 8, 4, 8, 8 },          inv_x_argmax, 0 },
+    { "x_xquant",        4, { 8, 8, 4, 4 },          inv_x_xquant, 0 },
+    { "x_q4k_gemm",      8, { 8, 8, 8, 8, 4, 4, 4, 4 }, inv_x_q4k_gemm, 0 },
+    { "x_q6k_gemm",      8, { 8, 8, 8, 8, 4, 4, 4, 4 }, inv_x_q6k_gemm, 0 },
 };
 
 const struct kuda_sim_module kuda_sim_module_ops_x = {
