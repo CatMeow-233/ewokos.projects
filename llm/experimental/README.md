@@ -199,7 +199,7 @@ sh llm/experimental/tests/run.sh
 | 項目 | 通過 | 檢查的內容 |
 |---|---|---|
 | `build_sim` | 1 | `build.sh sim --tests`；每個測試程式各自建置，一個失敗不影響其他 |
-| `test_xkernels` | 236 | 每個 `x_*` 核心對 double 參考（fp32 誤差界）；穩定模組與 `ops_x` 共存在同一個 context；描述表合理性。需要 `kuda/cubin/ops.cubin` |
+| `test_xkernels` | 238 | 每個 `x_*` 核心對 double 參考（fp32 誤差界）；穩定模組與 `ops_x` 共存在同一個 context；描述表合理性。需要 `kuda/cubin/ops.cubin` |
 | `test_ref` | 143 | 主機參考實作（double）：折疊恆等式、分塊 CE＝不分塊 CE、KL 的各個恆等式、有限差分梯度 |
 | `test_fold` | 114 | GGUF 折疊工具：位元層級的結果、其餘位元組不變、拒絕與錯誤路徑、冪等 |
 | `test_dev` | 5014 | 裝置路徑（f32）對 FP64 參考：大量形狀組合、錯誤路徑、統計值；`--wrap` 版另外檢查記憶體洩漏、峰值與故障注入 |
@@ -212,7 +212,7 @@ sh llm/experimental/tests/run.sh
 | `test_profile` | 42 | 發射設定檔（4.7） |
 | `test_sampler_exact` | 2 | 快速取樣器 `x5090_sample_token` 對穩定版 `sample_token` 逐位元相同（`sampler` 模組；逐字副本的檢查＋隨機案例） |
 | `test_x_attn_e2e` | 12 | `x_attn_split` 經掛鉤接上引擎（`xattn` 模組） |
-| `test_x_gemm_e2e` | 18 | `x_xquant`＋`x_q4k_gemm`／`x_q6k_gemm` 經掛鉤填進多欄槽位 `q4k_gemm`／`q6k_gemm`（`xgemm` 模組，4.8）；T＝2、3 改跑穩定版；沒有穩定版核心時的錯誤訊息 |
+| `test_x_gemm_e2e` | 21 | `x_xquant`＋`x_q4k_gemm`／`x_q6k_gemm` 經掛鉤填進多欄槽位 `q4k_gemm`／`q6k_gemm`（`xgemm` 模組，4.8）；T＝2、3 改跑穩定版；沒有穩定版核心時的錯誤訊息 |
 | `test_x_mv_e2e` | 17 | `x_q4k_mv`、`x_q6k_mv`、`x_argmax` 經掛鉤接上引擎（`xmv` 模組） |
 | `test_emu` | 145 | SIMT 模擬器本身（`kuda/experimental/emu`）的原語與檢查 |
 | `test_emu_stable` | 44 | 模擬器對穩定版 `q4k_gemvr`、`q6k_gemvr` 的 GPU 本體校準 |
@@ -1121,13 +1121,16 @@ Q4_K 一次 MMA 算兩欄，Q6_K 一欄一次；`x_q6k_mv` 每次多做的零點
 和穩定版不逐位元相同。模擬器上 C 對應版本照穩定版的順序逐欄計算；`x_xquant` 的 C 對應版本在每個槽寫一個檢查標記（步長與 x 的雜湊），
 多欄核心的 C 對應版本對不上標記的那一欄整欄給 NaN，所以數位暫存區的指標、`x_xquant` 的發射與 grid 在模擬器上也受端對端測試檢查。
 `xgemm/tests/test_x_gemm_e2e.c` 確認兩個開關都裝上核心、`LLM_X5090=1` 單獨不打開、
-200 個 token 的提示真的以 T＝128 發射，接下來的貪婪 token 與一步的 logits 和穩定版相同（模擬器上差是 0）；T＝2、3 改跑穩定版、
-每次多欄核心接下的發射前面剛好一次 `x_xquant`；轉接函式出錯與發射失敗時印的是「沒有穩定版核心，錯誤交回引擎」。閘門之外另外手動跑過一次
+200 個 token 的提示真的以 T＝128 發射，接下來的貪婪 token 與提示之後一步的 logits 和穩定版相同（模擬器上差是 0，穩定版那一步的
+max|logit| 約 31.5）。`llm_generate_ids` 在測試裡用 `LLM_HOST_ARGMAX=1` 跑：用裝置上的 argmax 時它之後的 `llm_step` 不把 logits 讀回來，
+以前的版本因此比較的是兩個全是 0 的向量（現在另外要求 max|logit| 大於 0）。selftest 模型各用 11 與 12 個 token 的提示，prefill 分成 8＋2 與 8＋3，
+所以 T＝2 與 T＝3 都真的發射過，並且改跑穩定版（T＝3 是 `*_gemvc3r`）；每次多欄核心接下的發射前面剛好一次 `x_xquant`。
+在轉接函式裡把數位指標移 16 位元組、或 T＝3 改用兩欄的 `*_gemv2r` 的變異，這個測試都會失敗（手動跑過，不在閘門裡）；轉接函式出錯與發射失敗時印的是「沒有穩定版核心，錯誤交回引擎」。閘門之外另外手動跑過一次
 `LLM_EXT_X_GEMM=1 LLM_EXT_CENSUS=1 LLM_SIM_OPS=1 llm --selftest kuda/cubin`（實驗版 sim 建置）：35 個模型都裝上了兩個多欄核心、
 發射統計裡有它們，結果是 `selftest: 1582 passed, 0 failed`，和不開時相同（含 pair==incr、triple==incr；模擬器，不是顯卡）。真卡上的速度、
 張量核心效率與 L2 是否留住權重都待 RTX 5090 實測（估計與量法見 README_5090 步驟 6 的 A/B 第 3 步第 6 項）。估計要分權重型別：
 每個有用的乘加，Q4_K 是 4 個 MMA 乘加，Q6_K 是 8 個；8B Q4_K_M 的 512 個 token 的線性層估計約 87–185 ms，整個 prefill 約 140–250 ms
-（穩定版約 330–620 ms）；逐項目和穩定版每 8 欄讀一次權重的路徑比，Q6_K 層可能比穩定版慢，要在卡上逐型別量。
+（穩定版約 330–620 ms）；逐項目和穩定版每 8 欄讀一次權重的路徑比，Q6_K 層可能比穩定版慢（只在張量核心效率落在假設的 0.21–0.45 的低端時；指令發射的上限本身比穩定版快，單位與數字見 README_5090 步驟 6），要在卡上逐型別量。
 
 **精確的快速取樣器接進引擎。** `llm_ext_unit.c` 在 `#include llm.c` 之前定義一個函式型巨集 `sample_token(a, b, c)`，
 把第一個引數的第一個記號接在 `LLMX_SAMPLE_` 後面：定義裡那個記號是 `float`（`float *logits`），展開成

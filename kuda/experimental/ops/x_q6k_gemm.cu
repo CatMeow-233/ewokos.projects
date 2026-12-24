@@ -51,6 +51,8 @@ __global__ void x_q6k_gemm(const uint8_t *W, const float *x, const uint8_t *dig,
 {
     if (blockIdx.x != 0 || blockIdx.y != 0 || threadIdx.x != 0)
         return;
+    if (N <= 0) /* empty launch: the digit scratch may be smaller than T * nb slots */
+        return;
     for (int t = 0; t < T; t++) {
         float *yt = y + (size_t)t * (N > 0 ? N : 0);
         x_q6k_mv(W, yt, N, NULL, NULL, 0, NULL, NULL, 0, x + (size_t)t * (K > 0 ? K : 0), K, ks,

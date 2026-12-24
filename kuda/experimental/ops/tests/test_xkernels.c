@@ -1499,6 +1499,29 @@ static void test_gemm_twins(void)
     for (int q6 = 0; q6 < 2; q6++)
         for (size_t i = 0; i < sizeof(sh) / sizeof(sh[0]); i++)
             test_gemm_case(q6, sh[i][0], sh[i][1], sh[i][2]);
+    /* The adapter's empty launches (N = 0) pass the real T and K with a
+     * digit scratch that may be smaller than T * nb slots: the twins must
+     * not read it.  Run under -fsanitize=address to see a read past the
+     * 16-byte buffer; without ASan the check covers the output guard. */
+    for (int q6 = 0; q6 < 2; q6++) {
+        int T = 3, N = 0, K = 2048, ks = 2;
+        size_t nx = (size_t)T * K;
+        float *x = (float *)xmalloc(nx * 4);
+        for (size_t k = 0; k < nx; k++)
+            x[k] = frand(-2.0f, 2.0f);
+        CUdeviceptr dx = dup_h(x, nx * 4), dW = dalloc(16), ddig = dalloc(16);
+        CK(kuMemsetD32(ddig, 0, 4));
+        CUdeviceptr dy = dup_guarded(NULL, 0);
+        void *p[] = { &dW, &dx, &ddig, &dy, &T, &N, &K, &ks };
+        const char *xn = q6 ? "x_q6k_gemm" : "x_q4k_gemm";
+        CK(kuLaunchKernel(xfn(xn), 3, 1, 1, 128, 1, 1, 0, g_st, p, NULL));
+        float dummy;
+        int guard = down_guarded(&dummy, dy, 0);
+        report(guard, "%s T=3 N=0 K=2048 with a 16-byte digit buffer: nothing written, the "
+                      "digit buffer is not read (ASan)", xn);
+        free(x);
+        dfree_all();
+    }
 }
 
 static void test_modules_before(const char *cubin)

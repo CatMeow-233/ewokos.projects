@@ -23,13 +23,18 @@
  *             launch; greedy ids of the next 8
  *             tokens identical to the stable engine; the logits of one
  *             llm_step after the prompt within 1e-5 max|logit| of the
- *             stable engine (whose prefill uses 8 columns);
- *   small     the 14 selftest models (n_embd 256: the cap stays 8): the
- *             slots run for T = 2..8 and the results match as above; the
- *             launches with T = 2 or 3 run the stable packed kernel
- *             (q4k_gemv2r / q4k_gemvc3r, q6k_gemv2r / q6k_gemvc3r) from the
- *             adapter, one census record each, and x_xquant runs exactly
- *             once per launch the multi-column kernels take (T >= 4);
+ *             stable engine (whose prefill uses 8 columns), and not all
+ *             zero (generate_ids runs with LLM_HOST_ARGMAX=1: with the
+ *             device argmax it leaves gpu_greedy set and the later
+ *             llm_step never reads its logits back);
+ *   small     the 14 selftest models (n_embd 256: the cap stays 8), each
+ *             with an 11-token prompt (prefill 8 + 2) and a 12-token one
+ *             (8 + 3): the slots run for T = 2..8 and the results match as
+ *             above; the launches with T = 2 or 3 run the stable packed
+ *             kernel (q4k_gemv2r / q4k_gemvc3r, q6k_gemv2r / q6k_gemvc3r)
+ *             from the adapter, one census record each, T = 3 launches
+ *             occur and each runs gemvc3r, and x_xquant runs exactly once
+ *             per launch the multi-column kernels take (T >= 4);
  *   nostable  an adapter error and a failed launch in q4k_gemm (no stable
  *             kernel behind it) print that the error goes back to the
  *             engine, not "改回穩定版" (in a child process: the engine
@@ -96,7 +101,10 @@ typedef struct {
     int ids[64], nids;
     unsigned long g4, g6, xq;   /* census records: x_q4k_gemm, x_q6k_gemm, x_xquant */
     unsigned long gsmall, gbig; /* multi-column slot records with T <= 3, T >= 4 */
+    unsigned long g3;           /* multi-column slot records with T == 3 */
     unsigned long ssmall;       /* the adapter's stable gemv2r / gemvc3r records */
+    unsigned long s3;           /* of those, gemvc3r (three columns) */
+    double lgmax;               /* max |logit| of the step after the prompt */
     int tmax, trest;            /* largest T seen; largest T below 128 */
 } run_out;
 
@@ -146,14 +154,19 @@ static void run(const hs_spec *s, int mode, const int *prompt, int np, run_out *
     llm_set_ignore_eos(1);
     llm_stats st;
     memset(&st, 0, sizeof(st));
+    /* host argmax: with the device argmax (gpu_greedy) generate_ids leaves
+     * it set and the llm_step below would never read its logits back */
+    setenv("LLM_HOST_ARGMAX", "1", 1);
     o->ok = llm_generate_ids(e, prompt, np, &p, &st) == 0 && o->nids == NGEN;
+    unsetenv("LLM_HOST_ARGMAX");
     llm_ext_census_stop();
     for (size_t i = 0; i < llm_ext_census_count(); i++) {
         llm_ext_census_rec r;
         llm_ext_census_get(i, &r);
         if (!r.xname) {
-            o->ssmall += strcmp(r.name, "q4k_gemv2r") == 0 || strcmp(r.name, "q4k_gemvc3r") == 0 ||
-                         strcmp(r.name, "q6k_gemv2r") == 0 || strcmp(r.name, "q6k_gemvc3r") == 0;
+            int c3 = strcmp(r.name, "q4k_gemvc3r") == 0 || strcmp(r.name, "q6k_gemvc3r") == 0;
+            o->ssmall += c3 || strcmp(r.name, "q4k_gemv2r") == 0 || strcmp(r.name, "q6k_gemv2r") == 0;
+            o->s3 += c3;
             continue;
         }
         if (strcmp(r.xname, "x_xquant") == 0) {
@@ -171,6 +184,7 @@ static void run(const hs_spec *s, int mode, const int *prompt, int np, run_out *
                 o->gsmall++;
             else
                 o->gbig++;
+            o->g3 += T == 3;
             o->tmax = T > o->tmax ? T : o->tmax;
             if (T < 128 && T > o->trest)
                 o->trest = T;
@@ -180,6 +194,8 @@ static void run(const hs_spec *s, int mode, const int *prompt, int np, run_out *
     /* one step after the prompt: its logits read the prefill's KV */
     if (o->ok && llm_step(e, prompt[np - 1], np, o->lg) != 0)
         o->ok = 0;
+    for (int i = 0; o->ok && i < s->V; i++)
+        o->lgmax = fabs((double)o->lg[i]) > o->lgmax ? fabs((double)o->lg[i]) : o->lgmax;
     llm_free(e);
 }
 
@@ -218,6 +234,8 @@ static void t_prefill(void)
            dc);
     ck(a.ok && b.ok && same_ids(&a, &b) && same_ids(&a, &c),
        "prefill：接下來 8 個貪婪 ids 與穩定版相同");
+    printf("      prefill：穩定版那一步的 max|logit| = %.3e\n", a.lgmax);
+    ck(a.lgmax > 0, "prefill：提示之後那一步的 logits 真的讀回來了（max|logit| > 0）");
     ck(db <= 1e-5 && dc <= 1e-5, "prefill：提示之後一步的 logits 在 max|logit| 的 1e-5 以內");
     free(a.lg);
     free(b.lg);
@@ -228,17 +246,22 @@ static void t_prefill(void)
 
 static void t_small(void)
 {
-    int all_ok = 1, all_ids = 1, used = 1, cap8 = 1, stable_small = 1, xq_once = 1;
-    unsigned long nsmall = 0, sstab = 0;
+    int all_ok = 1, all_ids = 1, used = 1, cap8 = 1, stable_small = 1, stable3 = 1, xq_once = 1;
+    int lg_read = 1;
+    unsigned long nsmall = 0, sstab = 0, n3 = 0;
     double worst = 0;
-    static const int prompt[] = { 1, 7, 3, 12, 5, 9, 2, 4, 11, 6, 8 };
-    for (int fm = 0; fm < HS_NFAM; fm++) {
+    /* the last prompt token is the first decode step: 11 tokens prefill as
+     * 8 + 2, 12 tokens as 8 + 3 (the T = 3 launch of the spec verify step) */
+    static const int prompt[] = { 1, 7, 3, 12, 5, 9, 2, 4, 11, 6, 8, 10 };
+    for (int run_i = 0; run_i < 2 * HS_NFAM; run_i++) {
+        int fm = run_i / 2, np = run_i % 2 ? 12 : 11;
         hs_spec s = hs_selftest(fm, 1);
         run_out a, b;
-        run(&s, 0, prompt, 11, &a);
-        run(&s, 1, prompt, 11, &b);
+        run(&s, 0, prompt, np, &a);
+        run(&s, 1, prompt, np, &b);
         all_ok &= a.ok && b.ok;
         if (a.ok && b.ok) {
+            lg_read &= a.lgmax > 0;
             all_ids &= same_ids(&a, &b);
             double d = rel_diff(a.lg, b.lg, (size_t)s.V);
             worst = d > worst ? d : worst;
@@ -247,6 +270,8 @@ static void t_small(void)
             /* (the stable engine's own gemv2r / gemvc3r launches are in
              * a's census as well: only b's count) */
             stable_small &= b.ssmall == b.gsmall;
+            stable3 &= b.s3 == b.g3;
+            n3 += b.g3;
             xq_once &= b.xq == b.gbig;
             nsmall += b.gsmall;
             sstab += b.ssmall;
@@ -257,13 +282,15 @@ static void t_small(void)
     ck(all_ok, "small：7 個量化的 selftest 模型（有無多欄核心）都載入並跑完");
     ck(all_ids, "small：貪婪 ids 與穩定版相同");
     printf("      small：logit 最大差 / max|logit| = %.3e\n", worst);
+    ck(lg_read, "small：提示之後那一步的 logits 真的讀回來了（每個模型 max|logit| > 0）");
     ck(worst <= 1e-5, "small：logits 在 max|logit| 的 1e-5 以內");
     ck(used, "small：每個模型都發射了多欄核心");
     ck(cap8, "small：n_embd 256 的模型欄數上限仍是 8");
-    printf("      small：T = 2、3 的多欄槽位發射 %lu 次，轉接函式改跑穩定版 gemv2r／gemvc3r %lu 次\n",
-           nsmall, sstab);
+    printf("      small：T = 2、3 的多欄槽位發射 %lu 次（其中 T = 3 %lu 次），"
+           "轉接函式改跑穩定版 gemv2r／gemvc3r %lu 次\n", nsmall, n3, sstab);
     ck(stable_small && nsmall > 0,
        "small：T = 2、3 的發射由轉接函式改跑穩定版 packed 核心（每次一筆統計）");
+    ck(stable3 && n3 > 0, "small：T = 3 的發射確實出現，每次跑的是 gemvc3r（三欄的穩定版核心）");
     ck(xq_once, "small：多欄核心接下的每次發射（T >= 4）前面剛好一次 x_xquant");
 }
 
