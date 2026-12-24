@@ -16,19 +16,26 @@
  * other column blocks, and the CTAs that read the same column block run
  * other tiles, mostly on other SMs (they share L2 lines, not L1 reads).
  * At ks = 4 every warp item therefore reads its 8 or 9 KB from L2.
+ * Independently of ks, every warp item also copies its own weight block
+ * (2304 bytes for Q4_K, 3360 for Q6_K) into its shared-memory stage with
+ * cp.async.cg, which bypasses L1; no other warp of the CTA reads those
+ * bytes, and the CTAs of the other column blocks of the tile run on other
+ * SMs, so the weights cross L2 -> SM once per column block.
  *
  * Model: a warp's critical path is ceil(units / C) rounds of ceil(nb / ks)
- * items; an item costs max(tensor core time, digit time) per SM, with the
+ * items; an item costs max(tensor core time, L2 time) per SM, with the
  * tensor core time at the upper end of the assumed efficiency (0.45: 284
  * clocks for Q4_K, 569 for Q6_K, kuda/backends/cuda_driver_b1/README_5090.md
- * step 6) and the digit time (digit bytes of the item) * ks / 4 / B for an
- * ASSUMED L2-to-SM rate B of 16 bytes per clock per SM (about 6.6 TB/s on
- * 170 SMs at 2.41 GHz; the RTX 5090's L2 bandwidth is not published) and
- * L1 hits for the shared reads.  Both constants are assumptions, not
- * measurements (待 RTX 5090 實測).  The smaller split wins a tie (fewer
- * barriers per unit, fewer L2 bytes).  For the 8B shapes at C = 510 this
- * gives ks = 2 (Q4_K, N 4096 or 14336) or 1 (Q4_K, N 1024) and keeps
- * ks = 4 for Q6_K, whose tensor core time about covers its digits.
+ * step 6) and the L2 time (digit bytes of the item * ks / 4 + weight bytes
+ * of the item) / B for an ASSUMED L2-to-SM rate B of 16 bytes per clock
+ * per SM (about 6.6 TB/s on 170 SMs at 2.41 GHz; the RTX 5090's L2
+ * bandwidth is not published) and L1 hits for the shared digit reads.
+ * Both constants are assumptions, not measurements (待 RTX 5090 實測).
+ * The smaller split wins a tie (fewer barriers per unit, fewer L2 bytes).
+ * For the 8B shapes at C = 510 this gives ks = 1 for every Q4_K shape
+ * (4352 bytes per 284 clocks) and, for Q6_K, ks = 1 (N 1024) or 2
+ * (ffn_down, 7968 bytes per 569 clocks); at ks = 4 a Q6_K item would move
+ * 12576 bytes, about 22 per clock, above the assumed rate.
  *
  * fixed = 1, 2 or 4 (LLM_EXT_MV_KS) fixes the split; 0 lets the model
  * choose.  A split is never more than nb.  Returns ks; *grid gets
@@ -43,6 +50,10 @@
  * efficiency 0.45, digit bytes a warp loads per item */
 static const long long llmx_gm_tc[2] = { 284, 569 };
 static const long long llmx_gm_dig[2] = { 8192, 9216 };
+/* weight bytes a warp copies per item (cp.async.cg into its own stage,
+ * bypassing L1: XG4_WB / XG6_WB of x_q4k_gemm.cu / x_q6k_gemm.cu); no
+ * other warp of the CTA reads them, so they are not divided by 4 / ks */
+static const long long llmx_gm_wb[2] = { 2304, 3360 };
 
 static long long llmx_gemm_units(long long Gt, long long ntb, int ks)
 {
@@ -56,7 +67,7 @@ static long long llmx_gemm_cost(int kind, long long Gt, int nb, int T, int C, in
     long long units = llmx_gemm_units(Gt, ntb, ks);
     long long path = (units + C - 1) / C * (long long)((nb + ks - 1) / ks);
     long long tc = llmx_gm_tc[kind ? 1 : 0];
-    long long dt = llmx_gm_dig[kind ? 1 : 0] * ks / 4 / LLMX_GM_L2B;
+    long long dt = (llmx_gm_dig[kind ? 1 : 0] * ks / 4 + llmx_gm_wb[kind ? 1 : 0]) / LLMX_GM_L2B;
     return path * (tc > dt ? tc : dt);
 }
 

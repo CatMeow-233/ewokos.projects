@@ -464,7 +464,7 @@ static int llmx_gm_slots(CUfunction f, int kind)
 #include "llm_x_gemm_plan.h"
 
 /* split and grid: llmx_gemm_pick (llm_x_gemm_plan.h), the shortest
- * critical path of a warp with the digit reads from L2 counted;
+ * critical path of a warp with the digit and weight reads from L2 counted;
  * LLM_EXT_MV_KS=1|2|4 fixes the split, as for the GEMVs.  A model, not a
  * measurement (待 RTX 5090 實測). */
 static void llmx_gemm_plan(CUfunction f, int kind, int Gt, int nb, int T, int *ks,
