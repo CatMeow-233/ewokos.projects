@@ -686,10 +686,10 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
 | 變數 | 作用 |
 |---|---|
 | `KUDA_GEMV_WARPS` | GEMV 的 warp 上限，16 到 2048（合併前是 16 到 1024），預設 512 |
-| `KUDA_GEMV_BLOCK` | 融合多矩陣 GEMV 的區塊大小；`llm.c` 收 64 到 1024、32 的倍數，但在 sm_120 上能發射的範圍比較小：融合的 q/k/v 與 gate/up 用的 `q4k_gemv3r`、`q6k_gemv3r`、`q4k_gemv3` 用 66、70、71 個暫存器，最多 896 個執行緒；`q6k_gemv3`（Q6_K 沒有封裝排列時，例如 `LLM_PACKED_GEMV=0`）用 88 個，最多 736 個。超過時驅動在發射時拒絕（通常是 `CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES`），引擎的 `CHECK` 直接結束程式。所以調這個值時用 64 到 896（Q6_K 沒有封裝排列時 64 到 736）。暫存器數是 nvcc 13.5.79 編 sm_120 的 `cuobjdump -res-usage`，上限是由暫存器數（每個 SM 64K 個、每個 warp 以 256 個為單位配置）算出來的，沒有在顯卡上發射過；換了 nvcc 版本要重看 `cuobjdump -res-usage`。上游的 `llm.c` 不改（C1），這個限制只記在這裡 |
+| `KUDA_GEMV_BLOCK` | 融合多矩陣 GEMV 的區塊大小；`llm.c` 收 64 到 1024、32 的倍數，但在 sm_120 上能發射的範圍比較小：融合的 q/k/v 與 gate/up 用的 `q4k_gemv3r`、`q6k_gemv3r`、`q4k_gemv3` 用 66、70、71 個暫存器，最多 896 個執行緒；`q6k_gemv3` 用 88 個，最多 736 個；引擎只在 cubin 裡沒有封裝排列的 Q6_K 核心（`q6k_gemvr`、`q6k_gemv3r`、`q6k_rowr` 缺任何一個）而且補齊版面也沒開（`LLM_Q6PAD=0` 或沒有 `q6k_gemvw`、`q6k_roww`）時才用它；`LLM_PACKED_GEMV` 不影響 Q6_K 的版面，設成 0 也不會換成 `q6k_gemv3`。超過時驅動在發射時拒絕（通常是 `CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES`），引擎的 `CHECK` 直接結束程式。所以調這個值時用 64 到 896（會用到 `q6k_gemv3` 時 64 到 736）。暫存器數是 nvcc 13.5.79 編 sm_120 的 `cuobjdump -res-usage`，上限是由暫存器數（每個 SM 64K 個、每個 warp 以 256 個為單位配置）算出來的，沒有在顯卡上發射過；換了 nvcc 版本要重看 `cuobjdump -res-usage`。上游的 `llm.c` 不改（C1），這個限制只記在這裡 |
 | `LLM_HOST_WEIGHT_MB` | 以 F32 計超過這個大小（MB）的 GEMV 權重留在主機記憶體，推論時經串流緩衝區上傳；沒設時全部放在顯示記憶體 |
 | `LLM_STREAM_RING`、`LLM_STREAM_MB` | 權重串流的環形緩衝區格數與每格大小（4 到 256 MB） |
-| `LLM_PACKED_GEMV=0`、`LLM_Q6PAD=0` | 關掉 Q4_K／Q6_K 權重重新排列的版面 |
+| `LLM_PACKED_GEMV=0`、`LLM_Q6PAD=0` | `LLM_PACKED_GEMV=0`：Q8_0 與 Q5_K 權重不用量化 GEMV，載入時展開成 F32；`LLM_Q6PAD=0`：關掉 Q6_K 的 212 位元組補齊版面（只在 cubin 沒有封裝排列的 Q6_K 核心時才會用到）。Q4_K／Q6_K 的封裝排列沒有環境變數可關，只看 cubin 裡有沒有 `q4k_gemvr`、`q4k_gemv3r`、`q4k_rowr`（Q6_K 是對應的 `q6k_gemvr`、`q6k_gemv3r`、`q6k_rowr`） |
 | `LLM_EXPERT_POOL_MB` 等 `LLM_EXPERT_*` | qwen4exp 專家池的大小與替換策略 |
 | `LLM_KV_REUSE=0`、`LLM_CKPT` | 關掉提示的 KV 重用；qwen35 的檢查點個數（預設 4） |
 | `LLM_SPEC_FORCE=1` | 沒有三欄 GEMV 核心時也強制投機解碼 |
