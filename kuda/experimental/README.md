@@ -11,7 +11,9 @@
 > 版本在 CPU 模擬器上測試，以及編成裝置碼：閘門用 clang 編成 PTX 做參數版面檢查，另外用真的 nvcc 13.5.79 建過
 > sm_120 的 `ops_x.cubin`（manifest 的 12 個核心檔都通過，沒有在顯卡上執行過；指令與數字見第 7 節）。後加的 3 個
 > 分塊 GEMM（`x_gemm_*_tile`）用同一個 nvcc 單獨編過，也和其他 12 個檔照 manifest 順序合在一個編譯單元編成
-> 含 15 個入口的 cubin（手動執行 nvcc，不是經過 `build_cubins_sm120.sh`），同樣沒有在顯卡上執行過。
+> 含 15 個入口的 cubin；之後也用 `build_cubins_sm120.sh`（nvcc 13.5，預設的 `NVCC_FLAGS`，`OUT_DIR`／`X_OUT_DIR`
+> 指到暫存目錄）照文件的方式跑過一次：結束碼 0，ops_x 的 15 個核心檔逐檔都通過，合併的 `ops_x.cubin` 裡有 15 個
+> `x_` 入口（`cuobjdump -elf` 看到的 `.text.x_*`）。同樣沒有在顯卡上執行過。
 
 以下指令都在 projects 根目錄執行。
 

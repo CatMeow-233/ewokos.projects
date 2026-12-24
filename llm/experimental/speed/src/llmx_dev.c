@@ -55,7 +55,8 @@
  * verified on an RTX 5090); in the sim both run the same scalar twin.  The
  * finite check (N = 1 column) stays on x_gemm_nn_acc.  The schedule, the
  * buffers and the launch count do not change.  LLMX_DEV_TILED=0 forces the
- * untiled kernels.  The switch is read once, in llmx_dev_open.
+ * untiled kernels (so does an empty LLMX_DEV_TILED).  The switch is read once,
+ * in llmx_dev_open; llmx_dev_tiled reports the mode.
  *
  * Device buffers are allocated per call and freed on every path; the stream
  * is synchronised before every read-back, before every callback, before any
@@ -187,20 +188,21 @@ static int ku_fail(llmx_dev *d, const char *what, CUresult r)
             goto fail;          \
     } while (0)
 
-/* Tiled-GEMM switch: LLMX_DEV_TILED wins when set ("1" on, "0" off); else
- * LLM_X5090=1 turns it on.  Returns 1 / 0, or 2 when LLMX_DEV_TILED holds
- * another value; *explicit_on is 1 when LLMX_DEV_TILED=1 asked for it. */
+/* Tiled-GEMM switch: LLMX_DEV_TILED wins when set ("1" on, "0" or the empty
+ * string off, like the other LLM_X5090 part variables); else LLM_X5090=1
+ * turns it on.  Returns 1 / 0, or 2 when LLMX_DEV_TILED holds another value;
+ * *explicit_on is 1 when LLMX_DEV_TILED=1 asked for it. */
 static int tiled_switch(int *explicit_on)
 {
     const char *v = getenv("LLMX_DEV_TILED");
 
     *explicit_on = 0;
-    if (v && *v) {
+    if (v) {
         if (strcmp(v, "1") == 0) {
             *explicit_on = 1;
             return 1;
         }
-        return strcmp(v, "0") == 0 ? 0 : 2;
+        return (*v == '\0' || strcmp(v, "0") == 0) ? 0 : 2;
     }
     v = getenv("LLM_X5090");
     return v && strcmp(v, "1") == 0;
@@ -298,6 +300,11 @@ void llmx_dev_close(llmx_dev *d)
 const char *llmx_dev_error(const llmx_dev *d)
 {
     return d ? d->err : "";
+}
+
+int llmx_dev_tiled(const llmx_dev *d)
+{
+    return d ? d->tiled : 0;
 }
 
 /* ------------------------------------------------------------------ */

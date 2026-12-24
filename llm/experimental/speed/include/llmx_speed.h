@@ -166,6 +166,9 @@ llmx_dev *llmx_dev_open(CUcontext ctx, CUstream stream, const char *module_path)
 void llmx_dev_close(llmx_dev *d);
 /* Text of the last error on this handle ("" if none). */
 const char *llmx_dev_error(const llmx_dev *d);
+/* 1 when the large GEMMs of this handle run as the _tile kernels
+ * (LLMX_DEV_TILED / LLM_X5090, read in llmx_dev_open), else 0. */
+int llmx_dev_tiled(const llmx_dev *d);
 
 /* Per-chunk weight-gradient sink: gWb is a device buffer [nrows*E] f32 with
  * dL/dW for rows [row0, row0+nrows), valid only during the call (the stream

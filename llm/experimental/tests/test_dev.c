@@ -68,7 +68,7 @@
  *          grep -v -e '/backend_ga10b\.c$' -e '/backend_orin\.c$' -e '/ga10b\.c$')
  *   WRAP="-DLLMX_TEST_WRAP -Wl,--wrap=kuMemAlloc_v2,--wrap=kuMemFree_v2"
  *   WRAP="$WRAP,--wrap=kuMemsetD32_v2,--wrap=kuMemcpyHtoD_v2,--wrap=kuMemcpyDtoH_v2"
- *   WRAP="$WRAP,--wrap=kuLaunchKernel,--wrap=kuStreamSynchronize"
+ *   WRAP="$WRAP,--wrap=kuLaunchKernel,--wrap=kuStreamSynchronize,--wrap=kuModuleGetFunction"
  *   cc -std=gnu99 -Wall -Wextra -O2 -DKUDA_SIM $WRAP \
  *      -I"$K/include" -I"$K/libs/kuda/src" -I"$X" -I"$S/include" -I"$S/src" \
  *      -x c "$X"/x_*.cu -x none $KSRC "$X"/sim_xkernels.c \
@@ -182,6 +182,7 @@ CUresult __real_kuLaunchKernel(CUfunction f, unsigned int gx, unsigned int gy, u
                                unsigned int bx, unsigned int by, unsigned int bz,
                                unsigned int shm, CUstream s, void **params, void **extra);
 CUresult __real_kuStreamSynchronize(CUstream s);
+CUresult __real_kuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name);
 
 CUresult __wrap_kuMemAlloc_v2(CUdeviceptr *p, size_t n);
 CUresult __wrap_kuMemFree_v2(CUdeviceptr p);
@@ -192,6 +193,7 @@ CUresult __wrap_kuLaunchKernel(CUfunction f, unsigned int gx, unsigned int gy, u
                                unsigned int bx, unsigned int by, unsigned int bz,
                                unsigned int shm, CUstream s, void **params, void **extra);
 CUresult __wrap_kuStreamSynchronize(CUstream s);
+CUresult __wrap_kuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name);
 
 #define MAXALLOC 512
 static struct {
@@ -262,17 +264,66 @@ CUresult __wrap_kuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t n)
     return inject() ? KUDA_ERROR_INVALID_VALUE : __real_kuMemcpyDtoH_v2(dst, src, n);
 }
 
-/* grid of every successful-or-not launch, in order (tiled_mode checks it) */
+/* Kernel name of every function handle looked up (no fault injection:
+ * the op counter covers the calls of llmx_dev_ce / _kl_tail only). */
+#define MAXFN 256
+static struct {
+    CUfunction f;
+    const char *name;   /* fn_names[] of llmx_dev.c: static strings */
+} g_fn[MAXFN];
+static size_t g_nfn;
+
+CUresult __wrap_kuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name)
+{
+    CUresult r = __real_kuModuleGetFunction(hfunc, hmod, name);
+
+    if (r == KUDA_SUCCESS && g_nfn < MAXFN) {
+        g_fn[g_nfn].f = *hfunc;
+        g_fn[g_nfn].name = name;
+        g_nfn++;
+    }
+    return r;
+}
+
+static const char *fn_name(CUfunction f)
+{
+    size_t i;
+
+    for (i = g_nfn; i-- > 0;)
+        if (g_fn[i].f == f)
+            return g_fn[i].name;
+    return "?";
+}
+
+/* Every successful-or-not launch, in order (tiled_mode checks it): grid,
+ * kernel name and, for the x_gemm_* kernels (A, B, C, M, N, K), C/M/N/K. */
 #define MAXGX 4096
-static unsigned g_gx[MAXGX];
+typedef struct {
+    unsigned gx;
+    const char *name;
+    CUdeviceptr C;
+    int M, N, K;
+} launch_rec;
+static launch_rec g_lr[MAXGX];
 static size_t g_ngx;
 
 CUresult __wrap_kuLaunchKernel(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,
                                unsigned int bx, unsigned int by, unsigned int bz,
                                unsigned int shm, CUstream s, void **params, void **extra)
 {
-    if (g_ngx < MAXGX)
-        g_gx[g_ngx] = gx;
+    if (g_ngx < MAXGX) {
+        launch_rec *l = &g_lr[g_ngx];
+
+        memset(l, 0, sizeof(*l));
+        l->gx = gx;
+        l->name = fn_name(f);
+        if (params && strncmp(l->name, "x_gemm_", 7) == 0) {
+            l->C = *(CUdeviceptr *)params[2];
+            l->M = *(int *)params[3];
+            l->N = *(int *)params[4];
+            l->K = *(int *)params[5];
+        }
+    }
     g_ngx++;
     if (inject())
         return KUDA_ERROR_LAUNCH_FAILED;
@@ -288,7 +339,13 @@ CUresult __wrap_kuStreamSynchronize(CUstream s)
 #else
 #define HAVE_WRAP 0
 #define MAXGX 1
-static unsigned g_gx[MAXGX];
+typedef struct {
+    unsigned gx;
+    const char *name;
+    CUdeviceptr C;
+    int M, N, K;
+} launch_rec;
+static launch_rec g_lr[MAXGX];
 static size_t g_ngx;
 static size_t g_live, g_peak, g_big, g_nlive;
 static unsigned long g_ops, g_fail_at;
@@ -1405,10 +1462,11 @@ static llmx_dev *open_with(CUcontext ctx, const char *tiled, const char *x5090)
     return t;
 }
 
-/* One full run (gH + cb); loss, gH, gW and the launch grids returned. */
+/* One full run (gH + cb); loss, gH, gW and the launch records returned
+ * (*nl launches, at most MAXGX of them in lr). */
 static int tiled_run(llmx_dev *h, problem *p, const int *y, const llmx_topk *t, size_t chunk,
-                     double *L, float *gHh, float *gW, CUdeviceptr gH, unsigned *gx0,
-                     llmx_dev_stats *st)
+                     double *L, float *gHh, float *gW, CUdeviceptr gH, launch_rec *lr,
+                     size_t *nl, llmx_dev_stats *st)
 {
     cbctx cbc;
     int rc;
@@ -1418,9 +1476,80 @@ static int tiled_run(llmx_dev *h, problem *p, const int *y, const llmx_topk *t, 
     g_ngx = 0;
     rc = t ? llmx_dev_kl_tail(h, p->H, p->W, t, p->N, p->V, p->E, chunk, L, gH, sink, &cbc, st)
            : llmx_dev_ce(h, p->H, p->W, y, p->N, p->V, p->E, chunk, L, gH, sink, &cbc, st);
-    *gx0 = g_ngx ? g_gx[0] : 0;
+    *nl = g_ngx;
+    memcpy(lr, g_lr, (g_ngx < MAXGX ? g_ngx : MAXGX) * sizeof(*lr));
     CK(kuMemcpyDtoH(gHh, gH, p->N * p->E * 4));
     return rc != 0 || cbc.bad;
+}
+
+/*
+ * Launch census of a run against the default run (--wrap build only): the
+ * same launches in the same order, every x_gemm_* with the same M, N, K and
+ * the same target (gH or a per-call buffer);
+ * with tiled set, every big GEMM -- the logits x_gemm_nt, the gH
+ * x_gemm_nn_acc (C == gH) and the gWb x_gemm_tn, of pass 1 and pass 2 --
+ * runs as its _tile form with the tile-count grid, while the finite-check
+ * x_gemm_nn_acc (C != gH, N = 1) stays untiled.  Without tiled the names
+ * must equal the default's.  Returns 1 when it holds; *why says what broke.
+ */
+static int gemm_census(const launch_rec *d0, size_t n0, const launch_rec *d1, size_t n1,
+                       CUdeviceptr gH, int tiled, const char **why)
+{
+    static const char *const base[3] = { "x_gemm_nt", "x_gemm_nn_acc", "x_gemm_tn" };
+    static const char *const tile[3] = { "x_gemm_nt_tile", "x_gemm_nn_acc_tile",
+                                         "x_gemm_tn_tile" };
+    static const int bm[3] = { 64, 32, 64 }, bn[3] = { 32, 32, 64 };
+    size_t i, seen[3] = { 0, 0, 0 }, fin = 0;
+
+    *why = "";
+    if (n0 != n1 || n0 > MAXGX) {
+        *why = n0 > MAXGX ? "too many launches to record" : "launch count differs";
+        return 0;
+    }
+    for (i = 0; i < n0; i++) {
+        const launch_rec *a = &d0[i], *b = &d1[i];
+        const char *want = a->name;
+        int k;
+
+        for (k = 0; k < 3 && strcmp(a->name, base[k]) != 0; k++)
+            ;
+        if (k < 3) {
+            int big = k != 1 || a->C == gH;
+
+            /* per-call buffers move between calls; only gH is the caller's */
+            if ((a->C == gH) != (b->C == gH) || a->M != b->M || a->N != b->N || a->K != b->K) {
+                *why = "a GEMM's M, N, K or target (gH or not) differs";
+                return 0;
+            }
+            if (big)
+                seen[k]++;
+            else if (a->N != 1) {
+                *why = "an x_gemm_nn_acc into a buffer other than gH has N != 1";
+                return 0;
+            } else
+                fin++;
+            if (tiled && big) {
+                long long tiles = (((long long)a->M + bm[k] - 1) / bm[k]) *
+                                  (((long long)a->N + bn[k] - 1) / bn[k]);
+
+                want = tile[k];
+                if (strcmp(b->name, want) == 0 && (long long)b->gx != tiles) {
+                    *why = "a _tile launch does not have the tile-count grid";
+                    return 0;
+                }
+            }
+        }
+        if (strcmp(b->name, want) != 0) {
+            *why = tiled ? "a launch is not the expected (tiled or untiled) kernel"
+                         : "a launch differs from the default kernel";
+            return 0;
+        }
+    }
+    if (!seen[0] || !seen[1] || !seen[2] || !fin) {
+        *why = "the default run lacks a logits, gH, gWb or finite-check GEMM";
+        return 0;
+    }
+    return 1;
 }
 
 /*
@@ -1428,8 +1557,8 @@ static int tiled_run(llmx_dev *h, problem *p, const int *y, const llmx_topk *t, 
  * are the untiled scalar loops; on the card the claim rests on the shared
  * rounding rule, see x_gemm_tile.h, not verified on an RTX 5090): loss, gH,
  * every gW chunk and the launch count are compared with the default handle.
- * With the --wrap build the first launch (pass-1 logits GEMM) must have the
- * tiled grid, ceil(N/64) * ceil(c/32), so the switch is seen to act.
+ * With the --wrap build gemm_census checks every launch of both passes, so
+ * the switch is seen to act on each big GEMM and on nothing else.
  */
 static void tiled_mode(CUcontext ctx, llmx_dev *d)
 {
@@ -1439,17 +1568,25 @@ static void tiled_mode(CUcontext ctx, llmx_dev *d)
     };
     llmx_dev *t = open_with(ctx, "1", NULL), *x = open_with(ctx, NULL, "1");
     llmx_dev *off = open_with(ctx, "0", "1"), *bad = open_with(ctx, "2", NULL);
+    llmx_dev *emp = open_with(ctx, "", "1");
+    static launch_rec lr0[MAXGX], lr1[MAXGX];
     size_t s, n;
 
-    check(t && x && off, "tiled: LLMX_DEV_TILED=1, LLM_X5090=1 and LLMX_DEV_TILED=0 open");
+    check(t && x && off && emp, "tiled: LLMX_DEV_TILED=1, LLM_X5090=1, LLMX_DEV_TILED=0 and "
+          "LLMX_DEV_TILED= (empty) open");
+    check(llmx_dev_tiled(d) == 0 && (!t || llmx_dev_tiled(t) == 1) &&
+              (!x || llmx_dev_tiled(x) == 1) && (!off || llmx_dev_tiled(off) == 0) &&
+              (!emp || llmx_dev_tiled(emp) == 0),
+          "tiled: llmx_dev_tiled reports default 0, LLMX_DEV_TILED=1 1, LLM_X5090=1 1, "
+          "LLMX_DEV_TILED=0 0, empty LLMX_DEV_TILED with LLM_X5090=1 0");
     check(!bad, "tiled: LLMX_DEV_TILED=2 is refused (llmx_dev_open -> NULL)");
     if (bad)
         llmx_dev_close(bad);
-    if (!t || !x || !off)
+    if (!t || !x || !off || !emp)
         goto out;
     for (s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++) {
         size_t N = shapes[s][0], V = shapes[s][1], E = shapes[s][2], chunk = shapes[s][3];
-        size_t C = chunk < V ? chunk : V, K = V < 4 ? V : 4;
+        size_t K = V < 4 ? V : 4;
         problem p;
         payload pl;
         int *y = (int *)xmalloc(N * sizeof(int)), kl;
@@ -1466,30 +1603,37 @@ static void tiled_mode(CUcontext ctx, llmx_dev *d)
         payload_make(&pl, zT, N, V, K, NULL, 1);
         CK(kuMemAlloc(&gH, N * E * 4));
         for (kl = 0; kl < 2; kl++) {
-            llmx_dev *hs[3];
+            llmx_dev *hs[4];
             int h;
             double L0 = NAN, L1 = NAN;
-            unsigned g0, g1;
+            size_t n0, n1;
             llmx_dev_stats st0, st1;
-            int e0 = tiled_run(d, &p, y, kl ? &pl.t : NULL, chunk, &L0, gH0, gW0, gH, &g0, &st0);
+            int e0 = tiled_run(d, &p, y, kl ? &pl.t : NULL, chunk, &L0, gH0, gW0, gH, lr0, &n0,
+                               &st0);
             hs[0] = t;
             hs[1] = x;
             hs[2] = off;
-            for (h = 0; h < 3; h++) {
+            hs[3] = emp;
+            for (h = 0; h < 4; h++) {
                 static const char *const hn[] = { "LLMX_DEV_TILED=1", "LLM_X5090=1",
-                                                  "LLMX_DEV_TILED=0 LLM_X5090=1" };
-                unsigned want = h == 2 ? g0 : (unsigned)(((N + 63) / 64) * ((C + 31) / 32));
+                                                  "LLMX_DEV_TILED=0 LLM_X5090=1",
+                                                  "LLMX_DEV_TILED= LLM_X5090=1" };
+                const char *why;
                 int e1 = tiled_run(hs[h], &p, y, kl ? &pl.t : NULL, chunk, &L1, gH1, gW1, gH,
-                                   &g1, &st1);
+                                   lr1, &n1, &st1);
                 int same = !e0 && !e1 && memcmp(&L0, &L1, sizeof(L0)) == 0 &&
                            memcmp(gH0, gH1, N * E * 4) == 0 && memcmp(gW0, gW1, V * E * 4) == 0 &&
                            st0.launches == st1.launches && st0.chunks == st1.chunks;
                 check(same, "tiled %s %s N=%zu V=%zu E=%zu chunk=%zu: loss, gH, gW bit-identical "
                       "to the default, launches %zu = %zu", hn[h], kl ? "kl" : "ce", N, V, E,
                       chunk, st1.launches, st0.launches);
-                if (HAVE_WRAP)
-                    check(g1 == want, "tiled %s %s N=%zu V=%zu E=%zu chunk=%zu: pass-1 logits grid "
-                          "%u (expected %u)", hn[h], kl ? "kl" : "ce", N, V, E, chunk, g1, want);
+                if (HAVE_WRAP) {
+                    int ok = gemm_census(lr0, n0, lr1, n1, gH, h < 2, &why);
+
+                    check(ok, "tiled %s %s N=%zu V=%zu E=%zu chunk=%zu: launch census (%s GEMMs "
+                          "of both passes)%s%s", hn[h], kl ? "kl" : "ce", N, V, E, chunk,
+                          h < 2 ? "tiled big" : "untiled", ok ? "" : ": ", why);
+                }
             }
         }
         CK(kuMemFree(gH));
@@ -1509,6 +1653,8 @@ out:
         llmx_dev_close(x);
     if (off)
         llmx_dev_close(off);
+    if (emp)
+        llmx_dev_close(emp);
 }
 
 /* ------------------------------------------------------------------ */

@@ -541,6 +541,23 @@ elif [ "$BUILT" = 1 ] && [ "$HAVE_CUBIN" = 1 ]; then
     sx 1 "ce 找不到模型" "$X" ce no_such.gguf --cubin "$CUBIN" --ids 1,2
     sx 0 "bench 小尺寸" "$X" bench --n 4 --v 300 --e 24 --k 5 --chunk 64 --iters 1
     grep -q 'CPU 模擬器的耗時' "$SD/out.txt"; sk $((1 - $?)) "bench 標明是模擬器的耗時"
+    # GEMM mode line and gradient digests: untiled, tiled, and an empty
+    # LLMX_DEV_TILED (counts as set, so off even with LLM_X5090=1)
+    for _bm in 0 1 e; do
+        case $_bm in
+            e) sx 0 "bench LLMX_DEV_TILED= LLM_X5090=1" env LLMX_DEV_TILED= LLM_X5090=1 \
+                   "$X" bench --n 5 --v 300 --e 24 --k 5 --chunk 64 --iters 1 ;;
+            *) sx 0 "bench LLMX_DEV_TILED=$_bm" env LLMX_DEV_TILED=$_bm \
+                   "$X" bench --n 5 --v 300 --e 24 --k 5 --chunk 64 --iters 1 ;;
+        esac
+        case $_bm in 1) _bw='^GEMM 模式：分塊' ;; *) _bw='^GEMM 模式：未分塊' ;; esac
+        grep -q "$_bw" "$SD/out.txt"; sk $((1 - $?)) "bench（$_bm）印出 GEMM 模式"
+        grep '^梯度摘要' "$SD/out.txt" > "$SD/dig_$_bm.txt"
+        [ "$(wc -l < "$SD/dig_$_bm.txt")" -eq 2 ]; sk $((1 - $?)) "bench（$_bm）印出兩行梯度摘要"
+    done
+    cmp -s "$SD/dig_0.txt" "$SD/dig_1.txt"; sk $((1 - $?)) "bench 分塊與未分塊的梯度摘要相同"
+    cmp -s "$SD/dig_0.txt" "$SD/dig_e.txt"; sk $((1 - $?)) "bench 空的 LLMX_DEV_TILED 與未分塊相同"
+    rm -f "$SD"/dig_*.txt
     rm -f "$SD"/*.gguf "$SD/out.txt"
     row smoke "$( [ "$SF" -eq 0 ] && echo 通過 || echo 失敗 )" "$SP" "$SF" $(($(date +%s) - T0)) \
         "$( [ "$SF" -eq 0 ] || echo "記錄：$SLOG" )"

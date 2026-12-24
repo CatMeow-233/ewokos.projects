@@ -191,15 +191,16 @@ fork 的樹（合併上游 `f79e78c` 之後）、有 `system/`、gcc。下面的
 `--cc clang`（同樣分開跑四次 `--only`，每次結束碼 0）各列的狀態與說明欄和上面完全相同，秒數是 b1 506、selftest 713、
 simimg 55、api 109、abi 4、x 519。
 
-上面 x 那一列是加實驗核心與 `engine_ab` 之前（12 列）的。現在的樹（gcc，完整的一次 `check_host.sh`，結束碼 0）是
-`x  通過  330 秒  實驗層測試：結果：全部通過（24 項，檢查通過 7786、失敗 0）`（`--cc clang` 也是 7786，328 秒）。x 的 24 列（`x.log` 的總表）：
-`build_sim` 1、`test_xkernels` 215、`test_ref` 143、`test_fold` 114、`test_dev` 5014、`test_ext` 249、`test_e2e` 311、
+上面 x 那一列是加實驗核心與 `engine_ab` 之前（12 列）的。加分塊 GEMM 之後的樹（`check_host.sh --only x,abi`，gcc 與
+`--cc clang` 各一次，結束碼 0，主機很忙）是 `x  通過  769 秒  實驗層測試：結果：全部通過（25 項，檢查通過 8066、失敗 0）`
+（clang 也是 8066，720 秒），`abi` 是 `abi_check：全部通過（15 個核心檔，clang sm_90）`。x 的 25 列（`x.log` 的總表，gcc 與 clang 相同）：
+`build_sim` 1、`test_xkernels` 293、`test_ref` 143、`test_fold` 114、`test_dev` 5097、`test_ext` 249、`test_e2e` 311、
 `llm_x_selftest` 59、`test_ceql` 85、`test_formula` 346、`test_hook` 165、`test_profile` 42、`test_sampler_exact` 2、
 `test_x_attn_e2e` 12、`test_x_mv_e2e` 17、`test_emu` 145、`test_emu_stable` 44、`test_x_argmax_emu` 160、`test_x_attn_emu` 411、
-`test_x_mv_bulk_emu` 61、`test_x_mv_emu` 98、`smoke` 39、`cuda_mock` 7、`engine_ab` 46（加分塊 GEMM 之前；之後 `test_xkernels` 293、
-`test_dev` 5076，另外多一列 `test_x_gemm_tile_emu` 108，合計沒有重跑，見 [llm/experimental/README.md](../experimental/README.md) 3.3）。`engine_ab`
+`test_x_gemm_tile_emu` 108、`test_x_mv_bulk_emu` 61、`test_x_mv_emu` 98、`smoke` 50、`cuda_mock` 7、`engine_ab` 46
+（加分塊 GEMM 之前的完整一次是 24 項、7786，gcc 330 秒、clang 328 秒）。`engine_ab`
 （[llm/experimental/README.md](../experimental/README.md) 4.8）在 `tests/run.sh` 的第 2 步開始時於背景執行，總表前收回
-（上面那次它的一列是 298 秒，和別的列重疊）；它單獨跑時約 187 秒（`sh llm/experimental/tests/engine_ab.sh <空目錄>`，同一台主機，
+（上面那兩次它的一列是 707 秒與 677 秒，更早一次是 298 秒，和別的列重疊）；它單獨跑時約 187 秒（`sh llm/experimental/tests/engine_ab.sh <空目錄>`，同一台主機，
 那時是 40 項；後來加的 6 項是每一種取樣設定換 seed 的檢查與取樣器呼叫的計數，多 7 次小模型的執行，每次不到 0.1 秒）。緊接著先後各跑一次
 `--only x`：沒有 `engine_ab` 的樹 365 秒、有的樹 349 秒，所以它多花的時間在這台主機（4 個 CPU）上量不出來（各一次，
 在負載的雜訊之內）；CPU 少或主機很忙時會變長。

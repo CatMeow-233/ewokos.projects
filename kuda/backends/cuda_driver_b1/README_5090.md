@@ -30,6 +30,8 @@ api（穩定標頭的 API 鎖）、x（實驗層的測試）、abi（實驗核�
 `通過 1582、失敗 0` 與補齊模式 `通過 1551、失敗 0`、simimg `sim_image: 2192 passed, 0 failed`、api、x `12 項，檢查通過 6492、失敗 0`、abi。
 加了實驗核心、快速取樣器與步驟 6 的 `LLM_ENGINE=ext` 之後，完整閘門（gcc 與 `--cc clang`）都是 `結果：全部通過`：x `24 項，檢查通過 7786、失敗 0`、
 abi `12 個核心檔`、rust `rust: 46 passed, 0 failed, 0 skipped`（`CUDA_INC` 指向真的 `cuda.h` 時是 47），其他幾項的數字和上面相同。
+再加了 `llm_x` 的分塊 GEMM 之後，只重跑了 `--only x,abi`（gcc 與 `--cc clang`，兩次結束碼 0）：x `25 項，檢查通過 8066、失敗 0`、
+abi `15 個核心檔`；其他項目沒有重跑。
 
 ## 需要的東西
 
@@ -257,8 +259,8 @@ LLM_ENGINE=ext KUDA_CUDA_IMPL=rust OUT_DIR="$(pwd)/llm/build/linux_5090_ext_rs" 
   「引擎沒有查詢」是登記了、但引擎載入時沒有找的核心。
 
 **`LLM_X5090=1` 打開什麼。** 一個總開關，每一部分另有自己的環境變數；那個變數有設時以它為準（設成 `0` 就是關）。
-「有設」包括設成空字串：`LLM_EXT_PROFILE=`、`LLM_EXT_SUBST=`、`LLM_EXT_X_ATTN=`、`LLM_EXT_X_MV=`、`LLM_EXT_X_ARGMAX=`
-都當成關（`LLM_X5090=` 本身也是關）。
+「有設」包括設成空字串：`LLM_EXT_PROFILE=`、`LLM_EXT_SUBST=`、`LLM_EXT_X_ATTN=`、`LLM_EXT_X_MV=`、`LLM_EXT_X_ARGMAX=`、
+`LLMX_DEV_TILED=` 都當成關（`LLM_X5090=` 本身也是關）。
 不設 `LLM_X5090` 時，實驗版引擎和穩定版跑同樣的核心、同樣的設定，只有取樣器換成逐位元相同的快速版本。
 
 | 部分 | 自己的變數 | 不設 `LLM_X5090` | `LLM_X5090=1` | 和穩定版的結果 |
@@ -268,6 +270,7 @@ LLM_ENGINE=ext KUDA_CUDA_IMPL=rust OUT_DIR="$(pwd)/llm/build/linux_5090_ext_rs" 
 | `x_attn_split` 取代 `attention_decode_gqa3`、`_gqa3_hd64`、`_gqa2` | `LLM_EXT_X_ATTN=0\|1` | 關 | 開 | 不逐位元相同（加總順序與 exp 不同）；`xattn` 端對端測試要求 logits 在 1e-4·max\|logit\| 內、貪婪 token 相同 |
 | `x_q4k_mv`、`x_q6k_mv` 取代封裝排列的 GEMV（`q4k_gemvr`、`q6k_gemvr`、`q4k_gemv3r`、`q6k_gemv3r`、`q4q6k_gemv3r`） | `LLM_EXT_X_MV=0\|1` | 關 | 開 | 不逐位元相同（x 的定點捨入與加總順序不同）；`xmv` 端對端測試要求 1e-5·max\|logit\|、貪婪 token 相同 |
 | `x_argmax` 取代 `argmax_f32` | `LLM_EXT_X_ARGMAX=0\|1` | 關 | 開 | **逐位元相同**（同樣的規則：最大值的最小索引） |
+| `llm_x` 的分塊 GEMM（`llmx_dev` 的 `ce`、`bench`、`selftest`；不是引擎的一部分，[llm/experimental/README.md](../../../llm/experimental/README.md) 4.2） | `LLMX_DEV_TILED=0\|1` | 關 | 開（`ops_x.cubin` 裡沒有 `x_gemm_*_tile` 時印一行說明、改回未分塊） | 和未分塊的核心相比預期**逐位元相同**（同樣的 fma 規則；假設 nvcc 預設的 `--fmad=true`）；模擬器上 `test_dev` 逐位元相同，**未在 RTX 5090 上驗證** |
 | 取代清單整份 | `LLM_EXT_SUBST=名稱=實驗核心,...`（有設就是整份清單，`LLM_EXT_X_*` 被忽略並列在「拒絕」裡；空字串或 `0`＝不取代） | — | — | 同上面各列 |
 | 推測解碼 | `LLM_EXT_SPEC=1`（要配合設定檔 `sm120`） | 關 | **關**：`LLM_X5090` 永遠不打開會改變演算法的東西 | 輸出會變 |
 

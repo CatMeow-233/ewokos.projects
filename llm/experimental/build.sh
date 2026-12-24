@@ -360,6 +360,7 @@ if [ "$TESTS" = 1 ]; then
     # test_dev: device-memory accounting and fault injection need GNU ld --wrap
     WRAPS=kuMemAlloc_v2,--wrap=kuMemFree_v2,--wrap=kuMemsetD32_v2,--wrap=kuMemcpyHtoD_v2
     WRAPS=$WRAPS,--wrap=kuMemcpyDtoH_v2,--wrap=kuLaunchKernel,--wrap=kuStreamSynchronize
+    WRAPS=$WRAPS,--wrap=kuModuleGetFunction
     WRAPPED=0
     if [ ! -f "$XT/test_dev.c" ]; then
         st test_dev fail "缺少原始檔 $XT/test_dev.c"

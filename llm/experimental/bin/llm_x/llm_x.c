@@ -401,6 +401,9 @@ static void x_help_bench(void)
         "用隨機的 H[N×E]、W[V×E] 量測分塊 CE 與 Top-K＋尾桶 KL：只算損失（第 1 遍）與\n"
         "損失加梯度（兩遍）的每次耗時（在 kuStreamSynchronize 前後用 clock_gettime 計時），\n"
         "並列出 logits 緩衝區的峰值（由大小計算，不是查詢出來的）。自己建立 context。\n"
+        "開頭印出 GEMM 模式（LLMX_DEV_TILED／LLM_X5090）；計時之後另外跑一次 CE 與 KL 的\n"
+        "完整梯度，把 gH 與每一塊 gW 讀回主機，印出兩行梯度摘要（FNV-1a 64），用來比較兩種\n"
+        "GEMM 模式是否逐位元相同（不計時）。\n"
         "\n"
         "  --n N       位置數（預設 32）       --v V      詞彙量（預設 4096）\n"
         "  --e E       隱藏維度（預設 256）    --k K      KL 的 top-K（預設 16，K ≤ V）\n"
@@ -796,6 +799,7 @@ typedef struct {
     int have_ref;
     double ce_ref;   /* from llm_step logits (with check) */
     double tol;      /* tolerance used for |ce - ce_ref| */
+    int tiled;       /* llmx_dev_tiled of the handle that computed ce */
 } x_ce_result;
 
 /* Tolerance of the CE comparison (device path over the f32 head vs stable
@@ -853,6 +857,7 @@ static int x_ce_engine(llm_engine *e, const char *module, const int *ids, size_t
     d = llmx_dev_open(ctx, st, module);
     if (!d)
         return -1;
+    res->tiled = llmx_dev_tiled(d);
     if (x_trunk_build(e, &res->hi, ids, res->N, &t) != 0) {
         llmx_dev_close(d);
         return -1;
@@ -874,6 +879,13 @@ static int x_ce_engine(llm_engine *e, const char *module, const int *ids, size_t
         res->tol = x_ce_tol(res->hi.ggml_type, res->ce_ref);
     }
     return 0;
+}
+
+/* Which GEMM kernels a handle runs (llmx_dev_tiled), for the printed logs. */
+static const char *x_gemm_mode(int tiled)
+{
+    return tiled ? "分塊（x_gemm_*_tile；LLMX_DEV_TILED／LLM_X5090）"
+                 : "未分塊（x_gemm_nt／x_gemm_nn_acc／x_gemm_tn）";
 }
 
 /* ------------------------------------------------------------------ */
@@ -1845,6 +1857,7 @@ static int cmd_selftest(int argc, char **argv)
     if (x_own_open(&o, mpath) != 0) {
         xs_check(0, "開啟裝置與實驗核心模組", -1, -1);
     } else {
+        printf("  GEMM 模式：%s\n", x_gemm_mode(llmx_dev_tiled(o.d)));
         xs_device(&o);
         printf("[裝置路徑：對抗性案例]\n");
         xs_adversarial(&o);
@@ -2027,6 +2040,7 @@ static int cmd_ce(int argc, char **argv)
                res.V, res.E);
         printf("位置數 N=%zu（%zu 個 id，預測下一個 token），分塊 chunk=%zu，共 %zu 塊\n", res.N, n,
                res.chunk, res.st.chunks);
+        printf("GEMM 模式：%s\n", x_gemm_mode(res.tiled));
         printf("平均交叉熵 CE = %.9f\n", res.ce);
         printf("困惑度 PPL = %.6f\n", res.ppl);
         printf("logits 緩衝區峰值：%zu 位元組（N×min(chunk,V)×4）；不分塊需要 %zu 位元組（N×V×4）\n",
@@ -2061,6 +2075,93 @@ static int xb_noop_cb(void *user, size_t row0, size_t nrows, CUdeviceptr gWb)
     (void)row0;
     (void)nrows;
     (void)gWb;
+    return 0;
+}
+
+/* Gradient digest: FNV-1a 64 over the bytes of gH and of every gWb chunk in
+ * row order.  The same digest under LLMX_DEV_TILED=0 and =1 means the
+ * gradient pass gave the same bits in both GEMM modes.  The chunks are read
+ * back through a fixed staging buffer, outside the timed runs. */
+#define X_DIGEST_BLOCK ((size_t)1 << 20)
+
+typedef struct {
+    uint64_t h;
+    unsigned char *buf;     /* X_DIGEST_BLOCK bytes */
+    size_t E;
+    size_t next_row;        /* rows must arrive in order, without gaps */
+    int bad;
+} xb_digest;
+
+static void xb_fnv(uint64_t *h, const unsigned char *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        *h ^= p[i];
+        *h *= 0x100000001b3ull;
+    }
+}
+
+/* Folds device bytes [p, p + n) into *h; 0 or -1. */
+static int xb_fnv_dev(uint64_t *h, unsigned char *buf, CUdeviceptr p, size_t n)
+{
+    for (size_t off = 0; off < n; off += X_DIGEST_BLOCK) {
+        size_t m = n - off < X_DIGEST_BLOCK ? n - off : X_DIGEST_BLOCK;
+        CUresult r = kuMemcpyDtoH(buf, p + (CUdeviceptr)off, m);
+
+        if (r != KUDA_SUCCESS)
+            return x_ku_fail("kuMemcpyDtoH（梯度摘要）", r);
+        xb_fnv(h, buf, m);
+    }
+    return 0;
+}
+
+static int xb_digest_cb(void *user, size_t row0, size_t nrows, CUdeviceptr gWb)
+{
+    xb_digest *g = (xb_digest *)user;
+
+    if (row0 != g->next_row) {
+        g->bad = 1;
+        return -1;
+    }
+    g->next_row = row0 + nrows;
+    return xb_fnv_dev(&g->h, g->buf, gWb, nrows * g->E * 4);
+}
+
+/* One untimed gradient run (CE or KL) with the digest sink; prints the
+ * digest of gWb and of gH.  Returns 0 or -1. */
+static int xb_grad_digest(x_own *o, int kl, CUdeviceptr H, CUdeviceptr W, CUdeviceptr gH,
+                          const int *y, const llmx_topk *tk, size_t N, size_t V, size_t E,
+                          size_t chunk)
+{
+    xb_digest g;
+    uint64_t hg = 0xcbf29ce484222325ull;
+    double loss;
+    int rc;
+
+    memset(&g, 0, sizeof(g));
+    g.h = 0xcbf29ce484222325ull;
+    g.E = E;
+    g.buf = (unsigned char *)malloc(X_DIGEST_BLOCK);
+    if (!g.buf) {
+        printf("llm_x bench：主機記憶體不足（梯度摘要）\n");
+        return -1;
+    }
+    if (kl)
+        rc = llmx_dev_kl_tail(o->d, H, W, tk, N, V, E, chunk, &loss, gH, xb_digest_cb, &g, NULL);
+    else
+        rc = llmx_dev_ce(o->d, H, W, y, N, V, E, chunk, &loss, gH, xb_digest_cb, &g, NULL);
+    if (rc != 0 || g.bad || g.next_row != V) {
+        printf("llm_x bench：梯度摘要的 %s 失敗：%s\n", kl ? "llmx_dev_kl_tail" : "llmx_dev_ce",
+               g.bad || (rc == 0 && g.next_row != V) ? "gWb 的列沒有依序完整送達"
+                                                       : llmx_dev_error(o->d));
+        free(g.buf);
+        return -1;
+    }
+    rc = xb_fnv_dev(&hg, g.buf, gH, N * E * 4);
+    free(g.buf);
+    if (rc != 0)
+        return -1;
+    printf("梯度摘要（%s，FNV-1a 64）：gH %016llx，gW %016llx\n", kl ? "KL_tail" : "CE",
+           (unsigned long long)hg, (unsigned long long)g.h);
     return 0;
 }
 
@@ -2255,6 +2356,7 @@ static int cmd_bench(int argc, char **argv)
            chunk, iters);
     if (x_own_open(&o, mpath) != 0)
         goto out_host;
+    printf("GEMM 模式：%s\n", x_gemm_mode(llmx_dev_tiled(o.d)));
     if (x_alloc(&dH, ne * 4, "H") || x_alloc(&dW, ve * 4, "W") || x_alloc(&dgH, ne * 4, "gH"))
         goto out_dev;
     if (kuMemcpyHtoD(dH, Hf, ne * 4) != KUDA_SUCCESS) {
@@ -2292,11 +2394,18 @@ static int cmd_bench(int argc, char **argv)
     printf("logits 緩衝區：分塊峰值 %zu 位元組（N×min(chunk,V)×4），不分塊需要 %zu 位元組（N×V×4）\n",
            st[0].peak_logit_bytes, st[0].full_logit_bytes);
     printf("損失（固定種子，最後一次）：CE %.9f，KL_tail %.9f\n", loss[0], loss[2]);
+    if (xb_grad_digest(&o, 0, dH, dW, dgH, y, &tk, N, V, E, chunk) != 0 ||
+        xb_grad_digest(&o, 1, dH, dW, dgH, y, &tk, N, V, E, chunk) != 0)
+        goto out_dev;
 #ifdef KUDA_SIM
     printf("注意：以上是 CPU 模擬器的耗時，只反映模擬器本身，和 GPU 效能無關；\n"
            "      真顯卡的數字要在 RTX 5090 上實測（待 RTX 5090 實測）。\n");
 #else
-    printf("注意：參考等級的核心（未調校）；每次耗時含主機端的讀回與逐列計算。\n");
+    if (llmx_dev_tiled(o.d))
+        printf("注意：三個大 GEMM 用分塊核心，其餘是參考等級的核心（未調校）；"
+               "每次耗時含主機端的讀回與逐列計算。\n");
+    else
+        printf("注意：參考等級的核心（未調校）；每次耗時含主機端的讀回與逐列計算。\n");
 #endif
     ret = X_EXIT_OK;
 
