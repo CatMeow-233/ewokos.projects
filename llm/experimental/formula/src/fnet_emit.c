@@ -43,8 +43,9 @@ static void lit(float v, char *out)
 }
 
 /* Keywords of C99, C11, C23 and C++11..C++20 (also alternative operator
- * spellings), and "main": none of them can name a static inline function
- * in both languages. */
+ * spellings), "main", and the identifiers compilers predefine as macros in
+ * GNU dialects: none of them can name a static inline function in both
+ * languages under the default compiler settings. */
 static const char *const reserved_names[] = {
     "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break",
     "case", "catch", "char", "char8_t", "char16_t", "char32_t", "class", "co_await", "co_return",
@@ -56,12 +57,16 @@ static const char *const reserved_names[] = {
     "requires", "restrict", "return", "short", "signed", "sizeof", "static", "static_assert",
     "static_cast", "struct", "switch", "template", "this", "thread_local", "throw", "true", "try",
     "typedef", "typeid", "typename", "typeof", "typeof_unqual", "union", "unsigned", "using",
-    "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq", NULL};
+    "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq",
+    /* object-like macros that gcc, g++ and clang predefine in their default
+     * GNU dialects on common targets (linux=1, unix=1, i386=1, ...): such a
+     * NAME would expand to a number in the emitted header */
+    "linux", "unix", "i386", "sun", "sparc", "mips", "vax", NULL};
 
 /* NAME rules of fnet.h (fnet_emit_c): an identifier of at most 64
  * characters that is not reserved to the implementation (no leading "__"
  * or "_" + uppercase letter, which also excludes _Bool and the other
- * C11 keywords) and not a keyword. */
+ * C11 keywords), not a keyword and not a predefined macro name. */
 static int name_ok(const char *s)
 {
     size_t i, n;

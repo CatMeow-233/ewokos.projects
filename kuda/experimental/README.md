@@ -340,7 +340,7 @@ sh kuda/experimental/emu/emu_build.sh llm/build/emu kuda/experimental/ops/tests/
 | `E_SHARED_OOB`、`E_SHARED_MISALIGN` | 共享陣列越界；1、2、4、8、16 位元組的存取沒有對齊到自己的寬度 |
 | `E_SHARED_UNINIT` | 讀了沒有寫過的共享記憶體 |
 | `E_SHARED_PENDING` | `cp.async` 還沒 `x_cp_async_wait`、bulk 複製還沒等到 mbarrier 就讀 |
-| `E_RACE` | 兩個執行緒的存取之間沒有 `__syncthreads`、同一 warp 的 `__syncwarp` 或 mbarrier 把它們排序（寫後讀、讀後寫、寫後寫） |
+| `E_RACE` | 兩個執行緒的存取之間沒有 `__syncthreads`、同一 warp 的 `__syncwarp` 或 mbarrier 把它們排序（寫後讀、讀後寫、寫後寫）。部分遮罩的 `__syncwarp`（包括只少了已結束 lane 的遮罩）只排序遮罩裡的 lane：兩個 lane 都要參加同一次（或經過一串彼此相接的）`__syncwarp` 才算排序，和裝置上的規則相同 |
 | `E_SHARED_LIMIT` | 靜態加動態共享記憶體超過 48 KB |
 | `E_GLOBAL_OOB`、`E_GLOBAL_MISALIGN` | 經過 `x_ldg`、`x_ld`、`x_st`、atomic、`cp.async` 的全域存取不在一塊 `emu::galloc` 配置裡，或沒有對齊 |
 | `E_CANARY` | 直接（不經 `x_ld`／`x_st`）寫到配置之前或結尾的空隙；直接讀過結尾會碰到保護頁而收到 SIGSEGV |
@@ -356,7 +356,11 @@ sh kuda/experimental/emu/emu_build.sh llm/build/emu kuda/experimental/ops/tests/
 **模擬器沒有模擬的事**：CTA 之間的等待（一個 CTA 不能等另一個 CTA 的進度；「最後一個 CTA 合併」這種一次性
 ticket 可以）、全域記憶體的資料競爭（只有隨機交錯）、比循序一致更弱的記憶體模型、時間與速度。直接寫的
 （不經 `x_ld`／`x_st`）全域存取只由保護頁與保護位元組把關，未對齊不會被發現。`expf` 這類函式用主機的
-實作，和裝置的結果可能差幾個 ulp。
+實作，和裝置的結果可能差幾個 ulp。模擬器裡 `x_ld` 和 `x_ldg` 是同一種讀取，分不出 nc 讀取讀到同一次發射裡
+別的 CTA 寫的資料：裝置上 `x_ldg` 是 `ld.global.nc`，只能讀這次發射裡沒有人寫的資料；`x_ld` 用 nvcc 編時是
+`ld.global.cg`（只快取在 L2，指標是 `const __restrict__` 也不會變成 nc 讀取；nvcc 13.5 編 sm_120 時
+`x_attn_split` 的 `x_ld` 都成了 `LDG.E.STRONG.GPU`），寫入的 CTA 要先 `__threadfence` 再用 atomic
+交棒，讀到的才是新的值（它不是 acquire）。換成 `ld.global.cg` 對速度的影響待 RTX 5090 實測。
 
 **穩定核心的校準**：`ops/tests/test_emu_stable.cpp` 在模擬器上執行穩定的 `q4k_gemvr`、`q6k_gemvr` GPU 本體
 （`emu_build.sh` 把 `kuda/libs/kuda/ops/` 複製到建置目錄的 `stable/`，複製時拿掉內嵌組合語言的 MMA 巨集；

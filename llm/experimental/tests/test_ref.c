@@ -1334,6 +1334,27 @@ static void test_payload_validate(void)
     tv_case("duplicate id in row 2", &c.t, c.zS, N, V, 0, 2);
 #undef TV_RESET
     kl_free(&c);
+
+    /* rule 5: K == V, log_ptail NULL and |sum_S p_T - 1| > tol (logZ off,
+     * no tail to take the missing mass), both signs; the same payloads with
+     * log_ptail = -inf get the same outcome */
+    kl_make(&c, N, V, V, 1.0, 1.0);
+    kl_payload(&c);
+    memcpy(lz, c.logZ, sizeof(lz));
+    for (i = 0; i < 4; i++) {
+        static const double dd[4] = { -1.05, -0.95, 1.05, 0.95 };
+        char what[96];
+        int ok = i == 1 || i == 3;
+        memcpy(c.logZ, lz, sizeof(lz));
+        c.logZ[1] = lz[1] - log(1.0 + dd[i] * tol);
+        c.t.log_ptail = NULL;
+        snprintf(what, sizeof(what), "K == V, log_ptail NULL, sum_S p_T = 1 %+.4f", dd[i] * tol);
+        tv_case(what, &c.t, c.zS, N, V, ok, 1);
+        c.t.log_ptail = c.lpt;
+        snprintf(what, sizeof(what), "K == V, log_ptail -inf, sum_S p_T = 1 %+.4f", dd[i] * tol);
+        tv_case(what, &c.t, c.zS, N, V, ok, 1);
+    }
+    kl_free(&c);
 }
 
 int main(void)

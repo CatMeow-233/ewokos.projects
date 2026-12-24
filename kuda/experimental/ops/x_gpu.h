@@ -37,7 +37,12 @@
  *
  *   Global memory (checked in the emulator: bounds, alignment of the width):
  *     x_ldg(p)                read-only load (ld.global.nc), any width
- *     x_ld(p)                 coherent load (data written by other CTAs)
+ *     x_ld(p)                 L2 load for data written by other CTAs of the
+ *                             same launch (ld.global.cg with nvcc, also on a
+ *                             const __restrict__ pointer; plain load in the
+ *                             clang ABI build): coherent once the writer's
+ *                             __threadfence + atomic is ordered before it
+ *                             (no acquire); same check as x_ldg here
  *     x_st(p, v)              store
  *     x_policy_evict_first()  createpolicy L2::evict_first (64-bit policy)
  *     x_policy_evict_last()   createpolicy L2::evict_last
@@ -480,7 +485,19 @@ template <class T> X_DEVI T x_ldg(const T *p)
     return *p;
 #endif
 }
-template <class T> X_DEVI T x_ld(const T *p) { return *p; }
+/* ld.global.cg: cached in L2 only and never turned into a non-coherent
+ * (ld.global.nc) load, even through a const __restrict__ pointer.  It is
+ * coherent with what other CTAs wrote only once that write is ordered
+ * before the load (their __threadfence and the ticket atomic, as in the
+ * ticket merge); it is not an acquire. */
+template <class T> X_DEVI T x_ld(const T *p)
+{
+#if defined(__NVCC__)
+    return __ldcg(p);
+#else
+    return *p;
+#endif
+}
 template <class T> X_DEVI void x_st(T *p, T v) { *p = v; }
 
 X_DEVI uint64_t x_policy_evict_first(void)

@@ -681,8 +681,12 @@ impl Inner {
                     broken: false,
                     exec: None,
                 };
-                self.cache_insert(e);
-                return self.issue_direct(ops);
+                let i = self.cache_insert(e);
+                if self.cfg.min_seen > 1 {
+                    return self.issue_direct(ops);
+                }
+                // KUDA_RS_GRAPH_MIN_SEEN=1: build on the first sighting
+                return self.build_or_direct(i, ops);
             }
         };
         let tick = self.tick;
@@ -697,6 +701,12 @@ impl Inner {
             self.stats.graph.seq_seen_not_built += 1;
             return self.issue_direct(ops);
         }
+        self.build_or_direct(idx, ops)
+    }
+
+    /// Build, instantiate and launch the graph of cache entry `idx`; on a
+    /// failed build mark the entry broken and issue the sequence directly.
+    fn build_or_direct(&mut self, idx: usize, ops: &[Op]) -> CUresult {
         match self.build(ops) {
             Ok(x) => {
                 self.stats.graph.graphs_built += 1;
@@ -711,7 +721,9 @@ impl Inner {
         }
     }
 
-    fn cache_insert(&mut self, e: Entry) {
+    /// Insert `e` (evicting the least recently used entry when the cache is
+    /// full) and return its index.
+    fn cache_insert(&mut self, e: Entry) -> usize {
         if self.cache.len() >= self.cfg.cache_entries {
             let mut lru = 0;
             for (i, c) in self.cache.iter().enumerate() {
@@ -726,6 +738,7 @@ impl Inner {
             }
         }
         self.cache.push(e);
+        self.cache.len() - 1
     }
 
     fn exec_destroy(&mut self, x: Exec) {

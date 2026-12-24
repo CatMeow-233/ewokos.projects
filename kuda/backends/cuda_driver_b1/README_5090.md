@@ -35,7 +35,10 @@ abi `15 個核心檔`；其他項目沒有重跑。
 
 ## 需要的東西
 
-- NVIDIA 官方驅動、CUDA Toolkit（`sm_120` 需要 12.8 以上，建議 13.x）、一個 C 編譯器。
+- NVIDIA 官方驅動、CUDA Toolkit（`sm_120` 需要 12.8 以上，建議 13.x）、一個 C 編譯器。驅動至少要支援步驟 1 用的
+  Toolkit 的主版本：13.x 編的 cubin 要 R580 以上的驅動，比較舊的驅動（例如 5090 剛推出時的 R570，對應 CUDA 12.8）
+  可能載入不了，這時改用 12.8 或 12.9 的 Toolkit 編。`nvidia-smi` 右上角印的「CUDA Version」是驅動支援的最高版本。
+  這條是照 NVIDIA 的相容規則寫的，沒有在這張卡上試過。
 - 完整的 ewokos 檢出（主倉庫加上 `projects` 子模組）：`llm_server` 會編譯主倉庫 `system/` 底下的 tinyjson 與 mstr。
   `system/` 不在 `projects` 旁邊時，用 `EWOKOS_SYS=<主倉庫>/system` 指定。
 
@@ -132,6 +135,11 @@ llm/build/linux_5090/llm --selftest kuda/cubin/sm_120/ops.cubin
 ```
 
 `--selftest` 會在目前目錄寫暫存的 `.gguf` 檔，請在可寫的目錄執行。
+
+一開始就在 `kuModuleLoad` 停下（`CHECK` 印出驅動的錯誤）：如果錯誤和步驟 6 表裡 `ops_x.cubin` 那一列一樣
+（222 `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`、218 `CUDA_ERROR_INVALID_PTX`），或是其他「映像不能用」的錯誤，先懷疑驅動比
+編 cubin 的 Toolkit 舊（見「需要的東西」）：升級驅動，或用和驅動相符的 Toolkit 重做步驟 1。舊驅動對 13.x 的 cubin
+實際回哪個錯誤碼待 RTX 5090 實測。cubin 的路徑錯了則是檔案找不到的錯誤。
 
 建議先用 Llama-3.2-1B 的 Q4_K_M 量化檔，`llm/docs/handover.md` 的數字也是用它量的。
 
@@ -332,7 +340,8 @@ Rust 轉接層的測試另外用實驗版引擎跑 graph 模式（掛鉤看得�
    5. `LLM_EXT_X_ATTN=1`。
    第 4、5 項的 token 和穩定版不同時，先看差在 logits 很接近的位置（`llm_x ce --check` 與 `xmv`／`xattn` 的容許值），
    再決定是不是錯。哪一項變慢就把它的變數設成 `0`，其他照開。
-4. 全部一起：`LLM_X5090=1`，再跑一次第 3 步的三件事，以及 `llm_server`（加 `LLM_X5090=1`）的服務測試。
+4. 全部一起：`LLM_X5090=1`，再跑一次第 3 步的三件事，以及 `llm_server`（加 `LLM_X5090=1`）的服務測試。發射統計只有
+   `llm` 印得出來：統計在 `llm_free` 時印出，`llm_server` 從不呼叫它，所以伺服器不要加 `LLM_EXT_CENSUS`。
 
 | 項目 | 命令 | 結果 |
 |---|---|---|
@@ -380,7 +389,7 @@ logits 的時間，待 RTX 5090 實測。完整的命令與另一組（`NULL_CUD
 | 14 | 實驗版引擎建置 | `LLM_ENGINE=ext OUT_DIR="$(pwd)/llm/build/linux_5090_ext" sh llm/scripts/build_linux_5090.sh` | 結束碼 0；訊息有 `== 引擎：ext`；產生 `llm` 與 `llm_server` | |
 | 15 | 實驗版、不設 `LLM_X5090` | 步驟 6 的 A/B 第 2 步 | `--selftest` 的數字與兩個 `ids:` 和穩定版完全相同；取樣器呼叫的統計；取樣生成每個 token 的時間（`LLM_PHASE=1`） | |
 | 16 | 一次開一部分 | 步驟 6 的 A/B 第 3 步 | 每一部分的 token、自檢數字、每秒 token 數 | |
-| 17 | `LLM_X5090=1` | 步驟 6 的 A/B 第 4 步 | 載入那一行的「已登記的取代」「拒絕」；`LLM_EXT_CENSUS=1` 的發射統計裡真的執行了哪些 `x_` 核心；token、自檢數字、每秒 token 數；`llm_server` 能回應 | |
+| 17 | `LLM_X5090=1` | 步驟 6 的 A/B 第 4 步 | 載入那一行的「已登記的取代」「拒絕」；`LLM_EXT_CENSUS=1` 的發射統計（用 `llm`；`llm_server` 印不出來）裡真的執行了哪些 `x_` 核心；token、自檢數字、每秒 token 數；`llm_server` 能回應 | |
 
 必備核心的個數 14 是 `kernels.manifest` 的 `required` 行數（合併上游 `f79e78c` 之後；之前是 13，多的是 `rms_add.cu`，原因見下一節）。
 
@@ -584,7 +593,11 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
 
 - 單元測試在 ThreadSanitizer 與 AddressSanitizer 下沒有回報問題。
 - `cuda_bridge.c` 對真的 `cuda.h`（CUDA 12.9.79 與 13.5.37，取自 NVIDIA 在 PyPI 發佈的 `nvidia-cuda-runtime` 套件）做語法檢查，兩版都通過。
-- `kuda.h` 裡 72 個常數的數值與這兩版真標頭逐一比對，全部相同。`kuda.h` 是上游的檔，合併上游之後這項比對沒有自動重做。
+- `kuda.h` 裡的常數數值與這兩版真標頭逐一比對，當時全部相同。之後上游加了 graph 的常數，現在 `kuda.h` 有 72 個
+  `KUDA_ERROR_*`／`KU_*` 常數，和 nvcc 13.5 的 `cuda.h` 比，70 個相同、2 個不同：`KUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE`
+  是 902（CUDA 是 910，902 在 CUDA 是 `CUDA_ERROR_STREAM_CAPTURE_MERGE`），`KU_GRAPH_NODE_TYPE_EMPTY` 是 1（CUDA 是 5）。
+  B1 的 24 個函式、`llm.c` 與實驗層都沒有用到這兩個名稱（錯誤文字由 `cuGetErrorString` 取得），所以現在執行時沒有影響；
+  要在轉接層用 graph 或多處理錯誤碼時，不能假設 `kuda.h` 的值等於 CUDA 的值。`kuda.h` 是上游的檔，不改；這項比對沒有自動化。
 
 在這一版重新確認過的：核心名稱不會被 C++ 改編。`kuda/libs/kuda/ops/` 的每個 `.cu` 檔都有 `extern "C"`，
 既有的 `kuda/cubin/ops.cubin`（sm_87）裡是 `q4k_gemv` 這樣的原名，沒有 `_Z` 開頭的改編名稱。
@@ -673,7 +686,7 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
 | 變數 | 作用 |
 |---|---|
 | `KUDA_GEMV_WARPS` | GEMV 的 warp 上限，16 到 2048（合併前是 16 到 1024），預設 512 |
-| `KUDA_GEMV_BLOCK` | 融合多矩陣 GEMV 的區塊大小，64 到 1024、32 的倍數 |
+| `KUDA_GEMV_BLOCK` | 融合多矩陣 GEMV 的區塊大小；`llm.c` 收 64 到 1024、32 的倍數，但在 sm_120 上能發射的範圍比較小：融合的 q/k/v 與 gate/up 用的 `q4k_gemv3r`、`q6k_gemv3r`、`q4k_gemv3` 用 66、70、71 個暫存器，最多 896 個執行緒；`q6k_gemv3`（Q6_K 沒有封裝排列時，例如 `LLM_PACKED_GEMV=0`）用 88 個，最多 736 個。超過時驅動在發射時拒絕（通常是 `CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES`），引擎的 `CHECK` 直接結束程式。所以調這個值時用 64 到 896（Q6_K 沒有封裝排列時 64 到 736）。暫存器數是 nvcc 13.5.79 編 sm_120 的 `cuobjdump -res-usage`，上限是由暫存器數（每個 SM 64K 個、每個 warp 以 256 個為單位配置）算出來的，沒有在顯卡上發射過；換了 nvcc 版本要重看 `cuobjdump -res-usage`。上游的 `llm.c` 不改（C1），這個限制只記在這裡 |
 | `LLM_HOST_WEIGHT_MB` | 以 F32 計超過這個大小（MB）的 GEMV 權重留在主機記憶體，推論時經串流緩衝區上傳；沒設時全部放在顯示記憶體 |
 | `LLM_STREAM_RING`、`LLM_STREAM_MB` | 權重串流的環形緩衝區格數與每格大小（4 到 256 MB） |
 | `LLM_PACKED_GEMV=0`、`LLM_Q6PAD=0` | 關掉 Q4_K／Q6_K 權重重新排列的版面 |

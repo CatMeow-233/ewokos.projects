@@ -116,7 +116,9 @@ typedef struct {
  *   - log_ptail is given and log_ptail > LLMX_TEACHER_TOL;
  *   - log_ptail is given and |sum_S p_T(i) + exp(log_ptail) - 1| > LLMX_TEACHER_TOL;
  *   - log_ptail is NULL and sum_S p_T(i) > 1 + LLMX_TEACHER_TOL;
- *   - K == V, log_ptail is given and exp(log_ptail) > LLMX_TEACHER_TOL.
+ *   - K == V, log_ptail is given and exp(log_ptail) > LLMX_TEACHER_TOL;
+ *   - K == V, log_ptail is NULL and |sum_S p_T(i) - 1| > LLMX_TEACHER_TOL
+ *     (no tail can take the missing mass; same outcome as log_ptail = -INFINITY).
  * K == V: the student tail is empty, so the teacher tail term is dropped:
  * a log_ptail that passes the rules above (tail mass at most
  * LLMX_TEACHER_TOL, e.g. the rounding residue log(1e-16) of a payload built

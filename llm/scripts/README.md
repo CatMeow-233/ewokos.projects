@@ -51,7 +51,7 @@ ewokos 主倉庫檢出；projects 是它的子模組時，`system/` 就在 proje
 | `host/sass_audit_sm120.sh`、`host/probe_sm120.cu` | fork | 用 nvcc 與 cuobjdump 記錄 sm_120 的機器碼（第 7 節）；需要 nvcc，不需要顯卡 |
 | `host/get_nvcc.sh` | fork | 在你指定的目錄裡從 PyPI 安裝 NVIDIA 的編譯器套件（第 7 節）；只有你親自執行時才下載 |
 | `host/tests/test_sass_audit.sh`、`host/tests/sass_fixture_*.txt` | fork | 稽核腳本的測試與固定資料（不需要 nvcc） |
-| `run_sim_selftest.sh`、`build_host_server.sh`、`run_host_tests.sh`，以及伺服器 HTTP 介面的測試腳本（這個目錄裡唯一的 `test_*.sh`） | 上游 | 照原樣保留，不修改 |
+| `run_sim_selftest.sh`、`build_host_llm.sh`、`build_host_server.sh`、`run_host_tests.sh`，以及伺服器 HTTP 介面的測試腳本（這個目錄裡唯一的 `test_*.sh`） | 上游 | 照原樣保留，不修改 |
 
 上游的四個腳本會把執行檔寫進 `llm/tests/` 底下（伺服器測試腳本經由 `build_host_server.sh`），其中
 `llm/tests/llm_selftest.bin`、`llm/tests/llm_server_host.bin` 受版本控制（DESIGN C4）。不要在檢出裡直接
@@ -154,7 +154,7 @@ projects、`system/` 與輸出目錄的路徑都不能含空白（結束碼 2）
 | 情況 | 最後一行 |
 | --- | --- |
 | fork 的樹，有 `system/`（gcc 與 clang） | `結果：全部通過` |
-| fork 的樹，`EWOKOS_SYS` 指向不存在的目錄 | `結果：通過（1 項略過；2 項部分略過：b1 x）`（合併之前是 `1 項部分略過：b1`：現在的穩定版 CLI 需要 `system/`，x 也有三列略過） |
+| fork 的樹，`EWOKOS_SYS` 指向不存在的目錄 | 量到的是 `結果：通過（1 項略過；2 項部分略過：b1 x）`（合併之前是 `1 項部分略過：b1`：現在的穩定版 CLI 需要 `system/`，x 也有三列略過）；那次還沒有 rust 這一項。現在有 cargo 的主機上 rust 的 [6] 也會略過，最後一行應該是 `結果：通過（1 項略過；3 項部分略過：b1 x rust）`，沒有 cargo 時是 `結果：通過（2 項略過；2 項部分略過：b1 x）`（這兩行是從程式推出來的，沒有重新量） |
 | 基準裡有已接受的中止時 | `結果：通過（1 項用了已接受的例外：selftest）` |
 | fork 的樹，有 `system/`，PATH 上沒有 `python3` | `結果：通過（1 項部分略過：x）` |
 | 沒有 cargo（其他都有） | `結果：通過（1 項略過）`（略過的是 rust） |
@@ -198,7 +198,9 @@ simimg 55、api 109、abi 4、x 519。
 `llm_x_selftest` 59、`test_ceql` 85、`test_formula` 346、`test_hook` 165、`test_profile` 42、`test_sampler_exact` 2、
 `test_x_attn_e2e` 12、`test_x_mv_e2e` 17、`test_emu` 145、`test_emu_stable` 44、`test_x_argmax_emu` 160、`test_x_attn_emu` 411、
 `test_x_gemm_tile_emu` 108、`test_x_mv_bulk_emu` 61、`test_x_mv_emu` 98、`smoke` 50、`cuda_mock` 7、`engine_ab` 46
-（加分塊 GEMM 之前的完整一次是 24 項、7786，gcc 330 秒、clang 328 秒）。`engine_ab`
+（加分塊 GEMM 之前的完整一次是 24 項、7786，gcc 330 秒、clang 328 秒）。之後補了三個測試（KL 老師資料 K == V 的檢查、
+設定檔伴隨變數的拒絕、模擬器部分遮罩的 `__syncwarp`）：`test_ref` 151、`test_profile` 47、`test_emu` 146，合計 8080
+（`check_host.sh --only x,abi,rust`，gcc 450 秒、`--cc clang` 387 秒，x 與 abi 都通過）。`engine_ab`
 （[llm/experimental/README.md](../experimental/README.md) 4.8）在 `tests/run.sh` 的第 2 步開始時於背景執行，總表前收回
 （上面那兩次它的一列是 707 秒與 677 秒，更早一次是 298 秒，和別的列重疊）；它單獨跑時約 187 秒（`sh llm/experimental/tests/engine_ab.sh <空目錄>`，同一台主機，
 那時是 40 項；後來加的 6 項是每一種取樣設定換 seed 的檢查與取樣器呼叫的計數，多 7 次小模型的執行，每次不到 0.1 秒）。緊接著先後各跑一次
@@ -208,7 +210,9 @@ simimg 55、api 109、abi 4、x 519。
 沒有 `system/` 時（`EWOKOS_SYS` 指向不存在的目錄，用 `cc`，結束碼 0）：b1 是 `共 47 項：通過 47、失敗 0（其中有 4 行略過訊息，見記錄）`，
 selftest 是 `略過`，x 是 `結果：通過（3 項略過）（12 項，檢查通過 5891、失敗 0）`（12 列的舊樹上量的；現在另外多一列 `engine_ab` 略過；合併之後的穩定版 CLI 需要 `system/` 的標頭
 `<ewoksys/vfsc.h>`，所以 test_ext、test_e2e、smoke 略過，`cuda_mock` 裡要用 mksyn 的一小項也略過，是 5 項），最後一行是
-`結果：通過（1 項略過；2 項部分略過：b1 x）`。
+`結果：通過（1 項略過；2 項部分略過：b1 x）`。那次量的時候還沒有 rust 這一項；現在 rust 的 [6]（真的引擎）沒有 `system/`
+也會略過，所以有 cargo 的主機上最後一行應該是 `結果：通過（1 項略過；3 項部分略過：b1 x rust）`，沒有 cargo 時 rust
+整項略過，是 `結果：通過（2 項略過；2 項部分略過：b1 x）`（從 `check_host.sh` 與 rust 測試腳本推出來的，沒有重新量）。
 
 ### 2.7 記錄放在哪裡
 
@@ -584,7 +588,7 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/host/selftest_sim.sh --image-fill -
 **只是資訊**：新增的項目不列出；`kuda/libs/kuda/include/kuda_sim.h` 和 `kuda/include/kuda_sim.h` 內容不同時
 印一行「注意」，不算失敗（主機建置只看 `kuda/include` 那份；上游只改了其中一份時，回報上游）。
 
-限制：鎖的是文字形式，不檢查語意；行為由第 4 節的基準把關。
+限制：鎖的是文字形式，不檢查語意；行為由第 4 節的基準把關。另外兩個已知的漏洞：鎖定的標頭新加一行 `#include`，被引入的檔（不是那五個鎖定的標頭之一）裡的 `#define` 遮蓋了鎖定的名稱或改了鎖定的值，檢查看不到，因為只讀那五個標頭的 `#define`／`#undef`；新加的 `#pragma`（例如 `#pragma pack(push,1)` 改了結構版面）也看不到，因為除了 guard 前面的 `#pragma once` 之外不讀 `#pragma`。兩種都還是通過（結束碼 0）；審查上游的標頭 diff 時要自己看新的 `#include` 與 `#pragma`。
 
 ### 5.3 選項與結束碼
 

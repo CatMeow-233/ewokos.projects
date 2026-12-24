@@ -69,7 +69,7 @@ cc <引擎的目的檔> libkuda_cuda_rs.a -ldl -lm -lpthread -o llm
 | `KUDA_RS_STAGING` | graph 為 1，direct 為 0 | 小上傳改走鎖頁暫存環＋非同步複製 |
 | `KUDA_RS_STAGING_BYTES` | 4194304 | 暫存環大小（分成兩半） |
 | `KUDA_RS_STAGING_MAX` | 65536 | 走暫存環的單次上傳上限，超過就同步上傳（graph 模式先送出記錄的工作） |
-| `KUDA_RS_GRAPH_MIN_SEEN` | 2 | 同一結構出現幾次才建 graph |
+| `KUDA_RS_GRAPH_MIN_SEEN` | 2 | 同一結構出現幾次才建 graph（1：第一次出現就建） |
 | `KUDA_RS_GRAPH_MIN_OPS` | 2 | 比這短的序列直接發射（一次 `cuGraphLaunch` 取代不了更少的呼叫） |
 | `KUDA_RS_GRAPH_UPDATE_MAX` | 50 | 要更新的節點超過這個百分比時，這一次改成直接發射 |
 | `KUDA_RS_GRAPH_MAX_OPS` | 8192 | 記錄的序列超過這個長度就先送出 |
@@ -83,11 +83,14 @@ cc <引擎的目的檔> libkuda_cuda_rs.a -ldl -lm -lpthread -o llm
 - **同步點**（送出記錄的工作）：裝置讀回、`kuStreamSynchronize`、`kuCtxSynchronize`、`kuModuleUnload`、
   `kuMemFree`、`kuCtxDestroy`、放不進暫存環的上傳、暫存環換半邊、序列太長，以及不能延後的呼叫
   （帶 `extra` 的發射、某一維是 0、引數大小不明的函式、0 位元組的複製）。
-- **結構**：函式、grid 與 block 形狀、共享記憶體、複製與設定的大小。第一次看到：直接發射並記住；
+- **結構**：函式、grid 與 block 形狀、共享記憶體、複製與設定的大小。第一次看到：直接發射並記住（`KUDA_RS_GRAPH_MIN_SEEN=1` 時第一次就建 graph）；
   第 `KUDA_RS_GRAPH_MIN_SEEN` 次：建 graph（每個操作一個節點，每個節點依賴前一個，順序和 stream 完全一樣）、
   instantiate、launch；之後：只對引數變了的節點呼叫 `cuGraphExec*NodeSetParams`，再一次 `cuGraphLaunch`。
 - **更新太多時**：更新與發射哪個便宜，沒有在顯卡上量過，所以門檻可以設定，兩種結果都計數，另外記一個
   「這次有多少百分比的節點要更新」的直方圖（`graph update_pct_hist`，每 10% 一格）。在顯卡上用統計決定門檻。
+  被拒絕的那一次不改 graph 裡的參數（graph 的狀態必須和裡面真的參數一致），所以引數在兩組值之間輪流、而且
+  每次變的節點超過門檻時（例如雙緩衝），graph 一直停在建圖時那一組：同一組的那一半原樣重播，另一半一律直接發射。
+  這種型態要把門檻設成 100（每次都更新節點），或接受一半直接發射；哪個比較快待 RTX 5090 實測。
 - **引數大小**：`kuLaunchKernel` 不知道每個引數幾個位元組，記錄時必須複製引數，所以要從核心的中介資料找：
   驅動有 `cuFuncGetParamInfo`（CUDA 12.4 起）就問驅動；否則讀 `kuModuleLoad` 那個 cubin 的
   `.nv.info.<核心>` 段落裡的 `EIATTR_KPARAM_INFO`（樹上 sm_87 的檔與 nvcc 13.5.79 編的 sm_120 檔都讀得出來；

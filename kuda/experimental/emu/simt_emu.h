@@ -316,6 +316,7 @@ struct Sh {
     uint32_t wc, ww, wh;        /* CTA epoch, writer-warp epoch, tick of the write */
     uint32_t rc;                /* CTA epoch of the reads below */
     uint32_t rwm, rhmax, rwmax; /* all readers: warp mask, max tick, max warp epoch */
+    uint32_t rlm;               /* all readers: union of their lane bits */
     Rd r[MAX_RD];
 };
 
@@ -477,8 +478,10 @@ inline void progress() { g_launch->spin = 0; }
 /* ------------------------------------------------------------------------ */
 /* Is an access of thread t (CTA epoch ec, warp epoch ew, tick et) ordered
  * before the running thread f?  By program order, a __syncthreads since,
- * a __syncwarp of the same warp since, or an mbarrier phase f observed
- * whose arrivals came after it (vector clocks). */
+ * a __syncwarp of the same warp over all its live lanes since (the warp
+ * epoch), or through vector clocks: an mbarrier phase f observed whose
+ * arrivals came after it, or a partial-mask __syncwarp that both t and f
+ * (directly or through a chain) took part in. */
 inline bool ordered_t(const Cta *c, uint16_t t, uint32_t ec, uint32_t ew, uint32_t et, const Fiber *f)
 {
     if (t == (uint16_t)f->lin || c->cep > ec)
@@ -499,7 +502,8 @@ inline bool bulk_seen(const Cta *c, const Sh &s, const Fiber *f)
 
 /* the readers of a byte since the last __syncthreads are all ordered
  * before f (up to MAX_RD readers exactly; beyond that every thread of the
- * readers' warps must be ordered after the latest read) */
+ * readers' warps whose lane is in the readers' lane union must be ordered
+ * after the latest read) */
 inline bool readers_ordered(const Cta *c, const Sh &s, const Fiber *f)
 {
     if (s.nr == 0 || c->cep > s.rc)
@@ -517,7 +521,7 @@ inline bool readers_ordered(const Cta *c, const Sh &s, const Fiber *f)
         if (f->vc.empty())
             return false;
         for (int t = w * 32; t < w * 32 + 32 && t < c->nthr; t++)
-            if (t != f->lin && f->vc[(size_t)t] < s.rhmax)
+            if (t != f->lin && ((s.rlm >> (t & 31)) & 1) && f->vc[(size_t)t] < s.rhmax)
                 return false;
     }
     return true;
@@ -553,10 +557,12 @@ inline void sh_read(Cta *c, size_t off, size_t n, bool atomic)
             s.nr = 0;
             s.rc = c->cep;
             s.rwm = 0;
+            s.rlm = 0;
             s.rhmax = 0;
             s.rwmax = 0;
         }
         s.rwm |= wbit;
+        s.rlm |= 1u << (f->lane & 31);
         s.rhmax = tick;
         if (wep > s.rwmax)
             s.rwmax = wep;
@@ -1016,6 +1022,8 @@ enum {
     K_MMA_U4S4 = 16, K_MMA_U8S8, K_MMA_S8S8
 };
 
+inline void hb_enable(Cta *c);
+
 inline void coll_compute(Cta *c, Warp &w, int kind, uint32_t mask, int wi)
 {
     if (kind >= K_MMA_U4S4) {
@@ -1033,7 +1041,15 @@ inline void coll_compute(Cta *c, Warp &w, int kind, uint32_t mask, int wi)
         return;
     }
     if (kind == K_SYNCWARP) {
-        c->wep[(size_t)wi]++;
+        /* Over every lane of the warp (none exited): the warp epoch orders
+         * all earlier accesses of the warp.  A partial mask, also one that
+         * leaves out only exited lanes, orders only the accesses of the
+         * lanes in the mask (as on the device), so it goes through the
+         * vector clocks instead. */
+        if (mask == w.members)
+            c->wep[(size_t)wi]++;
+        else
+            hb_enable(c);
         if (c->hb) { /* release and acquire among the lanes of the mask */
             std::vector<Fiber *> who;
             for (uint32_t m = mask; m; m &= m - 1)

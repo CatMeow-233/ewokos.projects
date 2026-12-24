@@ -1012,14 +1012,15 @@ static const int emit_shapes[][6] = {   /* n, K, M, D, S, gate nnz */
 #define N_EMIT_SHAPES ((int)(sizeof emit_shapes / sizeof emit_shapes[0]))
 #define N_VEC 600
 
-/* NAME rules of fnet_emit_c and the include guard: keywords, "main" and
- * reserved identifiers are refused; names that differ only in case get
+/* NAME rules of fnet_emit_c and the include guard: keywords, "main",
+ * predefined macro names (linux, unix, i386) and reserved identifiers are
+ * refused; names that differ only in case get
  * distinct guards, so both headers work in one translation unit. */
 static void t_emit_names(const char *cc)
 {
     static const char *const refused[] = {
         "int", "float", "return", "_Bool", "_Static_assert", "class", "new", "main", "constexpr",
-        "restrict", "__x", "_X", "9bad", "a-b", "", NULL};
+        "restrict", "__x", "_X", "9bad", "a-b", "", "linux", "unix", "i386", NULL};
     static const char *const accepted[] = {"net", "NET", "_net", "b", "k", "x", "Int", NULL};
     fnet_model *m = rand_model(3, 1, 2, 3, 2, 2, 41);
     char *t1 = NULL, *t2 = NULL, cmd[600];
@@ -1044,7 +1045,7 @@ static void t_emit_names(const char *cc)
         }
         free(t);
     }
-    check(m && bad == 0, "fnet_emit_c 的名稱規則：關鍵字、main、保留名稱拒絕，一般名稱接受（%d 個不對）", bad);
+    check(m && bad == 0, "fnet_emit_c 的名稱規則：關鍵字、main、編譯器預先定義的巨集名稱、保留名稱拒絕，一般名稱接受（%d 個不對）", bad);
     if (m && fnet_emit_c(m, "net", FNET_MODE_SEPARATE, &t1, &n1, NULL) == 0 &&
         fnet_emit_c(m, "NET", FNET_MODE_SEPARATE, &t2, &n2, NULL) == 0 && write_file("g.h", t1, n1) == 0 &&
         write_file("g2.h", t2, n2) == 0) {

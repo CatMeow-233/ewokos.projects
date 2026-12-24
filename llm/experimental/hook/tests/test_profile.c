@@ -11,8 +11,9 @@
  *             |dlogit| / max |logit| <= 1e-5, and the census shows the split
  *             (no q4k_gemv3r_rope, more rope_qk) and the 2048-warp cap;
  *   env       LLM_EXT_PROFILE=sm120 (+ LLM_EXT_ROPE=split) applied by llm_load
- *             gives the same bits as the API call; an unknown value applies
- *             nothing;
+ *             gives the same bits as the API call; an unknown value of the
+ *             profile or of a companion (LLM_EXT_ROPE, _GQA3, _FFN_AN,
+ *             _SPEC) applies nothing;
  *   ab        NO_FFN_AN and NO_GQA3 switch kernels (census) within 1e-5;
  *   spec      SPEC (LLM_EXT_PROFILE_SPEC): refused without SM120; aliases visible in the state;
  *             the draft gate opens (spec_drafts > 0) and LLM_SPEC_K=2 runs the
@@ -254,6 +255,35 @@ static void t_sm120(void)
     if (!(ok && st.flags == 0 && st.gemv_warp_cap == 512))
         printf("  env：ok %d flags 0x%x cap %d\n", ok, st.flags, st.gemv_warp_cap);
     ck(ok && st.flags == 0 && st.gemv_warp_cap == 512, "env：不認得的設定檔什麼都不套用");
+    /* an unknown companion value applies nothing either (README 4.8) */
+    setenv("LLM_EXT_PROFILE", "sm120", 1);
+    static const char *const bad[4][2] = {
+        { "LLM_EXT_ROPE", "Fused" }, { "LLM_EXT_GQA3", "off" },
+        { "LLM_EXT_FFN_AN", "no" }, { "LLM_EXT_SPEC", "yes" } };
+    for (int k = 0; k < 4; k++) {
+        char m[160];
+        unsetenv("LLM_EXT_ROPE");
+        setenv(bad[k][0], bad[k][1], 1);
+        e = load(&small, 16);
+        memset(&st, 0, sizeof(st));
+        ok = e && llm_ext_profile_get(e, &st) == 0;
+        if (e)
+            llm_free(e);
+        unsetenv(bad[k][0]);
+        snprintf(m, sizeof(m), "env：sm120 加上不認得的 %s=%s 什麼都不套用", bad[k][0], bad[k][1]);
+        ck(ok && st.flags == 0 && st.gemv_warp_cap == 512, m);
+    }
+    /* the documented "off" values keep the profile */
+    setenv("LLM_EXT_ROPE", "fused", 1);
+    setenv("LLM_EXT_GQA3", "1", 1);
+    e = load(&small, 16);
+    memset(&st, 0, sizeof(st));
+    ok = e && llm_ext_profile_get(e, &st) == 0;
+    if (e)
+        llm_free(e);
+    unsetenv("LLM_EXT_GQA3");
+    ck(ok && st.flags == (LLM_EXT_PROFILE_SM120 | LLM_EXT_PROFILE_ROPE_FUSED) && st.gemv_warp_cap == 2048,
+       "env：sm120 LLM_EXT_ROPE=fused LLM_EXT_GQA3=1 套用 SM120|ROPE_FUSED");
     unsetenv("LLM_EXT_PROFILE");
     unsetenv("LLM_EXT_ROPE");
 out:

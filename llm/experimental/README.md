@@ -199,7 +199,7 @@ sh llm/experimental/tests/run.sh
 |---|---|---|
 | `build_sim` | 1 | `build.sh sim --tests`；每個測試程式各自建置，一個失敗不影響其他 |
 | `test_xkernels` | 293 | 每個 `x_*` 核心對 double 參考（fp32 誤差界）；穩定模組與 `ops_x` 共存在同一個 context；描述表合理性。需要 `kuda/cubin/ops.cubin` |
-| `test_ref` | 143 | 主機參考實作（double）：折疊恆等式、分塊 CE＝不分塊 CE、KL 的各個恆等式、有限差分梯度 |
+| `test_ref` | 151 | 主機參考實作（double）：折疊恆等式、分塊 CE＝不分塊 CE、KL 的各個恆等式、有限差分梯度 |
 | `test_fold` | 114 | GGUF 折疊工具：位元層級的結果、其餘位元組不變、拒絕與錯誤路徑、冪等 |
 | `test_dev` | 5097 | 裝置路徑（f32）對 FP64 參考：大量形狀組合、錯誤路徑、統計值、分塊 GEMM 模式逐位元相同；`--wrap` 版另外檢查記憶體洩漏、峰值與故障注入 |
 | `test_ext` | 249 | 引擎擴充介面：lm_head 列 × 隱藏狀態＝`llm_step` 的 logits、拒絕條件、KV 記帳不受影響、貪婪解碼的黏滯狀態。需要 `kuda/cubin/ops.cubin` |
@@ -208,11 +208,11 @@ sh llm/experimental/tests/run.sh
 | `test_ceql` | 85 | `ceql` 模組：CEQL 基底的數值、導數、定義域、神經元前向與反向，以及 `-ffast-math` 等旗標被拒絕（4.6） |
 | `test_formula` | 346 | `formula` 模組：求值器對 double 參考、邊界語意、讀寫、產生的程式碼逐位元相同與組合語言檢查、`fnetc`、Python 橋接 `fnetpy.py`（4.5）。需要 `X_MOD_BIN` 裡的 `fnetc`；Python 橋接的 6 項需要 `X_MOD_SRC` 與 3.8 以上的 `python3` |
 | `test_hook` | 165 | 發射與查找的掛鉤（`engine/llm_hook.inc`）：取代、發射統計、退路（`hook` 模組） |
-| `test_profile` | 42 | 發射設定檔（4.7） |
+| `test_profile` | 47 | 發射設定檔（4.7） |
 | `test_sampler_exact` | 2 | 快速取樣器 `x5090_sample_token` 對穩定版 `sample_token` 逐位元相同（`sampler` 模組；逐字副本的檢查＋隨機案例） |
 | `test_x_attn_e2e` | 12 | `x_attn_split` 經掛鉤接上引擎（`xattn` 模組） |
 | `test_x_mv_e2e` | 17 | `x_q4k_mv`、`x_q6k_mv`、`x_argmax` 經掛鉤接上引擎（`xmv` 模組） |
-| `test_emu` | 145 | SIMT 模擬器本身（`kuda/experimental/emu`）的原語與檢查 |
+| `test_emu` | 146 | SIMT 模擬器本身（`kuda/experimental/emu`）的原語與檢查 |
 | `test_emu_stable` | 44 | 模擬器對穩定版 `q4k_gemvr`、`q6k_gemvr` 的 GPU 本體校準 |
 | `test_x_argmax_emu` | 160 | `x_argmax` 的 GPU 本體在模擬器裡 |
 | `test_x_attn_emu` | 411 | `x_attn_split` 的 GPU 本體在模擬器裡 |
@@ -223,7 +223,7 @@ sh llm/experimental/tests/run.sh
 | `cuda_mock` | 7 | `CUDA_MOCK=1 build.sh cuda` 能編譯連結；假驅動的嚴格模式回報 `named symbol not found`、寬鬆模式跑完不當掉（結果沒有意義） |
 | `engine_ab` | 46 | `llm`／`llm_server` 的穩定版與實驗版引擎（`LLM_ENGINE=ext`）的 A/B（4.8）。需要主倉庫的 `system/`；在第 2 步開始時於背景執行 |
 
-最後兩行是 `合計：25 項，檢查通過 8066、失敗 0` 與 `結果：全部通過`（總檢查的 `x` 步驟，gcc 與 clang 相同；
+最後兩行是 `合計：25 項，檢查通過 8080、失敗 0` 與 `結果：全部通過`（總檢查的 `x` 步驟，gcc 與 clang 相同；
 `EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --only x,abi`，再加 `--cc clang` 跑一次，兩次結束碼 0）。`engine_ab` 在背景跑
 （那兩次量到 707 秒與 677 秒，主機很忙，和其他列重疊；更早一次是 292 秒）。它讓 `x` 步驟多花多少時間，在這台主機（4 個 CPU，和別的工作共用）上量不出來：
 緊接著先後各跑一次 `--only x`，沒有 `engine_ab` 的樹 365 秒、有的樹 349 秒（各一次，差別在主機負載的雜訊之內）；
@@ -516,7 +516,8 @@ r = p_T(tail)/q_tail。數值上不夾值：log q_tail 用第二個、遮掉 S �
 - 有給 log_ptail，而且 log_ptail > `LLMX_TEACHER_TOL`；
 - 有給 log_ptail，而且 |Σ_S p_T(i) + exp(log_ptail) − 1| > `LLMX_TEACHER_TOL`；
 - 沒給 log_ptail，而且 Σ_S p_T(i) > 1 + `LLMX_TEACHER_TOL`；
-- K == V、有給 log_ptail，而且 exp(log_ptail) > `LLMX_TEACHER_TOL`。
+- K == V、有給 log_ptail，而且 exp(log_ptail) > `LLMX_TEACHER_TOL`；
+- K == V、沒給 log_ptail，而且 |Σ_S p_T(i) − 1| > `LLMX_TEACHER_TOL`（沒有尾桶能接住少掉的質量；結果和給 log_ptail = −∞ 相同）。
 
 **K == V 的規則。** 學生的尾桶是空的，所以老師的尾桶項被丟掉：通過上面規則的 log_ptail（尾桶質量最多
 `LLMX_TEACHER_TOL`，例如別的工具留下的捨入殘值 log(1e-16)）一律當成 0，主機參考與裝置路徑一致；
@@ -968,7 +969,7 @@ llm/build/x_sim/fnetc bench llm/build/fnet_demo/m16.fnet --fma    # 一次：每
   最多 64 個字元）；讀入器對格式錯誤的文字回報正確的行號與原因。
 - 產生的程式碼用 `$X_TEST_CC -ffp-contract=off` 編譯，對多個輸入、多種形狀、兩種模式（融合乘加只在主機有 FMA 時）
   和 `fnet_eval` 逐位元相同（NaN 只要求兩邊都是 NaN）；找得到 C++ 編譯器時另外以 C++ 編譯一次。
-- 名稱規則：C／C++ 關鍵字、`main`、保留的名稱（`__…`、`_` 加大寫字母）拒絕；include guard 保留名稱的大小寫，
+- 名稱規則：C／C++ 關鍵字、`main`、編譯器在 GNU 方言下預先定義成巨集的名稱（`linux`、`unix`、`i386`、`sun`、`sparc`、`mips`、`vax`）、保留的名稱（`__…`、`_` 加大寫字母）拒絕；include guard 保留名稱的大小寫，
   `net` 與 `NET` 的標頭可以一起 include。
 - 組合語言檢查：產生的函式本體沒有條件分支、函式呼叫、間接跳躍或除法（主機的編譯器在 `-O0`、`-Og`、`-O2`；
   有 clang 時另外用 `--target=aarch64-linux-gnu` 與 `--target=arm64-apple-macos11` 在 `-O2` 各檢查一次，各 29 項，
@@ -1003,7 +1004,8 @@ AArch64／arm64-apple-macos 組合語言、沒有 `/dev/full`、`PATH` 上沒有
 **限制。** 位元相同的前提是 `FLT_EVAL_METHOD == 0`（x86-64 SSE、AArch64）；這裡只在 x86-64 上執行過，AArch64 只檢查了
 clang 產生的組合語言。產生的程式碼在 gcc 的 GNU 模式下要加 `-ffp-contract=off`（文件寫明，沒有強制）；clang 的
 `-ffp-contract=fast` 會無視 `fnet_eval.c` 裡關掉合併的 pragma。K 大時產生的程式碼也大（沒有大小上限，只有模型的上限）。
-沒有訓練或蒸餾、沒有 SIMD 版本、沒有把其他格式的模型轉成 `.fnet` 的轉換器（Python 橋接只讀自己約定的 npz 版面
+沒有訓練或蒸餾；C 函式庫沒有 SIMD 版本（SIMD 與批次求值在 Rust 的 [rust/fnet](rust/fnet/README.md)：AVX2、AVX-512
+與 NEON 路徑，和 C 版逐位元相同；NEON 路徑沒有在 AArch64 上執行過）；沒有把其他格式的模型轉成 `.fnet` 的轉換器（Python 橋接只讀自己約定的 npz 版面
 與 Python 資料）。Python 橋接每次求值都重新檢查整個模型（O(模型大小)），適合檢查，不適合對大模型大量求值；它的
 `selftest` 被 SIGKILL 中斷時可能留下暫存目錄。
 
@@ -1082,8 +1084,10 @@ clang 在預設與 `-ffp-contract=fast-honor-pragmas` 下遵守，但 clang 的 
 | `SPEC` | 推測解碼：`q4k_gemv2`、`q6k_gemv2`、`q4k_gemvc3`、`q6k_gemvc3` 指到封裝排列的 `*r` 核心，打開引擎的草稿閘門（`llm_params.draft`），並允許 `LLM_SPEC_K=2`。需要 `SM120`，也需要 Q4_K 與 Q6_K 都是封裝排列，否則回 -1 | **輸出會變**：多欄核心的捨入和單欄不同，貪婪解碼的 token 只在捨入範圍內和純貪婪一致 |
 
 環境變數（`llm_load` 自己套用，所以連結實驗引擎的每個執行檔都有效）：`LLM_EXT_PROFILE=sm120` 打開 `SM120`；
-同時設 `LLM_EXT_FFN_AN=0`、`LLM_EXT_GQA3=0`、`LLM_EXT_SPEC=1`、`LLM_EXT_ROPE=split|fused` 加上對應的旗標。
-不認得的值印一行說明，什麼都不套用。設定檔會蓋掉 `KUDA_GEMV_WARPS`。不改程式碼也能在真顯卡上打開推測解碼的
+同時設 `LLM_EXT_FFN_AN=0`、`LLM_EXT_GQA3=0`、`LLM_EXT_SPEC=1`、`LLM_EXT_ROPE=split|fused` 加上對應的旗標
+（`LLM_EXT_FFN_AN=1`、`LLM_EXT_GQA3=1`、`LLM_EXT_SPEC=0` 與空字串等於沒設）。設定檔或這四個變數有不認得的值時
+印一行說明、記在載入那一行的「拒絕」裡，整個設定檔都不套用；沒有套用設定檔（沒設 `LLM_EXT_PROFILE`，也沒有
+`LLM_X5090=1`，或 `LLM_EXT_PROFILE=0`）卻設了這四個變數時，同樣印一行並記為拒絕。設定檔會蓋掉 `KUDA_GEMV_WARPS`。不改程式碼也能在真顯卡上打開推測解碼的
 做法是穩定版本來就有的 `LLM_SPEC_FORCE=1`（同樣會改變輸出）。
 
 **測試實際檢查的條件**（`hook/tests/test_profile.c`，照慣例建置；CPU 模擬）：沒有設定檔時讀回引擎預設（512／256、
@@ -1099,7 +1103,8 @@ max|Δlogit|／max|logit| ≤ 1e-5，發射統計看得到 rope 真的分開了�
 
 **相關：發射掛鉤。** 實驗引擎的核心查詢與發射都經過 `engine/llm_hook.inc`。沒有取代、沒有統計時，發射就是直接
 呼叫 `kuLaunchKernel`。`LLM_EXT_CENSUS=1`（或 `=time`，每次發射前後同步並計時，會改變重疊）讓 `llm_load` 開始記錄、
-`llm_free` 印出每個核心的次數與 grid／block。取代介面（`llm_ext_subst`）讓實驗核心換掉穩定版核心；
+`llm_free` 印出每個核心的次數與 grid／block。`llm_server` 從不呼叫 `llm_free`（被訊號結束），所以伺服器開著
+`LLM_EXT_CENSUS` 也印不出統計（`=time` 還會一直同步拖慢它）：要看執行了哪些核心，用 `llm`（例如 `--gen-ids`）跑。取代介面（`llm_ext_subst`）讓實驗核心換掉穩定版核心；
 登記的槽位見 [tune/kernels.geom](tune/kernels.geom)，內建的轉接函式（`x_attn_split`、`x_q4k_mv`、`x_q6k_mv`、
 `x_argmax`）用 `LLM_EXT_SUBST`、`LLM_EXT_X_*` 或 `LLM_X5090=1` 打開（4.8）；`hook/tests/test_hook.c` 用測試用的
 假核心檢查這套機制。
