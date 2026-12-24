@@ -1147,7 +1147,7 @@ README_5090 步驟 6，全部待 RTX 5090 實測。`xgemm/tests/test_x_gemm_plan
 `cuLaunchKernel` 發射，那些指令沒有作用。打開之後轉接層只對這兩個把手改用 `cuLaunchKernelEx` 加
 programmatic stream serialization，而且要等第一個同步點之後（`k3_prepack` 與 `kuModuleLoad` 之後再等一次），其他核心照舊。
 計算不變，只改排隊，所以 token 應該完全相同。主機上的檢查（假驅動的單元測試與反向驗證、`llm/scripts/host/pdl_sass_check.sh`
-看 sm_120 機器碼裡每一條沒有等待的路上只有 `LDGSTS`、沒有提早結束；N＝0 的空發射也先等待再結束）、估計（P＝512 每個 token 約 0.06–0.18 ms，可能沒有增益）與量法見 README_5090 步驟 6
+看 sm_120 機器碼裡每一條沒有等待的路上只有從全域到共享的 `LDGSTS`、個數等於權重複製的預期個數、沒有提早結束；N＝0 的空發射也先等待再結束）、估計（P＝512 每個 token 約 0.06–0.18 ms，可能沒有增益）與量法見 README_5090 步驟 6
 A/B 第 3 步第 7 項，全部待 RTX 5090 實測。
 
 **精確的快速取樣器接進引擎。** `llm_ext_unit.c` 在 `#include llm.c` 之前定義一個函式型巨集 `sample_token(a, b, c)`，

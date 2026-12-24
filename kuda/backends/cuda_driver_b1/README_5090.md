@@ -411,7 +411,9 @@ Rust 轉接層的測試另外用實驗版引擎跑 graph 模式（掛鉤看得�
       與 `kuModuleLoad` 之後不帶、被拒絕時退回、沒設變數時從不帶）、[9]（`kuModuleUnload` 與 `kuCtxDestroy` 清掉把手表、
       一般錯誤不算拒絕、其他錯誤碼的拒絕、拒絕後新的 context 再試、`KUDA_B1_PDL=0` 是關、stderr 的兩行各印幾次）與 [4] 裡 PDL 的八個反向驗證；
       `sh llm/scripts/host/pdl_sass_check.sh`（需要 nvcc 與 cuobjdump）用 nvcc 13.5 的 sm_120 機器碼確認兩個核心從入口沿控制流
-      每一條沒有經過 `ACQBULK`（`griddepcontrol.wait`）的路上，存取全域記憶體的只有 `LDGSTS`（`x_q4k_mv` 10 個、`x_q6k_mv` 14 個），
+      每一條沒有經過 `ACQBULK`（`griddepcontrol.wait`）的路上，存取全域記憶體的只有從全域到共享的非同步複製（`LDGSTS`，
+      沒有 `REDG`、`UBLKCP.G.S` 這類寫入），而且個數等於預期的權重複製個數（`x_q4k_mv` 10 個、`x_q6k_mv` 14 個；
+      機器碼分不出來源，個數是唯一的區分：x 的複製移到等待之前會多 2 個而不通過，個數不變的調換看不出來），
       也沒有 `EXIT`／`RET`（N＝0 的路先 `ACQBULK` 再 `EXIT`）；`--selftest` 用手寫的機器碼確認這個檢查抓得到提早結束、跳過等待等違規。
       估計（不是量測，待 RTX 5090 實測）：每個 token 約 130–160 次 `x_q*k_mv` 發射，前一個多半是穩定版核心
       （`add_rms`、rope、注意力、`silu_mul`），它們不提早觸發，只有完成後的記憶體排清與發射處理能和權重預取重疊，

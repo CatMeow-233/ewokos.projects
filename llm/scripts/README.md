@@ -853,11 +853,19 @@ sh llm/scripts/host/tests/test_sass_audit.sh                # 稽核腳本自己
 
 `host/pdl_sass_check.sh` 是同一類的小檢查，給 B1 轉接層的 `KUDA_B1_PDL=1`：把 `x_q4k_mv.cu`、`x_q6k_mv.cu` 各自編成 sm_120
 （或用 `--cubin` 讀現成的 `ops_x.cubin`、`--parse` 讀 `cuobjdump -sass` 的輸出），確認每個核心在第一個 `ACQBULK`
-（`griddepcontrol.wait`）沿控制流走：每一條沒有經過等待就走得到的路上，存取全域記憶體的只有 `LDGSTS`／`UBLKCP`，
-沒有 `EXIT`／`RET`（有條件的也算：沒等待就結束的 grid 會讓下一個核心提早開始），也沒有間接分支或呼叫。
+（`griddepcontrol.wait`）沿控制流走：每一條沒有經過等待就走得到的路上，存取全域記憶體的只有從全域到共享的非同步複製
+（`LDGSTS`、`UBLKCP.S.G`），沒有其他碰全域記憶體的指令（看名稱開頭：`LDG`、`STG`、泛用的 `LD`／`ST`、`ATOM`／`ATOMG`、
+`RED`／`REDG`、`SU`、`UTMA`、其他的 `UBLK`（包括寫回全域的 `UBLKCP.G.S`）、`CCTL`），
+沒有 `EXIT`／`RET`（有條件的也算：沒等待就結束的 grid 會讓下一個核心提早開始），也沒有間接分支或呼叫；
+而且這些複製的個數（靜態的指令數）要等於 `PDL_COPIES` 的預期值（預設 `x_q4k_mv=10 x_q6k_mv=14`：序幕複製兩個項目的權重，
+每個項目 ceil(wb／16／32) 輪）。機器碼分不出複製的來源是權重還是 x，所以是用個數擋：把 x 的複製（每個項目 2 個）移到等待之前，
+個數就變成 12 或 16 而不通過；個數不變而把權重複製換成 x 的複製，這個檢查看不出來。
 沒有 nvcc 或 cuobjdump 時印「略過」、結束碼 0；產物在 `llm/build/pdl_sass_check/`。不在閘門裡（閘門不需要 CUDA Toolkit）。
-`--selftest` 用手寫的小段機器碼測這個檢查本身（17 個情況，不需要 nvcc）。
-nvcc 13.5 的結果：兩個都通過，等待之前 `x_q4k_mv` 10 個、`x_q6k_mv` 14 個 `LDGSTS`（`sh llm/scripts/host/pdl_sass_check.sh`）。
+`--selftest` 用手寫的小段機器碼測這個檢查本身（27 個情況，不需要 nvcc）。
+nvcc 13.5 的結果：兩個都通過，等待之前 `x_q4k_mv` 10 個、`x_q6k_mv` 14 個 `LDGSTS`，和預期相同（`sh llm/scripts/host/pdl_sass_check.sh`）。
+在副本裡把 `xmv_prologue` 第一個 `xmv_copy_x` 移到等待之前再編，檢查回報 `x_q4k_mv` 12 個、不通過；
+一個在等待之前做 `atomicAdd` 與 `cp.async.bulk.global.shared::cta` 的小核心（`REDG`、`UBLKCP.G.S`）也不通過。
+上一版的檢查只比對完整的指令名稱、也不比個數，這兩個都回報通過。
 上一版的兩個核心在 N＝0 時沒有等待就 `EXIT`，上一版的檢查只看分支、沒看 `EXIT`，所以沒抓到；現在的檢查對那份機器碼回報不通過。
 改了 `x_mv_ring.h` 的序幕或轉接層的允許清單（`kuda_cuda.c` 的 `g_pdl_names`，和腳本的 `PDL_KERNELS` 要相同）之後要重跑。
 
