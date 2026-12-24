@@ -44,6 +44,7 @@
 
 #include <pthread.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -157,18 +158,24 @@ static CUresult from_drv(int k)
  * by kuModuleUnload and kuCtxDestroy, so a reused handle value never
  * inherits the attribute (handles looked up before that lose it: safe).
  *
- * A driver that refuses the attribute (CUDA_ERROR_NOT_SUPPORTED) turns the
- * feature off until kuCtxDestroy, and the launch is retried without it.
- * KUDA_B1_PDL is read when a handle is looked up, not when it is launched.
+ * An attributed launch that fails is retried without the attribute.  If
+ * the plain launch succeeds, the attribute was the cause whatever the code
+ * (CUDA_ERROR_NOT_SUPPORTED, CUDA_ERROR_INVALID_VALUE, ...): the feature is
+ * off until kuCtxDestroy.  If the plain launch fails too, its error is
+ * returned and the feature stays on (the failure was not the attribute's).
+ * One line goes to stderr per context on the first launch that carries the
+ * attribute and on a refusal, so a timing run shows whether PDL engaged.
+ * KUDA_B1_PDL is read when a handle is looked up, not when it is launched;
+ * it is on only for the value 1.
  */
 #define KB_PDL_MAX 8
-#define KB_ERR_NOT_SUPPORTED 801
 
 static const char *const g_pdl_names[] = { "x_q4k_mv", "x_q6k_mv" };
 static const char *const g_pdl_writers[] = { "k3_prepack" };
 
 static pthread_mutex_t g_pdl_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_pdl_refused;           /* the driver refused the attribute */
+static int g_pdl_said;              /* the first attributed launch was reported */
 static int g_pdl_armed;
 static int g_pdl_n, g_pdl_wn;
 static void *g_pdl_fn[KB_PDL_MAX];
@@ -250,13 +257,33 @@ static int pdl_use(void *fn)
     return use;
 }
 
-static void pdl_refused(void)
+static void pdl_refused(int code)
 {
+    int say;
+
     pthread_mutex_lock(&g_pdl_lock);
+    say = !g_pdl_refused;
     g_pdl_refused = 1;
     g_pdl_n = 0;
     g_pdl_wn = 0;
     pthread_mutex_unlock(&g_pdl_lock);
+    if (say)
+        fprintf(stderr, "kuda_b1：KUDA_B1_PDL：驅動不接受 programmatic 屬性（錯誤碼 %d），"
+                        "這個 context 改用一般發射\n", code);
+}
+
+/* the first launch of a context that carried the attribute */
+static void pdl_used(void)
+{
+    int say;
+
+    pthread_mutex_lock(&g_pdl_lock);
+    say = !g_pdl_said;
+    g_pdl_said = 1;
+    pthread_mutex_unlock(&g_pdl_lock);
+    if (say)
+        fprintf(stderr, "kuda_b1：KUDA_B1_PDL：驅動接受 programmatic 屬性，"
+                        "x_q4k_mv／x_q6k_mv 以 programmatic dependent launch 發射\n");
 }
 
 /*
@@ -392,6 +419,7 @@ CUresult kuCtxDestroy_v2(CUcontext ctx)
     pdl_forget();
     pthread_mutex_lock(&g_pdl_lock);
     g_pdl_refused = 0;                   /* a new context asks the driver again */
+    g_pdl_said = 0;
     pthread_mutex_unlock(&g_pdl_lock);
     return from_drv(kb_ctx_release(dev));
 }
@@ -666,9 +694,20 @@ CUresult kuLaunchKernel(CUfunction f,
                               gridDimX, gridDimY, gridDimZ,
                               blockDimX, blockDimY, blockDimZ,
                               sharedMemBytes, kernelParams, extra);
-        if (k != KB_ERR_NOT_SUPPORTED)
-            return from_drv(k);
-        pdl_refused();          /* see the PDL note at the top: retry plainly */
+        int k2;
+
+        if (k == 0) {
+            pdl_used();
+            return KUDA_SUCCESS;
+        }
+        /* see the PDL note at the top: retry plainly */
+        k2 = kb_launch((void *)f,
+                       gridDimX, gridDimY, gridDimZ,
+                       blockDimX, blockDimY, blockDimZ,
+                       sharedMemBytes, kernelParams, extra);
+        if (k2 == 0)
+            pdl_refused(k);
+        return from_drv(k2);
     }
     return from_drv(kb_launch((void *)f,
                               gridDimX, gridDimY, gridDimZ,

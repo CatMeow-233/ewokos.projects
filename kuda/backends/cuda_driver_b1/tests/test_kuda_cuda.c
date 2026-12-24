@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "mock_cuda/mock_ctl.h"
 
@@ -790,6 +791,164 @@ static void test_pdl_allow_list(void)
     CHECK_OK(kuCtxDestroy(ctx), "kuCtxDestroy");
 }
 
+/* stderr of the shim goes to a temporary file while a test watches it */
+static FILE *err_file;
+static int err_saved = -1;
+
+static void err_capture(void)
+{
+    fflush(stderr);
+    err_file = tmpfile();
+    if (!err_file)
+        return;
+    err_saved = dup(2);
+    dup2(fileno(err_file), 2);
+}
+
+/* restores stderr; returns how many lines of the capture contain `what`
+ * (and copies the capture to stdout so the log shows it) */
+static int err_release(const char *what, const char *what2, int *n2)
+{
+    char line[512];
+    int n = 0;
+
+    *n2 = 0;
+    fflush(stderr);
+    if (err_saved >= 0) {
+        dup2(err_saved, 2);
+        close(err_saved);
+        err_saved = -1;
+    }
+    if (!err_file)
+        return -1;
+    rewind(err_file);
+    while (fgets(line, sizeof(line), err_file)) {
+        printf("    （stderr）%s", line);
+        if (strstr(line, what))
+            n++;
+        if (strstr(line, what2))
+            (*n2)++;
+    }
+    fclose(err_file);
+    err_file = NULL;
+    return n;
+}
+
+static void test_pdl_lifecycle(void)
+{
+    CUdevice dev = 0;
+    CUcontext ctx = NULL;
+    CUmodule mod = NULL, mod2 = NULL;
+    CUfunction f_q4 = NULL, f_old = NULL;
+    CUdeviceptr buf = 0;
+    uint32_t zero = 0;
+    int n = 0, used, refused;
+
+    printf("[9] KUDA_B1_PDL：把手表在 kuModuleUnload、kuCtxDestroy 清掉；拒絕與一般錯誤分開；stderr 各說一次\n");
+    mock_reset();
+    unsetenv("MOCK_CUDA_PDL_REFUSE");
+    setenv("KUDA_B1_PDL", "1", 1);
+    err_capture();
+    CHECK_OK(kuInit(0), "kuInit");
+    CHECK_OK(kuDeviceGet(&dev, 0), "kuDeviceGet");
+    CHECK_OK(kuCtxCreate(&ctx, 0, dev), "kuCtxCreate");
+    CHECK_OK(kuModuleLoad(&mod, module_path), "kuModuleLoad");
+    CHECK_OK(kuModuleLoad(&mod2, module_path), "第二個 kuModuleLoad");
+    CHECK_OK(kuModuleGetFunction(&f_q4, mod, "x_q4k_mv"), "取得 x_q4k_mv");
+    CHECK_OK(kuMemAlloc(&buf, sizeof(zero)), "kuMemAlloc");
+    CHECK_OK(kuMemcpyHtoD(buf, &zero, sizeof(zero)), "kuMemcpyHtoD");
+    CHECK(read_u32(buf) == 0, "讀回 0（同步點）");
+    n += launch1(f_q4, &buf);
+    n += launch1(f_q4, &buf);
+    CHECK(mock_launches_pdl() == 2, "同步點之後：x_q4k_mv 帶屬性");
+
+    /* (a) Unloading the module clears the tables, even with the switch on and
+     * no refusal: after the next sync the old handle launches plainly. */
+    CHECK_OK(kuModuleUnload(mod), "kuModuleUnload（第一個模組）");
+    CHECK(read_u32(buf) == (uint32_t)n, "讀回應等於發射次數（同步點）");
+    n += launch1(f_q4, &buf);
+    CHECK(mock_launches_pdl() == 2 && mock_last_launch_pdl() == 0,
+          "kuModuleUnload 之後，舊把手在同步點之後也不帶屬性");
+    CHECK_OK(kuModuleGetFunction(&f_q4, mod2, "x_q4k_mv"), "從第二個模組重新取得 x_q4k_mv");
+    CHECK(read_u32(buf) == (uint32_t)n, "讀回應等於發射次數（同步點）");
+    n += launch1(f_q4, &buf);
+    CHECK(mock_launches_pdl() == 3, "重新取得之後再帶屬性");
+
+    /* (b) A failure that is not the attribute's (the plain retry fails too)
+     * is returned and does not turn the feature off. */
+    mock_make_sticky_719();
+    CHECK(!launch1(f_q4, &buf), "context 失效時，帶屬性的發射回報錯誤");
+    mock_clear_sticky();
+    n += launch1(f_q4, &buf);
+    CHECK(mock_launches_pdl() == 4, "一般錯誤之後仍帶屬性（不當成驅動拒絕）");
+    CHECK(read_u32(buf) == (uint32_t)n, "讀回應等於發射次數");
+
+    /* (c) kuCtxDestroy clears the tables: in the next context a handle looked
+     * up in the old one launches plainly.  The module stays loaded here, so
+     * only kuCtxDestroy can clear them (kuModuleUnload would as well). */
+    f_old = f_q4;
+    CHECK_OK(kuMemFree(buf), "kuMemFree");
+    CHECK_OK(kuCtxDestroy(ctx), "kuCtxDestroy");
+    n = 0;
+    CHECK_OK(kuCtxCreate(&ctx, 0, dev), "第二個 kuCtxCreate");
+    CHECK_OK(kuModuleLoad(&mod, module_path), "kuModuleLoad");
+    CHECK_OK(kuMemAlloc(&buf, sizeof(zero)), "kuMemAlloc");
+    CHECK_OK(kuMemcpyHtoD(buf, &zero, sizeof(zero)), "kuMemcpyHtoD");
+    CHECK(read_u32(buf) == 0, "讀回 0（同步點）");
+    n += launch1(f_old, &buf);
+    CHECK(mock_launches_pdl() == 4 && mock_last_launch_pdl() == 0,
+          "kuCtxDestroy 之後，舊 context 的把手不帶屬性");
+    CHECK_OK(kuModuleGetFunction(&f_q4, mod, "x_q4k_mv"), "新 context 取得 x_q4k_mv");
+    CHECK(read_u32(buf) == (uint32_t)n, "讀回應等於發射次數（同步點）");
+    n += launch1(f_q4, &buf);
+    CHECK(mock_launches_pdl() == 5, "新 context 重新取得之後帶屬性");
+
+    /* (d) A refusal with a code other than 801: the launch still succeeds
+     * (plain), the feature stays off in this context ... */
+    setenv("MOCK_CUDA_PDL_REFUSE", "2", 1);
+    n += launch1(f_q4, &buf);
+    CHECK(mock_launches_pdl() == 5 && mock_last_launch_pdl() == 0,
+          "驅動以 CUDA_ERROR_INVALID_VALUE 拒絕屬性時：改用一般發射，而且要成功");
+    unsetenv("MOCK_CUDA_PDL_REFUSE");
+    CHECK(read_u32(buf) == (uint32_t)n, "讀回應等於發射次數（同步點）");
+    n += launch1(f_q4, &buf);
+    CHECK(mock_launches_pdl() == 5, "被拒絕過之後，同一個 context 不再嘗試");
+    CHECK(read_u32(buf) == (uint32_t)n, "讀回應等於發射次數");
+
+    /* ... and a new context asks the driver again. */
+    CHECK_OK(kuMemFree(buf), "kuMemFree");
+    CHECK_OK(kuModuleUnload(mod), "kuModuleUnload");
+    CHECK_OK(kuCtxDestroy(ctx), "kuCtxDestroy");
+    n = 0;
+    CHECK_OK(kuCtxCreate(&ctx, 0, dev), "第三個 kuCtxCreate");
+    CHECK_OK(kuModuleLoad(&mod, module_path), "kuModuleLoad");
+    CHECK_OK(kuModuleGetFunction(&f_q4, mod, "x_q4k_mv"), "取得 x_q4k_mv");
+    CHECK_OK(kuMemAlloc(&buf, sizeof(zero)), "kuMemAlloc");
+    CHECK_OK(kuMemcpyHtoD(buf, &zero, sizeof(zero)), "kuMemcpyHtoD");
+    CHECK(read_u32(buf) == 0, "讀回 0（同步點）");
+    n += launch1(f_q4, &buf);
+    CHECK(mock_launches_pdl() == 6, "拒絕之後 kuCtxDestroy，新 context 再試屬性");
+
+    /* (e) KUDA_B1_PDL=0 is off: only the value 1 turns it on. */
+    setenv("KUDA_B1_PDL", "0", 1);
+    CHECK_OK(kuModuleUnload(mod), "kuModuleUnload");
+    CHECK_OK(kuModuleLoad(&mod, module_path), "kuModuleLoad");
+    CHECK_OK(kuModuleGetFunction(&f_q4, mod, "x_q4k_mv"), "KUDA_B1_PDL=0 時取得 x_q4k_mv");
+    CHECK(read_u32(buf) == (uint32_t)n, "讀回應等於發射次數（同步點）");
+    n += launch1(f_q4, &buf);
+    CHECK(mock_launches_pdl() == 6 && mock_last_launch_pdl() == 0, "KUDA_B1_PDL=0：不帶屬性");
+    CHECK(read_u32(buf) == (uint32_t)n, "讀回應等於發射次數");
+    CHECK(mock_launches_other() == 0, "所有發射都在預設 stream");
+    CHECK_OK(kuMemFree(buf), "kuMemFree");
+    (void)kuModuleUnload(mod);
+    CHECK_OK(kuCtxDestroy(ctx), "kuCtxDestroy");
+    unsetenv("KUDA_B1_PDL");
+
+    used = err_release("驅動接受 programmatic 屬性", "驅動不接受 programmatic 屬性（錯誤碼 1）", &refused);
+    CHECK(used == 3, "stderr：每個實際用到屬性的 context 各印一次「驅動接受」（共 3 次）");
+    CHECK(refused == 1, "stderr：拒絕只印一次「驅動不接受」，並寫出驅動的錯誤碼 1");
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -808,6 +967,7 @@ int main(int argc, char **argv)
     test_sync_attr_occupancy();
     test_sticky_launch_failure();
     test_pdl_allow_list();
+    test_pdl_lifecycle();
 
     printf("共 %d 項檢查，失敗 %d 項\n", checks, failures);
     return failures ? 1 : 0;

@@ -14,7 +14,8 @@
 #   4. 反向驗證：故意拿掉綁定、故意把發射排到別條 stream、故意讓 kuCtxSynchronize 不等驅動、
 #      故意把驅動的 719 原樣交給引擎、
 #      故意轉交錯的函式屬性或區塊大小、故意讓 programmatic 屬性（KUDA_B1_PDL=1）
-#      不看允許清單或不等同步點，測試必須失敗
+#      不看允許清單、不等同步點、卸載模組或銷毀 context 時不清把手表、拒絕延續到新 context、
+#      KUDA_B1_PDL=0 也開啟、一般錯誤當成拒絕或只把 801 當成拒絕，測試必須失敗
 #   5. llm.c 的開關：模擬建置不變；真顯卡建置走 GPU 分支
 #   6. 用真的建置腳本 build_linux_5090.sh 對假驅動連結出 llm 與 llm_server
 #   7. build_cubins_sm120.sh 在各種情況下的摘要與結束碼（用假的 nvcc），
@@ -327,6 +328,25 @@ mut_shim g 's|if (g_pdl_fn\[i\] == fn)|if (1)|' \
 # weights may still be written by k3_prepack).
 mut_shim h 's|if (g_pdl_armed)|if (1)|' \
     "programmatic 屬性不等同步點就啟用時，測試會失敗"
+# (i)/(j) The handle tables survive kuModuleUnload / kuCtxDestroy, so a
+# reused handle value could inherit the attribute.
+mut_shim i '/^CUresult kuModuleUnload/,/^}/s|    pdl_forget();||' \
+    "kuModuleUnload 不清把手表時，測試會失敗"
+mut_shim j '/^CUresult kuCtxDestroy_v2/,/^}/s|    pdl_forget();||' \
+    "kuCtxDestroy 不清把手表時，測試會失敗"
+# (k) A refusal lasts beyond kuCtxDestroy.
+mut_shim k 's|    g_pdl_refused = 0;                   /\* a new context asks the driver again \*/||' \
+    "驅動拒絕過屬性之後，新的 context 不再嘗試時，測試會失敗"
+# (l) Any value of KUDA_B1_PDL (also 0) turns it on.
+mut_shim l 's|return v != NULL && strcmp(v, "1") == 0;|return v != NULL;|' \
+    "KUDA_B1_PDL=0 也當成開啟時，測試會失敗"
+# (m) Every failed attributed launch counts as a refusal, also when the plain
+# retry fails too (the error was not the attribute's).
+mut_shim m 's|        if (k2 == 0)|        if (1)|' \
+    "一般的發射錯誤也當成驅動拒絕屬性時，測試會失敗"
+# (n) Only 801 counts as a refusal; other codes go to the engine.
+mut_shim n 's|        if (k2 == 0)|        if (k == 801 \&\& k2 == 0)|' \
+    "只把 801 當成拒絕（其他錯誤碼交給引擎）時，測試會失敗"
 
 echo
 echo "[5] llm.c 的建置開關"

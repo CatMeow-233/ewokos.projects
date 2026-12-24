@@ -199,6 +199,14 @@ void mock_make_sticky_719(void)
     pthread_mutex_unlock(&lock);
 }
 
+void mock_clear_sticky(void)
+{
+    pthread_mutex_lock(&lock);
+    if (primary)
+        primary->sticky = 0;
+    pthread_mutex_unlock(&lock);
+}
+
 /* Exit report for smoke runs: printed only when the no-op was launched and
  * permissive mode is still on at exit (the unit test switches it off again,
  * so its own output stays unchanged). */
@@ -708,6 +716,8 @@ CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f,
     }
     if (pdl && refuse != NULL && strcmp(refuse, "1") == 0)
         return CUDA_ERROR_NOT_SUPPORTED;
+    if (pdl && refuse != NULL && strcmp(refuse, "2") == 0)
+        return CUDA_ERROR_INVALID_VALUE;
     return launch_any(f, config->gridDimX, config->gridDimY, config->gridDimZ,
                       config->blockDimX, config->blockDimY, config->blockDimZ,
                       config->sharedMemBytes, config->hStream, kernelParams, extra, pdl);

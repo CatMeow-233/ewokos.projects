@@ -58,9 +58,14 @@ void mock_make_sticky_719(void);
  * CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION = 1, and whether the
  * most recent accepted launch (either entry point) carried it.  The kernels
  * "x_q4k_mv", "x_q6k_mv", "x_attn_split" and "k3_prepack" are distinct
- * handles that run the inc_u32 body.  MOCK_CUDA_PDL_REFUSE=1 makes
- * cuLaunchKernelEx return CUDA_ERROR_NOT_SUPPORTED (801). */
+ * handles that run the inc_u32 body.  MOCK_CUDA_PDL_REFUSE=1 makes an
+ * attributed cuLaunchKernelEx return CUDA_ERROR_NOT_SUPPORTED (801),
+ * MOCK_CUDA_PDL_REFUSE=2 makes it return CUDA_ERROR_INVALID_VALUE (1). */
 int mock_launches_pdl(void);
 int mock_last_launch_pdl(void);
+
+/* Undo mock_make_sticky_719 on the current primary context (unit test only:
+ * the official driver has no way back from 719). */
+void mock_clear_sticky(void);
 
 #endif /* MOCK_CTL_H */
