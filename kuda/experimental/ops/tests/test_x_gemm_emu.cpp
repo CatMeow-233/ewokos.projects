@@ -23,7 +23,10 @@
  * each must be caught: B of the wrong column of the pair (Q4_K) or of the
  * next column (Q6_K), the step of the pair's first column used for both,
  * no zero fill of the digit slot in x_xquant (uninitialised shared read),
- * no wait on the weight stage, no __syncwarp before the refill.
+ * no wait on the weight stage, no __syncwarp before the refill, and for the
+ * Q6_K zero-point terms that x_xquant stores in place of x_q6k_mv's bias
+ * MMA: the terms left out, the two columns of a pair swapped in x_xquant,
+ * the term of the neighbouring sub-block read in x_q6k_gemm.
  *
  * Compiled by kuda/experimental/emu/emu_build.sh (C++17, -ffp-contract=off,
  * -DKUDA_EMU).
@@ -312,6 +315,9 @@ int main(int argc, char **argv)
         { 7, KQ4, "Q4_K：不等權重階段複製完成" },
         { 8, KQ4, "Q4_K：重新填入階段之前沒有 __syncwarp" },
         { 8, KQ6, "Q6_K：重新填入階段之前沒有 __syncwarp" },
+        { 11, KQ6, "Q6_K：漏掉零點項（-32 乘以數位和）" },
+        { 24, KQ6, "x_xquant：零點項一對裡的兩欄對調" },
+        { 25, KQ6, "Q6_K：讀成相鄰子區塊的零點項" },
     };
     for (size_t i = 0; i < sizeof(muts) / sizeof(muts[0]); i++) {
         Case c = {muts[i].kern, 9, 72, 2048, 1, 2};   /* several items per warp: refills happen */

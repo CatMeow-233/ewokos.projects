@@ -10,7 +10,7 @@
  * x holds T columns of K floats, y T columns of N floats (column t at
  * x + t * K, y + t * N).  dig holds the digit slots of x written by
  * x_xquant.cu for the same x, T and K (the GPU body reads only dig; the C
- * twin reads only x).  K is a multiple of 256, W and dig 16-byte aligned,
+ * twin computes from x and checks the tags of dig).  K is a multiple of 256, W and dig 16-byte aligned,
  * ks = 1, 2 or 4 warps per 16-row group (split-K), as in x_q4k_mv.
  *
  * Launch: 1-D grid (any size; units are taken grid-stride), block 128 (the
@@ -35,7 +35,8 @@
  * those of x_q4k_mv: each MMA still covers one 32-wide sub-block.
  *
  * C twin (sim): x_q4k_mv's C twin (the scalar order of the stable twin),
- * once per column.
+ * once per column; a column whose digit slots do not carry x_xquant's
+ * check tag for that x column is NaN (x_mv_ring.h, sim twins).
  */
 #include "x_common.h"
 #ifdef KUDA_SIM
@@ -53,12 +54,16 @@ extern "C" {
 __global__ void x_q4k_gemm(const uint8_t *W, const float *x, const uint8_t *dig, float *y,
                            int T, int N, int K, int ks)
 {
-    (void)dig;
     if (blockIdx.x != 0 || blockIdx.y != 0 || threadIdx.x != 0)
         return;
-    for (int t = 0; t < T; t++)
-        x_q4k_mv(W, y + (size_t)t * (N > 0 ? N : 0), N, NULL, NULL, 0, NULL, NULL, 0,
-                 x + (size_t)t * (K > 0 ? K : 0), K, ks, 0, NULL, 0);
+    for (int t = 0; t < T; t++) {
+        float *yt = y + (size_t)t * (N > 0 ? N : 0);
+        x_q4k_mv(W, yt, N, NULL, NULL, 0, NULL, NULL, 0, x + (size_t)t * (K > 0 ? K : 0), K, ks,
+                 0, NULL, 0);
+        if (!xgm_sim_col_ok(dig, x, t, K))
+            for (int i = 0; i < N; i++)
+                yt[i] = NAN;
+    }
 }
 #else /* GPU body */
 

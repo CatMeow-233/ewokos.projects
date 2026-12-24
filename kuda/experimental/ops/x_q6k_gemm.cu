@@ -18,15 +18,20 @@
  * already fills all 8 MMA columns with one x (two scale groups x four
  * digits), so the columns of x are not paired here: per item the lane
  * builds the A fragments of the 8 slots (6-bit codes), their int8 scales
- * and d once, and runs x_q6k_mv's per-item arithmetic (bias MMA, main MMA,
- * integer sums, float epilogue) for each of the XGM_TB columns of the unit
- * with that column's B and step.  The lane sums and the split combine are
- * x_q6k_mv's, so every column is bit for bit x_q6k_mv's result for that x
- * column at the same ks (tests/test_x_gemm_emu.cpp); the overflow bounds
- * are x_q6k_mv's.
+ * and d once, and runs x_q6k_mv's per-item arithmetic (main MMA, integer
+ * sums, float epilogue) for each of the XGM_TB columns of the unit with
+ * that column's B and step.  x_q6k_mv's bias MMA (-32 A against B) is not
+ * run: its result, -32 times the column sums of B, depends on the digits
+ * only, so x_xquant stores it once per slot (XGM_ZB, x_mv_ring.h) and the
+ * lane loads it as the main MMA's accumulator, the same integers: 8 MMAs
+ * per column and item instead of 16.  The lane sums and the split combine
+ * are x_q6k_mv's, so every column is bit for bit x_q6k_mv's result for
+ * that x column at the same ks (tests/test_x_gemm_emu.cpp); the overflow
+ * bounds are x_q6k_mv's.
  *
  * C twin (sim): x_q6k_mv's C twin (the scalar order of the stable twin),
- * once per column.
+ * once per column; a column whose digit slots do not carry x_xquant's
+ * check tag for that x column is NaN (x_mv_ring.h, sim twins).
  */
 #include "x_common.h"
 #ifdef KUDA_SIM
@@ -44,12 +49,16 @@ extern "C" {
 __global__ void x_q6k_gemm(const uint8_t *W, const float *x, const uint8_t *dig, float *y,
                            int T, int N, int K, int ks)
 {
-    (void)dig;
     if (blockIdx.x != 0 || blockIdx.y != 0 || threadIdx.x != 0)
         return;
-    for (int t = 0; t < T; t++)
-        x_q6k_mv(W, y + (size_t)t * (N > 0 ? N : 0), N, NULL, NULL, 0, NULL, NULL, 0,
-                 x + (size_t)t * (K > 0 ? K : 0), K, ks, 0, NULL, 0);
+    for (int t = 0; t < T; t++) {
+        float *yt = y + (size_t)t * (N > 0 ? N : 0);
+        x_q6k_mv(W, yt, N, NULL, NULL, 0, NULL, NULL, 0, x + (size_t)t * (K > 0 ? K : 0), K, ks,
+                 0, NULL, 0);
+        if (!xgm_sim_col_ok(dig, x, t, K))
+            for (int i = 0; i < N; i++)
+                yt[i] = NAN;
+    }
 }
 #else /* GPU body */
 
@@ -86,8 +95,6 @@ x_q6k_gemm(const uint8_t *__restrict__ W, const float *__restrict__ x,
     const int bofs = ((g & 3) * 4 + t) * XMV_DROW;
     const int she = 24 - 8 * gsel, sho = 8 - 8 * gsel;
     const float pw = (t & 1) ? 65536.0f : 1.0f;
-    const int z4[4] = { 0, 0, 0, 0 };
-    const uint32_t m32[4] = { 0xe0e0e0e0u, 0xe0e0e0e0u, 0xe0e0e0e0u, 0xe0e0e0e0u };
     const int nb = S.nb;
     int ci = 0, pc = 0;
     for (int u = (int)blockIdx.x; u < U.units; u += (int)gridDim.x) {
@@ -172,6 +179,10 @@ x_q6k_gemm(const uint8_t *__restrict__ W, const float *__restrict__ x,
                         bq[i] = make_uint4(0u, 0u, 0u, 0u);
                 }
                 float h = x_ldg((const float *)slot + XMV_STEP);
+                /* zero-point terms of columns 2t, 2t + 1, sub-blocks 0..7 */
+                const uint4 zq0 = x_ldg((const uint4 *)slot + (XGM_ZB(t, 0) >> 2));
+                const uint4 zq1 = x_ldg((const uint4 *)slot + (XGM_ZB(t, 4) >> 2));
+                const unsigned zw[8] = { zq0.x, zq0.y, zq0.z, zq0.w, zq1.x, zq1.y, zq1.z, zq1.w };
                 int lo0 = 0, hi0 = 0, lo1 = 0, hi1 = 0;
 #pragma unroll
                 for (int sig = 0; sig < 8; sig++) {
@@ -181,7 +192,10 @@ x_q6k_gemm(const uint8_t *__restrict__ W, const float *__restrict__ x,
                     if (X_MV_MUT(11)) {
                         zb[0] = zb[1] = zb[2] = zb[3] = 0;
                     } else {
-                        x_mma_s8s8_16832(zb, m32, b, z4);
+                        /* int16 sums times 32: rows g and g + 8 alike */
+                        const unsigned zs = zw[X_MV_MUT(25) ? sig ^ 1 : sig];
+                        zb[0] = zb[2] = (int)(zs << 16) >> 11;
+                        zb[1] = zb[3] = (int)(zs & 0xffff0000u) >> 11;
                     }
                     x_mma_u8s8_16832(c, a[sig], b, zb);
                     lo0 += s0[sig] * c[0];

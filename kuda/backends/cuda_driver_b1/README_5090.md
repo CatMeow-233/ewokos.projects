@@ -268,7 +268,7 @@ LLM_ENGINE=ext KUDA_CUDA_IMPL=rust OUT_DIR="$(pwd)/llm/build/linux_5090_ext_rs" 
 | `x_attn_split` 取代 `attention_decode_gqa3`、`_gqa3_hd64`、`_gqa2` | `LLM_EXT_X_ATTN=0\|1` | 關 | 開 | 不逐位元相同（加總順序與 exp 不同）；`xattn` 端對端測試要求 logits 在 1e-4·max\|logit\| 內、貪婪 token 相同 |
 | `x_q4k_mv`、`x_q6k_mv` 取代封裝排列的 GEMV（`q4k_gemvr`、`q6k_gemvr`、`q4k_gemv3r`、`q6k_gemv3r`、`q4q6k_gemv3r`） | `LLM_EXT_X_MV=0\|1` | 關 | 開 | 不逐位元相同（x 的定點捨入與加總順序不同）；`xmv` 端對端測試要求 1e-5·max\|logit\|、貪婪 token 相同 |
 | `x_argmax` 取代 `argmax_f32` | `LLM_EXT_X_ARGMAX=0\|1` | 關 | 開 | **逐位元相同**（同樣的規則：最大值的最小索引） |
-| `x_xquant` 加 `x_q4k_gemm`、`x_q6k_gemm` 填進穩定版模組沒有的多欄槽位 `q4k_gemm`、`q6k_gemm`（prefill 一次讀權重算多欄） | `LLM_EXT_X_GEMM=0\|1` | 關 | **關**：穩定版模組沒有這兩個核心、發射失敗時沒有退路，只有 `LLM_EXT_X_GEMM=1` 或 `LLM_EXT_SUBST` 打開 | 每一欄和 `x_q4k_mv`／`x_q6k_mv` 在同一個 ks 下逐位元相同（模擬器上的 GPU 本體）；和穩定版不逐位元相同；兩個槽位都有核心時引擎把 prefill 的欄數上限從 8 提高到 128（`n_embd` 大於 512、不是 gemma4），分段方式跟著變；`xgemm` 端對端測試要求 1e-5·max\|logit\|、貪婪 token 相同 |
+| `x_xquant` 加 `x_q4k_gemm`、`x_q6k_gemm` 填進穩定版模組沒有的多欄槽位 `q4k_gemm`、`q6k_gemm`（prefill 一次讀權重算多欄） | `LLM_EXT_X_GEMM=0\|1` | 關 | **關**：穩定版模組沒有這兩個核心、發射失敗時沒有退路，只有 `LLM_EXT_X_GEMM=1` 或 `LLM_EXT_SUBST` 打開 | 每一欄和 `x_q4k_mv`／`x_q6k_mv` 在同一個 ks 下逐位元相同（模擬器上的 GPU 本體）；和穩定版不逐位元相同；兩個槽位都有核心時引擎把 prefill 的欄數上限從 8 提高到 128（`n_embd` 大於 512、不是 gemma4），分段方式跟著變；T＝2、3 的發射改跑穩定版 `q4k_gemv2r`／`q4k_gemvc3r`、`q6k_gemv2r`／`q6k_gemvc3r`（`LLM_EXT_X_GEMM_SMALL=1` 改走多欄核心）；`xgemm` 端對端測試要求 1e-5·max\|logit\|、貪婪 token 相同 |
 | 取代清單整份 | `LLM_EXT_SUBST=名稱=實驗核心,...`（有設就是整份清單，`LLM_EXT_X_*` 被忽略並列在「拒絕」裡；空字串或 `0`＝不取代） | — | — | 同上面各列 |
 | 推測解碼 | `LLM_EXT_SPEC=1`（要配合設定檔 `sm120`） | 關 | **關**：`LLM_X5090` 永遠不打開會改變演算法的東西 | 輸出會變 |
 
@@ -329,7 +329,7 @@ Rust 轉接層的測試另外用實驗版引擎跑 graph 模式（掛鉤看得�
    4. `LLM_EXT_X_MV=1`；
    5. `LLM_EXT_X_ATTN=1`；
    6. `LLM_EXT_X_GEMM=1`（prefill；`LLM_X5090=1` 不會打開它）。看三件事：發射統計裡 `q4k_gemm`／`q6k_gemm` 那幾列的
-      第二欄是 `x_q4k_gemm`／`x_q6k_gemm`，每一次前面有一次 `x_xquant`，記錄裡的 T 最大是 128（512 個 token 的提示＝4 次）；
+      第二欄是 `x_q4k_gemm`／`x_q6k_gemm`，T 至少 4 的每一次前面有一次 `x_xquant`（T＝2、3 改跑穩定版 `*_gemv2r`／`*_gemvc3r`），記錄裡的 T 最大是 128（512 個 token 的提示＝4 次）；
       512 個 token 的提示開與不開的 prefill 時間（`LLM_PHASE=1` 的 `prefill`）；`ncu` 看 `x_q4k_gemm` 的張量核心使用率與
       DRAM 讀取量（權重應該大約每 128 欄讀一次）：
 
@@ -341,9 +341,24 @@ Rust 轉接層的測試另外用實驗版引擎跑 graph 模式（掛鉤看得�
       LLM_EXT_X_GEMM=1 LLM_EXT_CENSUS=1 $X/llm --gen-ids <模型.gguf> $P 1 --cubin $C | grep -E 'gemm|xquant'
       ```
 
-      估計（不是量測）：8B Q4_K_M 的 512 個 token 的 prefill 從約 330–620 ms 降到約 130–230 ms；權重的 DRAM 讀取從 64 次
-      降到 4 次。估計的前提（mma.sync 的張量核心效率 0.21–0.45、L2 留住一個權重區塊、每欄的整數收尾）都沒量過；
-      `T > 1` 時注意力仍然一列一列發射（`attention_decode_gqa_rows` 的退路），可能成為下一個瓶頸。全部待 RTX 5090 實測。
+      估計（不是量測，全部待 RTX 5090 實測）：權重的 DRAM 讀取從 64 次降到 4 次。張量核心的工作要分權重型別算：
+      每個有用的乘加，`x_q4k_gemm` 做 4 個 m16n8k32 乘加（8 欄 32 個 IMMA），`x_q6k_gemm` 做 8 個（8 欄 64 個 IMMA；
+      零點項由 `x_xquant` 先算好，以前每欄多一次 s8.s8 MMA，是 16 個、128 個 IMMA）。8B Q4_K_M 約 5.97e9 個 Q4_K
+      參數、1.0e9 個 Q6_K 參數（輸出頭與一半層的 `ffn_down`／`attn_v`），512 個 token 是
+      (5.97e9·4 + 1.0e9·8)·2·512 ≈ 3.3e13 次整數運算；以 838 TOPS 的 0.21–0.45 計，線性層約 87–185 ms
+      （以前的版本約 109–233 ms；更早的估計 76–163 ms 把 Q6_K 也當成 4 個，是錯的）。其餘部分沿用原來的估計（約 55–65 ms），
+      整個 prefill 約 140–250 ms，穩定版約 330–620 ms。逐型別和穩定版每 8 欄讀一次權重的路徑（`q4k_gemvc8r`／`q6k_gemvc8r`，
+      理想上受 DRAM 限制，1.79 TB/s≈每個 SM 每時脈 4.4 位元組）比較，每個 16×256 的權重項目算 8 欄：Q4_K 穩定版約 526 時脈、
+      `x_q4k_gemm` 約 284–610；Q6_K 穩定版約 767、`x_q6k_gemm` 約 569–1219（以前的版本 1138–2438）。所以 **Q6_K 層可能比
+      穩定版慢**，要在卡上逐型別量（`ncu` 比較 `x_q6k_gemm` 與 `q6k_gemvc8r`、`x_q4k_gemm` 與 `q4k_gemvc8r`）。
+      nvcc 13.5 的 sm_120 機器碼裡，一個項目的迴圈 `x_q4k_gemm` 618 個指令、`x_q6k_gemm` 1311 個（以前 1007 個加 128 個
+      IMMA）：每個排程器每時脈發一個指令、每個 IMMA 約佔張量核心 16 時脈時，兩個核心都是受指令發射限制（Q6_K 從約 2048
+      降到約 1311 時脈），這也是估計。沒算進去的：數位從 L2 到 SM 的流量（Q6_K 每個 warp 每個項目約 8 KB 的 B 片段加 1 KB 的
+      零點項，同一個 CTA 的 4 個 warp 讀同一欄、可能在 L1 命中）、L2 是否留住一個權重區塊、每欄的整數收尾。
+      `T > 1` 時注意力仍然一列一列發射（`attention_decode_gqa_rows` 的退路），可能成為下一個瓶頸。
+      T＝2、3（推測解碼的驗證步、提示最後幾欄）不交給多欄核心：轉接函式改跑穩定版 `q4k_gemv2r`／`q4k_gemvc3r`、
+      `q6k_gemv2r`／`q6k_gemvc3r`（多欄核心一個單位一律算 8 欄，T＝2 時 3/4 白做；解碼也保持穩定版的數值）。要比較時設
+      `LLM_EXT_X_GEMM_SMALL=1` 讓它們也走多欄核心，量推測解碼的驗證步時間與接受率（待 RTX 5090 實測）。
    第 4、5、6 項的 token 和穩定版不同時，先看差在 logits 很接近的位置（`llm_x ce --check` 與 `xmv`／`xattn` 的容許值），
    再決定是不是錯。哪一項變慢就把它的變數設成 `0`，其他照開。
 4. 全部一起：`LLM_X5090=1`，再跑一次第 3 步的三件事，以及 `llm_server`（加 `LLM_X5090=1`）的服務測試。
@@ -355,6 +370,8 @@ Rust 轉接層的測試另外用實驗版引擎跑 graph 模式（掛鉤看得�
 | 各部分的 token 一致與每秒 token 數 | A/B 第 3 步 | 待 RTX 5090 實測 |
 | `LLM_X5090=1` 全開 | A/B 第 4 步 | 待 RTX 5090 實測 |
 | `LLM_EXT_X_GEMM=1`：512 個 token 的 prefill 時間、發射統計的 T＝128、`x_q4k_gemm` 的張量核心使用率 | A/B 第 3 步第 6 項 | 待 RTX 5090 實測 |
+| `x_q4k_gemm` 對 `q4k_gemvc8r`、`x_q6k_gemm` 對 `q6k_gemvc8r`：每個權重型別各自快還是慢（估計 Q6_K 可能比較慢） | A/B 第 3 步第 6 項（`ncu`） | 待 RTX 5090 實測 |
+| `LLM_EXT_X_GEMM_SMALL=1`：推測解碼驗證步（T＝2、3）的時間與接受率 | A/B 第 3 步第 6 項 | 待 RTX 5090 實測 |
 
 **主機上量到的取樣成本（不是顯卡的結果）。** 在這台主機（4 個 CPU，和別的工作共用）上，以 C 轉接層連結
 `llm/experimental/rust/kuda-cuda/tests/fake/null_cuda.c` 的空驅動（核心什麼都不做），合成的 32 層模型

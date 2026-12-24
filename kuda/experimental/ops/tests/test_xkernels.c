@@ -1392,7 +1392,11 @@ static void test_mv_argmax(void)
 
 /* x_q4k_gemm / x_q6k_gemm twins: column t equals the stable packed twin
  * (q4k_gemvr / q6k_gemvr) on column t of x, bitwise; nothing written past
- * T * N; T = 0 or N = 0 writes nothing.  x_xquant's twin writes nothing. */
+ * T * N; T = 0 or N = 0 writes nothing.  x_xquant's twin writes only the
+ * check tags (step at word 56, hash at word 0 of each slot); without them
+ * (x_xquant launched for T - 1 columns, or with a grid of one block and
+ * 64 threads, which leaves the items of warps 2 and 3 out) the columns
+ * whose slots lack the tag are NaN. */
 static void test_gemm_case(int q6, int T, int N, int K)
 {
     const char *xn = q6 ? "x_q6k_gemm" : "x_q4k_gemm", *sn = q6 ? "q6k_gemvr" : "q4k_gemvr";
@@ -1422,9 +1426,45 @@ static void test_gemm_case(int q6, int T, int N, int K)
     void *p[] = { &dW, &dx, &ddig, &dy, &T, &N, &K, &ks };
     CK(kuLaunchKernel(xfn(xn), 3, 1, 1, 128, 1, 1, 0, g_st, p, NULL));
     int guard = down_guarded(y, dy, ny), same = 1;
+    /* only words 0 and 56 of each slot changed */
     uint8_t *dg2 = (uint8_t *)xmalloc(ndig + 16);
     down(dg2, ddig, ndig + 16);
-    int untouched = memcmp(dg, dg2, ndig + 16) == 0;
+    int untouched = 1;
+    for (size_t i = 0; i < ndig + 16; i++) {
+        size_t w = (i % 1280) / 4;
+        if (i >= ndig || (w != 0 && w != 56))
+            untouched &= dg[i] == dg2[i];
+    }
+    /* the tags missing: x_xquant for T - 1 columns, then a 64-thread
+     * block (warps 2 and 3 absent) */
+    int nan_ok = 1;
+    if (T > 0 && N > 0) {
+        for (int v = 0; v < 2; v++) {
+            CUdeviceptr dd = dup_h(dg, ndig + 16);
+            int Tq = v == 0 ? T - 1 : T;
+            void *pq2[] = { &dx, &dd, &Tq, &K };
+            CK(kuLaunchKernel(xfn("x_xquant"), 1, 1, 1, v == 0 ? 128 : 64, 1, 1, 0, g_st, pq2,
+                              NULL));
+            float *y2 = (float *)xmalloc((ny + 1) * 4);
+            CUdeviceptr dy2 = dalloc((ny + 1) * 4);
+            void *p2[] = { &dW, &dx, &dd, &dy2, &T, &N, &K, &ks };
+            CK(kuLaunchKernel(xfn(xn), 3, 1, 1, 128, 1, 1, 0, g_st, p2, NULL));
+            down(y2, dy2, ny * 4);
+            for (int t = 0; t < T; t++) {
+                /* v 1: items it = 4 b' + w of warps w = 2, 3 are missing */
+                int miss = v == 0 ? t == T - 1 : 0;
+                for (int b = 0; v == 1 && b < nb; b++) {
+                    long long it = (long long)t * nb + b;
+                    miss |= (it & 3) >= 2;
+                }
+                for (int i = 0; i < N; i++) {
+                    float a = y2[(size_t)t * N + i];
+                    nan_ok &= miss ? isnan(a) : fbits(a) == fbits(y[(size_t)t * N + i]);
+                }
+            }
+            free(y2);
+        }
+    }
     CUfunction fs;
     CK(kuModuleGetFunction(&fs, g_core, sn));
     CUdeviceptr ds = dalloc(((size_t)N + 1) * 4);
@@ -1437,9 +1477,9 @@ static void test_gemm_case(int q6, int T, int N, int K)
         for (int i = 0; i < N; i++)
             same &= fbits(y[(size_t)t * N + i]) == fbits(ys[i]);
     }
-    report(same && guard && untouched,
+    report(same && guard && untouched && nan_ok,
            "%s T=%d N=%d K=%d: column t == stable %s twin on x column t bitwise, nothing "
-           "written past T*N, x_xquant twin leaves the digits alone",
+           "written past T*N, x_xquant twin writes only the tags, columns without them NaN",
            xn, T, N, K, sn);
     free(W);
     free(x);

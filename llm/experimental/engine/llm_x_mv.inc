@@ -397,6 +397,17 @@ static int llmx_argmax_adapter(llm_ext_launch *L)
  * kuda/experimental/ops/tests/test_x_gemm_emu.cpp); on the sim the twins
  * run the stable twins' order per column.
  *
+ * T = 2 and T = 3 (the verify steps of speculative decoding, and the
+ * last few columns of a prompt) run the stable packed kernel that w_gemvN
+ * picks without the slot (q4k_gemv2r / q4k_gemvc3r, q6k_gemv2r /
+ * q6k_gemvc3r; the stable handle also when one is substituted), launched
+ * by the adapter with w_gemvN's geometry, and the hook gets an empty
+ * launch: the multi-column kernels always compute XGM_TB = 8 columns per
+ * unit, so they would waste 3/4 (5/8) of the work there, and decode keeps
+ * the numerics of the stable path.  LLM_EXT_X_GEMM_SMALL=1 hands those
+ * launches to the multi-column kernels as well (for the A/B on the card;
+ * 待 RTX 5090 實測).
+ *
  * A launch the kernels cannot take (K not a positive multiple of 256, W or
  * x not 16-byte aligned, no x_xquant in the module) runs the
  * stable packed GEMV (q4k_gemvr / q6k_gemvr, the stable handle also when
@@ -423,6 +434,7 @@ static struct {
 static CUfunction llmx_gm_quant;      /* x_xquant of this load */
 static unsigned llmx_gm_gen;
 static int llmx_gm_occ[3];            /* x_q4k_gemm, x_q6k_gemm, x_xquant */
+static int llmx_gm_small_on;          /* LLM_EXT_X_GEMM_SMALL=1 of this load */
 
 static int llmx_gm_slots(CUfunction f, int kind)
 {
@@ -430,6 +442,7 @@ static int llmx_gm_slots(CUfunction f, int kind)
         llmx_gm_gen = llmx_load_gen;
         llmx_gm_occ[0] = llmx_gm_occ[1] = llmx_gm_occ[2] = 0;
         llmx_gm_quant = NULL;
+        llmx_gm_small_on = llmx_env01("LLM_EXT_X_GEMM_SMALL") == 1;
         if (llmx_xmod && (kuModuleGetFunction(&llmx_gm_quant, llmx_xmod, "x_xquant") !=
                               KUDA_SUCCESS))
             llmx_gm_quant = NULL;
@@ -524,6 +537,39 @@ static int llmx_gemm_percol(int kind, CUdeviceptr W, CUdeviceptr x, CUdeviceptr 
     return 0;
 }
 
+/* T = 2 or 3: the stable packed kernel llm.c w_gemvN would pick without
+ * the slot (q4k_gemv2r / q4k_gemvc3r, q6k_gemv2r / q6k_gemvc3r), launched
+ * with w_gemvN's geometry.  0 done, 1 not handled here, -1 launch failed. */
+static int llmx_gemm_small(int kind, CUdeviceptr W, CUdeviceptr x, CUdeviceptr y, int T, int N,
+                           int K)
+{
+    if ((T != 2 && T != 3) || N <= 0 || !(kind ? q6_packed : q4_packed) || llmx_gm_small_on)
+        return 1;
+    CUfunction f = kind ? (T == 2 ? f_q6k_gemv2r : f_q6k_gemvc3r)
+                        : (T == 2 ? f_q4k_gemv2r : f_q4k_gemvc3r);
+    llmx_sub *ps = llmx_proxy_sub(f);
+    if (ps)
+        f = ps->sf;
+    if (!f)
+        return 1;
+    int warps = (N + 15) / 16;
+    if (warps > gemv_mx_warp_cap)
+        warps = gemv_mx_warp_cap;
+    int b = warps == 128 && !kind ? 512 : 256;
+    if (b > launch_block_max)
+        b = launch_block_max;
+    void *p[5] = { &W, &x, &y, &N, &K };
+    unsigned g[3] = { (unsigned)((warps * 32 + b - 1) / b), 1, 1 };
+    unsigned bl[3] = { (unsigned)b, 1, 1 };
+    double ms = 0;
+    CUresult r = llmx_do_launch(f, g, bl, 0, stream, p, NULL, &ms);
+    if (llmx_cen_on)
+        llmx_cen_record(kind ? (T == 2 ? "q6k_gemv2r" : "q6k_gemvc3r")
+                             : (T == 2 ? "q4k_gemv2r" : "q4k_gemvc3r"),
+                        NULL, NULL, g, bl, 0, g, bl, NULL, (int)r, ms);
+    return r == KUDA_SUCCESS ? 0 : -1;
+}
+
 /* q4k_gemm / q6k_gemm (W, x, y, T, N, K) */
 static int llmx_gemm_adapter(llm_ext_launch *L)
 {
@@ -535,7 +581,11 @@ static int llmx_gemm_adapter(llm_ext_launch *L)
     int T = *(int *)pp[3], N = *(int *)pp[4], K = *(int *)pp[5];
     llmx_gm_slots(NULL, 0);   /* per-load refresh (x_xquant handle) */
     int nb = K > 0 ? K / 256 : 0;
-    int fits = T > 0 && N > 0 && K > 0 && (K & 255) == 0 && ((W | x) & 15) == 0 && llmx_gm_quant;
+    int small = llmx_gemm_small(kind, W, x, y, T, N, K);
+    if (small < 0)
+        return -1;
+    int fits = small && T > 0 && N > 0 && K > 0 && (K & 255) == 0 && ((W | x) & 15) == 0 &&
+               llmx_gm_quant;
     size_t need = fits ? (size_t)T * nb * 1280 : 0;
     if (fits && L->scratch_bytes < need) {
         L->scratch_need = need;
@@ -564,7 +614,7 @@ static int llmx_gemm_adapter(llm_ext_launch *L)
     L->shmem = 0;
     L->params = v;
     if (!fits) {
-        if (T > 0 && N > 0 && llmx_gemm_percol(kind, W, x, y, T, N, K) != 0)
+        if (small && T > 0 && N > 0 && llmx_gemm_percol(kind, W, x, y, T, N, K) != 0)
             return -1;
         llmx_gm_args.N = 0;     /* the hook's launch: returns at once */
         L->grid[0] = 1;

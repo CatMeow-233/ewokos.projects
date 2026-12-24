@@ -10,10 +10,12 @@
  * T * (K / 256) slots of XMV_DIG = 1280 bytes, slot (t, b) at
  * dig + (t * (K / 256) + b) * 1280: exactly the bytes xmv_quant
  * (x_mv_ring.h) writes into a warp's digit slot for super-block b of
- * column t, with the Q4_K min sums and the step in the padding and every
- * other padding byte 0.  The single-column GEMVs quantize their x in the
- * warp; the multi-column kernels read these slots instead, so one column's
- * digits are made once per launch, not once per row group.
+ * column t, with the Q4_K min sums and the step in the padding, the Q6_K
+ * zero-point terms of x_q6k_gemm in the padding of rows 4..11 (XGM_ZB,
+ * x_mv_ring.h) and every other padding byte 0.  The single-column GEMVs
+ * quantize their x in the warp; the multi-column kernels read these slots
+ * instead, so one column's digits are made once per launch, not once per
+ * row group.
  *
  * Launch: 1-D grid, block 128 (four warps; one warp per item (t, b),
  * grid-stride; larger blocks are allowed, the extra warps only join no
@@ -21,10 +23,14 @@
  *
  * GPU body: per item the warp copies the 256 floats into shared memory
  * (x_ldg, 8 per lane), zeroes the slot, runs xmv_quant with the min sums,
- * and stores the 80 16-byte words of the slot.
+ * adds the zero-point terms (lane 4 s + u: word XGM_ZB(u, s), from the
+ * digits in the slot), and stores the 80 16-byte words of the slot.
  *
- * C twin (sim): does nothing.  The C twins of x_q4k_gemm and x_q6k_gemm
- * read x itself (the scalar order of the stable twins), not the digits.
+ * C twin (sim): the same warps and grid-stride items (lane 0 of warps
+ * 0..3 of a block), but per slot only the check tag of x_mv_ring.h
+ * (step and hash of the x values); the rest of the slot is left alone.
+ * The C twins of x_q4k_gemm and x_q6k_gemm compute from x (the scalar
+ * order of the stable twins) and check the tags.
  */
 #include "x_common.h"
 #ifdef KUDA_SIM
@@ -41,10 +47,19 @@ extern "C" {
 #ifdef KUDA_SIM
 __global__ void x_xquant(const float *x, uint8_t *dig, int T, int K)
 {
-    (void)x;
-    (void)dig;
-    (void)T;
-    (void)K;
+    const int wid = (int)(threadIdx.x >> 5), lane = (int)(threadIdx.x & 31);
+    if (lane != 0 || wid >= 4)
+        return;
+    const int nb = K > 0 ? K >> 8 : 0;
+    const long long items = T > 0 ? (long long)T * nb : 0;
+    for (long long it = (long long)blockIdx.x * 4 + wid; it < items;
+         it += (long long)gridDim.x * 4) {
+        long long t = it / nb, b = it - t * nb;
+        const float *xb = x + t * K + b * 256;
+        uint8_t *s = dig + it * (long long)XGM_SIM_DIG;
+        xgm_sim_wr(s + 4 * XGM_SIM_STEP, xgm_sim_step(xb));
+        xgm_sim_wr(s + 4 * XGM_SIM_HASH, xgm_sim_hash(xb));
+    }
 }
 #else /* GPU body */
 
@@ -77,6 +92,27 @@ x_xquant(const float *__restrict__ x, uint8_t *__restrict__ dig, int T, int K)
                 sl[i] = z;
         __syncwarp();
         xmv_quant(xf, X_SCAST(uint2, sl), X_SCAST(float, sl), lane, 1);
+        {
+            /* Q6_K zero-point terms: lane 4 s + u, columns 2 u + e of
+             * sub-block s: digit plane (2 u + e) & 3 of the half u >> 1,
+             * rows (plane, 2 (u >> 1) + 0..1), word s of each row */
+            const int sg = lane >> 2, u = lane & 3, hf = u >> 1;
+            X_SPTR(uint2) dg = X_SCAST(uint2, sl);
+            unsigned w = 0;
+#pragma unroll
+            for (int e = 0; e < 2; e++) {
+                const int pl = 2 * (u & 1) + (X_MV_MUT(24) ? 1 - e : e);
+                int sum = 0;
+#pragma unroll
+                for (int q = 0; q < 2; q++) {
+                    uint2 v = dg[(pl * 4 + 2 * hf + q) * (XMV_DROW / 8) + sg];
+                    sum += xgm_s8sum(v.x) + xgm_s8sum(v.y);
+                }
+                w |= ((unsigned)(-sum) & 0xffffu) << (16 * e);
+            }
+            X_SCAST(unsigned, sl)[XGM_ZB(u, sg)] = w;
+        }
+        __syncwarp();
         uint4 *dst = (uint4 *)(dig + it * (long long)XMV_DIG);
         for (int i = lane; i < XMV_DIG / 16; i += 32) {
             uint4 w = sl[i];

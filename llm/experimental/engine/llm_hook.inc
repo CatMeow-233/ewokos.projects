@@ -642,8 +642,12 @@ static CUresult llmx_launch_slow(CUfunction f, const unsigned rg[3], const unsig
         }
         s->failed = 1;
         s->last_error = (int)r;
-        printf("llm_ext：實驗核心 %s 發射失敗：%s（錯誤碼 %d），%s 改回穩定版\n",
-               s->xname, llmx_errstr(r), (int)r, s->name);
+        if (s->sf)
+            printf("llm_ext：實驗核心 %s 發射失敗：%s（錯誤碼 %d），%s 改回穩定版\n",
+                   s->xname, llmx_errstr(r), (int)r, s->name);
+        else
+            printf("llm_ext：實驗核心 %s 發射失敗：%s（錯誤碼 %d），%s 沒有穩定版核心，"
+                   "錯誤交回引擎\n", s->xname, llmx_errstr(r), (int)r, s->name);
         if (!s->sf)
             return r;
         s->fallbacks++;
@@ -653,7 +657,11 @@ static CUresult llmx_launch_slow(CUfunction f, const unsigned rg[3], const unsig
         if (!s->failed) {
             s->failed = 1;
             s->last_error = -1;
-            printf("llm_ext：%s 的轉接函式回報錯誤，改回穩定版\n", s->name);
+            if (s->sf)
+                printf("llm_ext：%s 的轉接函式回報錯誤，改回穩定版\n", s->name);
+            else
+                printf("llm_ext：%s 的轉接函式回報錯誤，%s 沒有穩定版核心，錯誤交回引擎\n",
+                       s->name, s->name);
         }
         if (s->sf)
             s->fallbacks++;

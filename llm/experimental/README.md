@@ -212,20 +212,20 @@ sh llm/experimental/tests/run.sh
 | `test_profile` | 42 | 發射設定檔（4.7） |
 | `test_sampler_exact` | 2 | 快速取樣器 `x5090_sample_token` 對穩定版 `sample_token` 逐位元相同（`sampler` 模組；逐字副本的檢查＋隨機案例） |
 | `test_x_attn_e2e` | 12 | `x_attn_split` 經掛鉤接上引擎（`xattn` 模組） |
-| `test_x_gemm_e2e` | 14 | `x_xquant`＋`x_q4k_gemm`／`x_q6k_gemm` 經掛鉤填進多欄槽位 `q4k_gemm`／`q6k_gemm`（`xgemm` 模組，4.8） |
+| `test_x_gemm_e2e` | 18 | `x_xquant`＋`x_q4k_gemm`／`x_q6k_gemm` 經掛鉤填進多欄槽位 `q4k_gemm`／`q6k_gemm`（`xgemm` 模組，4.8）；T＝2、3 改跑穩定版；沒有穩定版核心時的錯誤訊息 |
 | `test_x_mv_e2e` | 17 | `x_q4k_mv`、`x_q6k_mv`、`x_argmax` 經掛鉤接上引擎（`xmv` 模組） |
 | `test_emu` | 145 | SIMT 模擬器本身（`kuda/experimental/emu`）的原語與檢查 |
 | `test_emu_stable` | 44 | 模擬器對穩定版 `q4k_gemvr`、`q6k_gemvr` 的 GPU 本體校準 |
 | `test_x_argmax_emu` | 160 | `x_argmax` 的 GPU 本體在模擬器裡 |
 | `test_x_attn_emu` | 411 | `x_attn_split` 的 GPU 本體在模擬器裡 |
-| `test_x_gemm_emu` | 29 | `x_xquant`、`x_q4k_gemm`、`x_q6k_gemm` 的 GPU 本體在模擬器裡：每一欄和 `x_q4k_mv`／`x_q6k_mv` 逐位元相同 |
+| `test_x_gemm_emu` | 32 | `x_xquant`、`x_q4k_gemm`、`x_q6k_gemm` 的 GPU 本體在模擬器裡：每一欄和 `x_q4k_mv`／`x_q6k_mv` 逐位元相同（含 Q6_K 先算好的零點項） |
 | `test_x_mv_bulk_emu` | 61 | `x_q4k_mv`／`x_q6k_mv` 的 bulk 環形緩衝版本在模擬器裡 |
 | `test_x_mv_emu` | 98 | `x_q4k_mv`、`x_q6k_mv` 的 GPU 本體在模擬器裡 |
 | `smoke` | 39 | `llm_x` 的用法錯誤、`fold`→`ce --check` 的一致性、`gemma` 拒絕、`bench` 小尺寸。需要 `kuda/cubin/ops.cubin` 與 `mksyn` |
 | `cuda_mock` | 7 | `CUDA_MOCK=1 build.sh cuda` 能編譯連結；假驅動的嚴格模式回報 `named symbol not found`、寬鬆模式跑完不當掉（結果沒有意義） |
 | `engine_ab` | 46 | `llm`／`llm_server` 的穩定版與實驗版引擎（`LLM_ENGINE=ext`）的 A/B（4.8）。需要主倉庫的 `system/`；在第 2 步開始時於背景執行 |
 
-最後兩行是 `合計：26 項，檢查通過 7850、失敗 0` 與 `結果：全部通過`（總檢查的 `x` 步驟，gcc 與 clang 相同）。`engine_ab` 在背景跑
+最後兩行是 `合計：26 項，檢查通過 7857、失敗 0` 與 `結果：全部通過`（總檢查的 `x` 步驟，gcc 與 clang 相同）。`engine_ab` 在背景跑
 （一次量到 292 秒，和其他列重疊）。它讓 `x` 步驟多花多少時間，在這台主機（4 個 CPU，和別的工作共用）上量不出來：
 緊接著先後各跑一次 `--only x`，沒有 `engine_ab` 的樹 365 秒、有的樹 349 秒（各一次，差別在主機負載的雜訊之內）；
 `engine_ab` 單獨跑約 187 秒。CPU 少、或主機很忙時，它和其他列搶 CPU，步驟會變長。
@@ -260,7 +260,7 @@ EWOKOS_SYS=<主倉庫>/system CHECK_HOST_OUT=llm/build/check_host sh llm/scripts
 EWOKOS_SYS=<主倉庫>/system CHECK_HOST_OUT=llm/build/check_host sh llm/scripts/check_host.sh --only x,abi
 ```
 
-`x` 那一列在目前的樹上是 `實驗層測試：結果：全部通過（26 項，檢查通過 7850、失敗 0）`（gcc 與 clang 相同）。
+`x` 那一列在目前的樹上是 `實驗層測試：結果：全部通過（26 項，檢查通過 7857、失敗 0）`（gcc 與 clang 相同）。
 總檢查的選項、狀態與結束碼見 [llm/scripts/README.md](../scripts/README.md)。
 
 ---
@@ -1106,19 +1106,28 @@ CUDA_MOCK=1 LLM_ENGINE=ext sh llm/scripts/host/build.sh cuda          # 沒有 C
 不是 gemma4；gemma4 是 32），載入時照這個上限配置 KV 與暫存區；但 `kuda/libs` 沒有這兩個核心，這條路一直沒用到。實驗層補上
 `kuda/experimental/ops/x_xquant.cu`（把 T 欄的 x 量化成 `x_q4k_mv` 用的定點數位，每欄每個超區塊一個 1280 位元組的槽）與
 `x_q4k_gemm.cu`、`x_q6k_gemm.cu`（共用 `x_mv_ring.h` 的「多欄外殼」：每個權重項目只解碼一次 A 片段與縮放，用在一個單位的 8 欄；
-Q4_K 一次 MMA 算兩欄，Q6_K 一欄一次）。轉接函式在 `engine/llm_x_mv.inc` 的最後：先自己發射一次 `x_xquant`（數位放在掛鉤配給
+Q4_K 一次 MMA 算兩欄，Q6_K 一欄一次；`x_q6k_mv` 每次多做的零點項 MMA（-32 乘以 B 的欄和，只跟數位有關）由 `x_xquant`
+先算好放在槽的填充位元組裡，`x_q6k_gemm` 讀進來當累加器的初值，同樣的整數，IMMA 從每欄每項 16 個減成 8 個）。轉接函式在 `engine/llm_x_mv.inc` 的最後：先自己發射一次 `x_xquant`（數位放在掛鉤配給
 這個槽位的暫存區，T＝128、K＝14336 時約 9 MB），再把掛鉤的那次發射換成多欄核心。只在穩定版模組有 packed 版面的 GEMV
 （`q4k_gemvr` 等六個，`llm.c` 的 `q4_packed`／`q6_packed`）時交出槽位，所以多欄核心看到的權重一定是 packed 版面；K 不是 256 的倍數、
-沒有對齊 16 位元組時改成每欄一次穩定版 `q4k_gemvr`／`q6k_gemvr`，再把掛鉤那次換成空發射。
-因為這兩個槽位沒有穩定版的核心，多欄核心發射失敗時沒有退路：`LLM_X5090=1` **不**打開這一組（`engine/llm_hook.inc` 的
+沒有對齊 16 位元組時改成每欄一次穩定版 `q4k_gemvr`／`q6k_gemvr`，再把掛鉤那次換成空發射。T＝2、3（推測解碼的驗證步、
+提示最後幾欄）也不交給多欄核心（一個單位一律算 8 欄，T＝2 時 3/4 白做）：轉接函式照 `w_gemvN` 沒有這個槽位時的選擇與
+排法發射穩定版 `q4k_gemv2r`／`q4k_gemvc3r`、`q6k_gemv2r`／`q6k_gemvc3r`，所以解碼與推測解碼的驗證步保持穩定版的數值；
+`LLM_EXT_X_GEMM_SMALL=1` 讓它們也走多欄核心（給卡上的 A/B，待 RTX 5090 實測）。
+因為這兩個槽位沒有穩定版的核心，多欄核心發射失敗時沒有退路（訊息是「…沒有穩定版核心，錯誤交回引擎」，引擎接著停下）：`LLM_X5090=1` **不**打開這一組（`engine/llm_hook.inc` 的
 `llmx_env_subst`），只有 `LLM_EXT_X_GEMM=1` 或 `LLM_EXT_SUBST=q4k_gemm=x_q4k_gemm,q6k_gemm=x_q6k_gemm` 明確指定才打開。
 `llm.c` 一個字都沒改。數值：每一欄和 `x_q4k_mv`／`x_q6k_mv` 在同一個 ks 下逐位元相同（模擬器上的 GPU 本體，
-`kuda/experimental/ops/tests/test_x_gemm_emu.cpp`，29 項，含 7 個變異），所以也在 `x_q4k_mv` 的推導誤差界內；和穩定版不逐位元相同。
-模擬器上 C 對應版本照穩定版的順序逐欄計算；`xgemm/tests/test_x_gemm_e2e.c` 確認兩個開關都裝上核心、`LLM_X5090=1` 單獨不打開、
-200 個 token 的提示真的以 T＝128 發射，接下來的貪婪 token 與一步的 logits 和穩定版相同（模擬器上差是 0）。閘門之外另外手動跑過一次
+`kuda/experimental/ops/tests/test_x_gemm_emu.cpp`，32 項，含 10 個變異，其中 3 個針對零點項），所以也在 `x_q4k_mv` 的推導誤差界內；
+和穩定版不逐位元相同。模擬器上 C 對應版本照穩定版的順序逐欄計算；`x_xquant` 的 C 對應版本在每個槽寫一個檢查標記（步長與 x 的雜湊），
+多欄核心的 C 對應版本對不上標記的那一欄整欄給 NaN，所以數位暫存區的指標、`x_xquant` 的發射與 grid 在模擬器上也受端對端測試檢查。
+`xgemm/tests/test_x_gemm_e2e.c` 確認兩個開關都裝上核心、`LLM_X5090=1` 單獨不打開、
+200 個 token 的提示真的以 T＝128 發射，接下來的貪婪 token 與一步的 logits 和穩定版相同（模擬器上差是 0）；T＝2、3 改跑穩定版、
+每次多欄核心接下的發射前面剛好一次 `x_xquant`；轉接函式出錯與發射失敗時印的是「沒有穩定版核心，錯誤交回引擎」。閘門之外另外手動跑過一次
 `LLM_EXT_X_GEMM=1 LLM_EXT_CENSUS=1 LLM_SIM_OPS=1 llm --selftest kuda/cubin`（實驗版 sim 建置）：35 個模型都裝上了兩個多欄核心、
 發射統計裡有它們，結果是 `selftest: 1582 passed, 0 failed`，和不開時相同（含 pair==incr、triple==incr；模擬器，不是顯卡）。真卡上的速度、
-張量核心效率與 L2 是否留住權重都待 RTX 5090 實測（估計與量法見 README_5090 步驟 6 的 A/B 第 3 步第 6 項）。
+張量核心效率與 L2 是否留住權重都待 RTX 5090 實測（估計與量法見 README_5090 步驟 6 的 A/B 第 3 步第 6 項）。估計要分權重型別：
+每個有用的乘加，Q4_K 是 4 個 MMA 乘加，Q6_K 是 8 個；8B Q4_K_M 的 512 個 token 的線性層估計約 87–185 ms，整個 prefill 約 140–250 ms
+（穩定版約 330–620 ms）；逐項目和穩定版每 8 欄讀一次權重的路徑比，Q6_K 層可能比穩定版慢，要在卡上逐型別量。
 
 **精確的快速取樣器接進引擎。** `llm_ext_unit.c` 在 `#include llm.c` 之前定義一個函式型巨集 `sample_token(a, b, c)`，
 把第一個引數的第一個記號接在 `LLMX_SAMPLE_` 後面：定義裡那個記號是 `float`（`float *logits`），展開成

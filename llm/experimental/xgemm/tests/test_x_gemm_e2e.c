@@ -25,7 +25,20 @@
  *             llm_step after the prompt within 1e-5 max|logit| of the
  *             stable engine (whose prefill uses 8 columns);
  *   small     the 14 selftest models (n_embd 256: the cap stays 8): the
- *             slots run for T = 2..8 and the results match as above.
+ *             slots run for T = 2..8 and the results match as above; the
+ *             launches with T = 2 or 3 run the stable packed kernel
+ *             (q4k_gemv2r / q4k_gemvc3r, q6k_gemv2r / q6k_gemvc3r) from the
+ *             adapter, one census record each, and x_xquant runs exactly
+ *             once per launch the multi-column kernels take (T >= 4);
+ *   nostable  an adapter error and a failed launch in q4k_gemm (no stable
+ *             kernel behind it) print that the error goes back to the
+ *             engine, not "改回穩定版" (in a child process: the engine
+ *             stops on the error).
+ *
+ * On the sim the twins of x_q4k_gemm / x_q6k_gemm give NaN for a column
+ * whose digit slots lack x_xquant's check tag for that x column
+ * (kuda/experimental/ops/x_mv_ring.h), so the logits comparisons above
+ * also cover the digit buffer and the x_xquant launch of the adapter.
  *
  * It says nothing about the GPU bodies (kuda/experimental/ops/tests/
  * test_x_gemm_emu.cpp checks those against x_q4k_mv / x_q6k_mv) and
@@ -38,6 +51,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <kuda.h>
 #include <llm.h>
 #include <llm_ext.h>
@@ -66,8 +81,11 @@ static double rel_diff(const float *a, const float *b, size_t n)
     for (size_t i = 0; i < n; i++) {
         if (fabs((double)a[i]) > mx)
             mx = fabs((double)a[i]);
-        if (fabs((double)a[i] - (double)b[i]) > d)
-            d = fabs((double)a[i] - (double)b[i]);
+        double e = fabs((double)a[i] - (double)b[i]);
+        if (isnan(e))
+            return INFINITY;   /* a NaN logit (e.g. a column without its digit tags) */
+        if (e > d)
+            d = e;
     }
     return mx > 0 ? d / mx : d;
 }
@@ -77,6 +95,8 @@ typedef struct {
     float *lg;
     int ids[64], nids;
     unsigned long g4, g6, xq;   /* census records: x_q4k_gemm, x_q6k_gemm, x_xquant */
+    unsigned long gsmall, gbig; /* multi-column slot records with T <= 3, T >= 4 */
+    unsigned long ssmall;       /* the adapter's stable gemv2r / gemvc3r records */
     int tmax, trest;            /* largest T seen; largest T below 128 */
 } run_out;
 
@@ -131,8 +151,11 @@ static void run(const hs_spec *s, int mode, const int *prompt, int np, run_out *
     for (size_t i = 0; i < llm_ext_census_count(); i++) {
         llm_ext_census_rec r;
         llm_ext_census_get(i, &r);
-        if (!r.xname)
+        if (!r.xname) {
+            o->ssmall += strcmp(r.name, "q4k_gemv2r") == 0 || strcmp(r.name, "q4k_gemvc3r") == 0 ||
+                         strcmp(r.name, "q6k_gemv2r") == 0 || strcmp(r.name, "q6k_gemvc3r") == 0;
             continue;
+        }
         if (strcmp(r.xname, "x_xquant") == 0) {
             o->xq++;
             continue;
@@ -144,6 +167,10 @@ static void run(const hs_spec *s, int mode, const int *prompt, int np, run_out *
         o->g6 += g6;
         if (r.nscalar >= 1) {
             int T = (int)r.scalar[0];
+            if (T <= 3)
+                o->gsmall++;
+            else
+                o->gbig++;
             o->tmax = T > o->tmax ? T : o->tmax;
             if (T < 128 && T > o->trest)
                 o->trest = T;
@@ -201,7 +228,8 @@ static void t_prefill(void)
 
 static void t_small(void)
 {
-    int all_ok = 1, all_ids = 1, used = 1, cap8 = 1;
+    int all_ok = 1, all_ids = 1, used = 1, cap8 = 1, stable_small = 1, xq_once = 1;
+    unsigned long nsmall = 0, sstab = 0;
     double worst = 0;
     static const int prompt[] = { 1, 7, 3, 12, 5, 9, 2, 4, 11, 6, 8 };
     for (int fm = 0; fm < HS_NFAM; fm++) {
@@ -216,6 +244,12 @@ static void t_small(void)
             worst = d > worst ? d : worst;
             used &= b.g4 + b.g6 > 0;
             cap8 &= b.tmax <= 8;
+            /* (the stable engine's own gemv2r / gemvc3r launches are in
+             * a's census as well: only b's count) */
+            stable_small &= b.ssmall == b.gsmall;
+            xq_once &= b.xq == b.gbig;
+            nsmall += b.gsmall;
+            sstab += b.ssmall;
         }
         free(a.lg);
         free(b.lg);
@@ -226,6 +260,80 @@ static void t_small(void)
     ck(worst <= 1e-5, "small：logits 在 max|logit| 的 1e-5 以內");
     ck(used, "small：每個模型都發射了多欄核心");
     ck(cap8, "small：n_embd 256 的模型欄數上限仍是 8");
+    printf("      small：T = 2、3 的多欄槽位發射 %lu 次，轉接函式改跑穩定版 gemv2r／gemvc3r %lu 次\n",
+           nsmall, sstab);
+    ck(stable_small && nsmall > 0,
+       "small：T = 2、3 的發射由轉接函式改跑穩定版 packed 核心（每次一筆統計）");
+    ck(xq_once, "small：多欄核心接下的每次發射（T >= 4）前面剛好一次 x_xquant");
+}
+
+/* q4k_gemm through a test adapter that fails: mode 0 reports an error,
+ * mode 1 asks for a block the sim refuses */
+static int ad_fail(llm_ext_launch *L)
+{
+    if (*(int *)L->user == 0)
+        return -1;
+    L->block[0] = 4096;
+    return LLM_EXT_ADAPT_LAUNCH;
+}
+
+/* runs the selftest model in a child with the failing adapter; out gets
+ * the child's stdout */
+static int run_failing(int mode, char *out, size_t cap)
+{
+    int fd[2];
+    out[0] = 0;
+    if (pipe(fd) != 0)
+        return -1;
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fd[0]);
+        close(fd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(fd[0]);
+        dup2(fd[1], 1);
+        setvbuf(stdout, NULL, _IONBF, 0);
+        static int m;
+        m = mode;
+        llm_ext_subst("q4k_gemm", "x_q4k_gemm", ad_fail, &m);
+        hs_spec s = hs_selftest(0, 1);
+        static const int prompt[] = { 1, 7, 3, 12, 5, 9, 2, 4, 11, 6, 8 };
+        run_out o;
+        run(&s, 0, prompt, 11, &o);
+        _exit(0);
+    }
+    close(fd[1]);
+    size_t n = 0;
+    ssize_t k;
+    while (n < cap - 1 && (k = read(fd[0], out + n, cap - 1 - n)) > 0)
+        n += (size_t)k;
+    out[n] = 0;
+    close(fd[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+}
+
+static void t_nostable(void)
+{
+    static char out[1 << 16];
+    for (int mode = 0; mode < 2; mode++) {
+        int rc = run_failing(mode, out, sizeof(out));
+        const char *want = mode == 0
+            ? "q4k_gemm 的轉接函式回報錯誤，q4k_gemm 沒有穩定版核心，錯誤交回引擎"
+            : "，q4k_gemm 沒有穩定版核心，錯誤交回引擎";
+        int has = strstr(out, want) != NULL;
+        int fail_line = mode == 0 || strstr(out, "實驗核心 x_q4k_gemm 發射失敗") != NULL;
+        int wrong = strstr(out, "改回穩定版") != NULL;
+        ck(rc != 0 && has && fail_line && !wrong,
+           mode == 0 ? "nostable：轉接函式回報錯誤時印「沒有穩定版核心，錯誤交回引擎」，引擎停下"
+                     : "nostable：發射失敗時印「沒有穩定版核心，錯誤交回引擎」，引擎停下");
+        if (!(rc != 0 && has && fail_line && !wrong))
+            printf("      子行程結束碼 %d，輸出：\n%s\n", rc, out);
+    }
 }
 
 int main(int argc, char **argv)
@@ -239,6 +347,7 @@ int main(int argc, char **argv)
     snprintf(cubin, sizeof(cubin), "%s/ops.cubin", argc > 1 ? argv[1] : "kuda/cubin");
     t_prefill();
     t_small();
+    t_nostable();
     remove(MODEL);
     printf("x_gemm_e2e: %d passed, %d failed\n", n_pass, n_fail);
     return n_fail ? 1 : 0;

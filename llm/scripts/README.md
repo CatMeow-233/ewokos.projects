@@ -195,7 +195,9 @@ simimg 55、api 109、abi 4、x 519。
 `x  通過  330 秒  實驗層測試：結果：全部通過（24 項，檢查通過 7786、失敗 0）`（`--cc clang` 也是 7786，328 秒）。加了多欄 prefill 核心
 （`x_xquant`、`x_q4k_gemm`、`x_q6k_gemm`，[llm/experimental/README.md](../experimental/README.md) 4.8）之後，`--only b1,x,abi` 量到的是
 `x  通過  1103 秒  實驗層測試：結果：全部通過（26 項，檢查通過 7850、失敗 0）`（`--cc clang` 也是 7850，993 秒；主機同時有別的工作在跑，
-秒數比上面長）：`test_xkernels` 變成 236，多了 `test_x_gemm_e2e` 14 與 `test_x_gemm_emu` 29 兩列。加之前的 24 列（`x.log` 的總表）：
+秒數比上面長）：`test_xkernels` 變成 236，多了 `test_x_gemm_e2e` 14 與 `test_x_gemm_emu` 29 兩列。之後 Q6_K 的零點項改由 `x_xquant`
+先算、T＝2、3 改跑穩定版、模擬器的數位檢查標記，`--only x,abi` 量到 `x  通過  728 秒  實驗層測試：結果：全部通過（26 項，檢查通過 7857、失敗 0）`
+（`test_x_gemm_e2e` 18、`test_x_gemm_emu` 32；`--cc clang` 也是 7857，1005 秒）。加之前的 24 列（`x.log` 的總表）：
 `build_sim` 1、`test_xkernels` 215、`test_ref` 143、`test_fold` 114、`test_dev` 5014、`test_ext` 249、`test_e2e` 311、
 `llm_x_selftest` 59、`test_ceql` 85、`test_formula` 346、`test_hook` 165、`test_profile` 42、`test_sampler_exact` 2、
 `test_x_attn_e2e` 12、`test_x_mv_e2e` 17、`test_emu` 145、`test_emu_stable` 44、`test_x_argmax_emu` 160、`test_x_attn_emu` 411、
