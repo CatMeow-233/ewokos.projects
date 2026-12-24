@@ -16,7 +16,8 @@
 > `x_` 入口（`cuobjdump -elf` 看到的 `.text.x_*`）。加上多欄 prefill 的 3 個（`x_xquant`、`x_q4k_gemm`、`x_q6k_gemm`）
 > 之後又同樣跑過一次：18 個核心檔逐檔都通過，合併的 `ops_x.cubin` 裡有 18 個入口。融合 CE 第 1 遍的 2 個
 > （`x_ce_p1_tile`、`x_lse_fold`）用同一個 nvcc 單獨編過，也和其他 18 個照 manifest 順序合在一個編譯單元編成含
-> 20 個入口的 cubin（`nvcc -arch=sm_120 -cubin`，沒有經過 `build_cubins_sm120.sh`）。同樣沒有在顯卡上執行過。
+> 20 個入口的 cubin；之後也用 `build_cubins_sm120.sh` 照文件的方式跑過：20 個核心檔逐檔都通過，合併的
+> `ops_x.cubin` 裡有 20 個入口。同樣沒有在顯卡上執行過。
 
 以下指令都在 projects 根目錄執行。
 
@@ -237,7 +238,7 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --only x,abi
 
 在樹的一份副本裡加了一個玩具核心 `x_toy_scale(float *Z, int n, float a)`（參數大小 `[8,4,4]`），
 一步一步做，下面是實際看到的訊息（節錄，省略「通過」的行）。
-這一節的數字是在只有 8 個核心檔的舊樹上量的；現在的樹有 18 個核心檔、`test_xkernels` 是 316 項，訊息的樣子不變，數字要照著加上去。
+這一節的數字是在只有 8 個核心檔的舊樹上量的；現在的樹有 20 個核心檔、`test_xkernels` 是 331 項，訊息的樣子不變，數字要照著加上去。
 
 只加了 `.cu` 檔，四個地方都沒改：`abi_check.sh` 結束碼 1：
 

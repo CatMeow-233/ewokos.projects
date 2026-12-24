@@ -229,9 +229,9 @@ sh llm/experimental/tests/run.sh
 | `engine_ab` | 46 | `llm`／`llm_server` 的穩定版與實驗版引擎（`LLM_ENGINE=ext`）的 A/B（4.8）。需要主倉庫的 `system/`；在第 2 步開始時於背景執行 |
 
 最後兩行是 `合計：29 項，檢查通過 13227、失敗 0` 與 `結果：全部通過`（總檢查的 `x` 步驟，gcc 與 clang 相同；
-`EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --only x,abi`，再加 `--cc clang` 跑一次，兩次結束碼 0；
-加 `LLMX_DEV_KEEP`／`_STORE_Z`／`_FUSED_P1` 之前的樹是完整閘門的 `28 項，檢查通過 8212`）。`engine_ab` 在背景跑
-（那兩次量到 380 秒與 374 秒，和其他列重疊；更早一次是 292 秒）。它讓 `x` 步驟多花多少時間，在這台主機（4 個 CPU，和別的工作共用）上量不出來：
+`EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh`，再加 `--cc clang` 跑一次，兩次結束碼 0；
+加 `LLMX_DEV_KEEP`／`_STORE_Z`／`_FUSED_P1` 之前的樹是 `28 項，檢查通過 8212`）。`engine_ab` 在背景跑
+（那兩次量到 422 秒與 561 秒，和其他列重疊；更早一次是 292 秒）。它讓 `x` 步驟多花多少時間，在這台主機（4 個 CPU，和別的工作共用）上量不出來：
 緊接著先後各跑一次 `--only x`，沒有 `engine_ab` 的樹 365 秒、有的樹 349 秒（各一次，差別在主機負載的雜訊之內）；
 `engine_ab` 單獨跑約 187 秒。CPU 少、或主機很忙時，它和其他列搶 CPU，步驟會變長。
 `test_ceql` 與 `test_formula` 是兩個實驗模組的測試（依模組名稱排序，排在 `llm_x_selftest` 之後）。

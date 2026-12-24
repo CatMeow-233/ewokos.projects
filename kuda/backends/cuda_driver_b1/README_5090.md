@@ -36,8 +36,8 @@ abi `15 個核心檔`；其他項目沒有重跑。
 x `28 項，檢查通過 8203、失敗 0`、abi `18 個核心檔`、rust `rust: 47 passed, 0 failed, 0 skipped`，b1 `共 53 項：通過 53、失敗 0`。
 再加了轉接層的 PDL（`KUDA_B1_PDL=1`，預設關）與多欄核心分段模型的修正之後，兩次完整閘門同樣全部通過：b1 `共 61 項：通過 61、失敗 0`、
 x `28 項，檢查通過 8212、失敗 0`，其他幾項的數字不變。
-再加了 `llmx_dev` 的三個選用部分（`LLMX_DEV_KEEP`、`LLMX_DEV_STORE_Z`、`LLMX_DEV_FUSED_P1`，預設關）之後，只重跑了 `--only x,abi`
-（gcc 與 `--cc clang`，兩次結束碼 0）：x `29 項，檢查通過 13227、失敗 0`、abi `20 個核心檔`；其他項目沒有重跑。
+再加了 `llmx_dev` 的三個選用部分（`LLMX_DEV_KEEP`、`LLMX_DEV_STORE_Z`、`LLMX_DEV_FUSED_P1`，預設關）之後，兩次完整閘門
+（gcc 與 `--cc clang`）又都全部通過：x `29 項，檢查通過 13227、失敗 0`、abi `20 個核心檔`，其他幾項的數字不變。
 
 ## 需要的東西
 
