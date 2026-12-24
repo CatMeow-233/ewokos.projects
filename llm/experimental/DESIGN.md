@@ -795,14 +795,34 @@ x_softmax_scale(float *Z, int rows, int cols, const float *lse, const float *coe
 x_scatter_add  (float *Z, int rows, int cols, const int *idx, int k, int off, const float *val)  [8,4,4,8,4,4,8]
                在範圍內時 Z[r, idx[r*k+i]-off] += val[r*k+i]       每列一個執行緒，依序處理 i（沒有競爭）
 x_scatter_set  （同上的簽名）在範圍內時 Z[r, idx[r*k+i]-off] = val[r*k+i]          每列一個執行緒
+x_attn_split   (const float *q, const float *K, const float *V, float *out, int heads, int kv_heads, int hd,
+                int plen, int maxpos, float scale, float *ws, int nsplit, const int *plen_dev)
+                                                                                       [8,8,8,8,4,4,4,4,4,4,8,4,8]
+               GQA 解碼注意力，位置分段，最後一個 CTA 合併   grid kv_heads*nsplit，block 32..256
+x_q4k_mv       (const uint8_t *W0, float *y0, int N0, const uint8_t *W1, float *y1, int N1,
+                const uint8_t *W2, float *y2, int N2, const float *x, int K, int ks, int row0,
+                unsigned long long *amx, int fin)                                      [8,8,4,8,8,4,8,8,4,8,4,4,4,8,4]
+               最多三個 packed Q4_K 矩陣的 y = W x，分段 K，可合併 argmax   block 128
+x_q6k_mv       （同上的簽名，Q6_K）                                                     [8,8,4,8,8,4,8,8,4,8,4,4,4,8,4]
+x_argmax       (const float *x, int n, int *out, unsigned long long *ws)               [8,4,8,8]
+               argmax_f32 的規則，多個 CTA，ws[0..1] 的票號選出最後一個 CTA   block 256
+x_xquant       (const float *x, uint8_t *dig, int T, int K)                            [8,8,4,4]
+               T 欄 x 的數位槽（每欄每個超區塊 1280 位元組）   每個 (欄, 超區塊) 一個 warp，block 128
+x_q4k_gemm     (const uint8_t *W, const float *x, const uint8_t *dig, float *y, int T, int N, int K, int ks)
+                                                                                       [8,8,8,8,4,4,4,4]
+               T 欄的 Y = W X，一個 packed Q4_K 矩陣，讀 x_xquant 的數位槽   block 128
+x_q6k_gemm     （同上的簽名，Q6_K）                                                     [8,8,8,8,4,4,4,4]
 ```
+
+後面七個是給實驗版引擎取代穩定核心或填多欄槽位用的，有 GPU 本體（`kuda/experimental/README.md` 第 1 節）；
+語意、發射形狀與別名規則寫在各自 `.cu` 檔的開頭。
 
 **主機端規則**：`kernelParams` 的每個元素指向型別**正好**是那個參數型別的主機物件（`int` 區域變數、
 `CUdeviceptr` 區域變數）；大小與 block 數用 `size_t`／`long long` 算；單次發射的 block 數超過
 `0x7fffffff` 就拒絕（在呼叫回呼之前就先檢查）；N、V、E、K 都要放得進 int；H、W、gH 要 4 位元組對齊，
 gH 不能和 H 或 W 重疊。
 
-這些核心是參考等級：正確、簡單，**沒有調校**（不用張量核心、不做 tiling；`x_gemm_tn` 以跨步讀 A）。
+前八個核心是參考等級：正確、簡單，**沒有調校**（不用張量核心、不做 tiling；`x_gemm_tn` 以跨步讀 A）。
 真卡上的結果用和模擬器相同的 fp32 容許誤差比對，不期待和模擬器逐位元相同（FMA 合併、裝置 expf 的
 ulp）。效能工作要等真的 RTX 5090。
 

@@ -208,11 +208,12 @@ sh llm/experimental/tests/run.sh
 | `llm_x_selftest` | 59 | `llm_x selftest` |
 | `test_ceql` | 85 | `ceql` 模組：CEQL 基底的數值、導數、定義域、神經元前向與反向，以及 `-ffast-math` 等旗標被拒絕（4.6） |
 | `test_formula` | 346 | `formula` 模組：求值器對 double 參考、邊界語意、讀寫、產生的程式碼逐位元相同與組合語言檢查、`fnetc`、Python 橋接 `fnetpy.py`（4.5）。需要 `X_MOD_BIN` 裡的 `fnetc`；Python 橋接的 6 項需要 `X_MOD_SRC` 與 3.8 以上的 `python3` |
-| `test_hook` | 165 | 發射與查找的掛鉤（`engine/llm_hook.inc`）：取代、發射統計、退路（`hook` 模組） |
+| `test_hook` | 166 | 發射與查找的掛鉤（`engine/llm_hook.inc`）：取代、發射統計、退路（`hook` 模組） |
 | `test_profile` | 42 | 發射設定檔（4.7） |
 | `test_sampler_exact` | 2 | 快速取樣器 `x5090_sample_token` 對穩定版 `sample_token` 逐位元相同（`sampler` 模組；逐字副本的檢查＋隨機案例） |
 | `test_x_attn_e2e` | 12 | `x_attn_split` 經掛鉤接上引擎（`xattn` 模組） |
 | `test_x_gemm_e2e` | 21 | `x_xquant`＋`x_q4k_gemm`／`x_q6k_gemm` 經掛鉤填進多欄槽位 `q4k_gemm`／`q6k_gemm`（`xgemm` 模組，4.8）；T＝2、3 改跑穩定版；沒有穩定版核心時的錯誤訊息 |
+| `test_x_gemm_plan` | 55 | `engine/llm_x_gemm_plan.h` 的分段數模型對 8B 形狀的選擇（T＝128 與較短的 T、每個 SM 的 CTA 數、以 sector 計的數位流量；純函式，不用裝置；`xgemm` 模組） |
 | `test_x_mv_e2e` | 17 | `x_q4k_mv`、`x_q6k_mv`、`x_argmax` 經掛鉤接上引擎（`xmv` 模組） |
 | `test_emu` | 145 | SIMT 模擬器本身（`kuda/experimental/emu`）的原語與檢查 |
 | `test_emu_stable` | 44 | 模擬器對穩定版 `q4k_gemvr`、`q6k_gemvr` 的 GPU 本體校準 |
@@ -1131,16 +1132,21 @@ max|logit| 約 31.5）。`llm_generate_ids` 在測試裡用 `LLM_HOST_ARGMAX=1` 
 張量核心效率與 L2 是否留住權重都待 RTX 5090 實測（估計與量法見 README_5090 步驟 6 的 A/B 第 3 步第 6 項）。估計要分權重型別：
 每個有用的乘加，Q4_K 是 4 個 MMA 乘加，Q6_K 是 8 個；8B Q4_K_M 的 512 個 token 的線性層只算張量核心時估計約 87–185 ms；逐項目和穩定版每 8 欄讀一次權重的路徑比，在假設的
 0.21–0.45 張量核心效率的低端，Q4_K（低於約 0.24）和 Q6_K（低於約 0.33）兩個型別都可能比穩定版慢（指令發射的上限本身比穩定版快）。
-另外一個 warp 項目要從數位暫存區讀約 8 KB（Q4_K）或 9 KB（Q6_K）的 B 片段；ks＝4 時一個 CTA 的 4 個 warp 讀的位元組互不相同，
-512 個 token 的 prefill 從 L2 送到 SM 約 0.9 TB。每個項目另外用 `cp.async.cg`（略過 L1）從 L2 複製自己的權重區塊
+另外一個 warp 項目要從數位暫存區讀 8 KB（Q4_K）或 9 KB（Q6_K）的 B 片段；80 位元組的數位列跨 32 位元組的 sector，
+所以兩個型別從 L2 搬的都是整個 8 個數位槽，10240 位元組。ks＝4 時一個 CTA 的 4 個 warp 讀的位元組互不相同，
+512 個 token 的 prefill 從 L2 送到 SM 約 1.1 TB。每個項目另外用 `cp.async.cg`（略過 L1）從 L2 複製自己的權重區塊
 （Q4_K 2304、Q6_K 3360 位元組，和 ks 無關），權重也從 L2 送到 SM 64 次，約 0.27 TB。分段數由 `engine/llm_x_gemm_plan.h` 的模型選，
-它把數位與權重的流量都算進去（假設 L2 到 SM 每個 SM 每時脈 16 位元組；RTX 5090 的 L2 頻寬沒有公開），Q4_K 選 ks＝1，
-Q6_K 選 ks＝1（N 1024）或 2（`ffn_down`）（讀同一段數位的 warp 可能在 L1 命中，沒有保證）。L2 到 SM 的總量約 0.53 TB
-（數位命中）到 1.18 TB（不命中）。要比穩定版的理想值（約 149 ms）快，L2 持續頻寬要高於約 3.6–7.9 TB/s，做到 87 ms 要約 6.1–13.5 TB/s；
-在假設的 6.6 TB/s 下光是 L2 流量就要約 80–180 ms（上一版只算數位，寫成 3.5–6 TB/s，漏了權重）。所以整個 prefill 是約 140 ms 起、
+它把數位（以 sector 計）與權重的流量都算進去（假設 L2 到 SM 每個 SM 每時脈 16 位元組；RTX 5090 的 L2 頻寬沒有公開），
+並以最忙的 SM 的工作量比較分段數（grid 小於 C 時各分段數放在一個 SM 上的 CTA 數不同）。T＝128 時 Q4_K 選 ks＝1，
+Q6_K 選 ks＝1（N 1024）或 2（`ffn_down`）（讀同一段數位的 warp 可能在 L1 命中，沒有保證）；較短的 T 選擇會變（README_5090 步驟 6）。
+在這個假設下 Q4_K 的 ks＝1 項目（4864 位元組，304 時脈）也受 L2 限制，比效率 0.45 的張量核心時間（284 時脈）長。
+L2 到 SM 的總量約 0.58 TB（數位命中）到 1.38 TB（不命中）。要比穩定版的理想值（約 149 ms）快，L2 持續頻寬要高於約 3.9–9.3 TB/s，
+做到 87 ms 要約 6.7–15.9 TB/s；在假設的 6.6 TB/s 下光是 L2 流量就要約 88–210 ms（上一版以請求的位元組計，寫成 0.53–1.18 TB、
+80–180 ms；再上一版只算數位，寫成 3.5–6 TB/s，漏了權重）。另外沒有算進去的有每次多欄發射前的 `x_xquant`（8B、512 個 token
+共 896 次發射，約 3.2 GB 的數位寫入加約 2.6 GB 的 x 讀取，大多留在 L2），估計幾 ms 以內。所以整個 prefill 是約 140 ms 起、
 低端是沒有增益（穩定版約 330–620 ms）。單位、數字與量法（`ncu` 的 L2 流量與 L1 命中率、`LLM_EXT_MV_KS=1|2|4` 各量一次）見
-README_5090 步驟 6，全部待 RTX 5090 實測。`xgemm/tests/test_x_gemm_plan.c` 檢查這個模型對 8B 形狀的選擇（不用顯卡；只檢查模型，不檢查速度），
-拿掉數位或權重那一項時它會失敗（手動跑過，不在閘門裡）。
+README_5090 步驟 6，全部待 RTX 5090 實測。`xgemm/tests/test_x_gemm_plan.c` 檢查這個模型對 8B 形狀的選擇（T＝128 與幾個較短的 T，並對 T＝1–128 和測試自己的模型副本比；
+不用顯卡；只檢查模型，不檢查速度），拿掉數位、權重或每個 SM 的 CTA 數那一項時，測試自己的副本選出不同的分段數，檢查會失敗。
 
 **`KUDA_B1_PDL=1`：讓 `x_q4k_mv`／`x_q6k_mv` 的權重預取真的和前一個核心重疊。** 這是 C 版 B1 轉接層的變數（預設關，
 `LLM_X5090` 不打開它，Rust 轉接層忽略它）。兩個核心在 `griddepcontrol.wait` 之前只發出權重的 `cp.async`，但以前轉接層用

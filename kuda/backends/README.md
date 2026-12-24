@@ -62,8 +62,8 @@ EWOKOS_SYS=<主倉庫>/system sh kuda/backends/cuda_driver_b1/tests/run_selfchec
 
 | 情況 | 最後一行 |
 |---|---|
-| 有主倉庫的 `system/` | `共 55 項：通過 55、失敗 0` |
-| 沒有 `system/`（`EWOKOS_SYS` 指向不存在的目錄） | `共 47 項：通過 47、失敗 0`（4 行「略過」） |
+| 有主倉庫的 `system/` | `共 61 項：通過 61、失敗 0` |
+| 沒有 `system/`（`EWOKOS_SYS` 指向不存在的目錄） | `共 55 項：通過 55、失敗 0`（4 行「略過」） |
 
 八個段落各檢查什麼、哪些需要 `system/`，見 [README_5090.md 的「本機自檢」](cuda_driver_b1/README_5090.md#本機自檢)。
 主機閘門的 b1 項就是這支腳本。

@@ -26,7 +26,9 @@
  *               kernel re-gridded and a 2-D q6k_gemvr launch re-gridded ->
  *               adapter error -> stable fallback; results unchanged;
  *   install     q4k_gemm / q6k_gemm, absent from the stable module, are
- *               installed during the load (no stable fallback);
+ *               installed during the load (no stable fallback); when the
+ *               module lacks the experimental kernel, the load message of
+ *               such a slot does not claim a stable fallback;
  *   symbols     nm: one llm_load, and it is the hooked engine's.
  *
  * Last line: "hook: N passed, M failed".  Checks that cannot run on this
@@ -37,6 +39,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <kuda.h>
 #include <kuda_sim.h>
 #include <llm.h>
@@ -679,6 +682,40 @@ static void t_install(void)
     llm_ext_subst_clear();
     llm_ext_subst_module(NULL, NULL);
     ck(e && !a.resolved, "install：模組裡沒有的實驗核心不會接上");
+
+    /* the same for a slot with no stable kernel: the load message must not
+     * promise a stable fallback (stdout of the load, through a temp file) */
+    char out[8192] = "";
+    FILE *tf = tmpfile();
+    int sv = tf ? dup(1) : -1;
+    llm_ext_subst_module(NULL, &test_module);
+    llm_ext_subst("q4k_gemm", "x_no_such_kernel", ad_decline, NULL);
+    fflush(stdout);
+    if (sv >= 0)
+        dup2(fileno(tf), 1);
+    e = load(&s, 16);
+    fflush(stdout);
+    if (sv >= 0) {
+        dup2(sv, 1);
+        close(sv);
+    }
+    memset(&a, 0, sizeof(a));
+    llm_ext_subst_get("q4k_gemm", &a);
+    if (e)
+        llm_free(e);
+    llm_ext_subst_clear();
+    llm_ext_subst_module(NULL, NULL);
+    if (tf) {
+        rewind(tf);
+        size_t n = fread(out, 1, sizeof(out) - 1, tf);
+        out[n] = 0;
+        fclose(tf);
+    }
+    ck(e && !a.resolved && !a.has_stable &&
+           strstr(out, "實驗核心模組沒有 x_no_such_kernel，穩定版模組也沒有 q4k_gemm") &&
+           strstr(out, "實驗核心模組沒有這個核心，穩定版模組也沒有：槽位不用") &&
+           !strstr(out, "q4k_gemm 照用穩定版"),
+       "install：沒有穩定版核心的槽位找不到實驗核心時，載入訊息不說照用穩定版");
 
     /* environment: LLM_EXT_SUBST has no built-in adapters yet (every slot is
      * empty), LLM_EXT_CENSUS starts a census at load */

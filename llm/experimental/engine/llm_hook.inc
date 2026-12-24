@@ -544,10 +544,18 @@ CUresult llmx_getfn_hook(CUfunction *hfunc, CUmodule hmod, const char *name)
             printf("llm_ext：%s 改用實驗核心 %s%s\n", s->name, s->xname,
                    s->sf ? "" : "（穩定版模組沒有這個核心，沒有退路）");
         } else if (xm) {
-            printf("llm_ext：實驗核心模組沒有 %s，%s 照用穩定版\n", s->xname, s->name);
+            /* a slot without a stable kernel (q4k_gemm / q6k_gemm) has
+             * nothing to fall back to: the engine sees the lookup fail */
+            if (s->sf)
+                printf("llm_ext：實驗核心模組沒有 %s，%s 照用穩定版\n", s->xname, s->name);
+            else
+                printf("llm_ext：實驗核心模組沒有 %s，穩定版模組也沒有 %s：這個槽位不用，"
+                       "引擎照沒有這個核心時的路徑執行\n",
+                       s->xname, s->name);
             char w[160];
             snprintf(w, sizeof(w), "%s→%s", s->name, s->xname);
-            llmx_refuse(w, "實驗核心模組沒有這個核心");
+            llmx_refuse(w, s->sf ? "實驗核心模組沒有這個核心"
+                                 : "實驗核心模組沒有這個核心，穩定版模組也沒有：槽位不用");
         } else {
             char w[160];
             snprintf(w, sizeof(w), "%s→%s", s->name, s->xname);

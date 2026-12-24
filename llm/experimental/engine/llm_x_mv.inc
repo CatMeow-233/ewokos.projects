@@ -463,8 +463,8 @@ static int llmx_gm_slots(CUfunction f, int kind)
 
 #include "llm_x_gemm_plan.h"
 
-/* split and grid: llmx_gemm_pick (llm_x_gemm_plan.h), the shortest
- * critical path of a warp with the digit and weight reads from L2 counted;
+/* split and grid: llmx_gemm_pick (llm_x_gemm_plan.h), the least work on
+ * the busiest SM with the digit and weight reads from L2 counted;
  * LLM_EXT_MV_KS=1|2|4 fixes the split, as for the GEMVs.  A model, not a
  * measurement (待 RTX 5090 實測). */
 static void llmx_gemm_plan(CUfunction f, int kind, int Gt, int nb, int T, int *ks,
@@ -475,7 +475,7 @@ static void llmx_gemm_plan(CUfunction f, int kind, int Gt, int nb, int T, int *k
     const char *e = llmx_mv_env("LLM_EXT_MV_KS");
     if (e && (e[0] == '1' || e[0] == '2' || e[0] == '4') && !e[1])
         k = e[0] - '0';
-    *ks = llmx_gemm_pick(kind, Gt, nb, T, C, k, grid);
+    *ks = llmx_gemm_pick(kind, Gt, nb, T, C, llmx_dev_sms(), k, grid);
 }
 
 /* the stable packed GEMV once per column (the declined case) */
