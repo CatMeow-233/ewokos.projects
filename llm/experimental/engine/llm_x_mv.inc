@@ -461,40 +461,21 @@ static int llmx_gm_slots(CUfunction f, int kind)
     return sms * llmx_gm_occ[kind];
 }
 
-/* split and grid: the shortest critical path of a warp,
- * ceil(units / C) rounds of ceil(nb / ks) items, units =
- * ceil(groups / (4 / ks)) * ceil(T / 8); on a tie the smaller split (fewer
- * barriers per unit).  LLM_EXT_MV_KS=1|2|4 fixes the split, as for the
- * GEMVs.  A model, not a measurement (待 RTX 5090 實測). */
+#include "llm_x_gemm_plan.h"
+
+/* split and grid: llmx_gemm_pick (llm_x_gemm_plan.h), the shortest
+ * critical path of a warp with the digit reads from L2 counted;
+ * LLM_EXT_MV_KS=1|2|4 fixes the split, as for the GEMVs.  A model, not a
+ * measurement (待 RTX 5090 實測). */
 static void llmx_gemm_plan(CUfunction f, int kind, int Gt, int nb, int T, int *ks,
                            unsigned *grid)
 {
     int C = llmx_gm_slots(f, kind);
-    long long ntb = (T + 7) / 8;
     int k = 0;
     const char *e = llmx_mv_env("LLM_EXT_MV_KS");
     if (e && (e[0] == '1' || e[0] == '2' || e[0] == '4') && !e[1])
         k = e[0] - '0';
-    if (!k) {
-        long long best = -1;
-        for (int c = 1; c <= 4; c <<= 1) {
-            if (c > 1 && nb < c)
-                break;
-            long long units = ((long long)Gt + 4 / c - 1) / (4 / c) * ntb;
-            long long path = (units + C - 1) / C * (long long)((nb + c - 1) / c);
-            if (best < 0 || path < best) {
-                best = path;
-                k = c;
-            }
-        }
-        if (!k)
-            k = 1;
-    }
-    while (k > 1 && nb < k)
-        k >>= 1;
-    long long units = ((long long)Gt + 4 / k - 1) / (4 / k) * ntb;
-    *ks = k;
-    *grid = (unsigned)(units < C ? (units > 0 ? units : 1) : C);
+    *ks = llmx_gemm_pick(kind, Gt, nb, T, C, k, grid);
 }
 
 /* the stable packed GEMV once per column (the declined case) */
