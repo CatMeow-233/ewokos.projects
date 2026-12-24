@@ -171,6 +171,20 @@ const char *llmx_dev_error(const llmx_dev *d);
 /* 1 when the large GEMMs of this handle run as the _tile kernels
  * (LLMX_DEV_TILED / LLM_X5090, read in llmx_dev_open), else 0. */
 int llmx_dev_tiled(const llmx_dev *d);
+/* The opt-in parts of a handle, read once in llmx_dev_open (README 4.2):
+ * LLMX_DEV_TILED (or LLM_X5090) -> TILED, LLMX_DEV_KEEP -> KEEP (scratch kept
+ * between calls), LLMX_DEV_STORE_Z -> STORE_Z (pass-1 logits kept for pass
+ * 2 when they fit LLMX_DEV_STORE_Z_MB), LLMX_DEV_FUSED_P1 -> FUSED_P1 (fused
+ * CE pass 1; changes fp32 rounding). */
+#define LLMX_DEV_MODE_TILED    1u
+#define LLMX_DEV_MODE_KEEP     2u
+#define LLMX_DEV_MODE_STORE_Z  4u
+#define LLMX_DEV_MODE_FUSED_P1 8u
+unsigned llmx_dev_modes(const llmx_dev *d);
+/* LLMX_DEV_KEEP: release the cached device scratch (synchronises the stream
+ * first); returns the bytes released (0 without LLMX_DEV_KEEP).  The next
+ * call allocates again.  llmx_dev_close does this too. */
+size_t llmx_dev_trim(llmx_dev *d);
 
 /* Per-chunk weight-gradient sink: gWb is a device buffer [nrows*E] f32 with
  * dL/dW for rows [row0, row0+nrows), valid only during the call (the stream
@@ -181,8 +195,11 @@ typedef struct {
     size_t chunks;             /* chunks per pass */
     size_t passes;             /* 1 (loss only) or 2 (loss + gradients) */
     size_t launches;           /* kernel launches issued */
-    size_t peak_logit_bytes;   /* logits buffer: N * min(chunk, V) * 4 */
+    size_t peak_logit_bytes;   /* logits buffer: N * min(chunk, V) * 4, or
+                                * N * V * 4 when stored_logits */
     size_t full_logit_bytes;   /* what an unchunked N x V buffer would need */
+    size_t stored_logits;      /* 1: LLMX_DEV_STORE_Z kept the pass-1 logits
+                                * and pass 2 ran no x_gemm_nt; else 0 */
 } llmx_dev_stats;
 
 /* H: device [N*E] f32, W: device [V*E] f32, y: host [N].

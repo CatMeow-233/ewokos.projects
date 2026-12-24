@@ -198,7 +198,10 @@ simimg 55、api 109、abi 4、x 519。
 `llm_x_selftest` 59、`test_ceql` 85、`test_formula` 346、`test_hook` 166、`test_profile` 47、`test_sampler_exact` 2、
 `test_x_attn_e2e` 12、`test_x_gemm_e2e` 21、`test_x_gemm_plan` 55、`test_x_mv_e2e` 17、`test_emu` 146、`test_emu_stable` 44、`test_x_argmax_emu` 160、`test_x_attn_emu` 411、
 `test_x_gemm_tile_emu` 108、`test_x_gemm_emu` 32、`test_x_mv_bulk_emu` 61、`test_x_mv_emu` 98、`smoke` 50、`cuda_mock` 7、`engine_ab` 46
-（以前的樹：加分塊 GEMM 之前的完整一次是 24 項、7786；只加分塊 GEMM 是 25 項、8066）。`engine_ab`
+（以前的樹：加分塊 GEMM 之前的完整一次是 24 項、7786；只加分塊 GEMM 是 25 項、8066）。
+之後加了 `llmx_dev` 的三個選用部分（`LLMX_DEV_KEEP`、`LLMX_DEV_STORE_Z`、`LLMX_DEV_FUSED_P1`）與兩個核心，只重跑了
+`--only x,abi`（gcc 與 `--cc clang`，兩次結束碼 0）：x 是 `29 項，檢查通過 13227、失敗 0`（gcc 747 秒、clang 494 秒，主機同時有別的工作在跑），abi 是
+`abi_check：全部通過（20 個核心檔，clang sm_90）`；變的列是 `test_xkernels` 331、`test_dev` 10042，多一列 `test_x_ce_p1_emu` 55。`engine_ab`
 （[llm/experimental/README.md](../experimental/README.md) 4.8）在 `tests/run.sh` 的第 2 步開始時於背景執行，總表前收回
 （上面那兩次它的一列是 380 秒與 374 秒，更早一次是 298 秒，和別的列重疊）；它單獨跑時約 187 秒（`sh llm/experimental/tests/engine_ab.sh <空目錄>`，同一台主機，
 那時是 40 項；後來加的 6 項是每一種取樣設定換 seed 的檢查與取樣器呼叫的計數，多 7 次小模型的執行，每次不到 0.1 秒）。緊接著先後各跑一次

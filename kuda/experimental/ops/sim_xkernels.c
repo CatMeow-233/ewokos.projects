@@ -157,6 +157,23 @@ static void inv_x_xquant(const void *packed)
 INV_QGEMM(x_q4k_gemm)
 INV_QGEMM(x_q6k_gemm)
 
+/* x_ce_p1_tile(A@0, B@8, Z@16, M@24, N@28, K@32, y@40, off@48, P@56, zy@64) */
+static void inv_x_ce_p1_tile(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    x_ce_p1_tile(PTR(b, 0, const float *), PTR(b, 8, const float *), PTR(b, 16, float *),
+                 INT(b, 24), INT(b, 28), INT(b, 32), PTR(b, 40, const int *), INT(b, 48),
+                 PTR(b, 56, float *), PTR(b, 64, float *));
+}
+
+/* x_lse_fold(P@0, rows@8, T@12, mx@16, s@24, fin@32) */
+static void inv_x_lse_fold(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    x_lse_fold(PTR(b, 0, const float *), INT(b, 8), INT(b, 12), PTR(b, 16, float *),
+               PTR(b, 24, float *), PTR(b, 32, float *));
+}
+
 static const struct kuda_sim_kernel x_kernels[] = {
     { "x_gemm_nt",       6, { 8, 8, 8, 4, 4, 4 },    inv_x_gemm_nt, 0 },
     { "x_gemm_nn_acc",   6, { 8, 8, 8, 4, 4, 4 },    inv_x_gemm_nn_acc, 0 },
@@ -176,6 +193,8 @@ static const struct kuda_sim_kernel x_kernels[] = {
     { "x_xquant",        4, { 8, 8, 4, 4 },          inv_x_xquant, 0 },
     { "x_q4k_gemm",      8, { 8, 8, 8, 8, 4, 4, 4, 4 }, inv_x_q4k_gemm, 0 },
     { "x_q6k_gemm",      8, { 8, 8, 8, 8, 4, 4, 4, 4 }, inv_x_q6k_gemm, 0 },
+    { "x_ce_p1_tile",   10, { 8, 8, 8, 4, 4, 4, 8, 4, 8, 8 }, inv_x_ce_p1_tile, 0 },
+    { "x_lse_fold",      6, { 8, 4, 4, 8, 8, 8 },    inv_x_lse_fold, 0 },
 };
 
 const struct kuda_sim_module kuda_sim_module_ops_x = {

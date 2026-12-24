@@ -287,6 +287,8 @@ static const struct expect_kernel g_expect[] = {   /* DESIGN 3.4 */
     { "x_xquant",        4, { 8, 8, 4, 4 } },
     { "x_q4k_gemm",      8, { 8, 8, 8, 8, 4, 4, 4, 4 } },
     { "x_q6k_gemm",      8, { 8, 8, 8, 8, 4, 4, 4, 4 } },
+    { "x_ce_p1_tile",   10, { 8, 8, 8, 4, 4, 4, 8, 4, 8, 8 } },
+    { "x_lse_fold",      6, { 8, 4, 4, 8, 8, 8 } },
 };
 #define NEXPECT ((int)(sizeof(g_expect) / sizeof(g_expect[0])))
 
@@ -533,6 +535,152 @@ static double ref_lse(const float *z, int n)
 static double state_lse(float m, float s)
 {
     return s > 0 ? (double)m + log((double)s) : -INFINITY;
+}
+
+/* ------------------------------------------- x_ce_p1_tile + x_lse_fold */
+
+/* n NaN floats followed by GUARD NaN sentinels */
+static CUdeviceptr dnan_guarded(size_t n)
+{
+    CUdeviceptr d = dalloc((n + GUARD) * 4);
+    CK(kuMemsetD32(d, NAN_BITS, n + GUARD));
+    return d;
+}
+
+/*
+ * Fused CE pass 1 over V columns in chunks of ch: per chunk x_ce_p1_tile
+ * (logits into Zst + M*v0 when store, partial table, target gather) and
+ * x_lse_fold into (mx, s, fin).  Checks against double: the LSE of every
+ * row (fp32 rounding only), zy = the x_gemm_nt logit of the target (bit for
+ * bit), the stored logits = x_gemm_nt's chunk (bit for bit), fin = +0 for
+ * finite rows and NaN for the rows that hold a non-finite logit, guards
+ * behind every output intact.  bad_row >= 0 puts +inf into one H element of
+ * that row.
+ */
+static void test_ce_p1_shape(int M, int V, int K, int ch, int bad_row)
+{
+    size_t nH = (size_t)M * K, nW = (size_t)V * K;
+    float *H = (float *)xmalloc(nH * 4), *W = (float *)xmalloc(nW * 4);
+    int *y = (int *)xmalloc((size_t)M * sizeof(int));
+    float *Zr = (float *)xmalloc((size_t)M * V * 4), *Zs = (float *)xmalloc((size_t)M * V * 4);
+    float *hm = (float *)xmalloc((size_t)M * 4), *hs = (float *)xmalloc((size_t)M * 4);
+    float *hf = (float *)xmalloc((size_t)M * 4), *hz = (float *)xmalloc((size_t)M * 4);
+    int C = ch < V ? ch : V, T = (C + 31) / 32;
+    for (size_t i = 0; i < nH; i++)
+        H[i] = frand(-1, 1);
+    for (size_t i = 0; i < nW; i++)
+        W[i] = frand(-1, 1);
+    if (bad_row >= 0)
+        H[(size_t)bad_row * K + (size_t)irand(K)] = INFINITY;
+    for (int m = 0; m < M; m++)
+        y[m] = irand(V);
+    CUdeviceptr dH = dup_h(H, nH * 4), dW = dup_h(W, nW * 4);
+    CUdeviceptr dy = dup_h(y, (size_t)M * sizeof(int));
+    CUdeviceptr dZr = dnan_guarded((size_t)M * V), dZs = dnan_guarded((size_t)M * V);
+    CUdeviceptr dP = dnan_guarded((size_t)3 * M * T);
+    CUdeviceptr dmx = dnan_guarded((size_t)M), ds = dnan_guarded((size_t)M);
+    CUdeviceptr dfin = dnan_guarded((size_t)M), dzy = dnan_guarded((size_t)M);
+    CUfunction ft = xfn("x_ce_p1_tile"), ff = xfn("x_lse_fold");
+    CK(kuMemsetD32(dmx, NINF_BITS, (size_t)M));
+    CK(kuMemsetD32(ds, 0, (size_t)M));
+    CK(kuMemsetD32(dfin, 0, (size_t)M));
+    for (int v0 = 0; v0 < V; v0 += C) {
+        int c = V - v0 < C ? V - v0 : C, Tc = (c + 31) / 32;
+        unsigned tiles = (unsigned)(((M + 63) / 64) * Tc);
+        CUdeviceptr Wb = dW + (CUdeviceptr)((size_t)v0 * K * 4);
+        CUdeviceptr Zc = dZs + (CUdeviceptr)((size_t)M * v0 * 4), Zg = dZr + (CUdeviceptr)((size_t)M * v0 * 4);
+        void *pt[] = { &dH, &Wb, &Zc, &M, &c, &K, &dy, &v0, &dP, &dzy };
+        void *pf[] = { &dP, &M, &Tc, &dmx, &ds, &dfin };
+        CK(kuLaunchKernel(ft, tiles, 1, 1, 256, 1, 1, 0, g_st, pt, NULL));
+        CK(kuLaunchKernel(ff, (unsigned)M, 1, 1, 256, 1, 1, 0, g_st, pf, NULL));
+        k_gemm("x_gemm_nt", dH, Wb, Zg, M, c, K);
+    }
+    int guard_ok = down_guarded(Zr, dZr, (size_t)M * V) & down_guarded(Zs, dZs, (size_t)M * V);
+    guard_ok &= down_guarded(hm, dmx, (size_t)M) & down_guarded(hs, ds, (size_t)M);
+    guard_ok &= down_guarded(hf, dfin, (size_t)M) & down_guarded(hz, dzy, (size_t)M);
+    {
+        float *Pt = (float *)xmalloc((size_t)3 * M * T * 4);
+        guard_ok &= down_guarded(Pt, dP, (size_t)3 * M * T);
+        free(Pt);
+    }
+    int zbits = memcmp(Zr, Zs, (size_t)M * V * 4) == 0, zyok = 1, finok = 1, lseok = 1;
+    double maxerr = 0;
+    for (int m = 0; m < M; m++) {
+        /* the chunk-major stored layout: chunk b holds M x c at M*v0 */
+        int v0 = (y[m] / C) * C, c = V - v0 < C ? V - v0 : C;
+        float want = Zr[(size_t)M * v0 + (size_t)m * c + (y[m] - v0)];
+        zyok &= fbits(hz[m]) == fbits(want);
+        if (m == bad_row) {
+            finok &= isnan(hf[m]);
+            continue;
+        }
+        finok &= fbits(hf[m]) == 0u;
+        double mx = -INFINITY, sum = 0, e;
+        for (int v = 0; v < V; v++) {
+            double a = 0;
+            for (int k = 0; k < K; k++)
+                a += (double)H[(size_t)m * K + k] * (double)W[(size_t)v * K + k];
+            if (a > mx)
+                mx = a;
+        }
+        for (int v = 0; v < V; v++) {
+            double a = 0;
+            for (int k = 0; k < K; k++)
+                a += (double)H[(size_t)m * K + k] * (double)W[(size_t)v * K + k];
+            sum += exp(a - mx);
+        }
+        e = fabs(state_lse(hm[m], hs[m]) - (mx + log(sum)));
+        if (e > maxerr)
+            maxerr = e;
+        lseok &= e <= 1e-5 * (1.0 + fabs(mx + log(sum)));
+    }
+    report(guard_ok && zbits && zyok && finok && lseok,
+           "x_ce_p1_tile + x_lse_fold M=%d V=%d K=%d chunk=%d%s: LSE max|err| %.2e, stored "
+           "logits %s x_gemm_nt, zy %s, fin flags %s, guards %s", M, V, K, ch,
+           bad_row >= 0 ? " (one +inf in H)" : "", maxerr, zbits ? "==" : "!=",
+           zyok ? "bit-identical" : "WRONG", finok ? "right" : "WRONG",
+           guard_ok ? "intact" : "OVERWRITTEN");
+    free(H);
+    free(W);
+    free(y);
+    free(Zr);
+    free(Zs);
+    free(hm);
+    free(hs);
+    free(hf);
+    free(hz);
+    dfree_all();
+}
+
+static void test_ce_p1(void)
+{
+    static const int shapes[][5] = {   /* M, V, K, chunk, bad row */
+        { 1, 1, 1, 1, -1 },   { 3, 33, 5, 7, -1 },    { 67, 300, 19, 64, -1 },
+        { 64, 257, 16, 1000, -1 }, { 5, 100, 0, 37, -1 }, { 9, 77, 12, 40, 4 },
+        { 130, 65, 3, 65, 129 },
+    };
+    for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++)
+        test_ce_p1_shape(shapes[i][0], shapes[i][1], shapes[i][2], shapes[i][3], shapes[i][4]);
+    {
+        /* T = 0 and rows = 0 leave (mx, s, fin) untouched; block 128 too */
+        float st[3] = { 1.5f, 2.0f, 0.0f }, back[3];
+        CUdeviceptr d = dup_guarded(st, 3), P = dnan_guarded(3);
+        CUdeviceptr mx = d, s = d + 4, fin = d + 8;
+        int rows = 1, T0 = 0, rows0 = 0, T1 = 1;
+        void *p0[] = { &P, &rows, &T0, &mx, &s, &fin };
+        void *p1[] = { &P, &rows0, &T1, &mx, &s, &fin };
+        void *p2[] = { &P, &rows, &T1, &mx, &s, &fin };
+        CK(kuLaunchKernel(xfn("x_lse_fold"), 1, 1, 1, 256, 1, 1, 0, g_st, p0, NULL));
+        CK(kuLaunchKernel(xfn("x_lse_fold"), 1, 1, 1, 256, 1, 1, 0, g_st, p1, NULL));
+        int ok = down_guarded(back, d, 3) && memcmp(back, st, sizeof(st)) == 0;
+        report(ok, "x_lse_fold T=0 / rows=0: state bit-identical");
+        CK(kuMemsetD32(P, NINF_BITS, 1));
+        CK(kuMemsetD32(P + 4, 0, 2));
+        CK(kuLaunchKernel(xfn("x_lse_fold"), 1, 1, 1, 256, 1, 1, 0, g_st, p2, NULL));
+        ok = down_guarded(back, d, 3) && memcmp(back, st, sizeof(st)) == 0;
+        report(ok, "x_lse_fold a partial with max -inf: state bit-identical");
+        dfree_all();
+    }
 }
 
 /* Run x_lse_acc over Z (rows x V) in chunks of 'ch' columns; returns the
@@ -1664,6 +1812,7 @@ int main(int argc, char **argv)
     test_gemms();
     test_lse();
     test_lse_edges();
+    test_ce_p1();
     test_gather();
     test_softmax();
     test_scatter();

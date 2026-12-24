@@ -14,7 +14,9 @@
 > 含 15 個入口的 cubin；之後也用 `build_cubins_sm120.sh`（nvcc 13.5，預設的 `NVCC_FLAGS`，`OUT_DIR`／`X_OUT_DIR`
 > 指到暫存目錄）照文件的方式跑過一次：結束碼 0，ops_x 的 15 個核心檔逐檔都通過，合併的 `ops_x.cubin` 裡有 15 個
 > `x_` 入口（`cuobjdump -elf` 看到的 `.text.x_*`）。加上多欄 prefill 的 3 個（`x_xquant`、`x_q4k_gemm`、`x_q6k_gemm`）
-> 之後又同樣跑過一次：18 個核心檔逐檔都通過，合併的 `ops_x.cubin` 裡有 18 個入口。同樣沒有在顯卡上執行過。
+> 之後又同樣跑過一次：18 個核心檔逐檔都通過，合併的 `ops_x.cubin` 裡有 18 個入口。融合 CE 第 1 遍的 2 個
+> （`x_ce_p1_tile`、`x_lse_fold`）用同一個 nvcc 單獨編過，也和其他 18 個照 manifest 順序合在一個編譯單元編成含
+> 20 個入口的 cubin（`nvcc -arch=sm_120 -cubin`，沒有經過 `build_cubins_sm120.sh`）。同樣沒有在顯卡上執行過。
 
 以下指令都在 projects 根目錄執行。
 
@@ -32,13 +34,16 @@
   `kuda/libs/kuda/src/internal.h`；合併上游 `f79e78c` 之後是 128，之前是 64）。上游提交的 `kuda/cubin/ops.cubin`
   合併之前剛好用完 64 格，現在是 92 個核心；而且上游隨時可能再加。`ops_x` 是另一個模組，有自己的核心表。
 
-現有 18 個核心檔（`ops/manifest` 的 18 行）。最早的 8 個（`x_gemm_*`、`x_lse_acc`、`x_gather`、`x_softmax_scale`、
+現有 20 個核心檔（`ops/manifest` 的 20 行）。最早的 8 個（`x_gemm_*`、`x_lse_acc`、`x_gather`、`x_softmax_scale`、
 `x_scatter_*`）是**參考等級**：正確、簡單，沒有調校（不用張量核心、不做 tiling）；接著的 4 個（`x_attn_split`、
 `x_q4k_mv`、`x_q6k_mv`、`x_argmax`）是給實驗版引擎取代穩定核心用的，有 GPU 本體；再來的 3 個
 （`x_gemm_nt_tile`、`x_gemm_nn_acc_tile`、`x_gemm_tn_tile`）是三個參考 GEMM 的分塊版，參數與每個輸出的捨入規則
 都相同（共用的本體在 `ops/x_gemm_tile.h`），給 `llmx_dev` 在 `LLMX_DEV_TILED=1` 時用
 （[llm/experimental/README.md](../../llm/experimental/README.md) 4.2）；最後的 3 個（`x_xquant`、`x_q4k_gemm`、
-`x_q6k_gemm`）也有 GPU 本體，填的是穩定版模組沒有核心的多欄槽位 `q4k_gemm`、`q6k_gemm`（同一份 README 4.8）。
+`x_q6k_gemm`）也有 GPU 本體，填的是穩定版模組沒有核心的多欄槽位 `q4k_gemm`、`q6k_gemm`（同一份 README 4.8）；
+最後的 2 個（`x_ce_p1_tile`、`x_lse_fold`）是 `llmx_dev_ce` 在 `LLMX_DEV_FUSED_P1=1` 時的融合第 1 遍，有 GPU 本體，
+文件規定的運算順序寫成純 C 放在 `ops/x_ce_p1.h`（C 對應版本直接呼叫它，模擬器測試拿它逐位元比較；同一份 README 4.2）。
+`x_ce_p1_tile` 用 `ops/x_gemm_tile.h` 的分塊主迴圈加上自己的收尾函式（`xgt_gemm_epi`）。
 
 核心分兩種（規則在第 3 節）：
 
@@ -69,6 +74,8 @@
 | `x_xquant` | 把 T 欄 x 寫成多欄核心用的定點數位槽（每欄每個超區塊 1280 位元組） | `[8,8,4,4]` |
 | `x_q4k_gemm` | T 欄的 `Y = W X`，一個 packed Q4_K 矩陣，讀 `x_xquant` 的數位槽（多欄槽位 `q4k_gemm`） | `[8,8,8,8,4,4,4,4]` |
 | `x_q6k_gemm` | 同上，Q6_K（多欄槽位 `q6k_gemm`） | `[8,8,8,8,4,4,4,4]` |
+| `x_ce_p1_tile` | CE 第 1 遍：logits 分塊（規則同 `x_gemm_nt_tile`），收尾時寫每列每 32 欄的最大值、exp 總和、有限值旗標，取 z[y]，`Z` 非 NULL 時也存 logits | `[8,8,8,4,4,4,8,4,8,8]` |
+| `x_lse_fold` | 把 `x_ce_p1_tile` 的部分和表併進每列的線上 LSE 狀態 `(mx, s, fin)`；每列一個 CTA、固定樹狀順序 | `[8,4,4,8,8,8]` |
 
 「參數大小」是每個參數的位元組數，依宣告順序：指標 8，`int` 與 `float` 4。每個核心的語意、發射形狀與
 別名規則寫在它自己的 `.cu` 檔開頭。
@@ -415,7 +422,7 @@ sh kuda/experimental/ops/tests/abi_check.sh <核心目錄>  # 檢查一份改過
 結束碼：0 全部通過，或沒有可用的 clang、clang 不能產生 NVPTX（印「略過」）；1 有檢查失敗；
 2 用法錯誤（目錄不對、少了 `sim_xkernels.c` 或 `manifest`）。這支腳本沒有內建的自我測試。
 
-在這份樹上：`abi_check：全部通過（18 個核心檔，clang sm_90）`（clang 18，主機閘門的 `abi` 一項）。
+在這份樹上：`abi_check：全部通過（20 個核心檔，clang sm_90）`（clang 18，主機閘門的 `abi` 一項）。
 
 ## 7. 建置
 

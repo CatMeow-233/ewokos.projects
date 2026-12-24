@@ -194,10 +194,44 @@ static __device__ __forceinline__ void xgt_lds(X_SPTR(float) p, float *v)
     }
 }
 
-template <int FORM, int BM, int BN, int TM, int TN>
-static __device__ __forceinline__ void xgt_gemm(const float *__restrict__ A,
-                                                const float *__restrict__ B,
-                                                float *__restrict__ C, int M, int N, int K)
+/*
+ * The store of xgt_gemm: C = acc (nt, tn) or C = C + acc (nn_acc) for the
+ * in-range outputs of the thread's TM x TN microtile.  xgt_gemm_epi calls an
+ * epilogue object e as e(m0, n0, ty, tx, acc) once per tile, uniformly in
+ * the CTA (every thread of the CTA calls it, so an epilogue may use warp
+ * shuffles); x_ce_p1_tile.cu has a second one.
+ */
+template <int FORM, int TM, int TN>
+struct xgt_store_epi {
+    float *C;
+    int M, N;
+    __device__ __forceinline__ void operator()(long long m0, long long n0, int ty, int tx,
+                                               float (&acc)[TM][TN]) const
+    {
+#pragma unroll
+        for (int i = 0; i < TM; i++) {
+            const long long m = m0 + ty * TM + i;
+            if (m >= M)
+                continue;
+#pragma unroll
+            for (int j = 0; j < TN; j++) {
+                const long long n = n0 + tx * TN + j;
+                if (n >= N)
+                    continue;
+                float *c = C + m * N + n;
+                if (FORM == XGT_NN && !XGT_MUT(2))   /* mutant 2: C overwritten */
+                    x_st(c, __fadd_rn(x_ld(c), acc[i][j]));
+                else
+                    x_st(c, acc[i][j]);
+            }
+        }
+    }
+};
+
+template <int FORM, int BM, int BN, int TM, int TN, class EPI>
+static __device__ __forceinline__ void xgt_gemm_epi(const float *__restrict__ A,
+                                                    const float *__restrict__ B, int M, int N,
+                                                    int K, const EPI &epi)
 {
     static_assert((BM / TM) * (BN / TN) == XGT_NTH, "256 threads per tile");
     static_assert(BM * XGT_BK % XGT_NTH == 0 && BN * XGT_BK % XGT_NTH == 0, "slice split");
@@ -268,24 +302,18 @@ static __device__ __forceinline__ void xgt_gemm(const float *__restrict__ A,
             __syncthreads();
         }
 
-#pragma unroll
-        for (int i = 0; i < TM; i++) {
-            const long long m = m0 + ty * TM + i;
-            if (m >= M)
-                continue;
-#pragma unroll
-            for (int j = 0; j < TN; j++) {
-                const long long n = n0 + tx * TN + j;
-                if (n >= N)
-                    continue;
-                float *c = C + m * N + n;
-                if (FORM == XGT_NN && !XGT_MUT(2))   /* mutant 2: C overwritten */
-                    x_st(c, __fadd_rn(x_ld(c), acc[i][j]));
-                else
-                    x_st(c, acc[i][j]);
-            }
-        }
+        epi(m0, n0, ty, tx, acc);
     }
+}
+
+template <int FORM, int BM, int BN, int TM, int TN>
+static __device__ __forceinline__ void xgt_gemm(const float *__restrict__ A,
+                                                const float *__restrict__ B,
+                                                float *__restrict__ C, int M, int N, int K)
+{
+    const xgt_store_epi<FORM, TM, TN> st = { C, M, N };
+
+    xgt_gemm_epi<FORM, BM, BN, TM, TN>(A, B, M, N, K, st);
 }
 
 #undef XGT_MUT

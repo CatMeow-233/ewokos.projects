@@ -202,6 +202,7 @@ static struct {
 } g_al[MAXALLOC];
 static size_t g_live, g_peak, g_big, g_nlive;
 static unsigned long g_ops, g_fail_at;   /* fail the g_fail_at-th op (0 = never) */
+static unsigned long g_nalloc;           /* successful kuMemAlloc calls */
 
 static int inject(void)
 {
@@ -226,6 +227,7 @@ CUresult __wrap_kuMemAlloc_v2(CUdeviceptr *p, size_t n)
     }
     g_al[i].p = *p;
     g_al[i].n = n;
+    g_nalloc++;
     g_live += n;
     g_nlive++;
     if (g_live > g_peak)
@@ -349,6 +351,7 @@ static launch_rec g_lr[MAXGX];
 static size_t g_ngx;
 static size_t g_live, g_peak, g_big, g_nlive;
 static unsigned long g_ops, g_fail_at;
+static unsigned long g_nalloc;
 #endif
 
 /* Snapshot before a device call; mem_after() checks for leaks and returns
@@ -780,10 +783,12 @@ static double cancel_scale(const problem *p, const int *y, const llmx_topk *t, i
 
 enum { MODE_LOSS = 0, MODE_GH = 1, MODE_CB = 2, MODE_BOTH = 3 };
 
-/* Expected launches for a successful run (schedule of llmx_dev.c). */
-static size_t expected_launches(int kl, size_t chunks, int mode)
+/* Expected launches for a successful run (schedule of llmx_dev.c); fused:
+ * LLMX_DEV_FUSED_P1 (CE pass 1 is 2 launches per chunk), stored: the
+ * logits were kept (pass 2 runs no x_gemm_nt). */
+static size_t expected_launches(int kl, size_t chunks, int mode, int fused, int stored)
 {
-    size_t p1 = kl ? 6 : 4, p2 = 3;
+    size_t p1 = kl ? 6 : fused ? 2 : 4, p2 = stored ? 2 : 3;
 
     if (mode & MODE_GH)
         p2++;
@@ -791,6 +796,9 @@ static size_t expected_launches(int kl, size_t chunks, int mode)
         p2++;
     return chunks * p1 + (mode ? chunks * p2 : 0);
 }
+
+/* LLMX_DEV_STORE_Z_MB the tests open their handles with (MiB) */
+static size_t g_store_cap_mb = 1024;
 
 /*
  * Run CE (t == NULL) or KL on problem p with the given chunk and mode and
@@ -812,6 +820,11 @@ static runres run_dev(llmx_dev *d, problem *p, const int *y, const llmx_topk *t,
     memsnap ms;
     runres res;
     int rc;
+
+    unsigned modes = llmx_dev_modes(d);
+    int fused = !t && (modes & LLMX_DEV_MODE_FUSED_P1);
+    int stored = mode && (modes & LLMX_DEV_MODE_STORE_Z) &&
+                 (chunks == 1 || N * V * 4 <= (g_store_cap_mb << 20));
 
     memset(&res, 0, sizeof(res));
     memset(&st, 0xa5, sizeof(st));
@@ -909,28 +922,40 @@ static runres run_dev(llmx_dev *d, problem *p, const int *y, const llmx_topk *t,
         res.ok = 0;
     }
     if (st.chunks != chunks || st.passes != (mode ? 2u : 1u) ||
-        st.peak_logit_bytes != N * C * 4 || st.full_logit_bytes != N * V * 4 ||
-        st.launches != expected_launches(t != NULL, chunks, mode)) {
+        st.peak_logit_bytes != N * (stored ? V : C) * 4 || st.full_logit_bytes != N * V * 4 ||
+        st.stored_logits != (size_t)stored ||
+        st.launches != expected_launches(t != NULL, chunks, mode, fused, stored)) {
         snprintf(why, whylen, "stats: chunks=%zu passes=%zu launches=%zu (want %zu) peak=%zu "
-                 "full=%zu", st.chunks, st.passes, st.launches,
-                 expected_launches(t != NULL, chunks, mode), st.peak_logit_bytes,
-                 st.full_logit_bytes);
+                 "full=%zu stored=%zu (want %d)", st.chunks, st.passes, st.launches,
+                 expected_launches(t != NULL, chunks, mode, fused, stored), st.peak_logit_bytes,
+                 st.full_logit_bytes, st.stored_logits, stored);
         res.ok = 0;
     }
     if (HAVE_WRAP) {
         size_t K = t ? t->K : 1;
-        size_t bound = 4 * (N * C + 8 * N + C + 3 * N * K + ((mode & MODE_CB) ? C * E : 0));
-        size_t big = N * C;
+        size_t pt = fused ? 3 * N * ((C + 31) / 32) : 0;   /* fused partial table */
+        size_t zf = N * (stored ? V : C), ones = fused ? 0 : C, pf = 0;
+        size_t bound, big;
 
+        if (fused && !stored && zf < pt)
+            zf = pt;             /* the table lives in the logits buffer */
+        else if (fused)
+            pf = pt;             /* its own buffer next to the stored logits */
+        bound = 4 * (zf + 8 * N + ones + 3 * N * K + ((mode & MODE_CB) ? C * E : 0) + pf);
+        big = zf;
         if (big < N * K)
             big = N * K;
-        if (big < C)
-            big = C;
+        if (big < ones)
+            big = ones;
         if ((mode & MODE_CB) && big < C * E)
             big = C * E;
-        /* No buffer larger than the largest of: logits chunk N*C, per-id
-         * buffers N*K, ones[C], gWb[C*E]; in particular never N*V logits
-         * when chunk < V (unless an id or gWb buffer is that large anyway). */
+        if (big < pf)
+            big = pf;
+        /* No buffer larger than the largest of: logits chunk N*C (N*V when
+         * the logits are stored), per-id buffers N*K, ones[C], gWb[C*E], the
+         * fused partial table; in particular never N*V logits when chunk < V
+         * unless LLMX_DEV_STORE_Z stored them (or an id or gWb buffer is that
+         * large anyway). */
         if (!mem_leak_free(ms) || g_peak - ms.live > bound || g_big > 4 * big) {
             snprintf(why, whylen, "device memory: leak=%d peak=%zu (bound %zu) largest=%zu "
                      "(bound %zu)", !mem_leak_free(ms), g_peak - ms.live, bound, g_big, 4 * big);
@@ -1658,6 +1683,419 @@ out:
 }
 
 /* ------------------------------------------------------------------ */
+/* LLMX_DEV_KEEP / LLMX_DEV_STORE_Z / LLMX_DEV_FUSED_P1                */
+/* ------------------------------------------------------------------ */
+
+static const char *const g_part_vars[] = { "LLMX_DEV_KEEP", "LLMX_DEV_STORE_Z",
+                                           "LLMX_DEV_STORE_Z_MB", "LLMX_DEV_FUSED_P1",
+                                           "LLMX_DEV_TILED", "LLM_X5090" };
+#define NPARTVARS (sizeof(g_part_vars) / sizeof(g_part_vars[0]))
+
+static void parts_clear(void)
+{
+    size_t i;
+
+    for (i = 0; i < NPARTVARS; i++)
+        unsetenv(g_part_vars[i]);
+}
+
+/* Open a handle with the given "NAME=value" settings (NULL-terminated);
+ * every part variable not named is unset. */
+static llmx_dev *open_parts(CUcontext ctx, const char *const *set)
+{
+    char buf[96];
+    llmx_dev *h;
+
+    parts_clear();
+    for (; set && *set; set++) {
+        const char *eq = strchr(*set, '=');
+        size_t n = eq ? (size_t)(eq - *set) : 0;
+
+        if (!eq || n >= sizeof(buf))
+            return NULL;
+        memcpy(buf, *set, n);
+        buf[n] = '\0';
+        setenv(buf, eq + 1, 1);
+    }
+    h = llmx_dev_open(ctx, g_st, NULL);
+    parts_clear();
+    return h;
+}
+
+/* One full run (gH + cb) of CE or KL; 0 on success. */
+static int full_run(llmx_dev *h, problem *p, const int *y, const llmx_topk *t, size_t chunk,
+                    double *L, float *gHh, float *gW, CUdeviceptr gH, llmx_dev_stats *st)
+{
+    static launch_rec lr[MAXGX];
+    size_t nl;
+
+    return tiled_run(h, p, y, t, chunk, L, gHh, gW, gH, lr, &nl, st);
+}
+
+/*
+ * The switches: values accepted and refused, llmx_dev_modes; LLMX_DEV_KEEP
+ * and LLMX_DEV_STORE_Z bit-identical to the default handle (loss, gH, every
+ * gW chunk) over growing and shrinking shapes, with their own stats and
+ * device-memory behaviour; LLMX_DEV_FUSED_P1 against FP64 in matrix_parts
+ * and here on its finite-flag behaviour.
+ */
+static void parts_mode(CUcontext ctx, llmx_dev *d)
+{
+    static const size_t shapes[][4] = {   /* N, V, E, chunk: grows, shrinks, grows again */
+        { 3, 129, 16, 40 }, { 67, 1000, 37, 333 }, { 1, 5, 1, 7 }, { 64, 300, 70, 64 },
+        { 130, 97, 33, 40 }, { 67, 1000, 37, 333 },
+    };
+    static const char *const s_keep[] = { "LLMX_DEV_KEEP=1", NULL };
+    static const char *const s_store[] = { "LLMX_DEV_STORE_Z=1", NULL };
+    static const char *const s_store1[] = { "LLMX_DEV_STORE_Z=1", "LLMX_DEV_STORE_Z_MB=1", NULL };
+    static const char *const s_fused[] = { "LLMX_DEV_FUSED_P1=1", NULL };
+    static const char *const s_all[] = { "LLMX_DEV_KEEP=1", "LLMX_DEV_STORE_Z=1",
+                                         "LLMX_DEV_FUSED_P1=1", "LLMX_DEV_TILED=1", NULL };
+    static const char *const s_off[] = { "LLMX_DEV_KEEP=0", "LLMX_DEV_STORE_Z=",
+                                         "LLMX_DEV_FUSED_P1=0", "LLM_X5090=1", NULL };
+    static const char *const bad[][3] = {
+        { "LLMX_DEV_KEEP=2", NULL, NULL },      { "LLMX_DEV_STORE_Z=yes", NULL, NULL },
+        { "LLMX_DEV_FUSED_P1=on", NULL, NULL }, { "LLMX_DEV_STORE_Z_MB=0", NULL, NULL },
+        { "LLMX_DEV_STORE_Z_MB=", NULL, NULL }, { "LLMX_DEV_STORE_Z_MB=12x", NULL, NULL },
+        { "LLMX_DEV_STORE_Z_MB=99999999999", NULL, NULL },
+    };
+    llmx_dev *hk = open_parts(ctx, s_keep), *hs = open_parts(ctx, s_store);
+    llmx_dev *hs1 = open_parts(ctx, s_store1), *hf = open_parts(ctx, s_fused);
+    llmx_dev *ha = open_parts(ctx, s_all), *ho = open_parts(ctx, s_off);
+    size_t i, s, n;
+    int nbad = 0;
+
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        llmx_dev *b = open_parts(ctx, bad[i]);
+
+        if (b) {
+            nbad++;
+            llmx_dev_close(b);
+        }
+    }
+    check(nbad == 0, "parts: invalid LLMX_DEV_KEEP / _STORE_Z / _FUSED_P1 / _STORE_Z_MB values "
+          "are refused (llmx_dev_open -> NULL), %d accepted", nbad);
+    check(hk && hs && hs1 && hf && ha && ho, "parts: every valid switch combination opens");
+    if (!hk || !hs || !hs1 || !hf || !ha || !ho)
+        goto out;
+    check(llmx_dev_modes(d) == 0 && llmx_dev_modes(hk) == LLMX_DEV_MODE_KEEP &&
+              llmx_dev_modes(hs) == LLMX_DEV_MODE_STORE_Z &&
+              llmx_dev_modes(hf) == LLMX_DEV_MODE_FUSED_P1 &&
+              llmx_dev_modes(ha) == (LLMX_DEV_MODE_KEEP | LLMX_DEV_MODE_STORE_Z |
+                                     LLMX_DEV_MODE_FUSED_P1 | LLMX_DEV_MODE_TILED) &&
+              llmx_dev_modes(ho) == LLMX_DEV_MODE_TILED,
+          "parts: llmx_dev_modes reports each switch; LLM_X5090=1 turns on only the tiled GEMMs "
+          "(modes %#x %#x %#x %#x %#x %#x)", llmx_dev_modes(d), llmx_dev_modes(hk),
+          llmx_dev_modes(hs), llmx_dev_modes(hf), llmx_dev_modes(ha), llmx_dev_modes(ho));
+    check(llmx_dev_trim(d) == 0 && llmx_dev_trim(hk) == 0,
+          "parts: llmx_dev_trim on a handle without a cache releases 0 bytes");
+
+    for (s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++) {
+        size_t N = shapes[s][0], V = shapes[s][1], E = shapes[s][2], chunk = shapes[s][3];
+        size_t K = V < 4 ? V : 4, chunks = (V + (chunk < V ? chunk : V) - 1) / (chunk < V ? chunk : V);
+        problem p;
+        payload pl;
+        int *y = (int *)xmalloc(N * sizeof(int)), kl;
+        double *zT = (double *)xmalloc(N * V * 8);
+        float *gH0 = (float *)xmalloc(N * E * 4), *gH1 = (float *)xmalloc(N * E * 4);
+        float *gW0 = (float *)xmalloc(V * E * 4), *gW1 = (float *)xmalloc(V * E * 4);
+        CUdeviceptr gH;
+
+        problem_init(&p, N, V, E, 12.0);
+        for (n = 0; n < N; n++)
+            y[n] = (int)rndn(V);
+        for (n = 0; n < N * V; n++)
+            zT[n] = 6.0 * urand();
+        payload_make(&pl, zT, N, V, K, NULL, 1);
+        CK(kuMemAlloc(&gH, N * E * 4));
+        for (kl = 0; kl < 2; kl++) {
+            const llmx_topk *t = kl ? &pl.t : NULL;
+            const char *what = kl ? "kl" : "ce";
+            double L0 = NAN, L1 = NAN;
+            llmx_dev_stats st0, st1;
+            unsigned long a0;
+            size_t live0;
+            int e0 = full_run(d, &p, y, t, chunk, &L0, gH0, gW0, gH, &st0), e1, same, h;
+
+            /* KEEP: bit-identical; a repeated call of the same shape
+             * allocates nothing; trim gives every byte back */
+            live0 = g_live;
+            e1 = full_run(hk, &p, y, t, chunk, &L1, gH1, gW1, gH, &st1);
+            a0 = g_nalloc;
+            e1 |= full_run(hk, &p, y, t, chunk, &L1, gH1, gW1, gH, &st1);
+            same = !e0 && !e1 && memcmp(&L0, &L1, sizeof(L0)) == 0 &&
+                   memcmp(gH0, gH1, N * E * 4) == 0 && memcmp(gW0, gW1, V * E * 4) == 0 &&
+                   st0.launches == st1.launches && st1.stored_logits == 0;
+            check(same, "parts KEEP %s N=%zu V=%zu E=%zu chunk=%zu: loss, gH, gW bit-identical "
+                  "to the default", what, N, V, E, chunk);
+            if (HAVE_WRAP)
+                check(g_nalloc == a0 && g_live >= live0,
+                      "parts KEEP %s N=%zu V=%zu E=%zu: the repeated call allocates nothing "
+                      "(%lu allocations), the cache stays resident (%zu bytes)", what, N, V, E,
+                      g_nalloc - a0, g_live - live0);
+
+            /* STORE_Z (default cap): bit-identical, logits stored, one launch
+             * less per chunk; with a 1 MiB cap a larger problem falls back */
+            for (h = 0; h < 2; h++) {
+                llmx_dev *hh = h ? hs1 : hs;
+                int want = !h || chunks == 1 || N * V * 4 <= (1u << 20);
+                size_t big0 = 0;
+
+                if (HAVE_WRAP)
+                    (void)mem_before();
+                e1 = full_run(hh, &p, y, t, chunk, &L1, gH1, gW1, gH, &st1);
+                big0 = g_big;
+                same = !e0 && !e1 && memcmp(&L0, &L1, sizeof(L0)) == 0 &&
+                       memcmp(gH0, gH1, N * E * 4) == 0 && memcmp(gW0, gW1, V * E * 4) == 0;
+                check(same && st1.stored_logits == (size_t)want &&
+                          st1.launches == st0.launches - (want ? chunks : 0) &&
+                          st1.peak_logit_bytes == N * (want ? V : (chunk < V ? chunk : V)) * 4 &&
+                          (!HAVE_WRAP || !want || big0 >= N * V * 4),
+                      "parts STORE_Z%s %s N=%zu V=%zu E=%zu chunk=%zu: loss, gH, gW bit-identical "
+                      "to the default; stored %zu (want %d), launches %zu = %zu - %zu, logits "
+                      "buffer %zu B", h ? " (cap 1 MiB)" : "", what, N, V, E, chunk,
+                      st1.stored_logits, want, st1.launches, st0.launches, want ? chunks : 0,
+                      st1.peak_logit_bytes);
+            }
+
+            /* all four together: KL stays bit-identical (FUSED_P1 is CE only) */
+            if (kl) {
+                e1 = full_run(ha, &p, y, t, chunk, &L1, gH1, gW1, gH, &st1);
+                same = !e0 && !e1 && memcmp(&L0, &L1, sizeof(L0)) == 0 &&
+                       memcmp(gH0, gH1, N * E * 4) == 0 && memcmp(gW0, gW1, V * E * 4) == 0;
+                check(same, "parts KEEP+STORE_Z+FUSED_P1+TILED kl N=%zu V=%zu E=%zu chunk=%zu: "
+                      "bit-identical to the default (the fused pass 1 is CE only)", N, V, E, chunk);
+            }
+        }
+        CK(kuMemFree(gH));
+        payload_free(&pl);
+        problem_free(&p);
+        free(y);
+        free(zT);
+        free(gH0);
+        free(gH1);
+        free(gW0);
+        free(gW1);
+    }
+    if (HAVE_WRAP) {
+        size_t live = g_live, nl = g_nlive, fr = llmx_dev_trim(hk);
+
+        check(fr > 0 && live - g_live == fr && nl > g_nlive && llmx_dev_trim(hk) == 0,
+              "parts KEEP: llmx_dev_trim releases the cache (%zu bytes, %zu buffers), a second "
+              "trim releases 0", fr, nl - g_nlive);
+    }
+
+    /* FUSED_P1: the finite flag.  Equal logits of 1.96e38 (finite) whose
+     * row sum overflows: the unfused check rejects them, the flag accepts
+     * them (loss = log V).  An inf in H is rejected by both. */
+    {
+        size_t N = 2, V = 4, E = 1;
+        float Hh[2] = { 1.4e19f, 1.4e19f }, Wh[4] = { 1.4e19f, 1.4e19f, 1.4e19f, 1.4e19f };
+        int y[2] = { 1, 3 };
+        CUdeviceptr dH, dW;
+        double L0 = NAN, L1 = NAN;
+        int r0, r1;
+
+        CK(kuMemAlloc(&dH, N * E * 4));
+        CK(kuMemAlloc(&dW, V * E * 4));
+        CK(kuMemcpyHtoD(dH, Hh, sizeof(Hh)));
+        CK(kuMemcpyHtoD(dW, Wh, sizeof(Wh)));
+        r0 = llmx_dev_ce(d, dH, dW, y, N, V, E, 3, &L0, 0, NULL, NULL, NULL);
+        r1 = llmx_dev_ce(hf, dH, dW, y, N, V, E, 3, &L1, 0, NULL, NULL, NULL);
+        {
+            double Hd[2] = { Hh[0], Hh[1] }, Wd[4] = { Wh[0], Wh[1], Wh[2], Wh[3] }, Lr = NAN;
+            int rr = llmx_ref_ce_full(Hd, Wd, y, N, V, E, &Lr, NULL, NULL);
+
+            /* (lse - z[y] is 0 in double at |z| ~ 2e38: log 4 is below its ulp) */
+            check(r0 == -1 && strstr(llmx_dev_error(d), "非有限值") != NULL && r1 == 0 &&
+                      rr == 0 && loss_err(L1, Lr) <= TOL_LOSS,
+                  "parts FUSED_P1: finite logits whose row sum overflows f32 -- default rejects "
+                  "(rc %d), fused accepts (rc %d) with the FP64 reference's loss %.9g (%.9g)",
+                  r0, r1, L1, Lr);
+        }
+        Hh[1] = INFINITY;
+        CK(kuMemcpyHtoD(dH, Hh, sizeof(Hh)));
+        r0 = llmx_dev_ce(d, dH, dW, y, N, V, E, 3, &L0, 0, NULL, NULL, NULL);
+        r1 = llmx_dev_ce(hf, dH, dW, y, N, V, E, 3, &L1, 0, NULL, NULL, NULL);
+        check(r0 == -1 && r1 == -1 && strstr(llmx_dev_error(hf), "第 1 列") != NULL &&
+                  strstr(llmx_dev_error(hf), "非有限值") != NULL,
+              "parts FUSED_P1: +inf in H row 1 is rejected with the same message (%s)",
+              llmx_dev_error(hf));
+        CK(kuMemFree(dH));
+        CK(kuMemFree(dW));
+    }
+out:
+    if (hk)
+        llmx_dev_close(hk);
+    if (hs)
+        llmx_dev_close(hs);
+    if (hs1)
+        llmx_dev_close(hs1);
+    if (hf)
+        llmx_dev_close(hf);
+    if (ha)
+        llmx_dev_close(ha);
+    if (ho)
+        llmx_dev_close(ho);
+}
+
+/*
+ * The FP64 matrix again on a handle with LLMX_DEV_STORE_Z, LLMX_DEV_FUSED_P1
+ * and LLMX_DEV_TILED (run_dev follows llmx_dev_modes: launches, stats and
+ * device-memory bounds of the fused / stored schedule).  The fused CE pass 1
+ * changes fp32 rounding, so this is where its accuracy is checked (same
+ * DESIGN tolerances).  Its fallback counts and worst values are reported on
+ * their own line and kept out of the bounds of the default matrix.
+ */
+static void matrix_parts(CUcontext ctx)
+{
+    static const char *const s_all[] = { "LLMX_DEV_STORE_Z=1", "LLMX_DEV_FUSED_P1=1",
+                                         "LLMX_DEV_TILED=1", NULL };
+    llmx_dev *h = open_parts(ctx, s_all);
+    int c0 = g_cancel_runs, r0 = g_res_runs, s0 = g_subnormal_runs;
+    double cw = g_cancel_worst, cp = g_cancel_primary, rw = g_res_worst, rp = g_res_primary;
+    double w[6];
+
+    w[0] = w_ce_loss;
+    w[1] = w_ce_gh;
+    w[2] = w_ce_gw;
+    w[3] = w_kl_loss;
+    w[4] = w_kl_gh;
+    w[5] = w_kl_gw;
+    w_ce_loss = w_ce_gh = w_ce_gw = w_kl_loss = w_kl_gh = w_kl_gw = 0.0;
+    check(h != NULL, "matrix STORE_Z+FUSED_P1+TILED: handle opens");
+    if (!h)
+        return;
+    reseed(8);
+    matrix(h);
+    printf("     STORE_Z+FUSED_P1+TILED matrix, worst device-vs-FP64 errors: ce loss %.2e gH %.2e "
+           "gW %.2e, kl loss %.2e gH %.2e gW %.2e; relaxed-metric runs %d + %d\n",
+           w_ce_loss, w_ce_gh, w_ce_gw, w_kl_loss, w_kl_gh, w_kl_gw, g_cancel_runs - c0,
+           g_res_runs - r0);
+    llmx_dev_close(h);
+    w_ce_loss = w[0];
+    w_ce_gh = w[1];
+    w_ce_gw = w[2];
+    w_kl_loss = w[3];
+    w_kl_gh = w[4];
+    w_kl_gw = w[5];
+    g_cancel_runs = c0;
+    g_res_runs = r0;
+    g_subnormal_runs = s0;
+    g_cancel_worst = cw;
+    g_cancel_primary = cp;
+    g_res_worst = rw;
+    g_res_primary = rp;
+}
+
+/* Fault injection on the switches: the k-th ku* call of a run fails, for
+ * every k.  STORE_Z + FUSED_P1: no leak per call.  KEEP: the cache may stay
+ * (that is its purpose), but the call still returns -1 with a message, the
+ * next clean call succeeds bit-identically, and llmx_dev_trim then gives
+ * every byte back. */
+static void parts_inject(CUcontext ctx)
+{
+    static const char *const s_sf[] = { "LLMX_DEV_STORE_Z=1", "LLMX_DEV_FUSED_P1=1", NULL };
+    static const char *const s_keep[] = { "LLMX_DEV_KEEP=1", "LLMX_DEV_STORE_Z=1",
+                                          "LLMX_DEV_FUSED_P1=1", NULL };
+    size_t N = 3, V = 53, E = 8, K = 4, n;
+    llmx_dev *hv[2];
+    problem p;
+    payload pl;
+    int y[3], kl, hi;
+    double L, *zT;
+    CUdeviceptr gHd;
+    float *gWf;
+
+    if (!HAVE_WRAP)
+        return;
+    hv[0] = open_parts(ctx, s_sf);
+    hv[1] = open_parts(ctx, s_keep);
+    check(hv[0] && hv[1], "parts injection: handles open");
+    if (!hv[0] || !hv[1])
+        goto out;
+    problem_init(&p, N, V, E, 5.0);
+    CK(kuMemAlloc(&gHd, N * E * 4));
+    gWf = (float *)xmalloc(V * E * 4);
+    zT = (double *)xmalloc(N * V * 8);
+    for (n = 0; n < N * V; n++)
+        zT[n] = 3.0 * urand();
+    for (n = 0; n < N; n++)
+        y[n] = (int)rndn(V);
+    payload_make(&pl, zT, N, V, K, NULL, 1);
+    for (hi = 0; hi < 2; hi++)
+        for (kl = 0; kl < 2; kl++) {
+            llmx_dev *h = hv[hi];
+            unsigned long T, k, base;
+            int bad = 0, rc;
+            double L0;
+            cbctx cbc;
+            memsnap ms;
+
+#define RUN_P()                                                                          \
+    (cb_reset(&cbc, gWf, V, E, 7),                                                       \
+     kl ? llmx_dev_kl_tail(h, p.H, p.W, &pl.t, N, V, E, 7, &L, gHd, sink, &cbc, NULL)    \
+        : llmx_dev_ce(h, p.H, p.W, y, N, V, E, 7, &L, gHd, sink, &cbc, NULL))
+            (void)llmx_dev_trim(h);
+            ms = mem_before();
+            g_fail_at = 0;
+            base = g_ops;
+            rc = RUN_P();
+            T = g_ops - base;
+            L0 = L;
+            if (rc != 0) {
+                check(0, "parts %s injection baseline run failed: %s", kl ? "kl" : "ce",
+                      llmx_dev_error(h));
+                continue;
+            }
+            (void)llmx_dev_trim(h);
+            for (k = 1; k <= T; k++) {
+                int ok;
+
+                ms = mem_before();
+                g_fail_at = g_ops + k;
+                rc = RUN_P();
+                g_fail_at = 0;
+                if (hi == 0) {
+                    ok = mem_leak_free(ms) &&
+                         (k < T ? rc == -1 && llmx_dev_error(h)[0] != '\0' : rc == 0);
+                } else {
+                    /* the clean-up sync is the last counted call only without
+                     * the cache; with it the last call is the final sync */
+                    int rc2;
+                    ok = k < T ? rc == -1 && llmx_dev_error(h)[0] != '\0' : rc == 0;
+                    rc2 = RUN_P();
+                    ok = ok && rc2 == 0 && memcmp(&L, &L0, sizeof(L)) == 0;
+                    (void)llmx_dev_trim(h);
+                    ok = ok && mem_leak_free(ms);
+                }
+                if (!ok) {
+                    bad++;
+                    printf("FAIL parts %s %s: injected failure at ku call %lu/%lu -> rc=%d "
+                           "leak=%d \"%s\"\n", hi ? "KEEP+STORE_Z+FUSED_P1" : "STORE_Z+FUSED_P1",
+                           kl ? "kl" : "ce", k, T, rc, !mem_leak_free(ms), llmx_dev_error(h));
+                }
+            }
+#undef RUN_P
+            check(bad == 0, "parts %s %s gH+cb: failure injected into each of the %lu ku calls -> "
+                  "-1 with message%s", hi ? "KEEP+STORE_Z+FUSED_P1" : "STORE_Z+FUSED_P1",
+                  kl ? "kl" : "ce", T,
+                  hi ? ", next clean call bit-identical, trim leaves no device memory"
+                     : ", no device leak");
+        }
+    payload_free(&pl);
+    problem_free(&p);
+    CK(kuMemFree(gHd));
+    free(gWf);
+    free(zT);
+out:
+    if (hv[0])
+        llmx_dev_close(hv[0]);
+    if (hv[1])
+        llmx_dev_close(hv[1]);
+}
+
+/* ------------------------------------------------------------------ */
 /* error paths                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -2136,6 +2574,13 @@ int main(int argc, char **argv)
 
     if (argc > 1 && strcmp(argv[1], "-q") == 0)
         g_quiet = 1;
+    /* the default handle runs the default schedule whatever the caller's
+     * environment says (the tiled GEMMs are bit-identical in the sim, so
+     * LLMX_DEV_TILED / LLM_X5090 are left as they are) */
+    unsetenv("LLMX_DEV_KEEP");
+    unsetenv("LLMX_DEV_STORE_Z");
+    unsetenv("LLMX_DEV_STORE_Z_MB");
+    unsetenv("LLMX_DEV_FUSED_P1");
     CK(kuInit(0));
     CK(kuDeviceGet(&dev, 0));
     CK(kuCtxCreate(&ctx, 0, dev));
@@ -2163,8 +2608,13 @@ int main(int argc, char **argv)
     tail_ratio_near_one(d);
     reseed(11);
     tiled_mode(ctx, d);
+    reseed(12);
+    parts_mode(ctx, d);
+    reseed(13);
+    parts_inject(ctx);
     reseed(8);
     matrix(d);
+    matrix_parts(ctx);
     reseed(9);
     measure(d);
     printf("worst device-vs-FP64 errors over all runs (tolerance loss %.0e, gradients %.0e):\n"

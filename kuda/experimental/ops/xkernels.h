@@ -31,6 +31,15 @@ void x_gemm_tn(const float *A, const float *B, float *C, int M, int N, int K);
 void x_gemm_nt_tile(const float *A, const float *B, float *C, int M, int N, int K);
 void x_gemm_nn_acc_tile(const float *A, const float *B, float *C, int M, int N, int K);
 void x_gemm_tn_tile(const float *A, const float *B, float *C, int M, int N, int K);
+/* fused CE pass 1 (x_ce_p1.h): logits tile by tile (rule of x_gemm_tile.h),
+ * per (row, 32-column tile) max / sum exp / finite flag into the planar
+ * table P, target logit into zy, logits into Z when Z != NULL; GPU body +
+ * twin, block 256, any 1-D grid            [8,8,8,4,4,4,8,4,8,8] */
+void x_ce_p1_tile(const float *A, const float *B, float *Z, int M, int N, int K,
+                  const int *y, int off, float *P, float *zy);
+/* fold the P table of x_ce_p1_tile into (mx, s, fin) per row (x_ce_p1.h);
+ * GPU body + twin, block 256, CTA per row  [8,4,4,8,8,8] */
+void x_lse_fold(const float *P, int rows, int T, float *mx, float *s, float *fin);
 /* online LSE state (mx, s) += chunk Z  thread per row              [8,4,4,8,8] */
 void x_lse_acc(const float *Z, int rows, int cols, float *mx, float *s);
 /* out[r*k+i] = Z[r, idx-off] if in window   thread per (r,i)       [8,4,4,8,4,4,8] */

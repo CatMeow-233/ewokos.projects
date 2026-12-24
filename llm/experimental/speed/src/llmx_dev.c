@@ -58,9 +58,47 @@
  * untiled kernels (so does an empty LLMX_DEV_TILED).  The switch is read once,
  * in llmx_dev_open; llmx_dev_tiled reports the mode.
  *
- * Device buffers are allocated per call and freed on every path; the stream
- * is synchronised before every read-back, before every callback, before any
- * buffer is freed and before returning.
+ * Three more opt-in switches (DESIGN 3.2), read once in llmx_dev_open like
+ * LLMX_DEV_TILED ("1" on, "0" or the empty string off, unset off, any other
+ * value makes llmx_dev_open fail; LLM_X5090 turns none of them on):
+ *
+ *   LLMX_DEV_KEEP=1      device scratch is kept in the handle between calls
+ *                        and only grows (one cache slot per buffer kind; a
+ *                        slot that is too small is freed and reallocated at
+ *                        the start of the call that needs more).  Results
+ *                        are bit-identical; llmx_dev_trim releases the
+ *                        cache, llmx_dev_close does too.
+ *   LLMX_DEV_STORE_Z=1   when gradients are asked for (two passes), pass 1
+ *                        writes every chunk's logits into one N x V buffer
+ *                        (chunk b at offset N * row0, layout N x c as in the
+ *                        chunk buffer) and pass 2 reuses them instead of
+ *                        running x_gemm_nt again.  The logits pass 2 would
+ *                        recompute are the same kernel's output on the same
+ *                        inputs, and the KL pass-1 mask (-inf at the ids) is
+ *                        overwritten by pass 2's x_scatter_set at exactly
+ *                        those positions, so loss, gH and gW are
+ *                        bit-identical.  Costs N * V * 4 bytes, so a call
+ *                        whose N * V * 4 exceeds LLMX_DEV_STORE_Z_MB (MiB,
+ *                        default 1024) and has more than one chunk runs the
+ *                        unchanged two-pass schedule; stats.stored_logits
+ *                        says which one ran.
+ *   LLMX_DEV_FUSED_P1=1  CE pass 1 (llmx_dev_ce only; KL keeps its schedule)
+ *                        is x_ce_p1_tile + x_lse_fold per chunk instead of
+ *                        x_gemm_nt, the finite check, x_lse_acc and
+ *                        x_gather: the logits are reduced in the GEMM
+ *                        epilogue into a table of per-(row, 32-column tile)
+ *                        max / sum / finite flag (3 * N * ceil(C / 32)
+ *                        floats, kept in the logits buffer unless the logits
+ *                        are stored), which x_lse_fold folds into (mx, s,
+ *                        fin) with one CTA per row.  CHANGES fp32 ROUNDING
+ *                        of the loss and of the lse that pass 2 uses (other
+ *                        summation order; x_ce_p1.h), and fin becomes a flag
+ *                        (+0 or NaN) instead of a sum, so rows whose finite
+ *                        logits only overflow when summed are accepted.
+ *
+ * Device buffers are allocated per call and freed on every path (unless
+ * LLMX_DEV_KEEP=1); the stream is synchronised before every read-back,
+ * before every callback, before any buffer is freed and before returning.
  */
 #include <limits.h>
 #include <math.h>
@@ -96,6 +134,9 @@ enum {
     F_GEMM_NT_TILE = F_COUNT,
     F_GEMM_NN_ACC_TILE,
     F_GEMM_TN_TILE,
+    /* fused CE pass 1: looked up only when LLMX_DEV_FUSED_P1=1 */
+    F_CE_P1_TILE,
+    F_LSE_FOLD,
     F_ALL
 };
 
@@ -111,6 +152,8 @@ static const char *const fn_names[F_ALL] = {
     "x_gemm_nt_tile",
     "x_gemm_nn_acc_tile",
     "x_gemm_tn_tile",
+    "x_ce_p1_tile",
+    "x_lse_fold",
 };
 
 /* output tile of each tiled GEMM (x_gemm_*_tile.cu), rows x columns */
@@ -118,6 +161,9 @@ static const int tile_bm[3] = { 64, 32, 64 }, tile_bn[3] = { 32, 32, 64 };
 
 #define BLOCK      256
 #define MAX_BLOCKS 0x7fffffffLL
+
+/* tile width of x_ce_p1_tile (columns per partial) */
+#define P1_TW 32
 
 /* f32 bit patterns for kuMemsetD32 */
 #define F32_ONE      0x3f800000u
@@ -130,7 +176,13 @@ struct llmx_dev {
     CUmodule mod;               /* ops_x, owned */
     CUfunction fn[F_ALL];
     int tiled;                  /* 1: large GEMMs use the _tile kernels */
+    int keep;                   /* 1: LLMX_DEV_KEEP, scratch cached below */
+    int store_z;                /* 1: LLMX_DEV_STORE_Z */
+    size_t store_z_max;         /* bytes, LLMX_DEV_STORE_Z_MB */
+    int fused;                  /* 1: LLMX_DEV_FUSED_P1 */
     size_t launches;            /* launches of the current call */
+    CUdeviceptr cache[14];      /* LLMX_DEV_KEEP: one buffer per dbufs slot */
+    size_t cap[14];             /* its size in bytes (0: none) */
     char err[320];
 };
 
@@ -147,7 +199,32 @@ typedef struct {
     CUdeviceptr lse;    /* per-row lse / lse_eff [N] */
     CUdeviceptr coef;   /* per-row coef [N] */
     CUdeviceptr gWb;    /* weight-gradient chunk [C*E] (only with cb) */
+    CUdeviceptr P;      /* fused pass-1 partials [3*N*ceil(C/32)] (only when
+                         * the logits are stored; else they live in Z) */
 } dbufs;
+
+#define NSLOT 14
+
+/* the slots of b in a fixed order (the cache index of each kind) */
+static void dbufs_slots(dbufs *b, CUdeviceptr **p)
+{
+    p[0] = &b->Z;
+    p[1] = &b->mx;
+    p[2] = &b->s;
+    p[3] = &b->mt;
+    p[4] = &b->st;
+    p[5] = &b->fin;
+    p[6] = &b->ones;
+    p[7] = &b->gat;
+    p[8] = &b->idx;
+    p[9] = &b->val;
+    p[10] = &b->lse;
+    p[11] = &b->coef;
+    p[12] = &b->gWb;
+    p[13] = &b->P;
+}
+
+enum { S_Z, S_MX, S_S, S_MT, S_ST, S_FIN, S_ONES, S_GAT, S_IDX, S_VAL, S_LSE, S_COEF, S_GWB, S_P };
 
 static void set_err(llmx_dev *d, const char *fmt, ...)
 {
@@ -208,8 +285,41 @@ static int tiled_switch(int *explicit_on)
     return v && strcmp(v, "1") == 0;
 }
 
+/* An opt-in part variable: unset or "0" or "" -> 0, "1" -> 1, else 2. */
+static int onoff(const char *name)
+{
+    const char *v = getenv(name);
+
+    if (!v || *v == '\0' || strcmp(v, "0") == 0)
+        return 0;
+    return strcmp(v, "1") == 0 ? 1 : 2;
+}
+
+/* LLMX_DEV_STORE_Z_MB: unset -> 1024; else a decimal number of MiB in
+ * [1, 2^31); -1 for anything else. */
+static long long store_z_mb(void)
+{
+    const char *v = getenv("LLMX_DEV_STORE_Z_MB");
+    long long x = 0;
+
+    if (!v)
+        return 1024;
+    if (!*v)
+        return -1;
+    for (; *v; v++) {
+        if (*v < '0' || *v > '9' || x > 0x7fffffffLL)
+            return -1;
+        x = x * 10 + (*v - '0');
+    }
+    return x >= 1 && x <= 0x7fffffffLL ? x : -1;
+}
+
 llmx_dev *llmx_dev_open(CUcontext ctx, CUstream stream, const char *module_path)
 {
+    static const char *const part_names[3] = { "LLMX_DEV_KEEP", "LLMX_DEV_STORE_Z",
+                                                "LLMX_DEV_FUSED_P1" };
+    int parts[3];
+    long long zmb;
     int tiled, tiled_explicit;
     llmx_dev *d;
     CUresult r;
@@ -223,6 +333,20 @@ llmx_dev *llmx_dev_open(CUcontext ctx, CUstream stream, const char *module_path)
     if (tiled == 2) {
         printf("llmx_dev_open：LLMX_DEV_TILED 只能是 0 或 1（現在是「%s」）\n",
                getenv("LLMX_DEV_TILED"));
+        return NULL;
+    }
+    for (i = 0; i < 3; i++) {
+        parts[i] = onoff(part_names[i]);
+        if (parts[i] == 2) {
+            printf("llmx_dev_open：%s 只能是 0 或 1（現在是「%s」）\n", part_names[i],
+                   getenv(part_names[i]));
+            return NULL;
+        }
+    }
+    zmb = store_z_mb();
+    if (zmb < 0) {
+        printf("llmx_dev_open：LLMX_DEV_STORE_Z_MB 要是 1 以上的整數（MiB；現在是「%s」）\n",
+               getenv("LLMX_DEV_STORE_Z_MB"));
         return NULL;
     }
     d = (llmx_dev *)calloc(1, sizeof(*d));
@@ -267,7 +391,22 @@ llmx_dev *llmx_dev_open(CUcontext ctx, CUstream stream, const char *module_path)
             return NULL;
         }
     }
-    for (i = F_COUNT; tiled && i < F_ALL; i++) {
+    for (i = F_CE_P1_TILE; parts[2] && i <= F_LSE_FOLD; i++) {
+        r = kuModuleGetFunction(&d->fn[i], d->mod, fn_names[i]);
+        if (r != KUDA_SUCCESS) {
+            printf("llmx_dev_open：LLMX_DEV_FUSED_P1=1，但實驗核心模組裡找不到 %s：%s（錯誤碼 %d）；"
+                   "請用 kuda/scripts/build_cubins_sm120.sh 重新產生 ops_x.cubin\n",
+                   fn_names[i], ku_str(r), (int)r);
+            (void)kuModuleUnload(d->mod);
+            free(d);
+            return NULL;
+        }
+    }
+    d->keep = parts[0];
+    d->store_z = parts[1];
+    d->store_z_max = (size_t)zmb << 20;
+    d->fused = parts[2];
+    for (i = F_COUNT; tiled && i <= F_GEMM_TN_TILE; i++) {
         r = kuModuleGetFunction(&d->fn[i], d->mod, fn_names[i]);
         if (r == KUDA_SUCCESS)
             continue;
@@ -287,12 +426,30 @@ llmx_dev *llmx_dev_open(CUcontext ctx, CUstream stream, const char *module_path)
     return d;
 }
 
+size_t llmx_dev_trim(llmx_dev *d)
+{
+    size_t freed = 0;
+    int i;
+
+    if (!d)
+        return 0;
+    (void)kuStreamSynchronize(d->stream);
+    for (i = 0; i < NSLOT; i++)
+        if (d->cache[i]) {
+            (void)kuMemFree(d->cache[i]);
+            freed += d->cap[i];
+            d->cache[i] = 0;
+            d->cap[i] = 0;
+        }
+    return freed;
+}
+
 void llmx_dev_close(llmx_dev *d)
 {
     if (!d)
         return;
     /* Work queued on the borrowed stream may still use the module. */
-    (void)kuStreamSynchronize(d->stream);
+    (void)llmx_dev_trim(d);
     (void)kuModuleUnload(d->mod);
     free(d);
 }
@@ -305,6 +462,14 @@ const char *llmx_dev_error(const llmx_dev *d)
 int llmx_dev_tiled(const llmx_dev *d)
 {
     return d ? d->tiled : 0;
+}
+
+unsigned llmx_dev_modes(const llmx_dev *d)
+{
+    if (!d)
+        return 0;
+    return (d->tiled ? LLMX_DEV_MODE_TILED : 0u) | (d->keep ? LLMX_DEV_MODE_KEEP : 0u) |
+           (d->store_z ? LLMX_DEV_MODE_STORE_Z : 0u) | (d->fused ? LLMX_DEV_MODE_FUSED_P1 : 0u);
 }
 
 /* ------------------------------------------------------------------ */
@@ -364,6 +529,45 @@ static int k_gemm_big(llmx_dev *d, int f, CUdeviceptr A, CUdeviceptr B, CUdevice
                        NULL);
     if (r != KUDA_SUCCESS)
         return ku_fail(d, fn_names[ft], r);
+    d->launches++;
+    return 0;
+}
+
+/* x_ce_p1_tile (A, B, Z, M, N, K, y, off, P, zy), one CTA per 64 x 32 tile
+ * (grid capped at MAX_BLOCKS; the kernel strides over the tiles) */
+static int k_ce_p1(llmx_dev *d, CUdeviceptr A, CUdeviceptr B, CUdeviceptr Z, int M, int N,
+                   int K, CUdeviceptr y, int off, CUdeviceptr P, CUdeviceptr zy)
+{
+    void *p[] = { &A, &B, &Z, &M, &N, &K, &y, &off, &P, &zy };
+    long long tiles;
+    CUresult r;
+
+    if (M <= 0 || N <= 0)
+        return 0;
+    tiles = (((long long)M + 63) / 64) * (((long long)N + P1_TW - 1) / P1_TW);
+    if (tiles > MAX_BLOCKS)
+        tiles = MAX_BLOCKS;
+    r = kuLaunchKernel(d->fn[F_CE_P1_TILE], (unsigned int)tiles, 1, 1, BLOCK, 1, 1, 0,
+                       d->stream, p, NULL);
+    if (r != KUDA_SUCCESS)
+        return ku_fail(d, fn_names[F_CE_P1_TILE], r);
+    d->launches++;
+    return 0;
+}
+
+/* x_lse_fold (P, rows, T, mx, s, fin), one CTA per row */
+static int k_fold(llmx_dev *d, CUdeviceptr P, int rows, int T, CUdeviceptr mx, CUdeviceptr s,
+                  CUdeviceptr fin)
+{
+    void *p[] = { &P, &rows, &T, &mx, &s, &fin };
+    CUresult r;
+
+    if (rows <= 0)
+        return 0;
+    r = kuLaunchKernel(d->fn[F_LSE_FOLD], (unsigned int)rows, 1, 1, BLOCK, 1, 1, 0, d->stream,
+                       p, NULL);
+    if (r != KUDA_SUCCESS)
+        return ku_fail(d, fn_names[F_LSE_FOLD], r);
     d->launches++;
     return 0;
 }
@@ -429,19 +633,48 @@ static int dalloc(llmx_dev *d, CUdeviceptr *p, size_t bytes, const char *what)
 }
 
 /* Synchronise (results ignored: this runs on error paths too), then free
- * every buffer that was allocated. */
+ * every buffer that was allocated (LLMX_DEV_KEEP: the cache owns them, so
+ * they are only forgotten). */
 static void dbufs_free(llmx_dev *d, dbufs *b)
 {
-    CUdeviceptr *p[] = { &b->Z, &b->mx, &b->s, &b->mt, &b->st, &b->fin, &b->ones,
-                         &b->gat, &b->idx, &b->val, &b->lse, &b->coef, &b->gWb };
+    CUdeviceptr *p[NSLOT];
     size_t i;
 
+    dbufs_slots(b, p);
     (void)kuStreamSynchronize(d->stream);
-    for (i = 0; i < sizeof(p) / sizeof(p[0]); i++)
+    for (i = 0; i < NSLOT; i++)
         if (*p[i]) {
-            (void)kuMemFree(*p[i]);
+            if (!d->keep)
+                (void)kuMemFree(*p[i]);
             *p[i] = 0;
         }
+}
+
+/* Buffer of slot `slot` with at least `bytes`: a fresh allocation, or with
+ * LLMX_DEV_KEEP the cached one (grown when too small: the old one is freed
+ * first, so the peak never holds both; the stream is idle here because
+ * every call synchronises before it returns). */
+static int dget(llmx_dev *d, dbufs *b, int slot, size_t bytes, const char *what)
+{
+    CUdeviceptr *p[NSLOT];
+
+    dbufs_slots(b, p);
+    if (!d->keep)
+        return dalloc(d, p[slot], bytes, what);
+    if (d->cache[slot] && d->cap[slot] >= bytes) {
+        *p[slot] = d->cache[slot];
+        return 0;
+    }
+    if (d->cache[slot]) {
+        (void)kuMemFree(d->cache[slot]);
+        d->cache[slot] = 0;
+        d->cap[slot] = 0;
+    }
+    if (dalloc(d, p[slot], bytes, what))
+        return -1;
+    d->cache[slot] = *p[slot];
+    d->cap[slot] = bytes;
+    return 0;
 }
 
 static int sync_stream(llmx_dev *d)
@@ -527,38 +760,62 @@ static int check_shape(llmx_dev *d, const char *fn, CUdeviceptr H, CUdeviceptr W
     return 0;
 }
 
-static void fill_stats(llmx_dev_stats *st, const shape *sh, size_t passes, size_t launches)
+static void fill_stats(llmx_dev_stats *st, const shape *sh, size_t passes, size_t launches,
+                       int stored)
 {
     if (!st)
         return;
     st->chunks = sh->nchunks;
     st->passes = passes;
     st->launches = launches;
-    st->peak_logit_bytes = sh->N * sh->C * 4;
+    st->peak_logit_bytes = sh->N * (stored ? sh->V : sh->C) * 4;
     st->full_logit_bytes = sh->N * sh->V * 4;
+    st->stored_logits = (size_t)(stored != 0);
 }
 
-/* Allocations shared by CE and KL (K = 1 for CE). */
-static int alloc_common(llmx_dev *d, dbufs *b, const shape *sh, int want_tail, int want_cb)
+/* LLMX_DEV_STORE_Z for this call: only with two passes, and only when the
+ * N x V logits fit the cap or are the chunk buffer anyway (one chunk). */
+static int store_this_call(const llmx_dev *d, const shape *sh, int two)
+{
+    return d->store_z && two && (sh->nchunks == 1 || sh->N * sh->V * 4 <= d->store_z_max);
+}
+
+/* Partial-table floats of the fused pass 1 for chunks of at most C columns. */
+static size_t p1_floats(const shape *sh)
+{
+    return 3 * sh->N * ((sh->C + P1_TW - 1) / P1_TW);
+}
+
+/* Allocations shared by CE and KL (K = 1 for CE).  stored: Z holds all N x V
+ * logits.  fused: the fused CE pass 1 (no ones column; its partial table
+ * lives in Z, or in P when the logits are stored). */
+static int alloc_common(llmx_dev *d, dbufs *b, const shape *sh, int want_tail, int want_cb,
+                        int stored, int fused)
 {
     size_t N = sh->N, C = sh->C, E = sh->E, K = sh->K;
+    size_t zf = N * (stored ? sh->V : C);
 
-    TRY(dalloc(d, &b->Z, N * C * 4, "Z"));
-    TRY(dalloc(d, &b->mx, N * 4, "mx"));
-    TRY(dalloc(d, &b->s, N * 4, "s"));
+    if (fused && !stored && zf < p1_floats(sh))
+        zf = p1_floats(sh);
+    TRY(dget(d, b, S_Z, zf * 4, "Z"));
+    TRY(dget(d, b, S_MX, N * 4, "mx"));
+    TRY(dget(d, b, S_S, N * 4, "s"));
     if (want_tail) {
-        TRY(dalloc(d, &b->mt, N * 4, "mt"));
-        TRY(dalloc(d, &b->st, N * 4, "st"));
+        TRY(dget(d, b, S_MT, N * 4, "mt"));
+        TRY(dget(d, b, S_ST, N * 4, "st"));
     }
-    TRY(dalloc(d, &b->fin, N * 4, "fin"));
-    TRY(dalloc(d, &b->ones, C * 4, "ones"));
-    TRY(dalloc(d, &b->gat, N * K * 4, "gather"));
-    TRY(dalloc(d, &b->idx, N * K * 4, "ids"));
-    TRY(dalloc(d, &b->val, N * K * 4, "val"));
-    TRY(dalloc(d, &b->lse, N * 4, "lse"));
-    TRY(dalloc(d, &b->coef, N * 4, "coef"));
+    TRY(dget(d, b, S_FIN, N * 4, "fin"));
+    if (!fused)
+        TRY(dget(d, b, S_ONES, C * 4, "ones"));
+    TRY(dget(d, b, S_GAT, N * K * 4, "gather"));
+    TRY(dget(d, b, S_IDX, N * K * 4, "ids"));
+    TRY(dget(d, b, S_VAL, N * K * 4, "val"));
+    TRY(dget(d, b, S_LSE, N * 4, "lse"));
+    TRY(dget(d, b, S_COEF, N * 4, "coef"));
     if (want_cb)
-        TRY(dalloc(d, &b->gWb, C * E * 4, "gWb"));
+        TRY(dget(d, b, S_GWB, C * E * 4, "gWb"));
+    if (fused && stored)
+        TRY(dget(d, b, S_P, p1_floats(sh) * 4, "P"));
     return 0;
 fail:
     return -1;
@@ -630,7 +887,8 @@ static int check_finite_rows(llmx_dev *d, const char *fn, const float *fin, size
  * gH += G Wb, gWb = G^T H -> cb.  scatter_f/scatter_val: x_scatter_add with
  * -1/N (CE) or x_scatter_set with the per-id values (KL). */
 static int pass2(llmx_dev *d, const char *fn, const shape *sh, dbufs *b, CUdeviceptr H,
-                 CUdeviceptr W, CUdeviceptr gH, int scatter_f, llmx_chunk_cb cb, void *user)
+                 CUdeviceptr W, CUdeviceptr gH, int scatter_f, llmx_chunk_cb cb, void *user,
+                 int stored)
 {
     size_t v0;
     int N = (int)sh->N, E = (int)sh->E, K = (int)sh->K;
@@ -640,14 +898,16 @@ static int pass2(llmx_dev *d, const char *fn, const shape *sh, dbufs *b, CUdevic
     for (v0 = 0; v0 < sh->V; v0 += sh->C) {
         int c = (int)(sh->V - v0 < sh->C ? sh->V - v0 : sh->C);
         CUdeviceptr Wb = W + (CUdeviceptr)(v0 * sh->E * 4);
+        CUdeviceptr Z = stored ? b->Z + (CUdeviceptr)(sh->N * v0 * 4) : b->Z;
 
-        TRY(k_gemm_big(d, F_GEMM_NT, H, Wb, b->Z, N, c, E));
-        TRY(k_softmax(d, b->Z, N, c, b->lse, b->coef));
-        TRY(k_scatter(d, scatter_f, b->Z, N, c, b->idx, K, (int)v0, b->val));
+        if (!stored)
+            TRY(k_gemm_big(d, F_GEMM_NT, H, Wb, Z, N, c, E));
+        TRY(k_softmax(d, Z, N, c, b->lse, b->coef));
+        TRY(k_scatter(d, scatter_f, Z, N, c, b->idx, K, (int)v0, b->val));
         if (gH)
-            TRY(k_gemm_big(d, F_GEMM_NN_ACC, b->Z, Wb, gH, N, E, c));
+            TRY(k_gemm_big(d, F_GEMM_NN_ACC, Z, Wb, gH, N, E, c));
         if (cb) {
-            TRY(k_gemm_big(d, F_GEMM_TN, b->Z, H, b->gWb, c, E, N));
+            TRY(k_gemm_big(d, F_GEMM_TN, Z, H, b->gWb, c, E, N));
             TRY(sync_stream(d));
             if (cb(user, v0, (size_t)c, b->gWb) != 0) {
                 set_err(d, "%s：回呼函式在第 %zu 列中止", fn, v0);
@@ -676,7 +936,8 @@ int llmx_dev_ce(llmx_dev *d, CUdeviceptr H, CUdeviceptr W, const int *y,
     size_t n, v0;
     double L = 0.0;
     int two = gH != 0 || cb != NULL;
-    int rc = -1;
+    int rc = -1, stored, fused;
+    CUdeviceptr P;
 
     if (!d)
         return -1;
@@ -686,6 +947,8 @@ int llmx_dev_ce(llmx_dev *d, CUdeviceptr H, CUdeviceptr W, const int *y,
     memset(&h, 0, sizeof(h));
     if (check_shape(d, fn, H, W, N, V, E, 1, chunk, gH, &sh))
         return -1;
+    stored = store_this_call(d, &sh, two);
+    fused = d->fused;
     if (!y) {
         set_err(d, "%s：目標 y 是空指標", fn);
         return -1;
@@ -696,12 +959,14 @@ int llmx_dev_ce(llmx_dev *d, CUdeviceptr H, CUdeviceptr W, const int *y,
             return -1;
         }
     TRY(hbufs_alloc(d, &h, N, 1, 0));
-    TRY(alloc_common(d, &b, &sh, 0, cb != NULL));
+    TRY(alloc_common(d, &b, &sh, 0, cb != NULL, stored, fused));
+    P = b.P ? b.P : b.Z;
 
     KU(kuMemsetD32(b.mx, F32_NEG_INF, N), "kuMemsetD32(mx)");
     KU(kuMemsetD32(b.s, 0, N), "kuMemsetD32(s)");
     KU(kuMemsetD32(b.fin, 0, N), "kuMemsetD32(fin)");
-    KU(kuMemsetD32(b.ones, F32_ONE, sh.C), "kuMemsetD32(ones)");
+    if (!fused)
+        KU(kuMemsetD32(b.ones, F32_ONE, sh.C), "kuMemsetD32(ones)");
     KU(kuMemsetD32(b.gat, F32_NAN, N), "kuMemsetD32(zy)");   /* gather sentinel */
     KU(kuMemcpyHtoD(b.idx, y, N * sizeof(int)), "kuMemcpyHtoD(y)");
 
@@ -709,11 +974,17 @@ int llmx_dev_ce(llmx_dev *d, CUdeviceptr H, CUdeviceptr W, const int *y,
     for (v0 = 0; v0 < V; v0 += sh.C) {
         int c = (int)(V - v0 < sh.C ? V - v0 : sh.C);
         CUdeviceptr Wb = W + (CUdeviceptr)(v0 * E * 4);
+        CUdeviceptr Z = stored ? b.Z + (CUdeviceptr)(N * v0 * 4) : b.Z;
 
-        TRY(k_gemm_big(d, F_GEMM_NT, H, Wb, b.Z, (int)N, c, (int)E));
-        TRY(k_gemm(d, F_GEMM_NN_ACC, b.Z, b.ones, b.fin, (int)N, 1, c));
-        TRY(k_lse(d, b.Z, (int)N, c, b.mx, b.s));
-        TRY(k_gather(d, b.Z, (int)N, c, b.idx, 1, (int)v0, b.gat));
+        if (fused) {
+            TRY(k_ce_p1(d, H, Wb, stored ? Z : 0, (int)N, c, (int)E, b.idx, (int)v0, P, b.gat));
+            TRY(k_fold(d, P, (int)N, (c + P1_TW - 1) / P1_TW, b.mx, b.s, b.fin));
+            continue;
+        }
+        TRY(k_gemm_big(d, F_GEMM_NT, H, Wb, Z, (int)N, c, (int)E));
+        TRY(k_gemm(d, F_GEMM_NN_ACC, Z, b.ones, b.fin, (int)N, 1, c));
+        TRY(k_lse(d, Z, (int)N, c, b.mx, b.s));
+        TRY(k_gather(d, Z, (int)N, c, b.idx, 1, (int)v0, b.gat));
     }
     TRY(sync_stream(d));
     TRY(read_back(d, h.mx, b.mx, N, "kuMemcpyDtoH(mx)"));
@@ -740,11 +1011,11 @@ int llmx_dev_ce(llmx_dev *d, CUdeviceptr H, CUdeviceptr W, const int *y,
         KU(kuMemcpyHtoD(b.lse, h.lse, N * sizeof(float)), "kuMemcpyHtoD(lse)");
         KU(kuMemcpyHtoD(b.coef, h.coef, N * sizeof(float)), "kuMemcpyHtoD(coef)");
         KU(kuMemcpyHtoD(b.val, h.val, N * sizeof(float)), "kuMemcpyHtoD(val)");
-        TRY(pass2(d, fn, &sh, &b, H, W, gH, F_SCATTER_ADD, cb, user));
+        TRY(pass2(d, fn, &sh, &b, H, W, gH, F_SCATTER_ADD, cb, user, stored));
     }
     if (loss)
         *loss = L;
-    fill_stats(stats, &sh, two ? 2 : 1, d->launches);
+    fill_stats(stats, &sh, two ? 2 : 1, d->launches, stored);
     rc = 0;
 fail:
     dbufs_free(d, &b);
@@ -812,7 +1083,7 @@ int llmx_dev_kl_tail(llmx_dev *d, CUdeviceptr H, CUdeviceptr W, const llmx_topk 
     size_t n, i, K, v0;
     double L = 0.0, *zS = NULL, *val = NULL;
     int two = gH != 0 || cb != NULL;
-    int rc = -1;
+    int rc = -1, stored;
 
     if (!d)
         return -1;
@@ -841,7 +1112,8 @@ int llmx_dev_kl_tail(llmx_dev *d, CUdeviceptr H, CUdeviceptr W, const llmx_topk 
         set_err(d, "主機記憶體不足");
         goto fail;
     }
-    TRY(alloc_common(d, &b, &sh, 1, cb != NULL));
+    stored = store_this_call(d, &sh, two);
+    TRY(alloc_common(d, &b, &sh, 1, cb != NULL, stored, 0));
 
     KU(kuMemsetD32(b.mx, F32_NEG_INF, N), "kuMemsetD32(mx)");
     KU(kuMemsetD32(b.s, 0, N), "kuMemsetD32(s)");
@@ -857,13 +1129,16 @@ int llmx_dev_kl_tail(llmx_dev *d, CUdeviceptr H, CUdeviceptr W, const llmx_topk 
     for (v0 = 0; v0 < V; v0 += sh.C) {
         int c = (int)(V - v0 < sh.C ? V - v0 : sh.C);
         CUdeviceptr Wb = W + (CUdeviceptr)(v0 * E * 4);
+        CUdeviceptr Z = stored ? b.Z + (CUdeviceptr)(N * v0 * 4) : b.Z;
 
-        TRY(k_gemm_big(d, F_GEMM_NT, H, Wb, b.Z, (int)N, c, (int)E));
-        TRY(k_gemm(d, F_GEMM_NN_ACC, b.Z, b.ones, b.fin, (int)N, 1, c));
-        TRY(k_lse(d, b.Z, (int)N, c, b.mx, b.s));
-        TRY(k_gather(d, b.Z, (int)N, c, b.idx, (int)K, (int)v0, b.gat));
-        TRY(k_scatter(d, F_SCATTER_SET, b.Z, (int)N, c, b.idx, (int)K, (int)v0, b.val));
-        TRY(k_lse(d, b.Z, (int)N, c, b.mt, b.st));
+        /* with stored logits the -inf mask stays in Z: pass 2's
+         * x_scatter_set overwrites exactly those entries */
+        TRY(k_gemm_big(d, F_GEMM_NT, H, Wb, Z, (int)N, c, (int)E));
+        TRY(k_gemm(d, F_GEMM_NN_ACC, Z, b.ones, b.fin, (int)N, 1, c));
+        TRY(k_lse(d, Z, (int)N, c, b.mx, b.s));
+        TRY(k_gather(d, Z, (int)N, c, b.idx, (int)K, (int)v0, b.gat));
+        TRY(k_scatter(d, F_SCATTER_SET, Z, (int)N, c, b.idx, (int)K, (int)v0, b.val));
+        TRY(k_lse(d, Z, (int)N, c, b.mt, b.st));
     }
     TRY(sync_stream(d));
     TRY(read_back(d, h.mx, b.mx, N, "kuMemcpyDtoH(mx)"));
@@ -902,11 +1177,11 @@ int llmx_dev_kl_tail(llmx_dev *d, CUdeviceptr H, CUdeviceptr W, const llmx_topk 
         KU(kuMemcpyHtoD(b.lse, h.lse, N * sizeof(float)), "kuMemcpyHtoD(lse_eff)");
         KU(kuMemcpyHtoD(b.coef, h.coef, N * sizeof(float)), "kuMemcpyHtoD(coef)");
         KU(kuMemcpyHtoD(b.val, h.val, N * K * sizeof(float)), "kuMemcpyHtoD(val)");
-        TRY(pass2(d, fn, &sh, &b, H, W, gH, F_SCATTER_SET, cb, user));
+        TRY(pass2(d, fn, &sh, &b, H, W, gH, F_SCATTER_SET, cb, user, stored));
     }
     if (loss)
         *loss = L;
-    fill_stats(stats, &sh, two ? 2 : 1, d->launches);
+    fill_stats(stats, &sh, two ? 2 : 1, d->launches, stored);
     rc = 0;
 fail:
     dbufs_free(d, &b);

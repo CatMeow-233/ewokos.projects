@@ -42,3 +42,5 @@ optional x_gemm_tn_tile.cu
 optional x_xquant.cu
 optional x_q4k_gemm.cu
 optional x_q6k_gemm.cu
+optional x_ce_p1_tile.cu
+optional x_lse_fold.cu

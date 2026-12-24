@@ -199,10 +199,10 @@ sh llm/experimental/tests/run.sh
 | 項目 | 通過 | 檢查的內容 |
 |---|---|---|
 | `build_sim` | 1 | `build.sh sim --tests`；每個測試程式各自建置，一個失敗不影響其他 |
-| `test_xkernels` | 316 | 每個 `x_*` 核心對 double 參考（fp32 誤差界）；穩定模組與 `ops_x` 共存在同一個 context；描述表合理性。需要 `kuda/cubin/ops.cubin` |
+| `test_xkernels` | 331 | 每個 `x_*` 核心對 double 參考（fp32 誤差界）；穩定模組與 `ops_x` 共存在同一個 context；描述表合理性。需要 `kuda/cubin/ops.cubin` |
 | `test_ref` | 151 | 主機參考實作（double）：折疊恆等式、分塊 CE＝不分塊 CE、KL 的各個恆等式、有限差分梯度 |
 | `test_fold` | 114 | GGUF 折疊工具：位元層級的結果、其餘位元組不變、拒絕與錯誤路徑、冪等 |
-| `test_dev` | 5097 | 裝置路徑（f32）對 FP64 參考：大量形狀組合、錯誤路徑、統計值、分塊 GEMM 模式逐位元相同；`--wrap` 版另外檢查記憶體洩漏、峰值與故障注入 |
+| `test_dev` | 10042 | 裝置路徑（f32）對 FP64 參考：大量形狀組合（預設模式與 `LLMX_DEV_STORE_Z`＋`LLMX_DEV_FUSED_P1`＋分塊各一次）、錯誤路徑、統計值、分塊 GEMM、`LLMX_DEV_KEEP`、`LLMX_DEV_STORE_Z` 逐位元相同；`--wrap` 版另外檢查記憶體洩漏、峰值與故障注入 |
 | `test_ext` | 249 | 引擎擴充介面：lm_head 列 × 隱藏狀態＝`llm_step` 的 logits、拒絕條件、KV 記帳不受影響、貪婪解碼的黏滯狀態。需要 `kuda/cubin/ops.cubin` |
 | `test_e2e` | 311 | 三個演算法接上穩定引擎（見第 4 節各小節），以及 `ce --check` 接受的 lm_head 型別。需要 `kuda/cubin/ops.cubin` |
 | `llm_x_selftest` | 59 | `llm_x selftest` |
@@ -219,6 +219,7 @@ sh llm/experimental/tests/run.sh
 | `test_emu_stable` | 44 | 模擬器對穩定版 `q4k_gemvr`、`q6k_gemvr` 的 GPU 本體校準 |
 | `test_x_argmax_emu` | 160 | `x_argmax` 的 GPU 本體在模擬器裡 |
 | `test_x_attn_emu` | 411 | `x_attn_split` 的 GPU 本體在模擬器裡 |
+| `test_x_ce_p1_emu` | 55 | `x_ce_p1_tile`、`x_lse_fold` 的 GPU 本體在模擬器裡，對 `x_ce_p1.h` 的順序逐位元比較（部分和表、z[y]、存下的 logits、併入後的狀態） |
 | `test_x_gemm_tile_emu` | 108 | 三個分塊 GEMM 的 GPU 本體在模擬器裡，對主機上的 fma 規則逐位元比較 |
 | `test_x_gemm_emu` | 32 | `x_xquant`、`x_q4k_gemm`、`x_q6k_gemm` 的 GPU 本體在模擬器裡：每一欄和 `x_q4k_mv`／`x_q6k_mv` 逐位元相同（含 Q6_K 先算好的零點項） |
 | `test_x_mv_bulk_emu` | 61 | `x_q4k_mv`／`x_q6k_mv` 的 bulk 環形緩衝版本在模擬器裡 |
@@ -227,8 +228,9 @@ sh llm/experimental/tests/run.sh
 | `cuda_mock` | 7 | `CUDA_MOCK=1 build.sh cuda` 能編譯連結；假驅動的嚴格模式回報 `named symbol not found`、寬鬆模式跑完不當掉（結果沒有意義） |
 | `engine_ab` | 46 | `llm`／`llm_server` 的穩定版與實驗版引擎（`LLM_ENGINE=ext`）的 A/B（4.8）。需要主倉庫的 `system/`；在第 2 步開始時於背景執行 |
 
-最後兩行是 `合計：28 項，檢查通過 8212、失敗 0` 與 `結果：全部通過`（總檢查的 `x` 步驟，gcc 與 clang 相同；
-`EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh`，再加 `--cc clang` 跑一次，兩次結束碼 0）。`engine_ab` 在背景跑
+最後兩行是 `合計：29 項，檢查通過 13227、失敗 0` 與 `結果：全部通過`（總檢查的 `x` 步驟，gcc 與 clang 相同；
+`EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --only x,abi`，再加 `--cc clang` 跑一次，兩次結束碼 0；
+加 `LLMX_DEV_KEEP`／`_STORE_Z`／`_FUSED_P1` 之前的樹是完整閘門的 `28 項，檢查通過 8212`）。`engine_ab` 在背景跑
 （那兩次量到 380 秒與 374 秒，和其他列重疊；更早一次是 292 秒）。它讓 `x` 步驟多花多少時間，在這台主機（4 個 CPU，和別的工作共用）上量不出來：
 緊接著先後各跑一次 `--only x`，沒有 `engine_ab` 的樹 365 秒、有的樹 349 秒（各一次，差別在主機負載的雜訊之內）；
 `engine_ab` 單獨跑約 187 秒。CPU 少、或主機很忙時，它和其他列搶 CPU，步驟會變長。
@@ -263,7 +265,7 @@ EWOKOS_SYS=<主倉庫>/system CHECK_HOST_OUT=llm/build/check_host sh llm/scripts
 EWOKOS_SYS=<主倉庫>/system CHECK_HOST_OUT=llm/build/check_host sh llm/scripts/check_host.sh --only x,abi
 ```
 
-`x` 那一列在目前的樹上是 `實驗層測試：結果：全部通過（28 項，檢查通過 8212、失敗 0）`（gcc 與 clang 相同）。
+`x` 那一列在目前的樹上是 `實驗層測試：結果：全部通過（29 項，檢查通過 13227、失敗 0）`（gcc 與 clang 相同，`--only x,abi`）。
 總檢查的選項、狀態與結束碼見 [llm/scripts/README.md](../scripts/README.md)。
 
 ---
@@ -413,6 +415,44 @@ nvcc 13.5（sm_120）：三個核心 55、48、62 個暫存器，沒有溢出，
 完整梯度的 CE 從約 81–136 ms 降到約 9–22 ms；`x_gemm_nn_acc_tile` 只有 2×2 的輸出、讀共享記憶體的次數相對多，
 是三個裡最慢的。待 RTX 5090 實測（第 5 節步驟 6）。
 
+**另外三個選用部分（`LLMX_DEV_KEEP`、`LLMX_DEV_STORE_Z`、`LLMX_DEV_FUSED_P1`）。** 同樣在 `llmx_dev_open` 讀一次；
+`1` 是開，`0`、空字串或沒設是關，其他值讓 `llmx_dev_open` 失敗。`LLM_X5090=1` 不會打開它們（只打開分塊 GEMM）。
+`llmx_dev_modes(d)` 回報這個 handle 開了哪些（`LLMX_DEV_MODE_*` 位元）；有開時 `llm_x` 的 `ce`、`bench`、`selftest`
+在 `GEMM 模式` 那一行下面多印一行 `其他選用部分：…`，都沒開時輸出和以前一樣。
+
+- `LLMX_DEV_KEEP=1`：裝置暫存區留在 handle 裡，下一次呼叫沿用；只會變大（每一種緩衝區一格，太小時在需要它的那次
+  呼叫開頭先釋放再配置，所以峰值不會同時有新舊兩塊）。結果逐位元相同。代價是呼叫之間暫存區一直佔著（gWb 是
+  C·E·4 位元組，chunk = 8192、E = 3584 時約 117 MB）；`llmx_dev_trim(d)` 把它還回去（回傳釋放的位元組數），
+  `llmx_dev_close` 也會。
+- `LLMX_DEV_STORE_Z=1`：要梯度（兩遍）時，第 1 遍把每一塊的 logits 寫進一塊 N×V 的緩衝區（第 b 塊放在 N·row0 的位置，
+  排列和分塊緩衝區相同），第 2 遍直接用，不再跑 `x_gemm_nt`。第 2 遍重算出來的本來就是同一個核心對同樣輸入的結果，
+  KL 第 1 遍在 id 位置寫的 −∞ 也正好被第 2 遍的 `x_scatter_set` 蓋掉，所以損失、gH、gW 逐位元相同。代價是 N·V·4 位元組：
+  超過 `LLMX_DEV_STORE_Z_MB`（MiB，預設 1024）而且不只一塊時，這次呼叫照原來的兩遍排程跑。`llmx_dev_stats` 的
+  `stored_logits` 說這次用了哪一種（1 時 `peak_logit_bytes` 是 N·V·4）。只算損失（一遍）時不存。
+- `LLMX_DEV_FUSED_P1=1`：CE 的第 1 遍（只有 `llmx_dev_ce`；KL 的排程不變）每一塊改成兩個發射：`x_ce_p1_tile` 一邊
+  分塊算 logits（規則和 `x_gemm_nt_tile` 相同），一邊在收尾時把每一列、每 32 欄的最大值、exp 總和與有限值旗標寫進
+  一張表（3·N·⌈C/32⌉ 個 float，放在 logits 緩衝區裡；存 logits 時另外配置），也順便取出 z[y]；`x_lse_fold` 每一列
+  一個 CTA，用固定的樹狀順序把表併進線上 LSE 狀態。取代的是有限值檢查、`x_lse_acc`、`x_gather` 三個（前兩個是一個
+  執行緒走完一整列）。**會改變 fp32 的捨入**：總和的順序不同（順序寫在 `kuda/experimental/ops/x_ce_p1.h`），所以損失
+  與第 2 遍用的 lse 和預設模式只在 fp32 誤差內一致，不是逐位元相同。有限值檢查變成旗標（+0 或 NaN）：一列 logits
+  每個都有限、只是加總起來超過 FLT_MAX 時，預設模式拒絕、這個模式接受；H 或 W 有 NaN／Inf 時兩者回傳同樣的錯誤。
+
+主機上檢查到的：`test_dev` 對 `LLMX_DEV_KEEP` 與 `LLMX_DEV_STORE_Z`（也試了 1 MiB 的上限，會退回兩遍排程）在變大又
+變小的形狀上和預設 handle 逐位元比較損失、gH、每一塊 gW；`--wrap` 版另外確認 `LLMX_DEV_KEEP` 重複同樣的呼叫時不再
+配置、`llmx_dev_trim` 把每個位元組還回去，`LLMX_DEV_STORE_Z` 少了每塊一次發射、真的配置了 N×V 的緩衝區，並且在這幾個
+組合上對每一個 ku* 呼叫做故障注入。整個 FP64 形狀矩陣再用 `LLMX_DEV_STORE_Z`＋`LLMX_DEV_FUSED_P1`＋`LLMX_DEV_TILED`
+跑一次，容許誤差和預設模式相同（發射次數、統計值與記憶體上限照這些模式的排程檢查）。兩個新核心的 GPU 本體在 SIMT
+模擬器裡和 `x_ce_p1.h` 的順序逐位元相同（`test_x_ce_p1_emu`），C 對應版本跑的是同一個順序，所以模擬器上的測試涵蓋的就是
+GPU 的排程。`x_gemm_tile.h` 為了收尾函式改寫過；三個分塊 GEMM 用 nvcc 13.5（sm_120）編出的機器碼和改寫前逐行相同。
+nvcc 13.5（sm_120）：`x_ce_p1_tile` 55 個暫存器、`x_lse_fold` 34 個，都沒有溢出，共享記憶體 13312 與 3072 位元組。
+**未在 RTX 5090 上驗證。**
+
+速度只有估計（分析，不是量測），N = 64、V = 152064、E = 3584、分塊 GEMM 已開：`LLMX_DEV_FUSED_P1` 省掉第 1 遍逐列的
+核心（約 0.9–4.6 ms）和每塊兩次發射，只算損失時約從 3.5–12 ms 降到 1.8–3.6 ms；`LLMX_DEV_STORE_Z` 省掉第 2 遍的
+`x_gemm_nt`（一次 2.18 GB 的 W 讀取），約 1.0–3.5 ms，多用 38.9 MB；`LLMX_DEV_KEEP` 省掉每次呼叫十幾次的
+`kuMemAlloc`／`kuMemFree`，約 0.1–0.6 ms。全部待 RTX 5090 實測（第 5 節步驟 7）。沒有做的：KL 的融合第 1 遍
+（要在分塊裡套用 top-K 遮罩）與線上累加 gH 的單次讀 W 排程（要另一種累加順序，而且收益取決於 L2 是否留得住 W 的一塊）。
+
 **峰值記憶體。** 裝置上唯一的 logits 緩衝區是 N × min(C, V) 個 float，也就是
 `N·min(C,V)·4` 位元組；不分塊需要 `N·V·4`。兩個數字都在 `llmx_dev_stats` 的
 `peak_logit_bytes`、`full_logit_bytes` 裡（由大小計算，不是查詢裝置）。其他的暫存都是 O(N)、O(N·K) 或 O(C)，
@@ -421,6 +461,9 @@ nvcc 13.5（sm_120）：三個核心 55、48、62 個暫存器，沒有溢出，
 而且單一配置不超過 4·max(N·C, N·K, C, C·E〔有 cb 時〕) 位元組，所以 chunk < V 時不會配置 N×V 的 logits。
 舉例（由公式計算，不是量測）：N = 2048、V = 152064 時，不分塊要 1,245,708,288 位元組，
 chunk = 4096 時是 33,554,432 位元組。
+選用部分改變的地方：`LLMX_DEV_STORE_Z` 存 logits 時 logits 緩衝區是 N·V（這正是它的用途，有上限，見上面）；
+`LLMX_DEV_FUSED_P1` 不配置 `ones[C]`，部分和表放在 logits 緩衝區裡（緩衝區至少 3·N·⌈C/32⌉ 個 float；存 logits 時另外配置
+這張表）；`LLMX_DEV_KEEP` 的暫存區在呼叫之間留著，所以「呼叫結束時沒有洩漏」改成「`llmx_dev_trim` 之後沒有洩漏」。
 
 **命令列（模擬器）：**
 
@@ -1334,6 +1377,21 @@ Rust 轉接層的測試（`rust/kuda-cuda/tests/run.sh` [6]）另外把實驗版
    最後一行用分塊模式跑自我檢查：裝置上的 gH、gW 對 FP64 參考（在 fp32 容許誤差內，不是逐位元比較），
    最後一行要是 `llm_x selftest: N passed, 0 failed`。
 
+7. 另外三個選用部分（4.2）：分塊模式下，`bench` 再各跑一次 `LLMX_DEV_KEEP=1`、`LLMX_DEV_STORE_Z=1`、`LLMX_DEV_FUSED_P1=1`
+   與三個一起開，`--chunk` 用 8192 與 1024，先確認 `其他選用部分：…` 一行和設定相符。`LLMX_DEV_KEEP` 與
+   `LLMX_DEV_STORE_Z` 單獨開時，`損失（…）` 一行與兩行 `梯度摘要（…）` 要和步驟 6 的分塊模式一字不差（`STORE_Z` 的
+   發射次數每塊少 1）；`LLMX_DEV_FUSED_P1` 改變 fp32 捨入，所以只比 `selftest`（FP64 容許誤差內），CE 的發射次數第 1 遍
+   每塊 2 次。把每次的耗時填進結果表。
+
+   ```sh
+   for v in LLMX_DEV_KEEP LLMX_DEV_STORE_Z LLMX_DEV_FUSED_P1; do for c in 8192 1024; do
+       env LLMX_DEV_TILED=1 $v=1 llm/build/x_cuda/llm_x bench --n 64 --v 152064 --e 3584 --k 32 --chunk $c \
+           --module llm/build/cubin_sm_120/ops_x.cubin
+   done; done
+   LLMX_DEV_TILED=1 LLMX_DEV_KEEP=1 LLMX_DEV_STORE_Z=1 LLMX_DEV_FUSED_P1=1 \
+       llm/build/x_cuda/llm_x selftest --module llm/build/cubin_sm_120/ops_x.cubin
+   ```
+
 真顯卡的結果預期和模擬器在同樣的 fp32 容許誤差內一致，但不會逐位元相同（FMA 合併、裝置的 `expf`）。
 
 **結果表**（量到之後填）：
@@ -1352,6 +1410,9 @@ Rust 轉接層的測試（`rust/kuda-cuda/tests/run.sh` [6]）另外把實驗版
 | 分塊 GEMM：兩種模式的 CE 一字不差 | 步驟 6 | 待 RTX 5090 實測 |
 | 分塊 GEMM：兩種模式的梯度摘要（gH、gW，CE 與 KL）一字不差 | 步驟 6 | 待 RTX 5090 實測 |
 | 分塊 GEMM：`LLMX_DEV_TILED=1 llm_x selftest` 全部通過 | 步驟 6 | 待 RTX 5090 實測 |
+| `LLMX_DEV_KEEP`／`LLMX_DEV_STORE_Z`／`LLMX_DEV_FUSED_P1`：CE／KL 每次 (ms)，chunk 8192 與 1024 | 步驟 7 | 待 RTX 5090 實測 |
+| `LLMX_DEV_KEEP`、`LLMX_DEV_STORE_Z`：損失與梯度摘要和分塊模式一字不差 | 步驟 7 | 待 RTX 5090 實測 |
+| 四個一起開的 `llm_x selftest` 全部通過 | 步驟 7 | 待 RTX 5090 實測 |
 | 折疊前後的解碼速度（tokens/s） | `llm` 分別載入原檔與折疊檔 | 待 RTX 5090 實測 |
 
 ---

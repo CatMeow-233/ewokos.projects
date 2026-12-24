@@ -681,6 +681,16 @@ libm）、`speed/src/llmx_fold.c`（GGUF 折疊工具，用 `gguf.h`）、`speed
     一個 CTA；有限值檢查不換。排程、緩衝區、發射次數不變。每個輸出的捨入規則相同（一個累加器、k 由小到大的
     fma），真卡上預期和未分塊的結果逐位元相同（nvcc 對未分塊迴圈的 FMA 合併；未在 RTX 5090 上驗證）；模擬器上
     兩種模式跑同一份 C 對應版本，test_dev 檢查逐位元相同。3.3 的 KL 用同一組 GEMM，所以一樣適用。
+  - **另外三個選用部分**（`llmx_dev_open` 時讀；`LLM_X5090` 不打開它們；說明在 README 4.2）：
+    `LLMX_DEV_KEEP=1` 讓暫存區留在 handle 裡、只會變大（`llmx_dev_trim` 釋放），結果逐位元相同；
+    `LLMX_DEV_STORE_Z=1` 在兩遍時把第 1 遍每塊的 logits 存進 N×V 的緩衝區（第 b 塊在 `N*v0` 的位置），pass 2
+    不再跑 `x_gemm_nt`，結果逐位元相同（KL 第 1 遍的 −∞ 遮罩正好被 pass 2 的 `x_scatter_set` 蓋掉）；N×V×4 超過
+    `LLMX_DEV_STORE_Z_MB`（預設 1024 MiB）而且不只一塊時照原排程，`llmx_dev_stats.stored_logits` 記下用了哪一種；
+    `LLMX_DEV_FUSED_P1=1` 把 CE 的 pass 1 每塊改成 `x_ce_p1_tile`（logits 分塊、收尾時寫每列每 32 欄的最大值、
+    exp 總和與有限值旗標，順便取 z[y]）＋`x_lse_fold`（每列一個 CTA 用固定樹狀順序併進 `(mx, s, fin)`），取代有限值
+    檢查、`x_lse_acc` 與 `x_gather`。**這一項改變 fp32 捨入**（總和順序見 `kuda/experimental/ops/x_ce_p1.h`），
+    損失只在上面的容許誤差內和預設模式一致；fin 變成旗標（+0 或 NaN），所以每個 logit 有限、只是加總溢位的列會被接受。
+    KL 的 pass 1 不融合（要在分塊裡套用 top-K 遮罩，沒有做）。都未在 RTX 5090 上驗證。
 
 **測試斷言**：
 

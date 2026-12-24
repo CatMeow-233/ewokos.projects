@@ -800,6 +800,7 @@ typedef struct {
     double ce_ref;   /* from llm_step logits (with check) */
     double tol;      /* tolerance used for |ce - ce_ref| */
     int tiled;       /* llmx_dev_tiled of the handle that computed ce */
+    unsigned modes;  /* llmx_dev_modes of that handle */
 } x_ce_result;
 
 /* Tolerance of the CE comparison (device path over the f32 head vs stable
@@ -858,6 +859,7 @@ static int x_ce_engine(llm_engine *e, const char *module, const int *ids, size_t
     if (!d)
         return -1;
     res->tiled = llmx_dev_tiled(d);
+    res->modes = llmx_dev_modes(d);
     if (x_trunk_build(e, &res->hi, ids, res->N, &t) != 0) {
         llmx_dev_close(d);
         return -1;
@@ -886,6 +888,19 @@ static const char *x_gemm_mode(int tiled)
 {
     return tiled ? "分塊（x_gemm_*_tile；LLMX_DEV_TILED／LLM_X5090）"
                  : "未分塊（x_gemm_nt／x_gemm_nn_acc／x_gemm_tn）";
+}
+
+/* The other opt-in parts of a handle (llmx_dev_modes), one line after the
+ * GEMM mode line; nothing when none is on. */
+static void x_parts_line(const char *indent, unsigned modes)
+{
+    if (!(modes & (LLMX_DEV_MODE_KEEP | LLMX_DEV_MODE_STORE_Z | LLMX_DEV_MODE_FUSED_P1)))
+        return;
+    printf("%s其他選用部分：%s%s%s\n", indent,
+           (modes & LLMX_DEV_MODE_KEEP) ? "暫存區留在 handle（LLMX_DEV_KEEP）　" : "",
+           (modes & LLMX_DEV_MODE_STORE_Z) ? "保留第 1 遍的 logits（LLMX_DEV_STORE_Z）　" : "",
+           (modes & LLMX_DEV_MODE_FUSED_P1) ? "融合的 CE 第 1 遍（LLMX_DEV_FUSED_P1，改變 fp32 捨入）"
+                                             : "");
 }
 
 /* ------------------------------------------------------------------ */
@@ -1154,8 +1169,10 @@ static void xs_device(x_own *o)
         snprintf(what, sizeof(what), "裝置 CE 損失（chunk=%zu）vs FP64", chunks[c]);
         xs_check(e1 <= 1e-5 * (fabs(lref) > 1 ? fabs(lref) : 1), what, e1,
                  1e-5 * (fabs(lref) > 1 ? fabs(lref) : 1));
-        snprintf(what, sizeof(what), "logits 峰值 = N×min(chunk,V)×4（chunk=%zu）", chunks[c]);
-        xs_check(st.peak_logit_bytes == (size_t)N * (chunks[c] < V ? chunks[c] : V) * 4 &&
+        snprintf(what, sizeof(what), "logits 峰值 = N×min(chunk,V)×4（保留 logits 時 N×V×4；chunk=%zu）",
+                 chunks[c]);
+        xs_check(st.peak_logit_bytes ==
+                         (size_t)N * (st.stored_logits ? V : chunks[c] < V ? chunks[c] : V) * 4 &&
                      st.full_logit_bytes == (size_t)N * V * 4,
                  what, -1, -1);
         if (!full)
@@ -1858,6 +1875,7 @@ static int cmd_selftest(int argc, char **argv)
         xs_check(0, "開啟裝置與實驗核心模組", -1, -1);
     } else {
         printf("  GEMM 模式：%s\n", x_gemm_mode(llmx_dev_tiled(o.d)));
+        x_parts_line("  ", llmx_dev_modes(o.d));
         xs_device(&o);
         printf("[裝置路徑：對抗性案例]\n");
         xs_adversarial(&o);
@@ -2041,6 +2059,7 @@ static int cmd_ce(int argc, char **argv)
         printf("位置數 N=%zu（%zu 個 id，預測下一個 token），分塊 chunk=%zu，共 %zu 塊\n", res.N, n,
                res.chunk, res.st.chunks);
         printf("GEMM 模式：%s\n", x_gemm_mode(res.tiled));
+        x_parts_line("", res.modes);
         printf("平均交叉熵 CE = %.9f\n", res.ce);
         printf("困惑度 PPL = %.6f\n", res.ppl);
         printf("logits 緩衝區峰值：%zu 位元組（N×min(chunk,V)×4）；不分塊需要 %zu 位元組（N×V×4）\n",
@@ -2357,6 +2376,7 @@ static int cmd_bench(int argc, char **argv)
     if (x_own_open(&o, mpath) != 0)
         goto out_host;
     printf("GEMM 模式：%s\n", x_gemm_mode(llmx_dev_tiled(o.d)));
+    x_parts_line("", llmx_dev_modes(o.d));
     if (x_alloc(&dH, ne * 4, "H") || x_alloc(&dW, ve * 4, "W") || x_alloc(&dgH, ne * 4, "gH"))
         goto out_dev;
     if (kuMemcpyHtoD(dH, Hf, ne * 4) != KUDA_SUCCESS) {
