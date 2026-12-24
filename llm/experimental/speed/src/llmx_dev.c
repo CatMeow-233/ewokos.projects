@@ -45,6 +45,18 @@
  * check rejects exactly the inputs the reference rejects, without reading
  * H or W back to the host.
  *
+ * Tiled GEMMs (opt-in, DESIGN 3.2): with LLMX_DEV_TILED=1 (or, when that
+ * variable is unset, LLM_X5090=1) the three large GEMMs of both passes --
+ * the logits x_gemm_nt, the gH x_gemm_nn_acc and the gWb x_gemm_tn -- run
+ * as x_gemm_nt_tile / x_gemm_nn_acc_tile / x_gemm_tn_tile, one 256-thread
+ * CTA per output tile.  Same parameters, same result rule per output (one
+ * accumulator, fmaf over k ascending; x_gemm_tile.h), so on the card the
+ * results are meant to be bit-identical to the untiled kernels (not
+ * verified on an RTX 5090); in the sim both run the same scalar twin.  The
+ * finite check (N = 1 column) stays on x_gemm_nn_acc.  The schedule, the
+ * buffers and the launch count do not change.  LLMX_DEV_TILED=0 forces the
+ * untiled kernels.  The switch is read once, in llmx_dev_open.
+ *
  * Device buffers are allocated per call and freed on every path; the stream
  * is synchronised before every read-back, before every callback, before any
  * buffer is freed and before returning.
@@ -78,10 +90,15 @@ enum {
     F_SOFTMAX_SCALE,
     F_SCATTER_ADD,
     F_SCATTER_SET,
-    F_COUNT
+    F_COUNT,
+    /* tiled GEMMs: looked up only when the tiled mode is on */
+    F_GEMM_NT_TILE = F_COUNT,
+    F_GEMM_NN_ACC_TILE,
+    F_GEMM_TN_TILE,
+    F_ALL
 };
 
-static const char *const fn_names[F_COUNT] = {
+static const char *const fn_names[F_ALL] = {
     "x_gemm_nt",
     "x_gemm_nn_acc",
     "x_gemm_tn",
@@ -90,7 +107,13 @@ static const char *const fn_names[F_COUNT] = {
     "x_softmax_scale",
     "x_scatter_add",
     "x_scatter_set",
+    "x_gemm_nt_tile",
+    "x_gemm_nn_acc_tile",
+    "x_gemm_tn_tile",
 };
+
+/* output tile of each tiled GEMM (x_gemm_*_tile.cu), rows x columns */
+static const int tile_bm[3] = { 64, 32, 64 }, tile_bn[3] = { 32, 32, 64 };
 
 #define BLOCK      256
 #define MAX_BLOCKS 0x7fffffffLL
@@ -104,7 +127,8 @@ struct llmx_dev {
     CUcontext ctx;              /* borrowed */
     CUstream stream;            /* borrowed */
     CUmodule mod;               /* ops_x, owned */
-    CUfunction fn[F_COUNT];
+    CUfunction fn[F_ALL];
+    int tiled;                  /* 1: large GEMMs use the _tile kernels */
     size_t launches;            /* launches of the current call */
     char err[320];
 };
@@ -163,14 +187,40 @@ static int ku_fail(llmx_dev *d, const char *what, CUresult r)
             goto fail;          \
     } while (0)
 
+/* Tiled-GEMM switch: LLMX_DEV_TILED wins when set ("1" on, "0" off); else
+ * LLM_X5090=1 turns it on.  Returns 1 / 0, or 2 when LLMX_DEV_TILED holds
+ * another value; *explicit_on is 1 when LLMX_DEV_TILED=1 asked for it. */
+static int tiled_switch(int *explicit_on)
+{
+    const char *v = getenv("LLMX_DEV_TILED");
+
+    *explicit_on = 0;
+    if (v && *v) {
+        if (strcmp(v, "1") == 0) {
+            *explicit_on = 1;
+            return 1;
+        }
+        return strcmp(v, "0") == 0 ? 0 : 2;
+    }
+    v = getenv("LLM_X5090");
+    return v && strcmp(v, "1") == 0;
+}
+
 llmx_dev *llmx_dev_open(CUcontext ctx, CUstream stream, const char *module_path)
 {
+    int tiled, tiled_explicit;
     llmx_dev *d;
     CUresult r;
     int i;
 
     if (!ctx) {
         printf("llmx_dev_open：沒有 context（ctx 為 NULL）\n");
+        return NULL;
+    }
+    tiled = tiled_switch(&tiled_explicit);
+    if (tiled == 2) {
+        printf("llmx_dev_open：LLMX_DEV_TILED 只能是 0 或 1（現在是「%s」）\n",
+               getenv("LLMX_DEV_TILED"));
         return NULL;
     }
     d = (llmx_dev *)calloc(1, sizeof(*d));
@@ -215,6 +265,23 @@ llmx_dev *llmx_dev_open(CUcontext ctx, CUstream stream, const char *module_path)
             return NULL;
         }
     }
+    for (i = F_COUNT; tiled && i < F_ALL; i++) {
+        r = kuModuleGetFunction(&d->fn[i], d->mod, fn_names[i]);
+        if (r == KUDA_SUCCESS)
+            continue;
+        if (tiled_explicit) {
+            printf("llmx_dev_open：LLMX_DEV_TILED=1，但實驗核心模組裡找不到 %s：%s（錯誤碼 %d）；"
+                   "請用 kuda/scripts/build_cubins_sm120.sh 重新產生 ops_x.cubin\n",
+                   fn_names[i], ku_str(r), (int)r);
+            (void)kuModuleUnload(d->mod);
+            free(d);
+            return NULL;
+        }
+        printf("llmx_dev_open：實驗核心模組裡沒有 %s，分塊 GEMM 不啟用（LLM_X5090=1 的這一部分改回未分塊的核心）\n",
+               fn_names[i]);
+        tiled = 0;
+    }
+    d->tiled = tiled;
     return d;
 }
 
@@ -265,6 +332,33 @@ static int k_gemm(llmx_dev *d, int f, CUdeviceptr A, CUdeviceptr B, CUdeviceptr 
     void *p[] = { &A, &B, &C, &M, &N, &K };
 
     return launch(d, f, (long long)M * N, p);
+}
+
+/* A large GEMM of the schedule: the untiled kernel f, or in the tiled mode
+ * its _tile form with one 256-thread CTA per output tile (grid capped at
+ * MAX_BLOCKS; the kernel strides over the tiles, so the cap is safe). */
+static int k_gemm_big(llmx_dev *d, int f, CUdeviceptr A, CUdeviceptr B, CUdeviceptr C,
+                      int M, int N, int K)
+{
+    void *p[] = { &A, &B, &C, &M, &N, &K };
+    int t = f - F_GEMM_NT, ft = F_GEMM_NT_TILE + t;
+    long long tiles;
+    CUresult r;
+
+    if (!d->tiled)
+        return k_gemm(d, f, A, B, C, M, N, K);
+    if (M <= 0 || N <= 0)
+        return 0;
+    tiles = (((long long)M + tile_bm[t] - 1) / tile_bm[t]) *
+            (((long long)N + tile_bn[t] - 1) / tile_bn[t]);
+    if (tiles > MAX_BLOCKS)
+        tiles = MAX_BLOCKS;
+    r = kuLaunchKernel(d->fn[ft], (unsigned int)tiles, 1, 1, BLOCK, 1, 1, 0, d->stream, p,
+                       NULL);
+    if (r != KUDA_SUCCESS)
+        return ku_fail(d, fn_names[ft], r);
+    d->launches++;
+    return 0;
 }
 
 /* x_lse_acc (Z, rows, cols, mx, s), thread per row */
@@ -540,13 +634,13 @@ static int pass2(llmx_dev *d, const char *fn, const shape *sh, dbufs *b, CUdevic
         int c = (int)(sh->V - v0 < sh->C ? sh->V - v0 : sh->C);
         CUdeviceptr Wb = W + (CUdeviceptr)(v0 * sh->E * 4);
 
-        TRY(k_gemm(d, F_GEMM_NT, H, Wb, b->Z, N, c, E));
+        TRY(k_gemm_big(d, F_GEMM_NT, H, Wb, b->Z, N, c, E));
         TRY(k_softmax(d, b->Z, N, c, b->lse, b->coef));
         TRY(k_scatter(d, scatter_f, b->Z, N, c, b->idx, K, (int)v0, b->val));
         if (gH)
-            TRY(k_gemm(d, F_GEMM_NN_ACC, b->Z, Wb, gH, N, E, c));
+            TRY(k_gemm_big(d, F_GEMM_NN_ACC, b->Z, Wb, gH, N, E, c));
         if (cb) {
-            TRY(k_gemm(d, F_GEMM_TN, b->Z, H, b->gWb, c, E, N));
+            TRY(k_gemm_big(d, F_GEMM_TN, b->Z, H, b->gWb, c, E, N));
             TRY(sync_stream(d));
             if (cb(user, v0, (size_t)c, b->gWb) != 0) {
                 set_err(d, "%s：回呼函式在第 %zu 列中止", fn, v0);
@@ -609,7 +703,7 @@ int llmx_dev_ce(llmx_dev *d, CUdeviceptr H, CUdeviceptr W, const int *y,
         int c = (int)(V - v0 < sh.C ? V - v0 : sh.C);
         CUdeviceptr Wb = W + (CUdeviceptr)(v0 * E * 4);
 
-        TRY(k_gemm(d, F_GEMM_NT, H, Wb, b.Z, (int)N, c, (int)E));
+        TRY(k_gemm_big(d, F_GEMM_NT, H, Wb, b.Z, (int)N, c, (int)E));
         TRY(k_gemm(d, F_GEMM_NN_ACC, b.Z, b.ones, b.fin, (int)N, 1, c));
         TRY(k_lse(d, b.Z, (int)N, c, b.mx, b.s));
         TRY(k_gather(d, b.Z, (int)N, c, b.idx, 1, (int)v0, b.gat));
@@ -757,7 +851,7 @@ int llmx_dev_kl_tail(llmx_dev *d, CUdeviceptr H, CUdeviceptr W, const llmx_topk 
         int c = (int)(V - v0 < sh.C ? V - v0 : sh.C);
         CUdeviceptr Wb = W + (CUdeviceptr)(v0 * E * 4);
 
-        TRY(k_gemm(d, F_GEMM_NT, H, Wb, b.Z, (int)N, c, (int)E));
+        TRY(k_gemm_big(d, F_GEMM_NT, H, Wb, b.Z, (int)N, c, (int)E));
         TRY(k_gemm(d, F_GEMM_NN_ACC, b.Z, b.ones, b.fin, (int)N, 1, c));
         TRY(k_lse(d, b.Z, (int)N, c, b.mx, b.s));
         TRY(k_gather(d, b.Z, (int)N, c, b.idx, (int)K, (int)v0, b.gat));

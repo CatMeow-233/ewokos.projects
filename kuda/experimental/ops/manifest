@@ -36,3 +36,6 @@ optional x_attn_split.cu
 optional x_q4k_mv.cu
 optional x_q6k_mv.cu
 optional x_argmax.cu
+optional x_gemm_nt_tile.cu
+optional x_gemm_nn_acc_tile.cu
+optional x_gemm_tn_tile.cu

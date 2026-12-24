@@ -196,7 +196,8 @@ simimg 55、api 109、abi 4、x 519。
 `build_sim` 1、`test_xkernels` 215、`test_ref` 143、`test_fold` 114、`test_dev` 5014、`test_ext` 249、`test_e2e` 311、
 `llm_x_selftest` 59、`test_ceql` 85、`test_formula` 346、`test_hook` 165、`test_profile` 42、`test_sampler_exact` 2、
 `test_x_attn_e2e` 12、`test_x_mv_e2e` 17、`test_emu` 145、`test_emu_stable` 44、`test_x_argmax_emu` 160、`test_x_attn_emu` 411、
-`test_x_mv_bulk_emu` 61、`test_x_mv_emu` 98、`smoke` 39、`cuda_mock` 7、`engine_ab` 46。`engine_ab`
+`test_x_mv_bulk_emu` 61、`test_x_mv_emu` 98、`smoke` 39、`cuda_mock` 7、`engine_ab` 46（加分塊 GEMM 之前；之後 `test_xkernels` 293、
+`test_dev` 5076，另外多一列 `test_x_gemm_tile_emu` 108，合計沒有重跑，見 [llm/experimental/README.md](../experimental/README.md) 3.3）。`engine_ab`
 （[llm/experimental/README.md](../experimental/README.md) 4.8）在 `tests/run.sh` 的第 2 步開始時於背景執行，總表前收回
 （上面那次它的一列是 298 秒，和別的列重疊）；它單獨跑時約 187 秒（`sh llm/experimental/tests/engine_ab.sh <空目錄>`，同一台主機，
 那時是 40 項；後來加的 6 項是每一種取樣設定換 seed 的檢查與取樣器呼叫的計數，多 7 次小模型的執行，每次不到 0.1 秒）。緊接著先後各跑一次

@@ -281,6 +281,9 @@ static const struct expect_kernel g_expect[] = {   /* DESIGN 3.4 */
     { "x_q4k_mv",       15, { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4, 4, 4, 8, 4 } },
     { "x_q6k_mv",       15, { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4, 4, 4, 8, 4 } },
     { "x_argmax",        4, { 8, 4, 8, 8 } },
+    { "x_gemm_nt_tile",  6, { 8, 8, 8, 4, 4, 4 } },
+    { "x_gemm_nn_acc_tile", 6, { 8, 8, 8, 4, 4, 4 } },
+    { "x_gemm_tn_tile",  6, { 8, 8, 8, 4, 4, 4 } },
 };
 #define NEXPECT ((int)(sizeof(g_expect) / sizeof(g_expect[0])))
 
@@ -337,10 +340,15 @@ static double dot_tol(int K, double absdot)
 
 enum gemm_kind { G_NT, G_NN_ACC, G_TN };
 
-static void test_gemm_shape(enum gemm_kind kind, int M, int N, int K)
+/* [tiled][kind]: the untiled kernels and their _tile forms (x_gemm_tile.h) */
+static const char *const g_gemm_names[2][3] = {
+    { "x_gemm_nt", "x_gemm_nn_acc", "x_gemm_tn" },
+    { "x_gemm_nt_tile", "x_gemm_nn_acc_tile", "x_gemm_tn_tile" },
+};
+
+static void test_gemm_shape(enum gemm_kind kind, int tiled, int M, int N, int K)
 {
-    static const char *names[] = { "x_gemm_nt", "x_gemm_nn_acc", "x_gemm_tn" };
-    const char *name = names[kind];
+    const char *name = g_gemm_names[tiled][kind];
     size_t nA = (size_t)(M > 0 ? M : 0) * (size_t)(K > 0 ? K : 0);
     size_t nB = (size_t)(N > 0 ? N : 0) * (size_t)(K > 0 ? K : 0);
     size_t nC = (size_t)count2(M, N);
@@ -407,9 +415,9 @@ static void test_gemm_shape(enum gemm_kind kind, int M, int N, int K)
 }
 
 /* M or N <= 0: nothing may be written (C stays sentinel) */
-static void test_gemm_noop(enum gemm_kind kind)
+static void test_gemm_noop(enum gemm_kind kind, int tiled)
 {
-    static const char *names[] = { "x_gemm_nt", "x_gemm_nn_acc", "x_gemm_tn" };
+    const char *const *names = g_gemm_names[tiled];
     float A[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
     CUdeviceptr dA = dup_h(A, sizeof A), dB = dup_h(A, sizeof A);
     CUdeviceptr dC = dup_guarded(NULL, 0);
@@ -423,9 +431,9 @@ static void test_gemm_noop(enum gemm_kind kind)
 }
 
 /* K = 0: nt/tn write zeros, nn_acc leaves C unchanged */
-static void test_gemm_k0(enum gemm_kind kind)
+static void test_gemm_k0(enum gemm_kind kind, int tiled)
 {
-    static const char *names[] = { "x_gemm_nt", "x_gemm_nn_acc", "x_gemm_tn" };
+    const char *const *names = g_gemm_names[tiled];
     int M = 3, N = 5;
     float C0[15], C[15];
     for (int i = 0; i < 15; i++)
@@ -440,19 +448,67 @@ static void test_gemm_k0(enum gemm_kind kind)
     dfree_all();
 }
 
+/* The _tile form under the geometry llmx_dev uses (one CTA of 256 per
+ * tile) and under a 3-CTA grid (grid-stride) gives the untiled kernel's
+ * result bit for bit in the sim (its twin is the same scalar loop); the
+ * GPU body's own rule is checked in the emulator (test_x_gemm_tile_emu). */
+static void test_gemm_tile_bits(enum gemm_kind kind, int M, int N, int K)
+{
+    static const int bm[3] = { 64, 32, 64 }, bn[3] = { 32, 32, 64 };
+    size_t nA = (size_t)M * (size_t)K, nB = (size_t)N * (size_t)K;
+    size_t nC = (size_t)count2(M, N);
+    float *A = (float *)xmalloc(nA * 4), *B = (float *)xmalloc(nB * 4);
+    float *C0 = (float *)xmalloc(nC * 4), *R = (float *)xmalloc(nC * 4);
+    float *T = (float *)xmalloc(nC * 4);
+    unsigned tiles = (unsigned)(((M + bm[kind] - 1) / bm[kind]) *
+                                ((N + bn[kind] - 1) / bn[kind]));
+    for (size_t i = 0; i < nA; i++)
+        A[i] = frand(-1, 1);
+    for (size_t i = 0; i < nB; i++)
+        B[i] = frand(-1, 1);
+    for (size_t i = 0; i < nC; i++)
+        C0[i] = kind == G_NN_ACC ? frand(-2, 2) : bitsf(NAN_BITS);
+    CUdeviceptr dA = dup_h(A, nA * 4), dB = dup_h(B, nB * 4);
+    CUdeviceptr dR = dup_guarded(C0, nC);
+    k_gemm(g_gemm_names[0][kind], dA, dB, dR, M, N, K);
+    int ok = down_guarded(R, dR, nC);
+    for (int g = 0; g < 2; g++) {
+        unsigned grid = g == 0 ? tiles : 3u;
+        CUdeviceptr dT = dup_guarded(C0, nC);
+        void *p[] = { &dA, &dB, &dT, &M, &N, &K };
+        CK(kuLaunchKernel(xfn(g_gemm_names[1][kind]), grid, 1, 1, 256, 1, 1, 0, g_st, p,
+                          NULL));
+        int gok = down_guarded(T, dT, nC);
+        report(gok && ok && memcmp(T, R, nC * 4) == 0,
+               "%s M=%d N=%d K=%d, grid %u: bit-identical to %s in the sim", g_gemm_names[1][kind],
+               M, N, K, grid, g_gemm_names[0][kind]);
+    }
+    free(A);
+    free(B);
+    free(C0);
+    free(R);
+    free(T);
+    dfree_all();
+}
+
 static void test_gemms(void)
 {
     static const int shapes[][3] = {
         { 37, 301, 19 }, { 1, 1, 1 }, { 1, 257, 1 }, { 300, 1, 7 },
         { 3, 85, 64 }, { 13, 20, 1 }, { 2, 129, 300 },
     };
-    for (int kind = G_NT; kind <= G_TN; kind++) {
+    for (int tiled = 0; tiled < 2; tiled++)
+        for (int kind = G_NT; kind <= G_TN; kind++) {
+            for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++)
+                test_gemm_shape((enum gemm_kind)kind, tiled, shapes[s][0],
+                                shapes[s][1], shapes[s][2]);
+            test_gemm_noop((enum gemm_kind)kind, tiled);
+            test_gemm_k0((enum gemm_kind)kind, tiled);
+        }
+    for (int kind = G_NT; kind <= G_TN; kind++)
         for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++)
-            test_gemm_shape((enum gemm_kind)kind, shapes[s][0], shapes[s][1],
-                            shapes[s][2]);
-        test_gemm_noop((enum gemm_kind)kind);
-        test_gemm_k0((enum gemm_kind)kind);
-    }
+            test_gemm_tile_bits((enum gemm_kind)kind, shapes[s][0], shapes[s][1],
+                                shapes[s][2]);
 }
 
 /* ------------------------------------------------------------ x_lse_acc */

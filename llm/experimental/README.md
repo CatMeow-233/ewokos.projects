@@ -198,10 +198,10 @@ sh llm/experimental/tests/run.sh
 | 項目 | 通過 | 檢查的內容 |
 |---|---|---|
 | `build_sim` | 1 | `build.sh sim --tests`；每個測試程式各自建置，一個失敗不影響其他 |
-| `test_xkernels` | 215 | 每個 `x_*` 核心對 double 參考（fp32 誤差界）；穩定模組與 `ops_x` 共存在同一個 context；描述表合理性。需要 `kuda/cubin/ops.cubin` |
+| `test_xkernels` | 293 | 每個 `x_*` 核心對 double 參考（fp32 誤差界）；穩定模組與 `ops_x` 共存在同一個 context；描述表合理性。需要 `kuda/cubin/ops.cubin` |
 | `test_ref` | 143 | 主機參考實作（double）：折疊恆等式、分塊 CE＝不分塊 CE、KL 的各個恆等式、有限差分梯度 |
 | `test_fold` | 114 | GGUF 折疊工具：位元層級的結果、其餘位元組不變、拒絕與錯誤路徑、冪等 |
-| `test_dev` | 5014 | 裝置路徑（f32）對 FP64 參考：大量形狀組合、錯誤路徑、統計值；`--wrap` 版另外檢查記憶體洩漏、峰值與故障注入 |
+| `test_dev` | 5076 | 裝置路徑（f32）對 FP64 參考：大量形狀組合、錯誤路徑、統計值、分塊 GEMM 模式逐位元相同；`--wrap` 版另外檢查記憶體洩漏、峰值與故障注入 |
 | `test_ext` | 249 | 引擎擴充介面：lm_head 列 × 隱藏狀態＝`llm_step` 的 logits、拒絕條件、KV 記帳不受影響、貪婪解碼的黏滯狀態。需要 `kuda/cubin/ops.cubin` |
 | `test_e2e` | 311 | 三個演算法接上穩定引擎（見第 4 節各小節），以及 `ce --check` 接受的 lm_head 型別。需要 `kuda/cubin/ops.cubin` |
 | `llm_x_selftest` | 59 | `llm_x selftest` |
@@ -216,13 +216,16 @@ sh llm/experimental/tests/run.sh
 | `test_emu_stable` | 44 | 模擬器對穩定版 `q4k_gemvr`、`q6k_gemvr` 的 GPU 本體校準 |
 | `test_x_argmax_emu` | 160 | `x_argmax` 的 GPU 本體在模擬器裡 |
 | `test_x_attn_emu` | 411 | `x_attn_split` 的 GPU 本體在模擬器裡 |
+| `test_x_gemm_tile_emu` | 108 | 三個分塊 GEMM 的 GPU 本體在模擬器裡，對主機上的 fma 規則逐位元比較 |
 | `test_x_mv_bulk_emu` | 61 | `x_q4k_mv`／`x_q6k_mv` 的 bulk 環形緩衝版本在模擬器裡 |
 | `test_x_mv_emu` | 98 | `x_q4k_mv`、`x_q6k_mv` 的 GPU 本體在模擬器裡 |
 | `smoke` | 39 | `llm_x` 的用法錯誤、`fold`→`ce --check` 的一致性、`gemma` 拒絕、`bench` 小尺寸。需要 `kuda/cubin/ops.cubin` 與 `mksyn` |
 | `cuda_mock` | 7 | `CUDA_MOCK=1 build.sh cuda` 能編譯連結；假驅動的嚴格模式回報 `named symbol not found`、寬鬆模式跑完不當掉（結果沒有意義） |
 | `engine_ab` | 46 | `llm`／`llm_server` 的穩定版與實驗版引擎（`LLM_ENGINE=ext`）的 A/B（4.8）。需要主倉庫的 `system/`；在第 2 步開始時於背景執行 |
 
-最後兩行是 `合計：24 項，檢查通過 7786、失敗 0` 與 `結果：全部通過`（總檢查的 `x` 步驟，gcc 與 clang 相同）。`engine_ab` 在背景跑
+最後兩行是 `合計：24 項，檢查通過 7786、失敗 0` 與 `結果：全部通過`（總檢查的 `x` 步驟，gcc 與 clang 相同）。
+這個合計是加分塊 GEMM（4.2）之前量的；之後多一列 `test_x_gemm_tile_emu`，表裡 `test_xkernels`、`test_dev`、
+`test_x_gemm_tile_emu` 的數字是加了之後量的（gcc，`--only x` 跑到 `test_profile` 為止各列都通過，之後的列與合計沒有重跑）。`engine_ab` 在背景跑
 （一次量到 292 秒，和其他列重疊）。它讓 `x` 步驟多花多少時間，在這台主機（4 個 CPU，和別的工作共用）上量不出來：
 緊接著先後各跑一次 `--only x`，沒有 `engine_ab` 的樹 365 秒、有的樹 349 秒（各一次，差別在主機負載的雜訊之內）；
 `engine_ab` 單獨跑約 187 秒。CPU 少、或主機很忙時，它和其他列搶 CPU，步驟會變長。
@@ -378,6 +381,27 @@ s = s·exp(m − mn) + Σ exp(z − mn)；m = mn。最後 LSE = m + log(s)（s =
 主機用 double 算 LSE 與損失；第 2 遍 `x_gemm_nt` → `x_softmax_scale` → `x_scatter_add`（減 1/N）→
 `x_gemm_nn_acc`（累加 gH），要 gW 時再 `x_gemm_tn` 並呼叫 `cb`。有限值檢查是把每一列 logits 加總：
 H 或 W 只要有一個非有限值，就會讓某個 logit 非有限，函式回傳 -1（和參考實作拒絕的輸入相同）。
+
+**分塊 GEMM（選用：`LLMX_DEV_TILED`）。** 預設照舊用上面三個參考等級的 GEMM（一個執行緒一個輸出）。
+`llmx_dev_open` 讀一次環境變數：`LLMX_DEV_TILED=1`（沒有設這個變數時，`LLM_X5090=1` 也算）讓兩遍裡的三個大
+GEMM——logits 的 `x_gemm_nt`、gH 的 `x_gemm_nn_acc`、gWb 的 `x_gemm_tn`——改用 `x_gemm_nt_tile`、
+`x_gemm_nn_acc_tile`、`x_gemm_tn_tile`，每個輸出分塊一個 256 執行緒的 CTA（分塊大小 64×32、32×32、64×64）；
+有限值檢查（只有一行輸出）仍用 `x_gemm_nn_acc`。`LLMX_DEV_TILED=0` 強制用未分塊的核心，其他值讓
+`llmx_dev_open` 失敗。排程、緩衝區、`llmx_dev_stats` 與發射次數都不變。`LLMX_DEV_TILED=1` 而 `ops_x.cubin`
+裡沒有這三個核心時 `llmx_dev_open` 失敗（訊息要你重新產生 `ops_x.cubin`）；只靠 `LLM_X5090=1` 時改印一行說明，
+照用未分塊的核心。
+
+每個輸出仍是一個 fp32 累加器、從 +0 開始、k 由小到大用 fma 累加（規則寫在 `kuda/experimental/ops/x_gemm_tile.h`）。
+nvcc 13.5 把未分塊核心的 `acc += a[k]*b[k]` 編成 FFMA（sm_120 的反組譯裡只有 FFMA、沒有 FMUL），所以真卡上
+兩種模式的結果**應該**逐位元相同：**未在 RTX 5090 上驗證**。主機上檢查到的：分塊版的 GPU 本體在 SIMT 模擬器裡
+和主機上的 fma 規則逐位元相同（`test_x_gemm_tile_emu`，含不整除分塊的形狀、K = 0、乘積全部下溢成 −0 的情形、
+inf 與 NaN，以及 4 個會被抓到的變異）；CPU 模擬器上兩種模式跑同一份 C 對應版本，`test_dev` 檢查損失、gH、
+每一塊 gW 逐位元相同、發射次數相同，`--wrap` 版另外確認第 1 遍的 logits GEMM 真的用了分塊的 grid。
+nvcc 13.5（sm_120）：三個核心 55、48、62 個暫存器，沒有溢出，共享記憶體 13312、9216、17408 位元組。
+
+速度只有估計（分析，不是量測）：N = 64、V = 152064、E = 3584 時，四個 GEMM 遍從約 79–126 ms 降到約 7–14 ms，
+完整梯度的 CE 從約 81–136 ms 降到約 9–22 ms；`x_gemm_nn_acc_tile` 只有 2×2 的輸出、讀共享記憶體的次數相對多，
+是三個裡最慢的。待 RTX 5090 實測（第 5 節步驟 6）。
 
 **峰值記憶體。** 裝置上唯一的 logits 緩衝區是 N × min(C, V) 個 float，也就是
 `N·min(C,V)·4` 位元組；不分塊需要 `N·V·4`。兩個數字都在 `llmx_dev_stats` 的
@@ -1220,6 +1244,16 @@ Rust 轉接層的測試（`rust/kuda-cuda/tests/run.sh` [6]）另外把實驗版
 
    主機上同時存在的陣列最多 2 GiB，超過時結束碼 2（縮小 `--n`／`--v`／`--k`／`--e`）。
 
+6. 分塊 GEMM（4.2）：同樣的 `bench` 各跑一次 `LLMX_DEV_TILED=0` 與 `LLMX_DEV_TILED=1`，`--chunk` 用 8192 與 1024；
+   再用步驟 4 的 `ce` 各跑一次，兩種模式印出的 CE 應該一字不差（預期逐位元相同；不同就是要回報的錯誤）：
+
+   ```sh
+   for t in 0 1; do for c in 8192 1024; do
+       LLMX_DEV_TILED=$t llm/build/x_cuda/llm_x bench --n 64 --v 152064 --e 3584 --k 32 --chunk $c \
+           --module llm/build/cubin_sm_120/ops_x.cubin
+   done; done
+   ```
+
 真顯卡的結果預期和模擬器在同樣的 fp32 容許誤差內一致，但不會逐位元相同（FMA 合併、裝置的 `expf`）。
 
 **結果表**（量到之後填）：
@@ -1234,6 +1268,8 @@ Rust 轉接層的測試（`rust/kuda-cuda/tests/run.sh` [6]）另外把實驗版
 | KL 只算損失，每次 (ms) | 步驟 5 | 待 RTX 5090 實測 |
 | KL 損失＋梯度，每次 (ms) | 步驟 5 | 待 RTX 5090 實測 |
 | 裝置記憶體用量（分塊 vs 不分塊） | 步驟 5 | 待 RTX 5090 實測 |
+| 分塊 GEMM：CE／KL 每次 (ms)，chunk 8192 與 1024 | 步驟 6 | 待 RTX 5090 實測 |
+| 分塊 GEMM：兩種模式的 CE 一字不差 | 步驟 6 | 待 RTX 5090 實測 |
 | 折疊前後的解碼速度（tokens/s） | `llm` 分別載入原檔與折疊檔 | 待 RTX 5090 實測 |
 
 ---

@@ -26,6 +26,11 @@ void x_gemm_nt(const float *A, const float *B, float *C, int M, int N, int K);
 void x_gemm_nn_acc(const float *A, const float *B, float *C, int M, int N, int K);
 /* C[m,n]  = sum_k A[k,m]*B[k,n]   thread per (m,n)                 [8,8,8,4,4,4] */
 void x_gemm_tn(const float *A, const float *B, float *C, int M, int N, int K);
+/* tiled forms of the three GEMMs above: same parameters and result rule,
+ * GPU body + twin (x_gemm_tile.h); block 256, any 1-D grid  [8,8,8,4,4,4] */
+void x_gemm_nt_tile(const float *A, const float *B, float *C, int M, int N, int K);
+void x_gemm_nn_acc_tile(const float *A, const float *B, float *C, int M, int N, int K);
+void x_gemm_tn_tile(const float *A, const float *B, float *C, int M, int N, int K);
 /* online LSE state (mx, s) += chunk Z  thread per row              [8,4,4,8,8] */
 void x_lse_acc(const float *Z, int rows, int cols, float *mx, float *s);
 /* out[r*k+i] = Z[r, idx-off] if in window   thread per (r,i)       [8,4,4,8,4,4,8] */

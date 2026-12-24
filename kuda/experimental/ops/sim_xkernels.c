@@ -43,7 +43,7 @@ static uint32_t rd32(const uint8_t *p)
 #define INT(b, off)    ((int)rd32((b) + (off)))
 #define FLT(b, off)    (*(float *)memcpy(&(float){ 0.0f }, (b) + (off), 4))
 
-/* x_gemm_nt / x_gemm_nn_acc / x_gemm_tn (A@0, B@8, C@16, M@24, N@28, K@32) */
+/* x_gemm_nt / x_gemm_nn_acc / x_gemm_tn and their _tile forms (A@0, B@8, C@16, M@24, N@28, K@32) */
 #define INV_GEMM(fn)                                                    \
     static void inv_##fn(const void *packed)                            \
     {                                                                   \
@@ -55,6 +55,9 @@ static uint32_t rd32(const uint8_t *p)
 INV_GEMM(x_gemm_nt)
 INV_GEMM(x_gemm_nn_acc)
 INV_GEMM(x_gemm_tn)
+INV_GEMM(x_gemm_nt_tile)
+INV_GEMM(x_gemm_nn_acc_tile)
+INV_GEMM(x_gemm_tn_tile)
 
 /* x_lse_acc(Z@0, rows@8, cols@12, mx@16, s@24) */
 static void inv_x_lse_acc(const void *packed)
@@ -147,6 +150,9 @@ static const struct kuda_sim_kernel x_kernels[] = {
     { "x_q4k_mv",       15, { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4, 4, 4, 8, 4 }, inv_x_q4k_mv, 0 },
     { "x_q6k_mv",       15, { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4, 4, 4, 8, 4 }, inv_x_q6k_mv, 0 },
     { "x_argmax",        4, { 8, 4, 8, 8 },          inv_x_argmax, 0 },
+    { "x_gemm_nt_tile",  6, { 8, 8, 8, 4, 4, 4 },    inv_x_gemm_nt_tile, 0 },
+    { "x_gemm_nn_acc_tile", 6, { 8, 8, 8, 4, 4, 4 }, inv_x_gemm_nn_acc_tile, 0 },
+    { "x_gemm_tn_tile",  6, { 8, 8, 8, 4, 4, 4 },    inv_x_gemm_tn_tile, 0 },
 };
 
 const struct kuda_sim_module kuda_sim_module_ops_x = {

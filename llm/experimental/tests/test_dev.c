@@ -262,10 +262,18 @@ CUresult __wrap_kuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t n)
     return inject() ? KUDA_ERROR_INVALID_VALUE : __real_kuMemcpyDtoH_v2(dst, src, n);
 }
 
+/* grid of every successful-or-not launch, in order (tiled_mode checks it) */
+#define MAXGX 4096
+static unsigned g_gx[MAXGX];
+static size_t g_ngx;
+
 CUresult __wrap_kuLaunchKernel(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,
                                unsigned int bx, unsigned int by, unsigned int bz,
                                unsigned int shm, CUstream s, void **params, void **extra)
 {
+    if (g_ngx < MAXGX)
+        g_gx[g_ngx] = gx;
+    g_ngx++;
     if (inject())
         return KUDA_ERROR_LAUNCH_FAILED;
     return __real_kuLaunchKernel(f, gx, gy, gz, bx, by, bz, shm, s, params, extra);
@@ -279,6 +287,9 @@ CUresult __wrap_kuStreamSynchronize(CUstream s)
 #define HAVE_WRAP 1
 #else
 #define HAVE_WRAP 0
+#define MAXGX 1
+static unsigned g_gx[MAXGX];
+static size_t g_ngx;
 static size_t g_live, g_peak, g_big, g_nlive;
 static unsigned long g_ops, g_fail_at;
 #endif
@@ -1373,6 +1384,134 @@ static void modes(llmx_dev *d)
 }
 
 /* ------------------------------------------------------------------ */
+/* tiled GEMMs (LLMX_DEV_TILED)                                        */
+/* ------------------------------------------------------------------ */
+
+static llmx_dev *open_with(CUcontext ctx, const char *tiled, const char *x5090)
+{
+    llmx_dev *t;
+
+    if (tiled)
+        setenv("LLMX_DEV_TILED", tiled, 1);
+    else
+        unsetenv("LLMX_DEV_TILED");
+    if (x5090)
+        setenv("LLM_X5090", x5090, 1);
+    else
+        unsetenv("LLM_X5090");
+    t = llmx_dev_open(ctx, g_st, NULL);
+    unsetenv("LLMX_DEV_TILED");
+    unsetenv("LLM_X5090");
+    return t;
+}
+
+/* One full run (gH + cb); loss, gH, gW and the launch grids returned. */
+static int tiled_run(llmx_dev *h, problem *p, const int *y, const llmx_topk *t, size_t chunk,
+                     double *L, float *gHh, float *gW, CUdeviceptr gH, unsigned *gx0,
+                     llmx_dev_stats *st)
+{
+    cbctx cbc;
+    int rc;
+
+    cb_reset(&cbc, gW, p->V, p->E, chunk);
+    CK(kuMemsetD32(gH, 0x7fc00000u, p->N * p->E));
+    g_ngx = 0;
+    rc = t ? llmx_dev_kl_tail(h, p->H, p->W, t, p->N, p->V, p->E, chunk, L, gH, sink, &cbc, st)
+           : llmx_dev_ce(h, p->H, p->W, y, p->N, p->V, p->E, chunk, L, gH, sink, &cbc, st);
+    *gx0 = g_ngx ? g_gx[0] : 0;
+    CK(kuMemcpyDtoH(gHh, gH, p->N * p->E * 4));
+    return rc != 0 || cbc.bad;
+}
+
+/*
+ * The tiled mode must not change a single bit in the sim (the _tile twins
+ * are the untiled scalar loops; on the card the claim rests on the shared
+ * rounding rule, see x_gemm_tile.h, not verified on an RTX 5090): loss, gH,
+ * every gW chunk and the launch count are compared with the default handle.
+ * With the --wrap build the first launch (pass-1 logits GEMM) must have the
+ * tiled grid, ceil(N/64) * ceil(c/32), so the switch is seen to act.
+ */
+static void tiled_mode(CUcontext ctx, llmx_dev *d)
+{
+    static const size_t shapes[][4] = {   /* N, V, E, chunk */
+        { 67, 1000, 37, 333 }, { 1, 5, 1, 7 }, { 64, 300, 70, 64 }, { 3, 129, 16, 1000 },
+        { 130, 97, 33, 40 },
+    };
+    llmx_dev *t = open_with(ctx, "1", NULL), *x = open_with(ctx, NULL, "1");
+    llmx_dev *off = open_with(ctx, "0", "1"), *bad = open_with(ctx, "2", NULL);
+    size_t s, n;
+
+    check(t && x && off, "tiled: LLMX_DEV_TILED=1, LLM_X5090=1 and LLMX_DEV_TILED=0 open");
+    check(!bad, "tiled: LLMX_DEV_TILED=2 is refused (llmx_dev_open -> NULL)");
+    if (bad)
+        llmx_dev_close(bad);
+    if (!t || !x || !off)
+        goto out;
+    for (s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++) {
+        size_t N = shapes[s][0], V = shapes[s][1], E = shapes[s][2], chunk = shapes[s][3];
+        size_t C = chunk < V ? chunk : V, K = V < 4 ? V : 4;
+        problem p;
+        payload pl;
+        int *y = (int *)xmalloc(N * sizeof(int)), kl;
+        double *zT = (double *)xmalloc(N * V * 8);
+        float *gH0 = (float *)xmalloc(N * E * 4), *gH1 = (float *)xmalloc(N * E * 4);
+        float *gW0 = (float *)xmalloc(V * E * 4), *gW1 = (float *)xmalloc(V * E * 4);
+        CUdeviceptr gH;
+
+        problem_init(&p, N, V, E, 12.0);
+        for (n = 0; n < N; n++)
+            y[n] = (int)rndn(V);
+        for (n = 0; n < N * V; n++)
+            zT[n] = 6.0 * urand();
+        payload_make(&pl, zT, N, V, K, NULL, 1);
+        CK(kuMemAlloc(&gH, N * E * 4));
+        for (kl = 0; kl < 2; kl++) {
+            llmx_dev *hs[3];
+            int h;
+            double L0 = NAN, L1 = NAN;
+            unsigned g0, g1;
+            llmx_dev_stats st0, st1;
+            int e0 = tiled_run(d, &p, y, kl ? &pl.t : NULL, chunk, &L0, gH0, gW0, gH, &g0, &st0);
+            hs[0] = t;
+            hs[1] = x;
+            hs[2] = off;
+            for (h = 0; h < 3; h++) {
+                static const char *const hn[] = { "LLMX_DEV_TILED=1", "LLM_X5090=1",
+                                                  "LLMX_DEV_TILED=0 LLM_X5090=1" };
+                unsigned want = h == 2 ? g0 : (unsigned)(((N + 63) / 64) * ((C + 31) / 32));
+                int e1 = tiled_run(hs[h], &p, y, kl ? &pl.t : NULL, chunk, &L1, gH1, gW1, gH,
+                                   &g1, &st1);
+                int same = !e0 && !e1 && memcmp(&L0, &L1, sizeof(L0)) == 0 &&
+                           memcmp(gH0, gH1, N * E * 4) == 0 && memcmp(gW0, gW1, V * E * 4) == 0 &&
+                           st0.launches == st1.launches && st0.chunks == st1.chunks;
+                check(same, "tiled %s %s N=%zu V=%zu E=%zu chunk=%zu: loss, gH, gW bit-identical "
+                      "to the default, launches %zu = %zu", hn[h], kl ? "kl" : "ce", N, V, E,
+                      chunk, st1.launches, st0.launches);
+                if (HAVE_WRAP)
+                    check(g1 == want, "tiled %s %s N=%zu V=%zu E=%zu chunk=%zu: pass-1 logits grid "
+                          "%u (expected %u)", hn[h], kl ? "kl" : "ce", N, V, E, chunk, g1, want);
+            }
+        }
+        CK(kuMemFree(gH));
+        payload_free(&pl);
+        problem_free(&p);
+        free(y);
+        free(zT);
+        free(gH0);
+        free(gH1);
+        free(gW0);
+        free(gW1);
+    }
+out:
+    if (t)
+        llmx_dev_close(t);
+    if (x)
+        llmx_dev_close(x);
+    if (off)
+        llmx_dev_close(off);
+}
+
+/* ------------------------------------------------------------------ */
 /* error paths                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -1876,6 +2015,8 @@ int main(int argc, char **argv)
     tiny_tail(d);
     reseed(10);
     tail_ratio_near_one(d);
+    reseed(11);
+    tiled_mode(ctx, d);
     reseed(8);
     matrix(d);
     reseed(9);

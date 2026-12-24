@@ -676,6 +676,11 @@ libm）、`speed/src/llmx_fold.c`（GGUF 折疊工具，用 `gguf.h`）、`speed
     （NaN 從不大於 -inf），非有限的 H 或 W 會得到一個看似合理的損失，而不是參考實作會回的錯誤。
   - 峰值 logits 緩衝區 `N*min(C,V)*4` 位元組，記在 `llmx_dev_stats.peak_logit_bytes`（不分塊要
     `N*V*4`，記在 `full_logit_bytes`）。
+  - **分塊 GEMM（選用）**：`llmx_dev_open` 時 `LLMX_DEV_TILED=1`（沒設時 `LLM_X5090=1`）把兩遍的
+    `x_gemm_nt`、pass 2 的 `x_gemm_nn_acc(Z, W_b → gH)` 與 `x_gemm_tn` 換成 3.4 的 `_tile` 版本，一個輸出分塊
+    一個 CTA；有限值檢查不換。排程、緩衝區、發射次數不變。每個輸出的捨入規則相同（一個累加器、k 由小到大的
+    fma），真卡上預期和未分塊的結果逐位元相同（nvcc 對未分塊迴圈的 FMA 合併；未在 RTX 5090 上驗證）；模擬器上
+    兩種模式跑同一份 C 對應版本，test_dev 檢查逐位元相同。3.3 的 KL 用同一組 GEMM，所以一樣適用。
 
 **測試斷言**：
 
@@ -795,6 +800,9 @@ x_softmax_scale(float *Z, int rows, int cols, const float *lse, const float *coe
 x_scatter_add  (float *Z, int rows, int cols, const int *idx, int k, int off, const float *val)  [8,4,4,8,4,4,8]
                在範圍內時 Z[r, idx[r*k+i]-off] += val[r*k+i]       每列一個執行緒，依序處理 i（沒有競爭）
 x_scatter_set  （同上的簽名）在範圍內時 Z[r, idx[r*k+i]-off] = val[r*k+i]          每列一個執行緒
+x_gemm_nt_tile / x_gemm_nn_acc_tile / x_gemm_tn_tile
+               （和上面三個 GEMM 相同的簽名與語意）[8,8,8,4,4,4]；GPU 本體＋C 對應版本，block 256、任意 1-D grid
+               （grid-stride 走過輸出分塊）；每個輸出 acc = +0，k 由小到大 acc = fma(a, b, acc)（x_gemm_tile.h）
 ```
 
 **主機端規則**：`kernelParams` 的每個元素指向型別**正好**是那個參數型別的主機物件（`int` 區域變數、
@@ -802,7 +810,9 @@ x_scatter_set  （同上的簽名）在範圍內時 Z[r, idx[r*k+i]-off] = val[r
 `0x7fffffff` 就拒絕（在呼叫回呼之前就先檢查）；N、V、E、K 都要放得進 int；H、W、gH 要 4 位元組對齊，
 gH 不能和 H 或 W 重疊。
 
-這些核心是參考等級：正確、簡單，**沒有調校**（不用張量核心、不做 tiling；`x_gemm_tn` 以跨步讀 A）。
+前八個核心是參考等級：正確、簡單，**沒有調校**（不用張量核心、不做 tiling；`x_gemm_tn` 以跨步讀 A）。
+三個 `_tile` 版本是 SIMT 分塊（共享記憶體兩個緩衝區、16 寬的 k 段），沒有張量核心、沒有 split-K，
+它們的 GPU 本體由 SIMT 模擬器對主機的 fma 規則逐位元證明；速度待 RTX 5090 實測。
 真卡上的結果用和模擬器相同的 fp32 容許誤差比對，不期待和模擬器逐位元相同（FMA 合併、裝置 expf 的
 ulp）。效能工作要等真的 RTX 5090。
 

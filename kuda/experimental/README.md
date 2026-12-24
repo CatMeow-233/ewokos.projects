@@ -9,7 +9,9 @@
 
 > 這些核心都**未在 RTX 5090 上驗證**。在這裡它們只以兩種方式編譯過：用 `cc -DKUDA_SIM` 編成 C 對應
 > 版本在 CPU 模擬器上測試，以及編成裝置碼：閘門用 clang 編成 PTX 做參數版面檢查，另外用真的 nvcc 13.5.79 建過
-> sm_120 的 `ops_x.cubin`（manifest 的 12 個核心檔都通過，沒有在顯卡上執行過；指令與數字見第 7 節）。
+> sm_120 的 `ops_x.cubin`（manifest 的 12 個核心檔都通過，沒有在顯卡上執行過；指令與數字見第 7 節）。後加的 3 個
+> 分塊 GEMM（`x_gemm_*_tile`）用同一個 nvcc 單獨編過，也和其他 12 個檔照 manifest 順序合在一個編譯單元編成
+> 含 15 個入口的 cubin（手動執行 nvcc，不是經過 `build_cubins_sm120.sh`），同樣沒有在顯卡上執行過。
 
 以下指令都在 projects 根目錄執行。
 
@@ -27,9 +29,12 @@
   `kuda/libs/kuda/src/internal.h`；合併上游 `f79e78c` 之後是 128，之前是 64）。上游提交的 `kuda/cubin/ops.cubin`
   合併之前剛好用完 64 格，現在是 92 個核心；而且上游隨時可能再加。`ops_x` 是另一個模組，有自己的核心表。
 
-現有 12 個核心檔（`ops/manifest` 的 12 行）。最早的 8 個（`x_gemm_*`、`x_lse_acc`、`x_gather`、`x_softmax_scale`、
-`x_scatter_*`）是**參考等級**：正確、簡單，沒有調校（不用張量核心、不做 tiling）；後來的 4 個（`x_attn_split`、
-`x_q4k_mv`、`x_q6k_mv`、`x_argmax`）是給實驗版引擎取代穩定核心用的，有 GPU 本體。
+現有 15 個核心檔（`ops/manifest` 的 15 行）。最早的 8 個（`x_gemm_*`、`x_lse_acc`、`x_gather`、`x_softmax_scale`、
+`x_scatter_*`）是**參考等級**：正確、簡單，沒有調校（不用張量核心、不做 tiling）；接著的 4 個（`x_attn_split`、
+`x_q4k_mv`、`x_q6k_mv`、`x_argmax`）是給實驗版引擎取代穩定核心用的，有 GPU 本體；最後的 3 個
+（`x_gemm_nt_tile`、`x_gemm_nn_acc_tile`、`x_gemm_tn_tile`）是三個參考 GEMM 的分塊版，參數與每個輸出的捨入規則
+都相同（共用的本體在 `ops/x_gemm_tile.h`），給 `llmx_dev` 在 `LLMX_DEV_TILED=1` 時用
+（[llm/experimental/README.md](../../llm/experimental/README.md) 4.2）。
 
 核心分兩種（規則在第 3 節）：
 
@@ -50,6 +55,9 @@
 | `x_softmax_scale` | `Z = expf(Z - lse[r]) * coef[r]`（原地） | `[8,4,4,8,8]` |
 | `x_scatter_add` | 對指定 id 的位置加上一個值 | `[8,4,4,8,4,4,8]` |
 | `x_scatter_set` | 把指定 id 的位置設成一個值 | `[8,4,4,8,4,4,8]` |
+| `x_gemm_nt_tile` | 同 `x_gemm_nt`；64×32 分塊、每個執行緒 4×2 個輸出，block 256、任意 1-D grid | `[8,8,8,4,4,4]` |
+| `x_gemm_nn_acc_tile` | 同 `x_gemm_nn_acc`；32×32 分塊、每個執行緒 2×2 個輸出 | `[8,8,8,4,4,4]` |
+| `x_gemm_tn_tile` | 同 `x_gemm_tn`；64×64 分塊、每個執行緒 4×4 個輸出 | `[8,8,8,4,4,4]` |
 
 「參數大小」是每個參數的位元組數，依宣告順序：指標 8，`int` 與 `float` 4。每個核心的語意、發射形狀與
 別名規則寫在它自己的 `.cu` 檔開頭。
@@ -211,7 +219,7 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --only x,abi
 
 在樹的一份副本裡加了一個玩具核心 `x_toy_scale(float *Z, int n, float a)`（參數大小 `[8,4,4]`），
 一步一步做，下面是實際看到的訊息（節錄，省略「通過」的行）。
-這一節的數字是在只有 8 個核心檔的舊樹上量的；現在的樹有 12 個核心檔、`test_xkernels` 是 215 項，訊息的樣子不變，數字要照著加上去。
+這一節的數字是在只有 8 個核心檔的舊樹上量的；現在的樹有 15 個核心檔、`test_xkernels` 是 293 項，訊息的樣子不變，數字要照著加上去。
 
 只加了 `.cu` 檔，四個地方都沒改：`abi_check.sh` 結束碼 1：
 
@@ -392,7 +400,7 @@ sh kuda/experimental/ops/tests/abi_check.sh <核心目錄>  # 檢查一份改過
 結束碼：0 全部通過，或沒有可用的 clang、clang 不能產生 NVPTX（印「略過」）；1 有檢查失敗；
 2 用法錯誤（目錄不對、少了 `sim_xkernels.c` 或 `manifest`）。這支腳本沒有內建的自我測試。
 
-在這份樹上：`abi_check：全部通過（12 個核心檔，clang sm_90）`（clang 18，主機閘門的 `abi` 一項）。
+在這份樹上：`abi_check：全部通過（15 個核心檔，clang sm_90）`（clang 18，主機閘門的 `abi` 一項）。
 
 ## 7. 建置
 
@@ -402,7 +410,7 @@ sh kuda/experimental/ops/tests/abi_check.sh <核心目錄>  # 檢查一份改過
 `sim_xkernels.c`，用 `-DKUDA_SIM` 編譯。`sh llm/experimental/build.sh sim --tests` 與
 `sh llm/experimental/tests/run.sh` 都經過這份清單，所以新的 `x_*.cu` 不必另外登記到建置清單。
 
-`test_xkernels` 在 `run.sh` 的總表裡是一列；在這份樹上是 215 項檢查、0 失敗
+`test_xkernels` 在 `run.sh` 的總表裡是一列；在這份樹上是 293 項檢查、0 失敗
 （`sh llm/experimental/tests/run.sh`）。
 
 ### 7.2 RTX 5090：`ops_x.cubin`
