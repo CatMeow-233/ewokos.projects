@@ -1,11 +1,14 @@
 /*
  * x_mv_ring.h - shared shell of the EXPERIMENTAL packed GEMV kernels
  * x_q4k_mv.cu and x_q6k_mv.cu (ops_x), plus the order key of the exact
- * argmax (x_argmax.cu and the head epilogue of both GEMVs).
+ * argmax (x_argmax.cu and the head epilogue of both GEMVs), plus the
+ * multi-column shell of x_q4k_gemm.cu and x_q6k_gemm.cu (end of file; the
+ * digit slots they read come from x_xquant.cu).
  *
- * Included by the kernel files after x_common.h.  The argmax key below is
- * plain C (it is used by the C twins too); everything else is the GPU body
- * part (#ifndef KUDA_SIM) and needs x_gpu.h.
+ * Included by the kernel files after x_common.h.  The argmax key below and
+ * the check tags of the multi-column sim twins are plain C (used by the C
+ * twins); everything else is the GPU body part (#ifndef KUDA_SIM) and
+ * needs x_gpu.h.
  *
  * ---- argmax order key --------------------------------------------------
  * key(v, i) = (ord(v) << 32) | (0xffffffff - i) for a candidate, 0 for none.
@@ -108,6 +111,65 @@ XAM_STATIC int xam_token(unsigned long long k)
 {
     return k ? (int)(0xffffffffu - (unsigned)(k & 0xffffffffull)) : 0;
 }
+
+/* ---- sim twins of the multi-column kernels (C) ------------------------
+ * The C twins of x_q4k_gemm / x_q6k_gemm compute from x, not from the
+ * digits, so on the sim the digit slots carry a check tag instead: the
+ * twin of x_xquant writes, per slot (t, b), the step 2^-e of the GPU body
+ * (the same rule as xmv_quant, NaN for a non-finite super-block) at word
+ * XGM_SIM_STEP and a hash of the bits of the 256 x values at word
+ * XGM_SIM_HASH; the twins of the GEMMs recompute both from x and give NaN
+ * for every row of a column whose slots do not match.  So a digit buffer
+ * that x_xquant did not write for the same x, T and K (a wrong pointer, a
+ * missing launch, a grid that leaves items out) fails the end-to-end tests
+ * on the sim.  Offsets in 32-bit words of a 1280-byte slot. */
+#if defined(KUDA_SIM)
+#define XGM_SIM_DIG 1280
+#define XGM_SIM_HASH 0
+#define XGM_SIM_STEP 56
+static inline unsigned xgm_sim_step(const float *xb)
+{
+    unsigned m = 0;
+    for (int i = 0; i < 256; i++) {
+        unsigned a = xam_fbits(xb[i]) & 0x7fffffffu;
+        m = a > m ? a : m;
+    }
+    int e = 156 - (int)(m >> 23);
+    e = e < 126 ? e : 126;
+    return m >= 0x7f800000u ? 0x7fc00000u : (unsigned)(127 - e) << 23;
+}
+static inline unsigned xgm_sim_hash(const float *xb)
+{
+    unsigned h = 2166136261u;
+    for (int i = 0; i < 256; i++)
+        h = (h ^ xam_fbits(xb[i])) * 16777619u;
+    return h;
+}
+static inline unsigned xgm_sim_rd(const uint8_t *p)
+{
+    return (unsigned)p[0] | (unsigned)p[1] << 8 | (unsigned)p[2] << 16 | (unsigned)p[3] << 24;
+}
+static inline void xgm_sim_wr(uint8_t *p, unsigned v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+/* 1 when every slot of column t holds the tag of x column t */
+static inline int xgm_sim_col_ok(const uint8_t *dig, const float *x, int t, int K)
+{
+    int nb = K > 0 ? K / 256 : 0;
+    for (int b = 0; b < nb; b++) {
+        const float *xb = x + (size_t)t * (size_t)K + (size_t)b * 256;
+        const uint8_t *s = dig + ((size_t)t * nb + b) * XGM_SIM_DIG;
+        if (!dig || xgm_sim_rd(s + 4 * XGM_SIM_STEP) != xgm_sim_step(xb) ||
+            xgm_sim_rd(s + 4 * XGM_SIM_HASH) != xgm_sim_hash(xb))
+            return 0;
+    }
+    return 1;
+}
+#endif /* KUDA_SIM */
 
 #ifndef KUDA_SIM
 /* ======================== GPU shell ===================================== */
@@ -536,6 +598,130 @@ XMV_DEV void xmv_store(const xmv_sched &S, int tile, int buf, float r0, float r1
         if (S.lane == 0 && k)
             atomicMax(&amx[0], k);
     }
+}
+
+
+/* ======================== multi-column shell ============================
+ * Shared by x_q4k_gemm.cu and x_q6k_gemm.cu: Y[t] = W X[t] for T columns
+ * of x against one packed matrix, with the digits of every column already
+ * written by x_xquant.cu (one XMV_DIG slot per column and super-block,
+ * slot (t, b) at dig + (t * nb + b) * XMV_DIG, the same bytes xmv_quant
+ * writes into a warp's slot, padding zero).
+ *
+ * Schedule: the groups, tiles, splits and slices of xmv_plan (one matrix),
+ * times ceil(T / XGM_TB) token blocks.  A unit is (tile, token block),
+ * u = tile * ntb + tb; CTA c takes units c, c + gridDim.x, ... so CTAs
+ * with neighbouring indices read the same weight tile at about the same
+ * time (the tile is read from DRAM about once and then from L2; an
+ * estimate, 待 RTX 5090 實測).  A warp's items are its units' super-blocks
+ * in order; the weights of an item flow through the same two-stage ring as
+ * in the GEMVs (cp.async 16 B per lane only, no x part), are read into
+ * registers once and used for all XGM_TB columns of the unit, whose B
+ * fragments the lanes load from the digit slots (global, L1/L2).
+ * Every column runs exactly the per-item arithmetic of the single-column
+ * kernel and the same lane and split sums, so column t of the result is
+ * bit for bit the x_q4k_mv / x_q6k_mv result for x column t at the same ks
+ * (checked by tests/test_x_gemm_emu.cpp).  Columns t >= T of the last
+ * block read column T - 1 and are not stored.
+ *
+ * Q6_K zero-point terms: x_q6k_mv adds the -32 of every 6-bit code with an
+ * s8.s8 MMA of a constant -32 A against B, i.e. -32 times the column sums
+ * of B, which depend on the digits only.  x_xquant stores them once per
+ * slot, as the negated sums of the 16 digits of plane c & 3 of
+ * X[32 s + 16 (c >> 2) + 0..15] for sub-block s and MMA column c (the live
+ * B entries of that column), int16 pairs (columns 2 u, 2 u + 1) in the
+ * padding of rows 4..11: word XGM_ZB(u, s).  x_q6k_gemm loads the pair of
+ * its lane (u = lane & 3) and multiplies by 32; integer addition is exact,
+ * so the accumulator is the one of x_q6k_mv's MMA, bit for bit, with half
+ * the MMAs.  |sum| <= 16 * 128, so the int16 holds it. */
+#define XGM_TB 8            /* columns per unit */
+#define XGM_ZB(u, s) ((4 + 2 * (u) + ((s) >> 2)) * (XMV_DROW / 4) + 16 + ((s) & 3))
+
+/* nvcc: exactly 128 threads (four worker warps), so the column
+ * accumulators of a lane may use up to 255 registers; other compilers:
+ * nothing */
+#if defined(__NVCC__)
+#define XGM_BOUNDS __launch_bounds__(128)
+#else
+#define XGM_BOUNDS
+#endif
+
+struct xgm_sched {
+    int ntb, units;         /* token blocks, units */
+    int n;                  /* items of the warp */
+};
+
+XMV_DEV void xgm_plan(xgm_sched &U, const xmv_sched &S, int T)
+{
+    U.ntb = T > 0 ? (T + XGM_TB - 1) / XGM_TB : 0;
+    U.units = S.tiles * U.ntb;
+    int nu = 0;
+    if (S.worker && S.L > 0 && S.Gt > S.gi && U.ntb > 0) {
+        int tmax = (S.Gt - S.gi + S.gtile - 1) / S.gtile;     /* tile < tmax */
+        int umax = tmax * U.ntb;                              /* u < umax */
+        if ((int)blockIdx.x < umax)
+            nu = (umax - 1 - (int)blockIdx.x) / (int)gridDim.x + 1;
+    }
+    U.n = nu * S.L;
+}
+
+/* issue cursor: the next item's unit and super-block */
+struct xgm_cursor {
+    int u, sb, n;
+};
+
+/* copies item (C.u, C.sb) into stage `stg` and moves past it; after the
+ * warp's last weight copy it signals programmatic dependents */
+XMV_DEV void xgm_issue(xgm_cursor &C, const xmv_sched &S, const xgm_sched &U,
+                       X_SPTR(uint4) stg, const uint8_t *W, unsigned wb)
+{
+    if (C.n > 0) {
+        int gl = (C.u / U.ntb) * S.gtile + S.gi;
+        const uint8_t *src = W + ((long long)gl * S.nb + C.sb) * (long long)wb;
+#pragma unroll
+        for (int r = 0; r < (int)((wb / 16 + 31) / 32); r++) {
+            int i = r * 32 + S.lane;
+            if (i < (int)(wb / 16))
+                x_cp_async16(stg + i, src + 16 * i);
+        }
+        C.n--;
+        if (++C.sb == S.shi) {
+            C.sb = S.slo;
+            C.u += (int)gridDim.x;
+        }
+        if (C.n == 0)
+            x_griddep_launch();
+    }
+    x_cp_async_commit();   /* empty groups keep the wait count uniform */
+}
+
+/* both stages, then griddepcontrol.wait: the digits (written by the
+ * previous kernel) are read only after it */
+XMV_DEV void xgm_prologue(xgm_cursor &C, const xmv_sched &S, const xgm_sched &U,
+                          X_SPTR(uint4) sg0, X_SPTR(uint4) sg1, const uint8_t *W, unsigned wb)
+{
+    C.u = (int)blockIdx.x;
+    C.sb = S.slo;
+    C.n = U.n;
+    xgm_issue(C, S, U, sg0, W, wb);
+    xgm_issue(C, S, U, sg1, W, wb);
+    if (U.n == 0)
+        x_griddep_launch();
+    x_griddep_wait();
+}
+
+/* sum of the four s8 bytes of w */
+XMV_DEV int xgm_s8sum(unsigned w)
+{
+    return ((int)(w << 24) >> 24) + ((int)(w << 16) >> 24) + ((int)(w << 8) >> 24) +
+           ((int)w >> 24);
+}
+
+/* the digit slot of column t (clamped to T - 1), super-block sb */
+XMV_DEV const uint8_t *xgm_slot(const uint8_t *dig, int t, int T, int nb, int sb)
+{
+    t = t < T ? t : T - 1;
+    return dig + ((long long)t * nb + sb) * (long long)XMV_DIG;
 }
 
 #endif /* !KUDA_SIM */

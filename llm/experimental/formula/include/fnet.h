@@ -236,7 +236,9 @@ void fnet_eval_ref(const fnet_model *m, const double *x, double *y);
  * -mfma), otherwise the compiler emits a library call.  The header compiles
  * as C99 and C++11.  NAME: [A-Za-z_][A-Za-z0-9_]*, at most 64 characters,
  * not starting with "__" or with '_' and an uppercase letter, and not a
- * keyword of C99/C11/C23 or C++11..C++20 nor "main".  The include guard is
+ * keyword of C99/C11/C23 or C++11..C++20 nor "main", nor a name gcc or
+ * clang predefine as a macro in GNU dialects (linux, unix, i386, sun,
+ * sparc, mips, vax).  The include guard is
  * FNET_GEN_<NAME>_H with NAME as given (case kept), so headers of distinct
  * names can be included together; NAME, NAME_scalar and NAME_r<t> must not
  * clash with other identifiers of the including translation unit.  *out as

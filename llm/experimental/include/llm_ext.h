@@ -153,12 +153,13 @@ int llm_ext_profile_parse(const char *s, unsigned *flags);
  * launch returns its error to the engine.
  *
  * Environment (read by llm_load): LLM_EXT_SUBST=name=xname[,name=xname...]
- * uses the built-in adapters (x_attn_split, x_q4k_mv, x_q6k_mv, x_argmax);
- * when set (also to "" or "0" = none) it is the whole list.  Otherwise
- * LLM_EXT_X_ATTN, LLM_EXT_X_MV and LLM_EXT_X_ARGMAX (0 or 1) turn a group of
- * built-in rows on or off, and LLM_X5090=1 turns on every group whose
- * variable is unset (only for kernels the stable module has, so a failed
- * launch has a way back).  LLM_X5090=1 also means LLM_EXT_PROFILE=sm120
+ * uses the built-in adapters (x_attn_split, x_q4k_mv, x_q6k_mv, x_argmax,
+ * x_q4k_gemm, x_q6k_gemm); when set (also to "" or "0" = none) it is the
+ * whole list.  Otherwise LLM_EXT_X_ATTN, LLM_EXT_X_MV, LLM_EXT_X_ARGMAX and
+ * LLM_EXT_X_GEMM (0 or 1) turn a group of built-in rows on or off, and
+ * LLM_X5090=1 turns on every group whose variable is unset (only for
+ * kernels the stable module has, so a failed launch has a way back: not
+ * LLM_EXT_X_GEMM, whose slots q4k_gemm / q6k_gemm the stable module lacks).  LLM_X5090=1 also means LLM_EXT_PROFILE=sm120
  * while LLM_EXT_PROFILE is unset; it never sets LLM_EXT_SPEC.
  * LLM_EXT_XMODULE=<ops_x.cubin> sets the module path; without it the first
  * readable one of <dir of the stable cubin>/ops_x.cubin and, for a stable

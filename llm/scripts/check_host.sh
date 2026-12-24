@@ -161,7 +161,10 @@ STEP_TO=${CHECK_HOST_STEP_TIMEOUT:-3600}
 case $STEP_TO in
     ''|*[!0-9]*) usage_err "CHECK_HOST_STEP_TIMEOUT 要是秒數（非負整數），現在是「$STEP_TO」" ;;
 esac
-STEP_TO=$((STEP_TO + 0))
+# Strip leading zeros before the arithmetic: "010" would otherwise be read
+# as octal and "08" would abort the shell. All zeros stay 0 (no limit).
+STEP_TO=$(printf '%s' "$STEP_TO" | sed 's/^0*//')
+STEP_TO=$((${STEP_TO:-0} + 0))
 HAVE_TIMEOUT=0
 if [ "$STEP_TO" -gt 0 ] && command -v timeout > /dev/null 2>&1; then
     HAVE_TIMEOUT=1

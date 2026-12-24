@@ -396,7 +396,7 @@ B1 自檢 [7] 用假的 nvcc 測這支腳本的流程。用真的 nvcc 13.5.79 �
 `--selftest` 在暫存目錄寫自己的小標頭與鎖定檔，跑各種應該失敗與應該通過的改法（不讀目前的標頭）。
 結束碼：0 通過；1 有項目被改動或移除（或自我測試失敗）；2 用法錯誤。
 
-限制：鎖的是文字形式（宣告、值、成員順序），不檢查語意；行為由 1.4 把關。
+限制：鎖的是文字形式（宣告、值、成員順序），不檢查語意；行為由 1.4 把關。另外兩個已知的漏洞：鎖定的標頭新加一行 `#include`，被引入的檔（不是那五個鎖定的標頭之一）裡的 `#define` 遮蓋了鎖定的名稱或改了鎖定的值，檢查看不到，因為只讀那五個標頭的 `#define`／`#undef`；新加的 `#pragma`（例如 `#pragma pack(push,1)` 改了結構版面）也看不到，因為除了 guard 前面的 `#pragma once` 之外不讀 `#pragma`。兩種都還是通過（結束碼 0）；審查上游的標頭 diff 時要自己看新的 `#include` 與 `#pragma`。
 
 ### 1.8 一次跑完的離線閘門：`llm/scripts/check_host.sh`
 
@@ -751,7 +751,8 @@ KL_tail = Σ_{v∈S} p_T(v) log(p_T(v)/p_S(v)) + p_T(tail) log(p_T(tail)/q_tail)
   - 給了 `log_ptail` 而 `log_ptail > LLMX_TEACHER_TOL`；
   - 給了 `log_ptail` 而 `|Σ_S p_T(i) + exp(log_ptail) - 1| > LLMX_TEACHER_TOL`；
   - 沒給 `log_ptail` 而 `Σ_S p_T(i) > 1 + LLMX_TEACHER_TOL`；
-  - K == V、給了 `log_ptail` 而 `exp(log_ptail) > LLMX_TEACHER_TOL`。
+  - K == V、給了 `log_ptail` 而 `exp(log_ptail) > LLMX_TEACHER_TOL`；
+  - K == V、沒給 `log_ptail` 而 `|Σ_S p_T(i) - 1| > LLMX_TEACHER_TOL`（沒有 tail 能接住少掉的質量；結果和 `log_ptail = -INFINITY` 相同）。
 - **K == V 的規則**：學生的 tail 是空的，所以老師的 tail 項整個拿掉。通過上面檢查的 `log_ptail`（tail
   質量 `<= LLMX_TEACHER_TOL`，例如別的工具算出來的捨入殘值 `log(1e-16)`）一律當成 0 質量，參考實作與
   裝置路徑做法相同；損失與梯度和 `log_ptail = -INFINITY`（或 NULL）時一樣。
@@ -803,6 +804,11 @@ x_scatter_set  （同上的簽名）在範圍內時 Z[r, idx[r*k+i]-off] = val[r
 x_gemm_nt_tile / x_gemm_nn_acc_tile / x_gemm_tn_tile
                （和上面三個 GEMM 相同的簽名與語意）[8,8,8,4,4,4]；GPU 本體＋C 對應版本，block 256、任意 1-D grid
                （grid-stride 走過輸出分塊）；每個輸出 acc = +0，k 由小到大 acc = fma(a, b, acc)（x_gemm_tile.h）
+x_xquant       (const float *x, uint8_t *dig, int T, int K)                             [8,8,4,4]
+               T 欄輸入 → 多欄核心要讀的數位（含 Q6_K 的零點項）；GPU 本體，C 對應版本只寫檢查標記；block 128、任意 grid
+x_q4k_gemm / x_q6k_gemm
+               (const uint8_t *W, const float *x, const uint8_t *dig, float *y, int T, int N, int K, int ks)
+               [8,8,8,8,4,4,4,4]；Y = W X，每一欄和 x_q4k_mv／x_q6k_mv 逐位元相同；block 128、任意 grid
 ```
 
 **主機端規則**：`kernelParams` 的每個元素指向型別**正好**是那個參數型別的主機物件（`int` 區域變數、

@@ -178,6 +178,51 @@ __global__ void k_warp(int variant, int *out)
     x_st(out + l, (int)s[0]);
 }
 
+/* Partial-mask __syncwarp: it orders only the lanes in its mask.
+ *   0  lanes 0..3 sync (0xF), lane 1 reads lane 0's write: ordered
+ *   1  lane 0 writes, lanes 1..3 sync (0xE), lane 1 reads: race
+ *   2  lane 0 writes, lanes 0 and 2 sync (0x5), lane 1 reads: race
+ *   3  lanes 0..2 read, lanes 0 and 1 sync (0x3), lane 0 overwrites
+ *      (lane 2's read is not ordered): race
+ * (s[0] is written and a __syncthreads passed before each variant)
+ *   4  lanes 0..7 read (more readers than the shadow keeps), lanes 0..7
+ *      sync (0xFF), lane 0 overwrites: ordered
+ *   5  as 4, but only lanes 0..6 sync (0x7F): lane 7's read is not
+ *      ordered: race */
+__global__ void k_warp_part(int variant, int *out)
+{
+    X_SHARED(int, s, 32);
+    int l = (int)threadIdx.x;
+    int v = -1;
+    /* s[0] is valid before the test, so a read that comes first is not an
+     * uninitialised read: every outcome of a race is E_RACE */
+    if (l == 0)
+        s[0] = 1;
+    __syncthreads();
+    if (variant >= 3) {
+        int nr = variant == 3 ? 3 : 8;
+        unsigned m = variant == 3 ? 0x3u : variant == 4 ? 0xFFu : 0x7Fu;
+        if (l < nr)
+            v = s[0];
+        if ((m >> l) & 1u)
+            __syncwarp(m);
+        if (l == 0)
+            s[0] = 2;
+    } else {
+        if (l == 0)
+            s[0] = 42;
+        if (variant == 0 && l < 4)
+            __syncwarp(0xFu);
+        if (variant == 1 && l >= 1 && l < 4)
+            __syncwarp(0xEu);
+        if (variant == 2 && (l == 0 || l == 2))
+            __syncwarp(0x5u);
+        if (l == 1)
+            v = s[0];
+    }
+    x_st(out + l, v);
+}
+
 __global__ void k_cp(int variant, const uint4 *src, uint4 *out)
 {
     X_SHARED(uint4, s, 512);
@@ -781,6 +826,25 @@ static void test_detect_shared()
     emu_expect_ok(emu::launch(cfg1(1, 32, 3, "k_warp"), k_warp, 0, iout), "lane 0 寫、__syncwarp、其他 lane 讀");
     emu_expect_err2(emu::launch(cfg1(1, 32, 3, "k_warp"), k_warp, 1, iout), emu::E_RACE, emu::E_SHARED_UNINIT,
                     "變異：同一個 warp 裡少了 __syncwarp");
+    /* a partial-mask __syncwarp orders only the lanes in its mask */
+    for (int s = 0; s < 20; s++) {
+        unsigned sd = 300u + (unsigned)s;
+        emu::Result q[6];
+        int ok = 1;
+        for (int v = 0; v < 6; v++) {
+            q[v] = emu::launch(cfg1(1, 32, sd, "k_warp_part"), k_warp_part, v, iout);
+            ok &= v == 0 || v == 4 ? q[v].ok : !q[v].ok && q[v].err == emu::E_RACE;
+        }
+        if (!ok)
+            for (int v = 0; v < 6; v++)
+                printf("     k_warp_part 變異 %d：ok %d err %d %s\n", v, (int)q[v].ok, (int)q[v].err,
+                       q[v].ok ? "" : q[v].msg.c_str());
+        if (!ok || s == 19) {
+            EMU_CHECK(ok, "部分遮罩的 __syncwarp 只排序遮罩裡的 lane（20 個種子；寫入者或讀取者不在遮罩裡是競爭，"
+                          "遮罩含雙方才算排序，讀取者超過 4 個時也一樣；停在種子 %d）", s);
+            break;
+        }
+    }
     emu::gfree(iout);
     /* random thread order: the race is found for every seed, not by luck */
     int all = 1, nrace = 0;

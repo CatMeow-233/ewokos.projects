@@ -110,7 +110,8 @@ static inline int llmx_ce_row_host(double lse, double zy, size_t N, double *loss
  *   LLMX_TEACHER_TOL (the rules documented at llmx_topk in llmx_speed.h;
  *   computed in double, -inf entries count as 0), including: with K == V a
  *   given log_ptail has exp(log_ptail) <= LLMX_TEACHER_TOL (there is no
- *   tail; llmx_kl_row_host then drops it).
+ *   tail; llmx_kl_row_host then drops it), and with K == V and no
+ *   log_ptail the K buckets alone sum to 1 within LLMX_TEACHER_TOL.
  * Returns 0 or -1 (also on allocation failure).  msg (optional, cap bytes)
  * receives a one-line zh-TW reason naming the row; "" on success.
  */
@@ -175,6 +176,12 @@ static inline int llmx_topk_validate(const llmx_topk *t, size_t N, size_t V,
         } else if (sum > 1.0 + LLMX_TEACHER_TOL) {
             LLMX_TV_FAIL("第 %zu 列 K 個 id 的老師機率總和 %.6g 大於 1（容許誤差 %g）",
                          n, sum, LLMX_TEACHER_TOL);
+        } else if (K == V && fabs(sum - 1.0) > LLMX_TEACHER_TOL) {
+            /* K == V without log_ptail: there is no tail to take the
+             * missing mass, so the buckets themselves must add up to 1
+             * (the same rule a given log_ptail = -inf gets above). */
+            LLMX_TV_FAIL("第 %zu 列 K == V（沒有 tail）且沒有 log_ptail，但 K 個 id 的老師機率總和是 %.6g，"
+                         "不是 1（容許誤差 %g）", n, sum, LLMX_TEACHER_TOL);
         }
     }
 #undef LLMX_TV_FAIL

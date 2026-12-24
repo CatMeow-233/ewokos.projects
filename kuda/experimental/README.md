@@ -13,7 +13,8 @@
 > 分塊 GEMM（`x_gemm_*_tile`）用同一個 nvcc 單獨編過，也和其他 12 個檔照 manifest 順序合在一個編譯單元編成
 > 含 15 個入口的 cubin；之後也用 `build_cubins_sm120.sh`（nvcc 13.5，預設的 `NVCC_FLAGS`，`OUT_DIR`／`X_OUT_DIR`
 > 指到暫存目錄）照文件的方式跑過一次：結束碼 0，ops_x 的 15 個核心檔逐檔都通過，合併的 `ops_x.cubin` 裡有 15 個
-> `x_` 入口（`cuobjdump -elf` 看到的 `.text.x_*`）。同樣沒有在顯卡上執行過。
+> `x_` 入口（`cuobjdump -elf` 看到的 `.text.x_*`）。加上多欄 prefill 的 3 個（`x_xquant`、`x_q4k_gemm`、`x_q6k_gemm`）
+> 之後又同樣跑過一次：18 個核心檔逐檔都通過，合併的 `ops_x.cubin` 裡有 18 個入口。同樣沒有在顯卡上執行過。
 
 以下指令都在 projects 根目錄執行。
 
@@ -31,12 +32,13 @@
   `kuda/libs/kuda/src/internal.h`；合併上游 `f79e78c` 之後是 128，之前是 64）。上游提交的 `kuda/cubin/ops.cubin`
   合併之前剛好用完 64 格，現在是 92 個核心；而且上游隨時可能再加。`ops_x` 是另一個模組，有自己的核心表。
 
-現有 15 個核心檔（`ops/manifest` 的 15 行）。最早的 8 個（`x_gemm_*`、`x_lse_acc`、`x_gather`、`x_softmax_scale`、
+現有 18 個核心檔（`ops/manifest` 的 18 行）。最早的 8 個（`x_gemm_*`、`x_lse_acc`、`x_gather`、`x_softmax_scale`、
 `x_scatter_*`）是**參考等級**：正確、簡單，沒有調校（不用張量核心、不做 tiling）；接著的 4 個（`x_attn_split`、
-`x_q4k_mv`、`x_q6k_mv`、`x_argmax`）是給實驗版引擎取代穩定核心用的，有 GPU 本體；最後的 3 個
+`x_q4k_mv`、`x_q6k_mv`、`x_argmax`）是給實驗版引擎取代穩定核心用的，有 GPU 本體；再來的 3 個
 （`x_gemm_nt_tile`、`x_gemm_nn_acc_tile`、`x_gemm_tn_tile`）是三個參考 GEMM 的分塊版，參數與每個輸出的捨入規則
 都相同（共用的本體在 `ops/x_gemm_tile.h`），給 `llmx_dev` 在 `LLMX_DEV_TILED=1` 時用
-（[llm/experimental/README.md](../../llm/experimental/README.md) 4.2）。
+（[llm/experimental/README.md](../../llm/experimental/README.md) 4.2）；最後的 3 個（`x_xquant`、`x_q4k_gemm`、
+`x_q6k_gemm`）也有 GPU 本體，填的是穩定版模組沒有核心的多欄槽位 `q4k_gemm`、`q6k_gemm`（同一份 README 4.8）。
 
 核心分兩種（規則在第 3 節）：
 
@@ -60,6 +62,11 @@
 | `x_gemm_nt_tile` | 同 `x_gemm_nt`；64×32 分塊、每個執行緒 4×2 個輸出，block 256、任意 1-D grid | `[8,8,8,4,4,4]` |
 | `x_gemm_nn_acc_tile` | 同 `x_gemm_nn_acc`；32×32 分塊、每個執行緒 2×2 個輸出 | `[8,8,8,4,4,4]` |
 | `x_gemm_tn_tile` | 同 `x_gemm_tn`；64×64 分塊、每個執行緒 4×4 個輸出 | `[8,8,8,4,4,4]` |
+| `x_attn_split` | 單一查詢的解碼注意力，長歷史切成幾段分給不同的 block，再合併 | `[8,8,8,8,4,4,4,4,4,4,8,4,8]` |
+| `x_q4k_mv`、`x_q6k_mv` | Q4_K、Q6_K 權重乘一個向量（一次最多三個矩陣），張量核心算整數內積 | `[8,8,4,8,8,4,8,8,4,8,4,4,4,8,4]` |
+| `x_argmax` | 一列 logits 的最大值位置（相同時取最小的 id） | `[8,4,8,8]` |
+| `x_xquant` | 把 T 欄輸入量化成多欄核心要讀的數位 | `[8,8,4,4]` |
+| `x_q4k_gemm`、`x_q6k_gemm` | Q4_K、Q6_K 權重乘 T 欄輸入（prefill），讀 `x_xquant` 寫好的數位 | `[8,8,8,8,4,4,4,4]` |
 
 「參數大小」是每個參數的位元組數，依宣告順序：指標 8，`int` 與 `float` 4。每個核心的語意、發射形狀與
 別名規則寫在它自己的 `.cu` 檔開頭。
@@ -221,7 +228,7 @@ EWOKOS_SYS=<主倉庫>/system sh llm/scripts/check_host.sh --only x,abi
 
 在樹的一份副本裡加了一個玩具核心 `x_toy_scale(float *Z, int n, float a)`（參數大小 `[8,4,4]`），
 一步一步做，下面是實際看到的訊息（節錄，省略「通過」的行）。
-這一節的數字是在只有 8 個核心檔的舊樹上量的；現在的樹有 15 個核心檔、`test_xkernels` 是 293 項，訊息的樣子不變，數字要照著加上去。
+這一節的數字是在只有 8 個核心檔的舊樹上量的；現在的樹有 18 個核心檔、`test_xkernels` 是 316 項，訊息的樣子不變，數字要照著加上去。
 
 只加了 `.cu` 檔，四個地方都沒改：`abi_check.sh` 結束碼 1：
 
@@ -340,7 +347,7 @@ sh kuda/experimental/emu/emu_build.sh llm/build/emu kuda/experimental/ops/tests/
 | `E_SHARED_OOB`、`E_SHARED_MISALIGN` | 共享陣列越界；1、2、4、8、16 位元組的存取沒有對齊到自己的寬度 |
 | `E_SHARED_UNINIT` | 讀了沒有寫過的共享記憶體 |
 | `E_SHARED_PENDING` | `cp.async` 還沒 `x_cp_async_wait`、bulk 複製還沒等到 mbarrier 就讀 |
-| `E_RACE` | 兩個執行緒的存取之間沒有 `__syncthreads`、同一 warp 的 `__syncwarp` 或 mbarrier 把它們排序（寫後讀、讀後寫、寫後寫） |
+| `E_RACE` | 兩個執行緒的存取之間沒有 `__syncthreads`、同一 warp 的 `__syncwarp` 或 mbarrier 把它們排序（寫後讀、讀後寫、寫後寫）。部分遮罩的 `__syncwarp`（包括只少了已結束 lane 的遮罩）只排序遮罩裡的 lane：兩個 lane 都要參加同一次（或經過一串彼此相接的）`__syncwarp` 才算排序，和裝置上的規則相同 |
 | `E_SHARED_LIMIT` | 靜態加動態共享記憶體超過 48 KB |
 | `E_GLOBAL_OOB`、`E_GLOBAL_MISALIGN` | 經過 `x_ldg`、`x_ld`、`x_st`、atomic、`cp.async` 的全域存取不在一塊 `emu::galloc` 配置裡，或沒有對齊 |
 | `E_CANARY` | 直接（不經 `x_ld`／`x_st`）寫到配置之前或結尾的空隙；直接讀過結尾會碰到保護頁而收到 SIGSEGV |
@@ -356,7 +363,11 @@ sh kuda/experimental/emu/emu_build.sh llm/build/emu kuda/experimental/ops/tests/
 **模擬器沒有模擬的事**：CTA 之間的等待（一個 CTA 不能等另一個 CTA 的進度；「最後一個 CTA 合併」這種一次性
 ticket 可以）、全域記憶體的資料競爭（只有隨機交錯）、比循序一致更弱的記憶體模型、時間與速度。直接寫的
 （不經 `x_ld`／`x_st`）全域存取只由保護頁與保護位元組把關，未對齊不會被發現。`expf` 這類函式用主機的
-實作，和裝置的結果可能差幾個 ulp。
+實作，和裝置的結果可能差幾個 ulp。模擬器裡 `x_ld` 和 `x_ldg` 是同一種讀取，分不出 nc 讀取讀到同一次發射裡
+別的 CTA 寫的資料：裝置上 `x_ldg` 是 `ld.global.nc`，只能讀這次發射裡沒有人寫的資料；`x_ld` 用 nvcc 編時是
+`ld.global.cg`（只快取在 L2，指標是 `const __restrict__` 也不會變成 nc 讀取；nvcc 13.5 編 sm_120 時
+`x_attn_split` 的 `x_ld` 都成了 `LDG.E.STRONG.GPU`），寫入的 CTA 要先 `__threadfence` 再用 atomic
+交棒，讀到的才是新的值（它不是 acquire）。換成 `ld.global.cg` 對速度的影響待 RTX 5090 實測。
 
 **穩定核心的校準**：`ops/tests/test_emu_stable.cpp` 在模擬器上執行穩定的 `q4k_gemvr`、`q6k_gemvr` GPU 本體
 （`emu_build.sh` 把 `kuda/libs/kuda/ops/` 複製到建置目錄的 `stable/`，複製時拿掉內嵌組合語言的 MMA 巨集；
@@ -402,7 +413,7 @@ sh kuda/experimental/ops/tests/abi_check.sh <核心目錄>  # 檢查一份改過
 結束碼：0 全部通過，或沒有可用的 clang、clang 不能產生 NVPTX（印「略過」）；1 有檢查失敗；
 2 用法錯誤（目錄不對、少了 `sim_xkernels.c` 或 `manifest`）。這支腳本沒有內建的自我測試。
 
-在這份樹上：`abi_check：全部通過（15 個核心檔，clang sm_90）`（clang 18，主機閘門的 `abi` 一項）。
+在這份樹上：`abi_check：全部通過（18 個核心檔，clang sm_90）`（clang 18，主機閘門的 `abi` 一項）。
 
 ## 7. 建置
 
@@ -468,7 +479,8 @@ sh kuda/experimental/ops/tests/abi_check.sh <核心目錄>  # 檢查一份改過
 **實驗版引擎的取代。** 實驗版引擎（`llm/experimental/engine/llm_ext_unit.c`）的發射掛鉤自己載入 `ops_x`
 （`llm_hook.inc` 的 `llmx_xmod_get`：模擬建置用內建的描述表，設了 `LLM_EXT_XMODULE` 時改讀那個檔；真顯卡照上一節的順序找 `ops_x.cubin`），
 並用內建的轉接函式把穩定核心換成 `x_attn_split`、`x_q4k_mv`、`x_q6k_mv`、`x_argmax`。這些取代只在
-`LLM_EXT_SUBST`、`LLM_EXT_X_ATTN`／`LLM_EXT_X_MV`／`LLM_EXT_X_ARGMAX` 或總開關 `LLM_X5090=1` 打開時發生，
+`LLM_EXT_SUBST`、`LLM_EXT_X_ATTN`／`LLM_EXT_X_MV`／`LLM_EXT_X_ARGMAX` 或總開關 `LLM_X5090=1` 打開時發生；
+多欄槽位的 `x_q4k_gemm`、`x_q6k_gemm` 沒有穩定版的退路，只在 `LLM_EXT_X_GEMM=1` 或 `LLM_EXT_SUBST` 打開時發生（`LLM_X5090=1` 不打開），
 `llm_x` 與連結實驗引擎的測試程式也一樣。主機建置腳本的 `LLM_ENGINE=ext` 讓 `llm` 與 `llm_server` 也連結實驗版引擎；
 sim 建置那時另外編進這個目錄的 `x_*.cu` 與 `sim_xkernels.c`。每個取代和穩定版的結果是否逐位元相同
 （`x_argmax` 是，`x_attn_split`、`x_q4k_mv`、`x_q6k_mv` 不是，在端對端測試的界限內），見

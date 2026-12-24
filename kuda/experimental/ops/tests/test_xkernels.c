@@ -284,6 +284,9 @@ static const struct expect_kernel g_expect[] = {   /* DESIGN 3.4 */
     { "x_gemm_nt_tile",  6, { 8, 8, 8, 4, 4, 4 } },
     { "x_gemm_nn_acc_tile", 6, { 8, 8, 8, 4, 4, 4 } },
     { "x_gemm_tn_tile",  6, { 8, 8, 8, 4, 4, 4 } },
+    { "x_xquant",        4, { 8, 8, 4, 4 } },
+    { "x_q4k_gemm",      8, { 8, 8, 8, 8, 4, 4, 4, 4 } },
+    { "x_q6k_gemm",      8, { 8, 8, 8, 8, 4, 4, 4, 4 } },
 };
 #define NEXPECT ((int)(sizeof(g_expect) / sizeof(g_expect[0])))
 
@@ -1443,6 +1446,140 @@ static void test_mv_argmax(void)
     test_argmax_case(0, 0);
 }
 
+/* x_q4k_gemm / x_q6k_gemm twins: column t equals the stable packed twin
+ * (q4k_gemvr / q6k_gemvr) on column t of x, bitwise; nothing written past
+ * T * N; T = 0 or N = 0 writes nothing.  x_xquant's twin writes only the
+ * check tags (step at word 56, hash at word 0 of each slot); without them
+ * (x_xquant launched for T - 1 columns, or with a grid of one block and
+ * 64 threads, which leaves the items of warps 2 and 3 out) the columns
+ * whose slots lack the tag are NaN. */
+static void test_gemm_case(int q6, int T, int N, int K)
+{
+    const char *xn = q6 ? "x_q6k_gemm" : "x_q4k_gemm", *sn = q6 ? "q6k_gemvr" : "q4k_gemvr";
+    int nb = K / 256;
+    size_t nx = (size_t)(T > 0 ? T : 0) * (size_t)K, ny = (size_t)(T > 0 ? T : 0) * (size_t)N;
+    float *x = (float *)xmalloc((nx ? nx : 1) * 4);
+    for (size_t k = 0; k < nx; k++)
+        x[k] = frand(-2.0f, 2.0f) * (((k % (size_t)K) / 256) % 3 == 1 ? 32.0f : 1.0f);
+    CUdeviceptr dx = dup_h(x, (nx ? nx : 1) * 4);
+    size_t wb = (size_t)((N + 15) / 16) * nb * (q6 ? 3360 : 2304);
+    uint8_t *W = xm_weights(q6, N, nb);
+    CUdeviceptr dW = dup_h(W, wb ? wb : 16);
+    float *y = (float *)xmalloc((ny + 1) * 4);
+    float *ys = (float *)xmalloc(((size_t)N + 1) * 4);
+    for (size_t i = 0; i < ny; i++)
+        y[i] = 0.0f;
+    CUdeviceptr dy = dup_guarded(y, ny);
+    /* the digit buffer: x_xquant's twin must leave it as it is */
+    size_t ndig = (size_t)(T > 0 ? T : 0) * nb * 1280;
+    uint8_t *dg = (uint8_t *)xmalloc(ndig + 16);
+    for (size_t i = 0; i < ndig + 16; i++)
+        dg[i] = (uint8_t)(i * 37u + 11u);
+    CUdeviceptr ddig = dup_h(dg, ndig + 16);
+    void *pq[] = { &dx, &ddig, &T, &K };
+    CK(kuLaunchKernel(xfn("x_xquant"), 2, 1, 1, 128, 1, 1, 0, g_st, pq, NULL));
+    int ks = 2;
+    void *p[] = { &dW, &dx, &ddig, &dy, &T, &N, &K, &ks };
+    CK(kuLaunchKernel(xfn(xn), 3, 1, 1, 128, 1, 1, 0, g_st, p, NULL));
+    int guard = down_guarded(y, dy, ny), same = 1;
+    /* only words 0 and 56 of each slot changed */
+    uint8_t *dg2 = (uint8_t *)xmalloc(ndig + 16);
+    down(dg2, ddig, ndig + 16);
+    int untouched = 1;
+    for (size_t i = 0; i < ndig + 16; i++) {
+        size_t w = (i % 1280) / 4;
+        if (i >= ndig || (w != 0 && w != 56))
+            untouched &= dg[i] == dg2[i];
+    }
+    /* the tags missing: x_xquant for T - 1 columns, then a 64-thread
+     * block (warps 2 and 3 absent) */
+    int nan_ok = 1;
+    if (T > 0 && N > 0) {
+        for (int v = 0; v < 2; v++) {
+            CUdeviceptr dd = dup_h(dg, ndig + 16);
+            int Tq = v == 0 ? T - 1 : T;
+            void *pq2[] = { &dx, &dd, &Tq, &K };
+            CK(kuLaunchKernel(xfn("x_xquant"), 1, 1, 1, v == 0 ? 128 : 64, 1, 1, 0, g_st, pq2,
+                              NULL));
+            float *y2 = (float *)xmalloc((ny + 1) * 4);
+            CUdeviceptr dy2 = dalloc((ny + 1) * 4);
+            void *p2[] = { &dW, &dx, &dd, &dy2, &T, &N, &K, &ks };
+            CK(kuLaunchKernel(xfn(xn), 3, 1, 1, 128, 1, 1, 0, g_st, p2, NULL));
+            down(y2, dy2, ny * 4);
+            for (int t = 0; t < T; t++) {
+                /* v 1: items it = 4 b' + w of warps w = 2, 3 are missing */
+                int miss = v == 0 ? t == T - 1 : 0;
+                for (int b = 0; v == 1 && b < nb; b++) {
+                    long long it = (long long)t * nb + b;
+                    miss |= (it & 3) >= 2;
+                }
+                for (int i = 0; i < N; i++) {
+                    float a = y2[(size_t)t * N + i];
+                    nan_ok &= miss ? isnan(a) : fbits(a) == fbits(y[(size_t)t * N + i]);
+                }
+            }
+            free(y2);
+        }
+    }
+    CUfunction fs;
+    CK(kuModuleGetFunction(&fs, g_core, sn));
+    CUdeviceptr ds = dalloc(((size_t)N + 1) * 4);
+    for (int t = 0; t < T && N > 0; t++) {
+        CUdeviceptr xt = dx + (size_t)t * K * 4;
+        int nn = N;
+        void *ps[] = { &dW, &xt, &ds, &nn, &K };
+        CK(kuLaunchKernel(fs, 2, 1, 1, 256, 1, 1, 0, g_st, ps, NULL));
+        down(ys, ds, (size_t)N * 4);
+        for (int i = 0; i < N; i++)
+            same &= fbits(y[(size_t)t * N + i]) == fbits(ys[i]);
+    }
+    report(same && guard && untouched && nan_ok,
+           "%s T=%d N=%d K=%d: column t == stable %s twin on x column t bitwise, nothing "
+           "written past T*N, x_xquant twin writes only the tags, columns without them NaN",
+           xn, T, N, K, sn);
+    free(W);
+    free(x);
+    free(y);
+    free(ys);
+    free(dg);
+    free(dg2);
+    dfree_all();
+}
+
+static void test_gemm_twins(void)
+{
+    static const int sh[][3] = {
+        { 3, 40, 512 }, { 9, 16, 256 }, { 1, 33, 1024 }, { 0, 16, 256 }, { 4, 0, 256 },
+        { 17, 21, 768 },
+    };
+    for (int q6 = 0; q6 < 2; q6++)
+        for (size_t i = 0; i < sizeof(sh) / sizeof(sh[0]); i++)
+            test_gemm_case(q6, sh[i][0], sh[i][1], sh[i][2]);
+    /* The adapter's empty launches (N = 0) pass the real T and K with a
+     * digit scratch that may be smaller than T * nb slots: the twins must
+     * not read it.  Run under -fsanitize=address to see a read past the
+     * 16-byte buffer; without ASan the check covers the output guard. */
+    for (int q6 = 0; q6 < 2; q6++) {
+        int T = 3, N = 0, K = 2048, ks = 2;
+        size_t nx = (size_t)T * K;
+        float *x = (float *)xmalloc(nx * 4);
+        for (size_t k = 0; k < nx; k++)
+            x[k] = frand(-2.0f, 2.0f);
+        CUdeviceptr dx = dup_h(x, nx * 4), dW = dalloc(16), ddig = dalloc(16);
+        CK(kuMemsetD32(ddig, 0, 4));
+        CUdeviceptr dy = dup_guarded(NULL, 0);
+        void *p[] = { &dW, &dx, &ddig, &dy, &T, &N, &K, &ks };
+        const char *xn = q6 ? "x_q6k_gemm" : "x_q4k_gemm";
+        CK(kuLaunchKernel(xfn(xn), 3, 1, 1, 128, 1, 1, 0, g_st, p, NULL));
+        float dummy;
+        int guard = down_guarded(&dummy, dy, 0);
+        report(guard, "%s T=3 N=0 K=2048 with a 16-byte digit buffer: nothing written, the "
+                      "digit buffer is not read (ASan)", xn);
+        free(x);
+        dfree_all();
+    }
+}
+
 static void test_modules_before(const char *cubin)
 {
     CUresult r = kuModuleLoad(&g_core, cubin);
@@ -1523,6 +1660,7 @@ int main(int argc, char **argv)
     test_modules_before(argv[1]);
     test_attn_split();
     test_mv_argmax();
+    test_gemm_twins();
     test_gemms();
     test_lse();
     test_lse_edges();

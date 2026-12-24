@@ -48,7 +48,8 @@
 //!   directly: one graph launch cannot replace fewer calls.  At
 //!   submission the structure of the sequence (functions, grid and block
 //!   shapes, shared memory, copy and memset sizes) is looked up in a cache:
-//!   - first time seen: issued directly, structure remembered;
+//!   - first time seen: issued directly, structure remembered (with
+//!     `KUDA_RS_GRAPH_MIN_SEEN=1` the graph is built at once instead);
 //!   - seen `KUDA_RS_GRAPH_MIN_SEEN` times (default 2): a CUDA graph is built
 //!     (one node per operation, each depending on the previous one, so the
 //!     stream order is kept exactly), instantiated and launched;

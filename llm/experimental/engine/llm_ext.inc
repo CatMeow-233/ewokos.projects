@@ -344,10 +344,46 @@ int llm_ext_profile_parse(const char *s, unsigned *flags)
     return -1;
 }
 
-static int ext_env_is(const char *name, const char *val)
+/* The A/B companions of LLM_EXT_PROFILE: each accepts exactly two values,
+ * one that adds its flag and one that keeps the profile's default; an empty
+ * variable reads as unset. */
+typedef struct {
+    const char *name, *on, *off;
+    unsigned flag, flag_off;    /* flag_off: added for the "off" value (ROPE) */
+} ext_companion;
+static const ext_companion ext_companions[4] = {
+    { "LLM_EXT_FFN_AN", "0", "1", LLM_EXT_PROFILE_NO_FFN_AN, 0 },
+    { "LLM_EXT_GQA3", "0", "1", LLM_EXT_PROFILE_NO_GQA3, 0 },
+    { "LLM_EXT_ROPE", "split", "fused", LLM_EXT_PROFILE_ROPE_SPLIT, LLM_EXT_PROFILE_ROPE_FUSED },
+    { "LLM_EXT_SPEC", "1", "0", LLM_EXT_PROFILE_SPEC, 0 },
+};
+
+/* Reads the companions into *add.  Returns 0, or -1 after printing and
+ * refusing the first unknown value (then nothing may be applied).  With
+ * apply == 0 (no profile applies) every set companion is refused. */
+static int ext_env_companions(int apply, unsigned *add)
 {
-    const char *v = getenv(name);
-    return v && strcmp(v, val) == 0;
+    *add = 0;
+    for (int i = 0; i < 4; i++) {
+        const ext_companion *c = &ext_companions[i];
+        const char *v = getenv(c->name);
+        char what[96];
+        if (!v || !*v)
+            continue;
+        snprintf(what, sizeof(what), "%s=%s", c->name, v);
+        if (strcmp(v, c->on) != 0 && strcmp(v, c->off) != 0) {
+            printf("llm_ext：不認得 %s（可用：%s、%s），不套用設定檔\n", what, c->on, c->off);
+            llmx_refuse(what, "不認得的值，不套用設定檔");
+            return -1;
+        }
+        if (!apply) {
+            printf("llm_ext：%s 需要 LLM_EXT_PROFILE=sm120（或 LLM_X5090=1），沒有套用\n", what);
+            llmx_refuse(what, "需要 LLM_EXT_PROFILE=sm120");
+            continue;
+        }
+        *add |= strcmp(v, c->on) == 0 ? c->flag : c->flag_off;
+    }
+    return 0;
 }
 
 /* where the profile of this load came from (for the load line) */
@@ -355,11 +391,12 @@ static const char *ext_prof_src;
 
 /* LLM_EXT_PROFILE and its A/B companions, applied by llm_load.  Unset
  * LLM_EXT_PROFILE with LLM_X5090=1 means sm120; a set LLM_EXT_PROFILE
- * (also "0") always wins.  LLM_X5090 never adds LLM_EXT_SPEC. */
+ * (also "0") always wins.  LLM_X5090 never adds LLM_EXT_SPEC.  An unknown
+ * value of the profile or of a companion applies nothing. */
 static void ext_env_profile(llm_engine *e)
 {
     const char *v = getenv("LLM_EXT_PROFILE");
-    unsigned flags;
+    unsigned flags, add;
     ext_prof_src = NULL;
     if (!v && llmx_x5090) {
         v = "sm120";
@@ -367,25 +404,22 @@ static void ext_env_profile(llm_engine *e)
     } else if (v && *v) {
         ext_prof_src = "LLM_EXT_PROFILE";
     }
-    if (!v || !*v)
+    if (!v || !*v) {
+        (void)ext_env_companions(0, &add);
         return;
+    }
     if (llm_ext_profile_parse(v, &flags) != 0) {
         printf("llm_ext：不認得 LLM_EXT_PROFILE=%s（可用：sm120、0），不套用設定檔\n", v);
         llmx_refuse("LLM_EXT_PROFILE", "不認得的值，不套用設定檔");
         return;
     }
-    if (flags == LLM_EXT_PROFILE_DEFAULT)
+    if (flags == LLM_EXT_PROFILE_DEFAULT) {
+        (void)ext_env_companions(0, &add);
         return;
-    if (ext_env_is("LLM_EXT_FFN_AN", "0"))
-        flags |= LLM_EXT_PROFILE_NO_FFN_AN;
-    if (ext_env_is("LLM_EXT_GQA3", "0"))
-        flags |= LLM_EXT_PROFILE_NO_GQA3;
-    if (ext_env_is("LLM_EXT_ROPE", "split"))
-        flags |= LLM_EXT_PROFILE_ROPE_SPLIT;
-    else if (ext_env_is("LLM_EXT_ROPE", "fused"))
-        flags |= LLM_EXT_PROFILE_ROPE_FUSED;
-    if (ext_env_is("LLM_EXT_SPEC", "1"))
-        flags |= LLM_EXT_PROFILE_SPEC;
+    }
+    if (ext_env_companions(1, &add) != 0)
+        return;
+    flags |= add;
     if (llm_ext_profile(e, flags) != 0 && (flags & LLM_EXT_PROFILE_SPEC)) {
         printf("llm_ext：LLM_EXT_SPEC=1 需要 Q4_K 與 Q6_K 的封裝排列與多欄核心，這個模型不適用；"
                "推測解碼不開\n");

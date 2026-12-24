@@ -15,7 +15,7 @@
 #   [2] 打包成只公開 ku* 符號的 libkuda_cuda_rs.a，檢查公開的符號正好是那 24 個
 #   [3] 建置假驅動（只公開 cu* 符號）與空驅動（tests/fake/null_cuda.c）
 #   [4] tests/c/test_layer.c：C 轉接層、Rust direct、direct＋暫存環、graph（驅動查詢引數大小、
-#       只用 cubin、完全不知道大小）、每次都建圖，全部要通過；graph 要真的重播、更新節點、繞環
+#       只用 cubin、完全不知道大小）、第一次出現就建圖，全部要通過；graph 要真的重播、更新節點、繞環
 #   [5] 反向驗證：故意弄壞順序、暫存環的等待、一個引數的大小、一次節點更新、執行緒綁定、
 #       失敗後繼續送出、719 的轉換、釋放時丟掉 graph，對應的測試（或統計）都必須失敗（同一個版本不設故障時必須通過）
 #   [6] 真的引擎（llm，以真顯卡設定 -DLLM_REAL_CUDA 編譯）：--selftest 與一個合成模型的
@@ -31,7 +31,7 @@
 #   KUDA_CUDA_OUT   輸出目錄（預設 projects/llm/build/kuda_cuda，git 不追蹤）
 #   CC              C 編譯器（預設 cc）
 #   EWOKOS_SYS      主倉庫的 system 目錄（預設 projects 旁邊的 system/）
-#   KUDA_CUDA_FULL  設成 1 時 [6] 的引擎自我測試另外跑三種設定（direct＋暫存環、不知道引數大小、每次都建圖）；
+#   KUDA_CUDA_FULL  設成 1 時 [6] 的引擎自我測試另外跑三種設定（direct＋暫存環、不知道引數大小、第一次出現就建圖）；
 #                   改 src/ 之後要跑一次。預設不跑：上游的自我測試一次就有二十多萬次讀回，六種設定全跑太久
 #   JOBS            cargo 的平行工作數（預設 2）
 #   CUDA_INC、CUDA_HOME  真的 cuda.h 在哪裡（有的話 [1] 用它比對 src/sys.rs 的宣告）
@@ -279,8 +279,8 @@ else
         KUDA_RS_STATS="$LOG/st_graph_cubin.txt" -- "$TB/test_rs" "$CUBIN"
     tl rs_graph_unknown_params KUDA_RS_MODE=graph KUDA_RS_PARAMS=none \
         KUDA_RS_STATS="$LOG/st_graph_none.txt" -- "$TB/test_rs" "$CUBIN"
-    tl rs_graph_build_always KUDA_RS_MODE=graph KUDA_RS_GRAPH_MIN_SEEN=1 KUDA_RS_GRAPH_UPDATE_MAX=100 \
-        -- "$TB/test_rs" "$CUBIN"
+    tl rs_graph_build_first KUDA_RS_MODE=graph KUDA_RS_GRAPH_MIN_SEEN=1 KUDA_RS_GRAPH_UPDATE_MAX=100 \
+        KUDA_RS_STATS="$LOG/st_graph_first.txt" -- "$TB/test_rs" "$CUBIN"
     tl rs_graph_no_graph_api KUDA_RS_MODE=graph FAKE_CUDA_NO_GRAPHS=1 -- "$TB/test_rs" "$CUBIN"
 
     if env KUDA_RS_LIBCUDA="$OUT/no_such_libcuda.so.1" "$TB/test_rs" "$CUBIN" errors > "$LOG/no_libcuda.log" 2>&1; then
@@ -310,6 +310,18 @@ else
         ok "graph 模式沒有任何建圖、節點更新或 graph 發射被驅動拒絕"
     else
         bad "graph 模式有被驅動拒絕的建圖、節點更新或 graph 發射（$S）"
+    fi
+    # KUDA_RS_GRAPH_MIN_SEEN=1: every new structure is built at its first
+    # sighting (with the default 2 the first sighting is issued directly)
+    S=$LOG/st_graph_first.txt
+    _gf=$(stv "$S" graph sequences_first_seen)
+    _gi=$(stv "$S" graph graphs_instantiated)
+    _gb=$(stv "$S" graph graph_build_failures)
+    if gt0 "$_gi" && [ "$(stv "$S" graph sequences_seen_not_built)" = 0 ] &&
+       [ "$((_gi + ${_gb:-0}))" = "$_gf" ] && gt0 "$(stv "$S" graph replays)"; then
+        ok "KUDA_RS_GRAPH_MIN_SEEN=1：每個新結構第一次出現就建圖（第一次看到 $_gf 次：建成 $_gi 個 graph，${_gb:-0} 次被假驅動拒絕、改成直接發射）"
+    else
+        bad "KUDA_RS_GRAPH_MIN_SEEN=1 沒有在第一次出現時建圖（$S）"
     fi
     S=$LOG/st_graph_cubin.txt
     if [ "$(statc "$S" cuFuncGetParamInfo)" != "" ] && gt0 "$(stv "$S" graph launches_recorded)" &&
@@ -495,7 +507,7 @@ else
             er st_gn "$ENG/llm_rs" $G KUDA_RS_PARAMS=none -- $SEL
             same st_c st_gn "selftest，Rust graph（不知道引數大小）"
             er st_gu "$ENG/llm_rs" $G KUDA_RS_GRAPH_UPDATE_MAX=100 KUDA_RS_GRAPH_MIN_SEEN=1 -- $SEL
-            same st_c st_gu "selftest，Rust graph（每次都建圖、一律更新節點）"
+            same st_c st_gu "selftest，Rust graph（第一次出現就建圖、一律更新節點）"
         else
             echo "    引擎自我測試跑了 direct、graph、graph（引數大小只來自 cubin）；另外三種設定要 KUDA_CUDA_FULL=1（[4] 每次都測全部設定）"
         fi
@@ -648,7 +660,14 @@ if [ -f "$RS_A" ] && [ -f "$NULLD/libcuda.so.1" ]; then
         bench "C 轉接層" "$TB/bench_cshim" same
         bench "Rust direct" "$TB/bench_rs" same
         bench "Rust graph（引數不變，重播）" "$TB/bench_rs" same KUDA_RS_MODE=graph
-        bench "Rust graph（每輪全部節點都變）" "$TB/bench_rs" vary KUDA_RS_MODE=graph
+        # vary alternates the argument z between two values every round.  With
+        # UPDATE_MAX=100 every round updates all nodes and replays; with the
+        # default 50 a rejected replay leaves the graph as it is, so the
+        # rounds alternate between an unchanged replay and a direct issue.
+        bench "Rust graph（每輪全部節點都變，UPDATE_MAX=100：每輪更新全部節點再重播）" "$TB/bench_rs" vary \
+            KUDA_RS_MODE=graph KUDA_RS_GRAPH_UPDATE_MAX=100
+        bench "Rust graph（引數兩種輪流，預設門檻 50：一半原樣重播、一半直接發射）" "$TB/bench_rs" vary \
+            KUDA_RS_MODE=graph
         ok "空驅動上的開銷量測跑完"
     else
         bad "量測程式建置失敗（$LOG/bench_build.log）"

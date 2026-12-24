@@ -39,3 +39,6 @@ optional x_argmax.cu
 optional x_gemm_nt_tile.cu
 optional x_gemm_nn_acc_tile.cu
 optional x_gemm_tn_tile.cu
+optional x_xquant.cu
+optional x_q4k_gemm.cu
+optional x_q6k_gemm.cu
