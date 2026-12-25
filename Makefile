@@ -24,6 +24,8 @@ DIRS = sdl2 \
 	xwm \
 	ereader \
 	video \
+	oled_saver \
+	wifispectrum \
 	camera \
 	browser \
 	git \
